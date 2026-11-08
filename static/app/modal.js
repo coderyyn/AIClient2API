@@ -439,7 +439,7 @@ function collectDraftProviderConfig(providerDetail, providerType, uuid) {
 
     configSelects.forEach(select => {
         const key = select.dataset.configKey;
-        providerConfig[key] = (key === 'PROXY_ID' || key === 'codexFingerprintMode' || key === 'codexGpt6OverrideModel')
+        providerConfig[key] = (key === 'PROXY_ID' || key === 'codexFingerprintMode' || key === 'codexGpt6OverrideModel' || key === 'CODEX_IMAGE_HELPER_MODEL')
             ? select.value
             : select.value === 'true';
     });

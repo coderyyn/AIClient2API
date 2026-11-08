@@ -17,7 +17,7 @@ function loadImageHelperFormContext() {
     });
     for (const [source, names] of [
         [utils, ['getFieldLabel', 'getProviderTypeFields']],
-        [modal, ['getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields']]
+        [modal, ['getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields', 'collectDraftProviderConfig']]
     ]) {
         for (const name of names) {
             const start = source.indexOf(`function ${name}(`);
@@ -52,6 +52,18 @@ describe('provider modal source regressions', () => {
         context.addDynamicConfigFields({ querySelector: () => fields }, 'openai-codex-oauth');
         const select = fields.innerHTML.match(/<select id="newCODEX_IMAGE_HELPER_MODEL"[^>]*>([\s\S]*?)<\/select>/)[1];
         expect(select).toContain('<option value="" selected>');
+    });
+
+    test.each(['', 'gpt-6-luna', 'gpt-6-sol'])('saving the non-Luna switch preserves helper model %p as a string', value => {
+        const context = loadImageHelperFormContext();
+        const selects = [
+            { dataset: { configKey: 'CODEX_IMAGE_HELPER_MODEL' }, value },
+            { dataset: { configKey: 'codexAllowNonLuna' }, value: 'false' }
+        ];
+        const detail = { querySelectorAll: selector => selector === 'select[data-config-key]' ? selects : [] };
+        const draft = context.collectDraftProviderConfig(detail, 'openai-codex-oauth', 'ui-fixture');
+        expect(draft.CODEX_IMAGE_HELPER_MODEL).toBe(value);
+        expect(draft.codexAllowNonLuna).toBe(false);
     });
     test('provider select rendering matches boolean config values to string options', () => {
         const source = fs.readFileSync(path.join(process.cwd(), 'static/app/modal.js'), 'utf8').replace(/\r\n/g, '\n');
