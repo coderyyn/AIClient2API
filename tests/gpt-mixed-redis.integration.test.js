@@ -1,3 +1,4 @@
+import { getNextQuotaResetTime } from '../src/utils/quota-reset-time.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
 import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
@@ -61,6 +62,24 @@ suite('GPT mixed routing with shared Redis', () => {
         const codex = { providerType: 'openai-codex-oauth', uuid: 'limited', rpmLimit: 1 };
         await providerRpmState(workers[0], codex.providerType, codex.uuid, 1, true);
         expect((await workers[3].acquire([codex, candidate('key')], { mixedScope: 'rpm' })).uuid).toBe('key');
+    });
+    test('following-day noon drives the strict 72-hour Redis priority window', async () => {
+        let clock=Date.parse('2026-11-09T04:00:00Z');
+        const original=clients[0].evalScript.bind(clients[0]);
+        clients[0].evalScript=(name,script,keys,args)=>original(`${name}-clock-${clock}`,script.replace("redis.call('TIME')",`{${Math.floor(clock/1000)},${(clock%1000)*1000}}`),keys,args);
+        for (const [time,reason] of [
+            ['2026-11-09T04:00:00Z','EQUAL_SHARE'],
+            ['2026-11-09T04:00:00.001Z','EXPIRING_KEY'],
+            ['2026-11-12T03:59:59Z','EXPIRING_KEY'],
+            ['2026-11-12T04:00:00Z','EQUAL_SHARE']
+        ]) {
+            clock=Date.parse(time);
+            const reset=getNextQuotaResetTime(11,'Asia/Shanghai',clock);
+            const cs=[candidate('normal'),candidate('my2181695',{mixedResetAt:reset}),candidate('donerzafer10',{mixedResetAt:reset})];
+            const lease=await workers[0].acquire(cs,{mixedScope:time});
+            expect(lease.mixedReason).toBe(reason);
+            if(reason==='EXPIRING_KEY') expect(lease.uuid).not.toBe('normal');
+        }
     });
     test('72-hour boundary is strict using a controlled Redis clock', async () => {
         const clock = Date.now();const original = clients[0].evalScript.bind(clients[0]);

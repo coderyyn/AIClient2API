@@ -135,3 +135,15 @@ test('HTTP error response retains the full-context contract code', () => {
     expect(res.writeHead.mock.calls[0][0]).toBe(400);
     expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('FULL_CONTEXT_REQUIRED');
 });
+
+test('mixed candidates use the same following-day noon for the 72-hour priority tier', async () => requestContext.run({}, async () => {
+    const clock=jest.spyOn(Date,'now').mockReturnValue(Date.parse('2026-11-12T03:59:59Z'));
+    try {
+        const cfg=config();const m=manager([], [provider('reset-11',{quotaResetDay:11,quotaResetTimezone:'Asia/Shanghai'})]);
+        prepareMixedRequest(cfg,model,{},'/v1/responses');await selectMixedRoute(m,cfg,model);
+        expect(m.coordination.acquire.mock.calls[0][0][0].mixedResetAt).toBe(Date.parse('2026-11-12T04:00:00Z'));
+        requestContext.set('gptMixedState',null);clock.mockReturnValue(Date.parse('2026-11-12T04:00:00Z'));
+        prepareMixedRequest(cfg,model,{},'/v1/responses');await selectMixedRoute(m,cfg,model);
+        expect(m.coordination.acquire.mock.calls[1][0][0].mixedResetAt).toBe(Date.parse('2026-12-12T04:00:00Z'));
+    } finally {clock.mockRestore();}
+}));

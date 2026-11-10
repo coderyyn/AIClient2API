@@ -6,7 +6,7 @@ test('local metadata describes reset and audit identity without credentials or f
         OPENAI_API_KEY: 'secret-fixture', customName: 'test@example.com（200刀）' };
     const usage = getOpenAIKeyUsage(provider, Date.parse('2026-11-03T00:00:00Z'));
     expect(usage.summary).toMatchObject({ localUsage: true, balanceStatus: 'unsupported',
-        resetAt: '2026-11-07T16:00:00.000Z',
+        resetAt: '2026-11-09T04:00:00.000Z',
         credentialHash: 'sha256:' + createHash('sha256').update(provider.uuid).digest('hex').slice(0, 16) });
     expect(usage.summary).not.toHaveProperty('balance');
     expect(JSON.stringify(usage)).not.toContain('secret-fixture');

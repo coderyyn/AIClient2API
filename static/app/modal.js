@@ -1583,7 +1583,7 @@ function renderProviderConfig(provider) {
         
         // 查找字段定义以获取 placeholder
         const fieldDef = fieldConfigs.find(f => f.id === fieldKey) || fieldConfigs.find(f => f.id.toUpperCase() === fieldKey.toUpperCase()) || {};
-        const placeholder = (fieldKey === 'rpmLimit' ? '包含重试；0 表示不限制；按滚动 60 秒统计' : '') || fieldDef.placeholder || (fieldKey === 'customName' ? '节点自定义名称' : (fieldKey === 'checkModelName' ? '例如: gpt-3.5-turbo' : (fieldKey === 'concurrencyLimit' ? '最大并发, 默认0不限制' : (fieldKey === 'queueLimit' ? '最大队列, 默认0不限制' : (fieldKey === 'providerWeight' ? '默认1，越大分配越多' : (fieldKey === 'accountEmail' ? 'name@example.com' : (fieldKey === 'quotaResetDay' ? '1-31，如 14 表示每月14号重置' : '')))))));
+        const placeholder = (fieldKey === 'rpmLimit' ? '包含重试；0 表示不限制；按滚动 60 秒统计' : '') || fieldDef.placeholder || (fieldKey === 'customName' ? '节点自定义名称' : (fieldKey === 'checkModelName' ? '例如: gpt-3.5-turbo' : (fieldKey === 'concurrencyLimit' ? '最大并发, 默认0不限制' : (fieldKey === 'queueLimit' ? '最大队列, 默认0不限制' : (fieldKey === 'providerWeight' ? '默认1，越大分配越多' : (fieldKey === 'accountEmail' ? 'name@example.com' : (fieldKey === 'quotaResetDay' ? t('modal.provider.quotaResetDayHint') : '')))))));
         const inputType = fieldDef.type || ((fieldKey === 'rpmLimit' || fieldKey === 'providerWeight' || fieldKey === 'quotaResetDay') ? 'number' : 'text');
         
         // 如果是 customName 字段，使用普通文本输入框

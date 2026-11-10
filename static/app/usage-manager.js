@@ -1228,7 +1228,7 @@ function createInstanceUsageCard(instance, providerType) {
         const unavailable = accountUsageSummaryStale && !accountUsageSummary;
 
         local.innerHTML = `<div>官方余额：暂不可查询</div>
-            <div>每月重置日：${escapeHtml(String(summary.quotaResetDay || '--'))} 号 · 下次重置 ${escapeHtml(formatDate(summary.resetAt))}</div>
+            <div>${escapeHtml(t('usage.quotaResetSchedule', { day: String(summary.quotaResetDay || '--'), resetAt: formatDate(summary.resetAt) }))}</div>
             <div class="extra-usage-info">本服务记录 · 更新 ${escapeHtml(formatDate(accountUsageSummaryMeta?.updatedAt))}${accountUsageSummaryStale ? ' · 数据已过期，刷新失败' : ''}</div>
             <div class="extra-usage-info">今日、近7天、近30天 · 北京时间 · 仅统计本服务已记录的用量，未返回 usage 的请求 token 未知</div>
             ${unavailable ? '<div>统计暂不可用</div>' : ''}

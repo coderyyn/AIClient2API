@@ -121,3 +121,14 @@ describe('insufficient_quota requires explicit recovery evidence', () => {
         expect(manager.providerStatus['openaiResponses-custom'][0].config.isHealthy).toBe(false);
     });
 });
+
+test('monthly quota cooldown and candidate ordering share following-day noon', async () => {
+    jest.setSystemTime(new Date('2026-11-11T18:00:00Z')); // 12日02:00 上海，仍未到重置点
+    const manager = createManager([{uuid:'reset-11',quotaResetDay:11},{uuid:'reset-14',quotaResetDay:14}]);
+    expect((await manager.selectProvider('openaiResponses-custom','gpt-6-sol')).uuid).toBe('reset-11');
+    expect(manager.markQuotaExhaustedUntilReset('openaiResponses-custom',{uuid:'reset-11'})).toBe(true);
+    const exhausted=manager._findProvider('openaiResponses-custom','reset-11').config;
+    expect(exhausted.isHealthy).toBe(false);
+    expect(exhausted.scheduledRecoveryTime).toBe('2026-11-12T04:00:00.000Z');
+    expect((await manager.selectProvider('openaiResponses-custom','gpt-6-sol')).uuid).toBe('reset-14');
+});
