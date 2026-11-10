@@ -56,29 +56,14 @@ test('mixed selection combines eligible types, preserves restricted routes and o
     expect(await selectMixedRoute(m, { ...config(), GPT_MIXED_ROUTING_ENABLED: false }, model)).toBeNull();
 }));
 
-test('continuations use only their bound credential, unknown historical IDs retain the legacy path, and bindings omit secrets', async () => requestContext.run({}, async () => {
-    const cfg = config();const m = manager([provider('a')], [provider('b')]);
-    prepareMixedRequest(cfg, model, { previous_response_id: 'response-old' }, '/v1/responses');
-    expect(await selectMixedRoute(m, cfg, model)).toBeNull();
-    m.coordination.getMixedResponseBinding.mockResolvedValue({ providerType: MIXED_KEY, uuid: 'b', model });
-    await selectMixedRoute(m, cfg, model);
-    expect(m.coordination.acquire.mock.calls[0][0]).toHaveLength(1);
-    await bindMixedResponse({ type: 'response.created', response: { id: 'response-new', secret: 'do-not-store' } });
-    expect(JSON.stringify(m.coordination.setMixedResponseBinding.mock.calls)).not.toContain('do-not-store');
-    m.providerStatus[MIXED_KEY][0].config.isDisabled = true;
-    await expect(validateMixedSend(MIXED_KEY, 'b')).rejects.toMatchObject({ code: 'GPT_CONTINUATION_UNAVAILABLE' });
-}));
-
-test('Codex continuation stays on its bound account and follows the existing stateless input path', async () => requestContext.run({}, async () => {
-    const cfg = config();
-    const m = manager([provider('codex-bound')], [provider('key-other')]);
-    m.coordination.getMixedResponseBinding.mockResolvedValue({ providerType: MIXED_CODEX, uuid: 'codex-bound', model });
-    prepareMixedRequest(cfg, model, { previous_response_id: 'codex-response', input: 'full client input' }, '/v1/responses');
-    const selected = await selectMixedRoute(m, cfg, model);
-    expect(selected.selection).toEqual({ providerType: MIXED_CODEX, uuid: 'codex-bound', model });
-    await expect(validateMixedSend(MIXED_CODEX, 'codex-bound')).resolves.toBeUndefined();
-    m.providerStatus[MIXED_CODEX][0].config.codexAllowNonLuna = false;
-    await expect(validateMixedSend(MIXED_CODEX, 'codex-bound')).rejects.toMatchObject({ code: 'GPT_CONTINUATION_UNAVAILABLE' });
+test('mixed entry requires full input while explicit custom entry keeps native continuation', async () => requestContext.run({}, async () => {
+    const cfg = config(); const m = manager([], [provider('b')]);
+    prepareMixedRequest(cfg, model, {previous_response_id: 'old'}, '/v1/responses');
+    await expect(selectMixedRoute(m, cfg, model)).rejects.toMatchObject({status: 400, code: 'FULL_CONTEXT_REQUIRED'});
+    expect(m.coordination.acquire).not.toHaveBeenCalled();
+    const direct = {...cfg, MODEL_PROVIDER: MIXED_KEY};
+    prepareMixedRequest(direct, model, {previous_response_id: 'old'}, '/v1/responses');
+    expect(await selectMixedRoute(m, direct, model)).toBeNull();
 }));
 
 test('image endpoints and explicitly scoped model routes keep their existing routing', async () => requestContext.run({}, async () => {
@@ -117,18 +102,27 @@ test('disabled mixing rejects custom-bound continuation but preserves direct cus
 }));
 
 for (const field of ['promptCacheKey','threadId','sessionId','installationId',null]) {
-    test(`effective affinity ${field} excludes custom before mixed selection and at send`, async () => requestContext.run({}, async () => {
+    test(`mixed affinity ${field} never restricts selection to Codex`, async () => requestContext.run({}, async () => {
         const cfg={...config(),potluckApiKey:'fixture',CODEX_POTLUCK_STICKY_PROVIDER_ENABLED:true,_codexCacheAffinityScope:field?{[field]:'scope'}:{}};
-        const m=manager([provider('a')],[provider('b')]);
+        const m=manager([provider('a', {codexAllowNonLuna:false})],[provider('b')]);
         prepareMixedRequest(cfg,model,{},'/v1/responses');
-        expect(await selectMixedRoute(m,cfg,model)).toBeNull();
-        expect(m.coordination.acquire).not.toHaveBeenCalled();
-        await expect(validateMixedSend(MIXED_KEY,'b')).rejects.toMatchObject({code:'CODEX_AFFINITY_PROVIDER_MISMATCH',shouldSwitchCredential:false});
-        m.coordination.getMixedResponseBinding.mockResolvedValue({providerType:MIXED_KEY,uuid:'b'});
-        prepareMixedRequest(cfg,model,{previous_response_id:'old'},'/v1/responses');
-        await expect(selectMixedRoute(m,cfg,model)).rejects.toMatchObject({code:'GPT_CONTINUATION_UNAVAILABLE'});
+        expect((await selectMixedRoute(m,cfg,model)).selection.providerType).toBe(MIXED_KEY);
+        const options=m.coordination.acquire.mock.calls[0][1];
+        expect(Boolean(options.affinityKey)).toBe(['promptCacheKey','threadId','sessionId'].includes(field));
+        expect(options.affinityKey).not.toContain('fixture');
+        await expect(validateMixedSend(MIXED_KEY,'b')).resolves.toBeUndefined();
     }));
 }
+test('mixed session affinity is isolated by business key', async () => requestContext.run({}, async () => {
+    const m=manager([], [provider('b')]);
+    for (const key of ['one','two']) {
+        requestContext.set('gptMixedState', null);
+        const cfg={...config(),potluckApiKey:key,CODEX_POTLUCK_STICKY_PROVIDER_ENABLED:true,_codexCacheAffinityScope:{threadId:'same'}};
+        prepareMixedRequest(cfg,model,{},'/v1/responses');
+        await selectMixedRoute(m,cfg,model);
+    }
+    expect(m.coordination.acquire.mock.calls[0][1].affinityKey).not.toBe(m.coordination.acquire.mock.calls[1][1].affinityKey);
+}));
 test('session headers alone do not enable affinity', async () => requestContext.run({},async()=>{
     const cfg={...config(),potluckApiKey:'fixture',CODEX_POTLUCK_STICKY_PROVIDER_ENABLED:false,_codexCacheAffinityScope:{threadId:'thread'}};
     const m=manager([],[provider('b')]);prepareMixedRequest(cfg,model,{},'/v1/responses');

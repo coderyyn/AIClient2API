@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolveCodexAffinityKey } from './codex-affinity.js';
 import requestContext from '../utils/context.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
@@ -69,8 +70,7 @@ export function prepareMixedRequest(config, model, body, path, isImageRequest = 
 export async function selectMixedRoute(manager, config, requestedModel, options = {}) {
     const policy = requestContext.get('gptRequestPolicy');
     if (!policy || !manager) return null;
-    if (options.stickyProviderKey && policy.entryProvider === MIXED_CODEX) policy.codexAffinityOnly = true;
-    if (config.GPT_MIXED_ROUTING_ENABLED !== true || policy.codexAffinityOnly) {
+    if (config.GPT_MIXED_ROUTING_ENABLED !== true) {
         if (policy.entryProvider === MIXED_CODEX && policy.previousResponseId && isMixedTextModel(requestedModel)) {
             if (!manager.coordination?.getMixedResponseBinding) throw coordinationFailure();
             let binding;
@@ -98,6 +98,20 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     // These paths already enforce their own account ownership and group rules.
     // They never gain access to the API-key pool from mixed routing.
     if (routing.routingMode !== 'pool') return null;
+    // Affinity is a preference inside the authorized mixed pool, not a provider restriction.
+    policy.codexAffinityOnly = false;
+    if (policy.previousResponseId) {
+        throw Object.assign(new Error('Submit complete conversation input without previous_response_id.'), {
+            status: 400, statusCode: 400, code: 'FULL_CONTEXT_REQUIRED',
+            shouldSwitchCredential: false, skipErrorCount: true
+        });
+    }
+    const affinity = resolveCodexAffinityKey(config, MIXED_CODEX, requestedModel);
+    const reliableAffinity = affinity && ['prompt_cache_key', 'thread_id', 'session_id'].includes(affinity.source);
+    const affinityKey = reliableAffinity
+        ? `mixed-session:${createHash('sha256').update(String(config.potluckApiKey)).digest('hex')}:${model}:${affinity.key}`
+        : '';
+
     if (!manager.coordination?.getMixedResponseBinding) throw coordinationFailure();
     const keyRef = getProviderLeaseScope().keyRef || 'anonymous';
     let binding = null;
@@ -158,7 +172,8 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     const scope = `${model}:${candidates.map(c => `${c.providerType}:${c.uuid}`).sort().join(',')}`;
     let lease;
     try {
-        lease = await manager.coordination.acquire(candidates, { requestedModel: model, mixedScope: scope });
+        lease = await manager.coordination.acquire(candidates, { requestedModel: model, mixedScope: scope, affinityKey,
+            legacyAffinityKey: reliableAffinity ? `${MIXED_CODEX}:${requestedModel}:${affinity.key}` : '' });
     } catch (error) {
         if (error.status || error.statusCode) throw error;
         throw coordinationFailure();

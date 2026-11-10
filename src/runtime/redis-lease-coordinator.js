@@ -23,6 +23,12 @@ local candidates = cjson.decode(ARGV[5])
 local affinity_token = ARGV[8] or ''
 local affinity_key = affinity_token ~= '' and (KEYS[1] .. ':affinity:' .. affinity_token) or nil
 local affinity_provider_key = affinity_key and redis.call('GET', affinity_key) or nil
+-- Read an existing Codex session binding without changing or deleting it.
+-- The candidate loop below still enforces the current key's eligible pool.
+local legacy_affinity_token = ARGV[15] or ''
+if affinity_key and not affinity_provider_key and legacy_affinity_token ~= '' then
+  affinity_provider_key = redis.call('GET', KEYS[1] .. ':affinity:' .. legacy_affinity_token)
+end
 local routed_provider_key = ARGV[10] or ''
 local probe_owner = ARGV[11] or ''
 local probe_ttl_ms = tonumber(ARGV[12] or '30000')
@@ -147,13 +153,13 @@ if best.probeHash and best.probeHash ~= '' then
 end
 redis.call('PEXPIRE', lease_key, ttl_ms)
 if affinity_key then
-  if not affinity_provider_key or not affinity_candidate then
+  if not affinity_provider_key or not affinity_candidate or (mixed_scope ~= '' and affinity_provider_key ~= best.key) then
     redis.call('SET', affinity_key, affinity_binding_key or best.key, 'PX', tonumber(ARGV[9]))
   else
-    redis.call('PEXPIRE', affinity_key, tonumber(ARGV[9]))
+    redis.call('SET', affinity_key, affinity_provider_key, 'PX', tonumber(ARGV[9]))
   end
 end
-return cjson.encode({ leaseId = lease_id, providerType = best.providerType, uuid = best.uuid, mixedReason = mixed_scope ~= '' and (best_rank < 9007199254740991 and 'EXPIRING_KEY' or 'EQUAL_SHARE') or nil, probe = best.probeHash and best.probeHash ~= '' })
+return cjson.encode({ leaseId = lease_id, providerType = best.providerType, uuid = best.uuid, mixedReason = mixed_scope ~= '' and (affinity_key and (affinity_provider_key == best.key and 'AFFINITY_HIT' or (affinity_provider_key and 'AFFINITY_REASSIGNED' or 'AFFINITY_ASSIGNED')) or (best_rank < 9007199254740991 and 'EXPIRING_KEY' or 'EQUAL_SHARE')) or nil, probe = best.probeHash and best.probeHash ~= '' })
 `;
 
 const RELEASE_SCRIPT = `
@@ -786,7 +792,7 @@ export class RedisLeaseCoordinator {
         return this.redisMemory;
     }
 
-    async acquire(candidates, { affinityKey = '', routedProviderKey = '', requestedModel = '', mixedScope = '' } = {}) {
+    async acquire(candidates, { affinityKey = '', routedProviderKey = '', requestedModel = '', mixedScope = '', legacyAffinityKey = '' } = {}) {
         await this._checkRedisMemoryPressure();
         if (!this.bootId || !this.ready || this.recovering) await this.synchronize();
         if (!this.ready || this.recovering) throw new CoordinationUnavailableError('Runtime coordination is recovering');
@@ -833,7 +839,8 @@ export class RedisLeaseCoordinator {
             probeOwner,
             '30000',
             JSON.stringify(owner),
-            mixedScope ? hashAffinityKey(mixedScope) : ''
+            mixedScope ? hashAffinityKey(mixedScope) : '',
+            hashAffinityKey(legacyAffinityKey)
         ]);
         if (!result) return null;
         const lease = typeof result === 'string' ? JSON.parse(result) : result;

@@ -20,6 +20,28 @@ suite('GPT mixed routing with shared Redis', () => {
         await Promise.all(clients.map(c => c.close()));
     });
     const candidate = (uuid, extra = {}) => ({ providerType: 'openaiResponses-custom', uuid, ...extra });
+    test('concurrent first requests share a binding, then capacity and eligibility changes rebind atomically', async () => {
+        const cs = [candidate('a', {concurrencyLimit: 8}), candidate('b')];
+        const options = {mixedScope: 'sessions', affinityKey: 'key-one:session', requestedModel: 'gpt-6-sol'};
+        const leases = await Promise.all(workers.map(w => w.acquire(cs, options)));
+        expect(new Set(leases.map(l => l.uuid)).size).toBe(1);
+        expect(leases.filter(l => l.mixedReason === 'AFFINITY_ASSIGNED')).toHaveLength(1);
+        expect(leases.filter(l => l.mixedReason === 'AFFINITY_HIT')).toHaveLength(3);
+        const full = await workers[0].acquire([candidate('a', {concurrencyLimit: 4}), candidate('b')], options);
+        expect(full.uuid).toBe('b');
+        expect(full.mixedReason).toBe('AFFINITY_REASSIGNED');
+        expect((await workers[1].acquire(cs, options)).uuid).toBe('b');
+        const disabled = await workers[2].acquire([candidate('a')], options);
+        expect(disabled.uuid).toBe('a');
+        expect(disabled.mixedReason).toBe('AFFINITY_REASSIGNED');
+    });
+    test('existing eligible Codex binding migrates into key-isolated session scope', async () => {
+        const cs = [candidate('a'), candidate('b')];
+        const old = await workers[0].acquire(cs, {affinityKey: 'legacy'});
+        const migrated = await workers[1].acquire(cs, {mixedScope: 'migration', affinityKey: 'isolated', legacyAffinityKey: 'legacy'});
+        expect(migrated.uuid).toBe(old.uuid);
+        expect((await workers[2].acquire(cs, {mixedScope: 'migration', affinityKey: 'isolated'})).uuid).toBe(old.uuid);
+    });
     test('four workers share exact equal turns across provider types regardless of node weights', async () => {
         const cs = [candidate('key-a'), candidate('key-b'), { ...candidate('codex'), providerType: 'openai-codex-oauth' }];
         const selected = await Promise.all(Array.from({ length:  90 }, (_, i) => workers[i % 4].acquire(cs, { mixedScope: 'all', requestedModel: 'gpt-6-sol' })));
