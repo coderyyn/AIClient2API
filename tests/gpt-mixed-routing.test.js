@@ -1,6 +1,6 @@
 import { jest, test, expect, beforeEach } from '@jest/globals';
 import requestContext from '../src/utils/context.js';
-import { isImageGenerationRequest } from '../src/utils/common.js';
+import { handleError, isImageGenerationRequest } from '../src/utils/common.js';
 import { mixedCandidateRejection, normalizeMixedModel, isLunaModel, isMixedTextModel,
     selectMixedRoute, prepareMixedRequest, validateMixedSend, bindMixedResponse, MIXED_KEY, MIXED_CODEX } from '../src/services/gpt-mixed-routing.js';
 import { normalizeProviderConfigFields } from '../src/utils/provider-config-normalizer.js';
@@ -128,3 +128,10 @@ test('session headers alone do not enable affinity', async () => requestContext.
     const m=manager([],[provider('b')]);prepareMixedRequest(cfg,model,{},'/v1/responses');
     expect((await selectMixedRoute(m,cfg,model)).selection.providerType).toBe(MIXED_KEY);
 }));
+
+test('HTTP error response retains the full-context contract code', () => {
+    const res = {writeHead: jest.fn(), end: jest.fn()};
+    handleError(res, Object.assign(new Error('Submit complete input'), {status:400, code:'FULL_CONTEXT_REQUIRED'}));
+    expect(res.writeHead.mock.calls[0][0]).toBe(400);
+    expect(JSON.parse(res.end.mock.calls[0][0]).error.code).toBe('FULL_CONTEXT_REQUIRED');
+});

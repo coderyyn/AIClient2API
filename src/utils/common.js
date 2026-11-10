@@ -4203,7 +4203,7 @@ export function handleError(res, error, provider = null, fromProvider = null, re
     const errorPayload = {
         error: {
             message: errorMessage,
-            code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE'].includes(error.code) ? error.code : statusCode,
+            code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE', 'FULL_CONTEXT_REQUIRED'].includes(error.code) ? error.code : statusCode,
             suggestions: suggestions,
             details: error.response?.data
         }
@@ -4550,7 +4550,7 @@ export function createErrorResponse(error, fromProvider) {
                     message: errorMessage,
                     type: getErrorType(statusCode),
                     // Preserve normalized upstream failure codes.
-                    code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE'].includes(error.code)
+                    code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE', 'FULL_CONTEXT_REQUIRED'].includes(error.code)
                         ? error.code
                         : error.responseFailureCode || getErrorType(statusCode),
                     ...quotaMetadata
@@ -4563,7 +4563,7 @@ export function createErrorResponse(error, fromProvider) {
                 error: {
                     type: getErrorType(statusCode),
                     message: errorMessage,
-                    code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE'].includes(error.code)
+                    code: ['PROVIDER_CONCURRENCY_EXHAUSTED', RPM_ERROR, 'COORDINATION_UNAVAILABLE', 'FULL_CONTEXT_REQUIRED'].includes(error.code)
                         ? error.code
                         : error.responseFailureCode || getErrorType(statusCode),
                     ...quotaMetadata
