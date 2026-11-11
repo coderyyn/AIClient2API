@@ -277,5 +277,6 @@ test.each(['gpt-image-2', 'gpt-image-2.5'])('strips internal native image count 
     try {
         const body = await service.prepareRequestBody(model, { model, _nativeImageCount: 1, input: 'synthetic regression input' }, false);
         expect(body).not.toHaveProperty('_nativeImageCount');
+        expect(body.reasoning.effort).toBeNull();
     } finally { service.stopCacheCleanup(); }
 });

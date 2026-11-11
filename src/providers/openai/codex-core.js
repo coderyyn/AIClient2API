@@ -1360,6 +1360,11 @@ export class CodexApiService {
             delete result.parallel_tool_calls;
         }
 
+        // Hosted image generation rejects the text model's default medium effort as image complexity.
+        if (isImageModel) {
+            result.reasoning.effort = null;
+            delete result.reasoning_effort;
+        }
         delete result.messages;
         if (isGpt61Model(effectiveUpstreamModel)) delete result.reasoning_effort;
 
