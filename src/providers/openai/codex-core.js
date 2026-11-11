@@ -1221,6 +1221,7 @@ export class CodexApiService {
         }
         requestContext.get('runtimeRequest')?.setMetadata?.({ proxyTimeContext: timeAudit });
         delete cleanedBody[CODEX_FINGERPRINT_CONTEXT_KEY];
+        delete cleanedBody._nativeImageCount;
         delete cleanedBody.metadata;
         delete cleanedBody.previous_response_id;
         delete cleanedBody.prompt_cache_retention;

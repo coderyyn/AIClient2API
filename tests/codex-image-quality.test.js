@@ -271,3 +271,11 @@ describe('Codex image generation tool options', () => {
         }
     });
 });
+
+test.each(['gpt-image-2', 'gpt-image-2.5'])('strips internal native image count from legacy upstream request %s', async model => {
+    const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth' });
+    try {
+        const body = await service.prepareRequestBody(model, { model, _nativeImageCount: 1, input: 'synthetic regression input' }, false);
+        expect(body).not.toHaveProperty('_nativeImageCount');
+    } finally { service.stopCacheCleanup(); }
+});

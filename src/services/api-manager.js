@@ -620,8 +620,8 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                 size,
                 quality,
                 response_format,
-                _nativeImageCount: 1,
-            _imageSize: size, // 兼容 Codex 内部使用的字段
+                ...(isImage26(model) ? { _nativeImageCount: 1 } : {}),
+                _imageSize: size, // 兼容 Codex 内部使用的字段
                 _imageQuality: quality,
                 _imageToolOptions: imageToolOptions,
                 _monitorRequestId: currentConfig._monitorRequestId // 注入监控 ID
@@ -1125,7 +1125,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             size,
             quality,
             response_format,
-            _nativeImageCount: 1,
+            ...(isImage26(model) ? { _nativeImageCount: 1 } : {}),
             _imageSize: size,
             _imageQuality: quality,
             _imageToolOptions: imageToolOptions,
