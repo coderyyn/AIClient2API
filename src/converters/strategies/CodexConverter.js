@@ -1,3 +1,4 @@
+import { isImage26 } from '../../providers/openai/native-image.js';
 /**
  * Codex 转换器
  * 处理 OpenAI 协议与 Codex 协议之间的转换
@@ -367,6 +368,10 @@ export class CodexConverter extends BaseConverter {
      * OpenAI → Codex 请求转换
      */
     toOpenAIRequestToCodexRequest(data, requestId) {
+        if (isImage26(data.model)) {
+            return { ...data, messages: data.messages, input: data.input };
+        }
+
         // 构建工具名称映射
         this.buildToolNameMap(data.tools || [], requestId);
 

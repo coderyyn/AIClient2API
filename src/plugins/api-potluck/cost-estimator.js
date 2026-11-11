@@ -263,7 +263,12 @@ export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, 
     const unknownImageTokens = pricing.imageOutput && !parts.imageOutputTokens
         ? Math.max(0, toNumber(usage.completionTokens)) : 0;
     const textOutputTokens = parts.outputTokens - parts.imageOutputTokens - unknownImageTokens;
+    const imageInputTokens = pricing.imageInput ? Math.min(parts.promptTokens, toNumber(usage.imageInputTokens ?? usage.input_tokens_details?.image_tokens)) : 0;
+    const cachedImageInputTokens = Math.min(imageInputTokens, parts.cachedTokens, toNumber(usage.cachedImageInputTokens ?? usage.input_tokens_details?.cached_tokens_details?.image_tokens));
+    const billableImageInputTokens = imageInputTokens - cachedImageInputTokens;
     const standardUsd = (
+        (billableImageInputTokens * ((pricing.imageInput || pricing.input) - pricing.input)) +
+        (cachedImageInputTokens * ((pricing.imageCachedInput || pricing.cachedInput) - pricing.cachedInput)) +
         (parts.billableInputTokens * pricing.input * longContextRates.inputMultiplier) +
         (parts.cachedTokens * pricing.cachedInput * longContextRates.cachedInputMultiplier) +
         (textOutputTokens * pricing.output * longContextRates.outputMultiplier) +

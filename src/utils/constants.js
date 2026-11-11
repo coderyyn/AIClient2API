@@ -78,6 +78,9 @@ export const SUPPORTED_IMAGE_MODELS = new Set([
     'gpt-image-2.5',
     'gpt-image-2.5-flare',
     'gpt-image-2.5-sunburst',
+    'gpt-image-2.6',
+    'gpt-image-2.6-flare',
+    'gpt-image-2.6-sunburst',
     'grok-imagine-image-quality',
     'grok-imagine-image',
     'grok-imagine-image-pro',
@@ -95,7 +98,7 @@ export function resolveGptImageModelAlias(model) {
 
 export function isSupportedGptImageModel(model) {
     const normalized = resolveGptImageModelAlias(model);
-    return normalized === 'gpt-image-2' || GPT_IMAGE_25_SNAPSHOT.test(normalized);
+    return normalized === 'gpt-image-2' || /^gpt-image-2\.6(?:-(?:flare|sunburst))?$/.test(normalized) || GPT_IMAGE_25_SNAPSHOT.test(normalized);
 }
 
 export function isSupportedImageApiModel(model) {

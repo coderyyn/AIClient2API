@@ -1554,6 +1554,12 @@ export class ProviderPoolManager {
             if (error.code !== 'STALE_REFRESH_FENCE') config.errorCount = (config.errorCount || 0) + 1;
             if (error.code !== 'STALE_REFRESH_FENCE') config.lastHealthStateTime = new Date().toISOString();
 
+            if (error.code === 'CODEX_REFRESH_OUTCOME_UNKNOWN') {
+                config.needsRefresh = false;
+                config.lastErrorMessage = error.message;
+                this._debouncedSave(providerType);
+                return;
+            }
             // 只有当刷新重试次数达到上限（5次）时，才标记为不健康
             // 注意：refreshCount 在进入本方法后的 try 块前已经自增（L466）
             if (error.code === 'STALE_REFRESH_FENCE') {

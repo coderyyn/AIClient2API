@@ -94,7 +94,24 @@ export function getProvidedPromptCacheKey(requestBody = {}) {
 }
 
 export function buildCodexTemplateFingerprint({ potluckApiKey = '', model = '', upstreamBody = {} } = {}) {
-    const serializedPrefix = stablePrefix(upstreamBody, 4096);
+    const input = upstreamBody.input;
+    let stableInput = [];
+    if (typeof input === 'string' && input) stableInput = input;
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (['system', 'developer'].includes(item?.role)) stableInput.push(item);
+            else if (item?.role === 'user' || item?.type === 'input_text') {
+                stableInput.push(item);
+                break;
+            } else break;
+        }
+        if (!stableInput.some(item => item?.role === 'user' || item?.type === 'input_text')) stableInput = [];
+    }
+    const source = stableInput.length ? {
+        model: upstreamBody.model, instructions: upstreamBody.instructions,
+        tools: upstreamBody.tools, reasoning: upstreamBody.reasoning, input: stableInput
+    } : upstreamBody;
+    const serializedPrefix = stablePrefix(source, 4096);
     const instructions = stablePrefix(upstreamBody.instructions || '', 64 * 1024);
     const tools = stablePrefix(upstreamBody.tools || [], 64 * 1024);
     return hashValue(JSON.stringify({

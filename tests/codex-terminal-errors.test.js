@@ -294,7 +294,7 @@ describe('Codex terminal Responses errors', () => {
         axios.request
             .mockResolvedValueOnce({
                 data: Readable.from([
-                    `data:${JSON.stringify({ type: 'response.created', response: { id: 'resp_1' } })}\n`,
+                    `data:${JSON.stringify({ type: 'codex.rate_limits', response: { id: 'resp_1' } })}\n`,
                     `data:${JSON.stringify(overload)}\n`
                 ])
             })
@@ -318,7 +318,7 @@ describe('Codex terminal Responses errors', () => {
                 ])
             });
 
-        await expect(consumeStream(service.generateContentStream('gpt-5.5', { input: 'hello' })))
+        await expect(consumeStream(service.generateContentStream('gpt-6-sol', { input: 'hello' })))
             .resolves.toEqual(expect.arrayContaining([
                 expect.objectContaining({ type: 'response.output_text.delta', delta: 'ok' }),
                 completed
@@ -363,7 +363,7 @@ describe('Codex terminal Responses errors', () => {
                 ])
             });
 
-        await expect(consumeStream(service.generateContentStream('gpt-5.5', { input: 'hello' })))
+        await expect(consumeStream(service.generateContentStream('gpt-6-sol', { input: 'hello' })))
             .rejects.toMatchObject({
                 isCodexOverload: true,
                 responseId: 'resp_fourth',
@@ -395,7 +395,7 @@ describe('Codex terminal Responses errors', () => {
             .mockResolvedValueOnce({ data: `data:${JSON.stringify(overload)}` })
             .mockResolvedValueOnce({ data: `data:${JSON.stringify(completed)}` });
 
-        await expect(service.generateContent('gpt-5.5', { input: 'hello' })).resolves.toEqual(completed);
+        await expect(service.generateContent('gpt-6-sol', { input: 'hello' })).resolves.toEqual(completed);
         expect(axios.request).toHaveBeenCalledTimes(4);
     });
 
@@ -421,7 +421,7 @@ describe('Codex terminal Responses errors', () => {
         const events = [];
         let thrown;
         try {
-            for await (const event of service.generateContentStream('gpt-5.5', { input: 'hello' })) {
+            for await (const event of service.generateContentStream('gpt-6-sol', { input: 'hello' })) {
                 events.push(event);
             }
         } catch (error) {

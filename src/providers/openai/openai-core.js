@@ -1,3 +1,4 @@
+import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
 import * as http from 'http';
@@ -32,7 +33,7 @@ export class OpenAIApiService {
         return configureTLSSidecar(axiosConfig, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.OPENAI_CUSTOM, this.baseUrl);
     }
 
-    async callApi(endpoint, body, isRetry = false, retryCount = 0) {
+    async callApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
         const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -40,12 +41,14 @@ export class OpenAIApiService {
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
-                data: body
+                data: body,
+                ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
             const response = await this.axiosInstance.request(axiosConfig);
             return response.data;
         } catch (error) {
+            if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             const status = error.response?.status;
             const data = error.response?.data;
             const errorCode = error.code;
@@ -193,7 +196,29 @@ export class OpenAIApiService {
         }
     }
 
+    async* generateNativeImageStream(model, requestBody) {
+        const prepared = prepareNativeImageRequest(model, requestBody);
+        const config = { method: 'post', url: prepared.path, data: prepared.body, timeout: 300000, signal: requestBody.signal };
+        this._applySidecar(config);
+        try { yield* streamNativeImages(this.axiosInstance, config, model); }
+        catch (error) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
+    }
+
+    async generateNativeImage(model, requestBody) {
+        const prepared = prepareNativeImageRequest(model, requestBody);
+        try {
+            const data = await this.callApi(prepared.path, prepared.body, false, 0, requestBody.signal);
+            const response = nativeImageResponse(data, model);
+            return nativeImageChatResponse(response);
+        } catch (error) {
+            error.shouldSwitchCredential = false;
+            error.skipRetry = true;
+            throw error;
+        }
+    }
+
     async generateContent(model, requestBody) {
+        if (isImage26(model)) return this.generateNativeImage(model, requestBody);
         // 临时存储 monitorRequestId
         if (requestBody._monitorRequestId) {
             this.config._monitorRequestId = requestBody._monitorRequestId;
@@ -207,6 +232,15 @@ export class OpenAIApiService {
     }
 
     async *generateContentStream(model, requestBody) {
+        if (isImage26(model)) {
+            for await (const event of this.generateNativeImageStream(model, requestBody)) {
+                if (event.type !== 'response.completed') continue;
+                const result = nativeImageChatResponse(event.response);
+                yield { ...result, object: 'chat.completion.chunk', choices: [{ index: 0, delta: result.choices[0].message, finish_reason: 'stop' }] };
+            }
+            return;
+        }
+
         // 临时存储 monitorRequestId
         if (requestBody._monitorRequestId) {
             this.config._monitorRequestId = requestBody._monitorRequestId;

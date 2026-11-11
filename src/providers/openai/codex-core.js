@@ -1,3 +1,5 @@
+import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
+import { normalizeCodexPageContext } from './codex-page-context.js';
 import { validateMixedSend } from '../../services/gpt-mixed-routing.js';
 import { assertVerifiedCodexProxy, CODEX_PROXY_SNAPSHOT } from '../../utils/proxy-pool-store.js';
 import { rewriteProxyTimeContext } from './codex-proxy-time-context.js';
@@ -247,7 +249,8 @@ function extractSSEData(line) {
 }
 
 function isCodexPreludeEvent(event) {
-    return event?.type === 'response.created' || event?.type === 'response.in_progress';
+    return ['response.created', 'response.in_progress', 'response.queued', 'response.metadata',
+        'codex.rate_limits', 'codex.response.metadata', 'keepalive'].includes(event?.type);
 }
 
 function applyImageToolOptions(imageToolConfig, options) {
@@ -585,6 +588,7 @@ export class CodexApiService {
             await this.initialize();
         }
 
+        if (isImage26(model)) return this.generateNativeImage(model, requestBody);
         let selectedModel = model;
         if (!CODEX_MODELS.includes(model)) {
             throw createUnsupportedCodexModelError(model);
@@ -750,6 +754,10 @@ export class CodexApiService {
             await this.initialize();
         }
 
+        if (isImage26(model)) {
+            yield* this.generateNativeImageStream(model, requestBody);
+            return;
+        }
         let selectedModel = model;
         if (!CODEX_MODELS.includes(model)) {
             throw createUnsupportedCodexModelError(model);
@@ -802,6 +810,7 @@ export class CodexApiService {
                 stream: true
             });
             const bufferedPrelude = [];
+            let bufferedPreludeBytes = 0;
             let responseId = null;
             let responseSnapshot = null;
             let hasVisibleOutput = false;
@@ -840,6 +849,12 @@ export class CodexApiService {
                     }
                     if (event?.type === 'response.completed') sawCompleted = true;
                     if (isCodexPreludeEvent(event)) {
+                        bufferedPreludeBytes += Buffer.byteLength(JSON.stringify(event));
+                        if (bufferedPrelude.length >= 256 || bufferedPreludeBytes > 1024 * 1024) {
+                            const error = new Error('Codex metadata prelude exceeded its limit');
+                            error.status = 502;
+                            throw error;
+                        }
                         bufferedPrelude.push(event);
                         continue;
                     }
@@ -851,6 +866,11 @@ export class CodexApiService {
                     yield event;
                 }
 
+                if (!hasVisibleOutput && !sawCompleted) {
+                    const error = new Error('Codex stream ended before model output');
+                    error.status = 502;
+                    throw error;
+                }
                 while (bufferedPrelude.length > 0) {
                     yield bufferedPrelude.shift();
                 }
@@ -1112,7 +1132,57 @@ export class CodexApiService {
     /**
      * 准备请求体
      */
+    async* generateNativeImageStream(model, requestBody) {
+        const prepared = prepareNativeImageRequest(model, requestBody);
+        await this.consumeProviderRpm();
+        const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
+            headers: this.buildHeaders(undefined, true), timeout: 300000, signal: requestBody.signal };
+        this._applySidecar(config);
+        const attempt = beginRequestAttempt(requestBody, { providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: true });
+        let outcome = { status: 'error', errorCode: 'IMAGE_STREAM_INTERRUPTED' };
+        try {
+            for await (const event of streamNativeImages(axios, config, model)) {
+                if (event.type === 'response.completed') {
+                    outcome = { status: 'success', upstreamResponseModel: event.response.model };
+                    requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
+                }
+                yield event;
+            }
+        } catch (error) {
+            error.skipRetry = true;
+            error.shouldSwitchCredential = false;
+            outcome = { status: 'error', httpStatus: error.response?.status, errorCode: error.code };
+            throw error;
+        } finally { finishRequestAttempt(attempt, outcome); }
+    }
+
+    async generateNativeImage(model, requestBody) {
+        const prepared = prepareNativeImageRequest(model, requestBody);
+        await this.consumeProviderRpm();
+        const attempt = beginRequestAttempt(requestBody, {
+            providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false
+        });
+        try {
+            const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
+                headers: this.buildHeaders(undefined, false), timeout: 300000, signal: requestBody.signal };
+            this._applySidecar(config);
+            const result = await axios.request(config);
+            const response = nativeImageResponse(result.data, model);
+            requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: response.model });
+            finishRequestAttempt(attempt, { status: 'success', httpStatus: result.status, upstreamResponseModel: response.model });
+            return { type: 'response.completed', response };
+        } catch (error) {
+            error.shouldSwitchCredential = false;
+            error.skipRetry = true;
+            finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status });
+            throw error;
+        }
+    }
+
     async prepareRequestBody(model, requestBody, stream, fingerprintIds = null) {
+        requestBody = normalizeCodexPageContext(requestBody);
         // 明确会话维度：优先 OpenAI metadata，其次 Codex CLI client_metadata
         const sessionId = resolveCodexSessionId(requestBody);
 
@@ -1385,7 +1455,7 @@ export class CodexApiService {
             logger.info('[Codex] Token refreshed successfully');
         } catch (error) {
             logger.error('[Codex] Failed to refresh token:', error.message);
-            throw new Error('Failed to refresh Codex token. Please re-authenticate.');
+            throw error;
         }
     }
 

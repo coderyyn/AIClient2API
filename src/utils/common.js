@@ -2600,7 +2600,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             || toProvider === MODEL_PROVIDER.ANTIGRAVITY
             || isTransientJitter;
         // 检查是否应该切换凭证（用于 429/5xx/402/403 等情况）
-        const shouldSwitchCredential = !isTerminalAntigravityUnavailable
+        const shouldSwitchCredential = !error.skipRetry && !isTerminalAntigravityUnavailable
             && (error.shouldSwitchCredential === true
                 || isAntigravityTransientCapacity
                 || (isTransientJitter && toProvider !== MODEL_PROVIDER.ANTIGRAVITY));
@@ -3146,7 +3146,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             || toProvider === MODEL_PROVIDER.ANTIGRAVITY
             || isTransientJitter;
         // 检查是否应该切换凭证（用于 429/5xx/402/403 等情况）
-        const shouldSwitchCredential = !isTerminalAntigravityUnavailable
+        const shouldSwitchCredential = !error.skipRetry && !isTerminalAntigravityUnavailable
             && (error.shouldSwitchCredential === true
                 || isAntigravityTransientCapacity
                 || (isTransientJitter && toProvider !== MODEL_PROVIDER.ANTIGRAVITY));

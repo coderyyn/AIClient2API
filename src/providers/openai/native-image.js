@@ -1,0 +1,117 @@
+import { StringDecoder } from 'node:string_decoder';
+import crypto from 'node:crypto';
+
+export const isImage26 = model => /^gpt-image-2\.6(?:-(?:flare|sunburst))?$/.test(String(model));
+
+function invalid(message) {
+    return Object.assign(new Error(message), { status: 400, statusCode: 400, skipErrorCount: true, shouldSwitchCredential: false });
+}
+
+export function prepareNativeImageRequest(model, request) {
+    const tools = request.tools || [];
+    if (tools.some(tool => tool.type !== 'image_generation')) throw invalid('GPT Image 2.6 cannot combine image generation with other tools');
+    const options = { ...request, ...request._imageToolOptions };
+    const text = request.instructions ? [request.instructions] : [];
+    const images = [];
+    const items = request.messages || request.input || [];
+    const visit = part => {
+        if (typeof part === 'string') { text.push(part); return; }
+        if (['text', 'input_text', 'output_text'].includes(part?.type)) text.push(part.text || '');
+        else if (['input_image', 'image_url'].includes(part?.type)) {
+            const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+            if (!url) throw invalid('Image input requires an image URL');
+            images.push({ image_url: url });
+        } else throw invalid('Unsupported content in GPT Image 2.6 request');
+    };
+    if (typeof items === 'string') text.push(items);
+    else for (const item of items) {
+        if (!['user', 'assistant', 'system', 'developer'].includes(item?.role) && item?.type !== 'message') {
+            visit(item); continue;
+        }
+        const content = item.content;
+        if (typeof content === 'string') text.push(content);
+        else if (Array.isArray(content)) content.forEach(visit);
+    }
+    const body = { model, n: request._nativeImageCount || request.n || 1, prompt: request.prompt || text.join('\n\n') };
+    if (!body.prompt) throw invalid('Image generation requires a prompt');
+    for (const field of ['size', 'quality', 'complexity', 'background', 'output_format', 'output_compression', 'moderation', 'input_fidelity', 'partial_images', 'mask', 'style', 'svg', 'markup', 'frame_count', 'frame_duration_ms']) {
+        const value = options[field] ?? tools.find(tool => tool.type === 'image_generation')?.[field];
+        if (value !== undefined) body[field] = value;
+    }
+    body.size ??= request._imageSize;
+    body.quality ??= request._imageQuality;
+    if (request.images || request.image) {
+        const supplied = request.images || request.image;
+        const entries = Array.isArray(supplied) ? supplied : [supplied];
+        for (const image of entries) images.push(typeof image === 'string' ? { image_url: image } : image);
+    }
+    if (images.length) body.images = images;
+    if (body.mask && !images.length) throw invalid('Mask requires an image edit input');
+    return { path: images.length ? '/images/edits' : '/images/generations', body };
+}
+
+export function nativeImageResponse(data, model) {
+    const output = (data.data || []).map((item, index) => ({
+        type: 'image_generation_call', id: `img_${index}`, status: 'completed',
+        output_format: item.output_format || data.output_format || 'png',
+        ...(item.revised_prompt ? { revised_prompt: item.revised_prompt } : {}),
+        ...(item.b64_json ? { result: item.b64_json } : {}),
+        ...(item.url ? { url: item.url, result: item.url } : {})
+    }));
+    if (!output.length) throw Object.assign(new Error('Native image upstream returned no images'), { status: 502, shouldSwitchCredential: false });
+    return { id: `resp_${crypto.randomUUID()}`, object: 'response', created_at: data.created || Math.floor(Date.now() / 1000), status: 'completed', model: data.model || model, output, usage: data.usage || {} };
+}
+
+export function nativeImageChatResponse(response) {
+    const content = response.output.map(item => `![image](${item.url || `data:image/png;base64,${item.result}`})`).join('\n');
+    return { id: response.id, object: 'chat.completion', created: response.created_at, model: response.model,
+        choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: response.usage };
+}
+export async function* streamNativeImages(client, config, model) {
+    const response = await client.request({ ...config, data: { ...config.data, stream: true }, responseType: 'stream' });
+    let buffer = '';
+    const decoder = new StringDecoder('utf8');
+    const images = [];
+    let usage;
+    let upstreamModel = model;
+    let completed = false;
+    const parse = line => {
+        if (!line.startsWith('data:')) return null;
+        const value = line.slice(5).trim();
+        return value && value !== '[DONE]' ? JSON.parse(value) : null;
+    };
+    try {
+        for await (const chunk of response.data) {
+            buffer += decoder.write(chunk);
+            if (buffer.length > 64 * 1024 * 1024) throw new Error('Native image SSE event exceeds limit');
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+            for (const line of lines) {
+                const event = parse(line.trim());
+                if (!event) continue;
+                if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502 });
+                if (event.type?.endsWith('.partial_image')) {
+                    yield { type: 'response.image_generation_call.partial_image', partial_image_b64: event.b64_json || event.partial_image_b64, partial_image_index: event.partial_image_index, output_index: event.output_index || 0 };
+                } else if (event.type?.endsWith('.completed')) {
+                    completed = true;
+                    if (event.b64_json || event.url) images.push(event);
+                    if (Array.isArray(event.data)) images.push(...event.data);
+                    usage = event.usage || usage;
+                    upstreamModel = event.model || upstreamModel;
+                }
+            }
+        }
+        if (buffer.trim()) {
+            const event = parse(buffer.trim());
+            if (event?.type?.endsWith('.completed')) {
+                completed = true;
+                if (event.b64_json || event.url) images.push(event);
+                if (Array.isArray(event.data)) images.push(...event.data);
+                usage = event.usage || usage;
+                upstreamModel = event.model || upstreamModel;
+            } else if (event) throw new Error('Native image stream has an incomplete terminal event');
+        }
+        if (!completed) throw new Error('Native image stream ended before completion');
+        yield { type: 'response.completed', response: nativeImageResponse({ data: images, usage, model: upstreamModel }, model) };
+    } finally { response.data.destroy?.(); }
+}

@@ -1,3 +1,4 @@
+import { claimCodexRefresh, isProvenPreSendFailure, unknownRefreshError } from './codex-refresh-journal.js';
 import http from 'http';
 import logger from '../utils/logger.js';
 import fs from 'fs';
@@ -531,6 +532,7 @@ class CodexAuth {
     async refreshTokens(refreshToken) {
         logger.info(`${CODEX_OAUTH_CONFIG.logPrefix} Refreshing access token...`);
 
+        const claim = await claimCodexRefresh(refreshToken, this.config);
         try {
             const response = await postCodexOAuthRefreshRequest(
                 this.httpClient,
@@ -547,6 +549,7 @@ class CodexAuth {
                 }
             );
 
+            await claim.complete();
             const tokens = response.data;
             const claims = this.parseJWT(tokens.id_token);
 
@@ -566,6 +569,12 @@ class CodexAuth {
             const upstreamError = error.response?.data?.error;
             const errorCode = typeof upstreamError === 'string' ? upstreamError : upstreamError?.code;
             if (errorCode) failure.refreshErrorCode = String(errorCode);
+            if (isProvenPreSendFailure(error)) {
+                await claim.release();
+                failure.safeToRetryRefresh = true;
+            } else if (!errorCode) {
+                throw unknownRefreshError();
+            }
             throw failure;
         }
     }
@@ -972,7 +981,7 @@ export async function refreshCodexTokensWithRetry(refreshToken, config = {}, max
             logger.warn(`${CODEX_OAUTH_CONFIG.logPrefix} Retry ${i + 1}/${maxRetries} failed:`, error.message);
 
             // refresh token 已被消费/失效时重试只会扩大风险（reused 可能令整条令牌链失效），直接失败。
-            if (CODEX_TERMINAL_REFRESH_ERRORS.has(error.refreshErrorCode)) throw error;
+            if (CODEX_TERMINAL_REFRESH_ERRORS.has(error.refreshErrorCode) || !error.safeToRetryRefresh) throw error;
 
             if (i < maxRetries - 1) {
                 // 指数退避

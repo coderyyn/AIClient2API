@@ -147,6 +147,9 @@ export const PROVIDER_MODELS = {
         'gpt-image-2.5',
         'gpt-image-2.5-flare',
         'gpt-image-2.5-sunburst',
+    'gpt-image-2.6',
+    'gpt-image-2.6-flare',
+    'gpt-image-2.6-sunburst',
     ],
     'grok-cli-oauth': [
         'grok-build-0.1',

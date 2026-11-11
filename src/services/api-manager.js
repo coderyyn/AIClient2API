@@ -12,6 +12,7 @@ import {
     resolveImageProviderRoutingStrategy,
     createErrorResponse
 } from '../utils/common.js';
+import { isImage26 } from '../providers/openai/native-image.js';
 import { isTransientProviderJitterError } from '../utils/provider-error-classification.js';
 import { getProviderPoolManager, getApiServiceWithFallback } from './service-manager.js';
 import logger from '../utils/logger.js';
@@ -38,7 +39,7 @@ import {
 const IMAGE_GEN_MAX_N = 4;
 const VALID_RESPONSE_FORMATS = new Set(['b64_json', 'url']);
 const IMAGE_PAYLOAD_SUMMARY_MODELS = new Set(['gpt-image-2', 'gmt-image-2']);
-const IMAGE_TOOL_STRING_FIELDS = ['size', 'quality', 'background', 'output_format', 'moderation'];
+const IMAGE_TOOL_STRING_FIELDS = ['size', 'quality', 'complexity', 'background', 'output_format', 'moderation'];
 const IMAGE_TOOL_EDIT_STRING_FIELDS = [...IMAGE_TOOL_STRING_FIELDS, 'input_fidelity'];
 const IMAGE_TOOL_NUMERIC_FIELDS = ['output_compression', 'partial_images'];
 const FAST_IMAGE_OVERLOAD_RETRY_WINDOW_MS = 10_000;
@@ -289,6 +290,7 @@ async function generateImageWithInternalRetry(service, model, requestBody, scope
         try {
             return await service.generateContent(model, { ...requestBody });
         } catch (error) {
+            if (error.skipRetry) throw error;
             const elapsedMs = Date.now() - startedAt;
             if (internalRetryCount === 0 && shouldRetryFastImageOverload(error, elapsedMs)) {
                 internalRetryCount = 1;
@@ -618,7 +620,8 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                 size,
                 quality,
                 response_format,
-                _imageSize: size, // 兼容 Codex 内部使用的字段
+                _nativeImageCount: 1,
+            _imageSize: size, // 兼容 Codex 内部使用的字段
                 _imageQuality: quality,
                 _imageToolOptions: imageToolOptions,
                 _monitorRequestId: currentConfig._monitorRequestId // 注入监控 ID
@@ -1097,6 +1100,10 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             });
         }
 
+        if (isImage26(model) && files.mask) {
+            const maskFile = Array.isArray(files.mask) ? files.mask[0] : files.mask;
+            imageToolOptions.mask = { image_url: `data:${maskFile.mimetype || 'image/png'};base64,${maskFile.buffer.toString('base64')}` };
+        }
         const imageParts = imageFiles.map(({buffer, mimetype}) => ({
             type: 'image_url',
             image_url: {
@@ -1118,6 +1125,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             size,
             quality,
             response_format,
+            _nativeImageCount: 1,
             _imageSize: size,
             _imageQuality: quality,
             _imageToolOptions: imageToolOptions,
@@ -1345,7 +1353,7 @@ function extractImagesFromServiceResponse(response, providerProtocol, responseFo
         const output = response?.response?.output || response?.output || [];
         for (const item of output) {
             if (item.type === 'image_generation_call' && item.result) {
-                const dataItem = responseFormat === 'url'
+                const dataItem = item.url ? { url: item.url } : responseFormat === 'url'
                     ? { url: `data:image/${item.output_format || 'png'};base64,${item.result}` }
                     : { b64_json: item.result };
                 if (item.revised_prompt) dataItem.revised_prompt = item.revised_prompt;

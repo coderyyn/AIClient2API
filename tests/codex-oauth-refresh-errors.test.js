@@ -1,3 +1,6 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 
 const mockPost = jest.fn();
@@ -44,27 +47,40 @@ function fakeIdToken() {
 }
 
 describe('Codex OAuth refresh', () => {
-    beforeEach(() => mockPost.mockReset());
-    afterEach(() => jest.useRealTimers());
+    let journal;
+    let config;
+    beforeEach(async () => { mockPost.mockReset(); journal = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-refresh-test-')); config = { CODEX_REFRESH_JOURNAL_DIR: journal }; });
+    afterEach(async () => { jest.useRealTimers(); await fs.rm(journal, { recursive: true }); });
 
     test.each(['invalid_grant', 'refresh_token_reused', 'refresh_token_expired', 'refresh_token_invalidated'])(
         'does not retry a terminal refresh error: %s',
         async code => {
             mockPost.mockRejectedValue(oauthError(code, 'Refresh token is no longer valid'));
 
-            await expect(refreshCodexTokensWithRetry('rt_1', {}, 3)).rejects.toMatchObject({ refreshErrorCode: code });
+            await expect(refreshCodexTokensWithRetry('rt_1', config, 3)).rejects.toMatchObject({ refreshErrorCode: code });
             expect(mockPost).toHaveBeenCalledTimes(1);
         }
     );
 
-    test('retries transient failures and then succeeds', async () => {
-        jest.useFakeTimers();
+    test('blocks a lost response and subsequent refresh across calls', async () => {
+        mockPost.mockRejectedValue(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }));
+        await expect(refreshCodexTokensWithRetry('rt_1', config)).rejects.toMatchObject({ code: 'CODEX_REFRESH_OUTCOME_UNKNOWN' });
+        await expect(refreshCodexTokensWithRetry('rt_1', config)).rejects.toMatchObject({ code: 'CODEX_REFRESH_OUTCOME_UNKNOWN' });
+        expect(mockPost).toHaveBeenCalledTimes(1);
+    });
+    test('only one concurrent exchange claims the generation', async () => {
+        mockPost.mockRejectedValue(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }));
+        const results = await Promise.allSettled([refreshCodexTokensWithRetry('rt_1', config), refreshCodexTokensWithRetry('rt_1', config)]);
+        expect(results.every(result => result.status === 'rejected')).toBe(true);
+        expect(mockPost).toHaveBeenCalledTimes(1);
+    });
+    test('retries proven pre-send failures and then succeeds', async () => {
         mockPost
-            .mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+            .mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ENOTFOUND' }))
             .mockResolvedValueOnce({ data: { id_token: fakeIdToken(), access_token: 'at', refresh_token: 'rt_2', expires_in: 3600 } });
 
-        const pending = refreshCodexTokensWithRetry('rt_1', {}, 3);
-        await jest.advanceTimersByTimeAsync(1500);
+        const pending = refreshCodexTokensWithRetry('rt_1', config, 3);
+
         const tokens = await pending;
 
         expect(mockPost).toHaveBeenCalledTimes(2);
@@ -74,7 +90,7 @@ describe('Codex OAuth refresh', () => {
     test('sends the Codex client scope and JSON accept header on refresh', async () => {
         mockPost.mockResolvedValue({ data: { id_token: fakeIdToken(), access_token: 'at', expires_in: 3600 } });
 
-        await refreshCodexTokensWithRetry('rt_1', {}, 1);
+        await refreshCodexTokensWithRetry('rt_1', config, 1);
 
         const [, body, options] = mockPost.mock.calls[0];
         const params = new URLSearchParams(body);
