@@ -5,7 +5,6 @@
 - Custom/private work lives on `yyn/customized-branch`.
 - Upstream strategy is soft hard-fork (decided 2026-07-06): do NOT spend effort keeping `origin/main` mergeable. Review the upstream log roughly quarterly and only cherry-pick protocol/security fixes that matter to the production deployment (Codex + Antigravity Gemini models). Re-evaluate a one-time merge only if upstream ships a needed major feature (new provider support, Codex protocol change).
 - Last upstream review baseline: `origin/main` `d91f950` (2026-10-27). Deliberately skipped then: Gemini 4 Argon (requires the CLI User-Agent, which carries the 2026-10-20 account-ban risk), the static free-tier model whitelist (contradicted by live account catalogs; local gating uses each account's fetched `availableModels`), and the live per-account model-availability UI.
-- Do not push or merge PRs without explicit user approval.
 - Treat request body limit from upstream `main` as baseline. Keep local-only features here: log stats/sanitization, image interface enhancements, provider weight, usage/cache observability, and future private customizations.
 
 ## Safety
@@ -20,7 +19,6 @@
 - A candidate container is only an intermediate verification step. When the user explicitly requests updating the local or production container, the workflow must continue through the formal container cutover and verify that the active container runs the requested commit; stopping after candidate startup/health checks is incomplete. Stop at the candidate only when the user explicitly requests validation, preflight, or a candidate-only smoke test.
 - For local updates, preserve the normal local service port and replace or switch the named primary container after candidate verification.
 - For local container updates, issue each lifecycle mutation (create, stop, rename, start) as a short, explicit Docker call; run inspect, health polling, and HTTP verification as separate read-only calls. Avoid a single PowerShell command that dynamically reconstructs the full container environment from docker inspect while also mutating and polling. This is a reviewability convention, not a guarantee that Docker commands will be accepted.
-- If execution returns blocked by policy, retain the exact command and result, do not infer an undisclosed rule, and do not repackage the same action through another interpreter or wrapper to force it. Stop and report if a direct, explicitly authorized action is also denied.
 - For production updates, complete the approved Nginx/upstream handoff, edge-auth/operational adjustments, active-container verification, and rollback-state retention.
 - Candidate `prepare` requires a reachable `REDIS_URL` and explicitly enables multi-worker mode; never validate a production candidate in fallback single-worker mode.
 - Production uses a single-writer handoff: the control worker writes provider configuration, execution workers receive revisioned `provider_config_sync`, and stale provider-state events are rejected.
@@ -39,11 +37,12 @@
 - Prefer focused Jest tests before implementation changes.
 - Run targeted tests for touched modules, then broader tests when feasible.
 - `scripts/ops/build-image.sh` gates the build on `tests/provider-pool-`, `tests/antigravity-`, and `tests/runtime-`. It runs with `--runInBand` because several pool suites share the real `configs/usage-cache.json` fixture and race in parallel workers; `tests/runtime-usage-event-store.test.js` is excluded because the Windows host has no compiled `better-sqlite3` binding. `SKIP_TEST_GATE=1` is for emergency rebuilds of an already-verified commit only.
+- `package.json` 的 `test:unit`、`test:integration`、`test:summary` 依赖的 `run-tests.js`、`test-summary.js` 不在仓库中，不要直接跑；用 `npx jest <路径>` 或 `build-image.sh` 的测试门禁。
 
 ## Docker Build Notes
 
 - The Dockerfile builds the Go TLS sidecar in a builder container.
-- On this Windows Docker Desktop environment, `proxy.golang.org` was confirmed unreachable while `goproxy.cn` was reachable on 2026-08-11. For local builds, default to:
+- Historical evidence (2026-08-11, Windows Docker Desktop): `proxy.golang.org` was unreachable and `goproxy.cn` reachable. Re-check connectivity first; if `proxy.golang.org` is blocked, build with:
   `docker build --build-arg GOPROXY=https://goproxy.cn,direct -t <tag> .`
 - If `goproxy.cn` is also unavailable, retry through the host proxy. Do not pass `127.0.0.1:7890` as `HTTP_PROXY`/`HTTPS_PROXY`; inside the build container that address points to the container itself.
 - If the Windows host proxy is listening on local port `7890`, pass it as `http://host.docker.internal:7890`, for example:
@@ -51,13 +50,13 @@
 - The Node stage forwards those build arguments to npm explicitly. For local Docker Desktop builds, use the same proxy for npm dependency downloads when direct registry access is slow or unreliable:
   `BUILD_HTTP_PROXY=http://host.docker.internal:7890 ./scripts/ops/build-image.sh`
 - A proxy may improve reliability or large-download throughput, but do not assume it is always faster. Keep the registry unchanged unless a project-approved mirror is available; never commit proxy credentials or authenticated proxy URLs.
-- On remote Linux servers, especially overseas hosts such as `47.77.196.94`, use direct build by default and verify connectivity from the host/container before adding any proxy or alternate `GOPROXY`. Do not reuse Windows-only `127.0.0.1:7890` or `host.docker.internal:7890` settings on remote servers.
+- On remote Linux servers, especially overseas hosts, use direct build by default and verify connectivity from the host/container before adding any proxy or alternate `GOPROXY`. Do not reuse Windows-only `127.0.0.1:7890` or `host.docker.internal:7890` settings on remote servers.
 
 ## Remote Ops Notes
 
 - When running remote Linux commands from Windows PowerShell, avoid inlining complex Bash snippets that contain `$(...)`, pipes, regexes, nested quotes, or here-docs. PowerShell may parse them locally before SSH sends them.
 - For complex remote operations, prefer writing a temporary script locally, uploading it with `scp`, executing it remotely, then deleting it. This is the default for production data repair or multi-step Docker operations.
-- Before replacing the 94 container, record the current image and health, build from `git archive HEAD` rather than the working tree, rename the old container as a timestamped backup, then verify Docker health and `/health`.
+- Before replacing the authorized remote container, record the current image and health, build from `git archive HEAD` rather than the working tree, rename the old container as a timestamped backup, then verify Docker health and `/health`.
 - Container source verification should account for Docker build context and Windows CRLF versus Linux LF differences. Prefer comparing targeted runtime files or building from the current commit tag instead of relying on raw file hashes alone.
 
 ## Usage Data Repair
