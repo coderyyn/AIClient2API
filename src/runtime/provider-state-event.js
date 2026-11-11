@@ -1,6 +1,7 @@
 import { cooldownVersion } from '../providers/antigravity-cooldown-state.js';
 
 const MUTABLE_STATE_FIELDS = [
+    'openaiQuotaRecovery',
     'isHealthy', 'needsRefresh', 'errorCount', 'usageCount',
     'lastUsed', 'lastSuccessTime', 'lastRefreshTime', 'lastRefreshAttemptTime', 'lastHealthStateTime', 'lastErrorTime', 'lastErrorMessage', 'lastHealthCheckTime',
     'lastHealthCheckModel', 'scheduledRecoveryTime', 'refreshCount',
@@ -20,6 +21,7 @@ const MONOTONIC_TIME_FIELDS = new Set([
 ]);
 
 const HEALTH_STATE_FIELDS = new Set([
+    'openaiQuotaRecovery',
     'isHealthy',
     'errorCount',
     'usageCount',
@@ -133,8 +135,13 @@ export function applyProviderStateEvent(providerPools, event, current = {}) {
     if (!target) return false;
     const incomingHealthStateTime = toTimestamp(event.state?.lastHealthStateTime);
     const currentHealthStateTime = toTimestamp(target.lastHealthStateTime);
-    const healthStateIsStale = currentHealthStateTime !== null &&
-        (incomingHealthStateTime === null || incomingHealthStateTime < currentHealthStateTime);
+    const incomingQuotaRecovery = event.state?.openaiQuotaRecovery;
+    const quotaRecoveryIsStale = (incomingQuotaRecovery !== undefined
+        && Number(incomingQuotaRecovery?.revision || 0) < Number(target.openaiQuotaRecovery?.revision || 0))
+        || (target.openaiQuotaRecovery && target.openaiQuotaRecovery.phase !== 'normal'
+            && incomingQuotaRecovery === undefined && event.state?.isHealthy === true);
+    const healthStateIsStale = quotaRecoveryIsStale || (currentHealthStateTime !== null &&
+        (incomingHealthStateTime === null || incomingHealthStateTime < currentHealthStateTime));
     const incomingHealthCheckTime = toTimestamp(event.state?.lastHealthCheckTime);
     const currentHealthCheckTime = toTimestamp(target.lastHealthCheckTime);
     const healthCheckMetadataIsStale = currentHealthCheckTime !== null &&

@@ -14,6 +14,17 @@ export class CoordinationUnavailableError extends Error {
     }
 }
 
+export const OPENAI_QUOTA_STATE_SCRIPT = `
+local key = KEYS[1] .. ':openai-quota:' .. ARGV[1]
+local raw = redis.call('GET', key)
+if ARGV[2] == 'read' then return raw or 'null' end
+local state = raw and cjson.decode(raw) or nil
+local version = state and state.version or ''
+if version ~= ARGV[3] then return 0 end
+redis.call('SET', key, ARGV[4])
+return 1
+`;
+
 const ACQUIRE_SCRIPT = `
 local epoch = ARGV[1]
 local lease_id = ARGV[2]
@@ -1133,6 +1144,17 @@ export class RedisLeaseCoordinator {
         ]);
         if (!result) throw new CoordinationUnavailableError('Missing cooldown snapshot');
         return typeof result === 'string' ? JSON.parse(result) : result;
+    }
+
+    async getOpenAIQuotaState(uuid) {
+        const result = await this._eval('openai-quota-state', OPENAI_QUOTA_STATE_SCRIPT,
+            [hashAffinityKey(uuid), 'read']);
+        return typeof result === 'string' ? JSON.parse(result) : result;
+    }
+
+    async compareOpenAIQuotaState(uuid, expectedVersion, state) {
+        return Number(await this._eval('openai-quota-state', OPENAI_QUOTA_STATE_SCRIPT,
+            [hashAffinityKey(uuid), 'write', expectedVersion || '', JSON.stringify(state)])) === 1;
     }
 
     async compareProviderModelCooldown(providerType, uuid, model, expected, state) {

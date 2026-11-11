@@ -32,6 +32,7 @@ import { createProviderStateEvent, applyProviderStateEvent, mergeQuotaState } fr
 import { matchesModelFamily } from './openai/codex-model-routing.js';
 import { ANTIGRAVITY_ELASTIC_MODEL_ORDER, ANTIGRAVITY_ELASTIC_SOURCE_MODEL } from './antigravity-model-order.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
+import { createQuotaWait, isOpenAIQuotaRecoveryPending } from '../services/openai-quota-recovery.js';
 import { isTransientProviderJitterError } from '../utils/provider-error-classification.js';
 import { cooldownVersion, versionCooldown, cooldownProbeEligible, normalizeProbeModel } from './antigravity-cooldown-state.js';
 
@@ -5339,6 +5340,15 @@ export class ProviderPoolManager {
      */
     markQuotaExhaustedUntilReset(providerType, providerConfig, errorMessage = null) {
         const provider = providerConfig?.uuid ? this._findProvider(providerType, providerConfig.uuid) : null;
+        if (provider && providerType === MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES) {
+            const retry = provider.config.openaiQuotaRecovery && provider.config.openaiQuotaRecovery.phase !== 'normal';
+            const state = createQuotaWait(provider.config, Date.now(), Boolean(retry));
+            state.revision = Number(provider.config.openaiQuotaRecovery?.revision || 0) + 1;
+            provider.config.openaiQuotaRecovery = state;
+            this.markProviderUnhealthyWithRecoveryTime(providerType, providerConfig, errorMessage,
+                state.recoveryAt === null ? null : new Date(state.recoveryAt));
+            return true;
+        }
         const resetTime = provider ? getProviderNextQuotaReset(provider.config) : null;
         if (resetTime === null) return false;
         this.markProviderUnhealthyWithRecoveryTime(providerType, { uuid: providerConfig.uuid }, errorMessage || 'Quota exhausted until monthly reset', new Date(resetTime));
@@ -5766,6 +5776,7 @@ export class ProviderPoolManager {
         }
 
         const provider = this._findProvider(providerType, providerConfig.uuid);
+        if (isOpenAIQuotaRecoveryPending(providerType, provider?.config)) return null;
         if (provider) {
             const wasHealthy = provider.config.isHealthy;
             provider.config.isHealthy = true;
@@ -5810,6 +5821,7 @@ export class ProviderPoolManager {
         }
         const provider = this._findProvider(providerType, providerConfig.uuid);
         if (!provider) return;
+        if (isOpenAIQuotaRecoveryPending(providerType, provider.config)) return;
 
         if (isCodexProviderType(providerType) && isCodexQuotaExhaustionMessage(errorMessage)) {
             this._log('info', `Ignoring Codex quota exhaustion as provider health failure for ${this._getDisplayName(provider.config)}`);
@@ -6451,6 +6463,10 @@ export class ProviderPoolManager {
      */
     async _checkProviderHealth(providerType, providerConfig) {
         if (this._findProvider(providerType, providerConfig.uuid)?.config.isArchived || providerConfig.isArchived) return null;
+        const current = this._findProvider(providerType, providerConfig.uuid)?.config || providerConfig;
+        if (isOpenAIQuotaRecoveryPending(providerType, current)) {
+            return { success: false, skipped: true, errorCode: 'OPENAI_QUOTA_RECOVERY_WAIT' };
+        }
         const healthCheckKey = providerConfig?.uuid ? `${providerType}:${providerConfig.uuid}` : null;
         if (healthCheckKey && this.healthCheckPromises.has(healthCheckKey)) {
             this._log('debug', `[HealthCheck] Reusing in-flight check for ${healthCheckKey}`);

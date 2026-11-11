@@ -1,6 +1,7 @@
 // Read-only planner. Apply reviewed changes through the management API after backup.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import { getNextQuotaResetTime } from '../../src/utils/quota-reset-time.js';
 
 const MONTHLY_REASONS = new Set([
@@ -39,7 +40,32 @@ export function planQuotaResetMigration(pools, now = Date.now()) {
             if (provider.isDisabled || provider.isArchived || provider.isHealthy !== false) {
                 record.reason = 'INACTIVE_OR_NOT_UNHEALTHY'; continue;
             }
+            if (providerType === 'openaiResponses-custom' && provider.openaiQuotaRecovery) {
+                record.reason = 'RECOVERY_ALREADY_TRACKED'; continue;
+            }
             if (!provider.scheduledRecoveryTime) {
+                if (providerType === 'openaiResponses-custom'
+                    && provider.lastErrorMessage === 'Upstream quota exhausted; recovery requires explicit reset or verification') {
+                    const anchor = Date.parse(provider.lastErrorTime);
+                    const next = getNextQuotaResetTime(provider.quotaResetDay, provider.quotaResetTimezone || 'Asia/Shanghai', anchor);
+                    if (!Number.isFinite(anchor) || anchor > now || next === null) {
+                        record.reason = 'INVALID_FAILURE_METADATA'; continue;
+                    }
+                    record.action = 'update';
+                    record.reason = next <= now ? 'QUOTA_BUSINESS_ATTEMPT_DUE' : 'QUOTA_MONTHLY_WAIT';
+                    record.proposedRecoveryTime = new Date(next).toISOString();
+                    record.expectedState = {
+                        isHealthy: false, isDisabled: Boolean(provider.isDisabled), isArchived: Boolean(provider.isArchived),
+                        lastErrorTime: provider.lastErrorTime, quotaResetDay: provider.quotaResetDay,
+                        quotaResetTimezone: provider.quotaResetTimezone || 'Asia/Shanghai', scheduledRecoveryTime: null
+                    };
+                    record.proposedQuotaRecovery = {
+                        phase: 'waiting', revision: 1,
+                        version: createHash('sha256').update(`quota-migration:${provider.uuid}:${anchor}`).digest('hex'),
+                        updatedAt: new Date(now).toISOString(), recoveryAt: next, reason: 'quota_exhausted'
+                    };
+                    continue;
+                }
                 record.reason = 'NO_SCHEDULED_RECOVERY'; continue;
             }
             if (!MONTHLY_REASONS.has(provider.lastErrorMessage)) {

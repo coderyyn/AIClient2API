@@ -1427,13 +1427,16 @@ export function applyProviderRateLimitCooldown({
     loggerPrefix = '[Provider Pool]'
 }) {
     if (error?.origin === 'local_provider_rpm') return false;
-    // API-key quota signals must not inherit a guessed monthly reset date.
+    if (error?.openaiQuotaHandled) return true;
+    // Configured monthly dates are the operator's explicit recovery policy.
     if (providerType === MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES && providerPoolManager && providerUuid
         && Number(getErrorStatusCode(error)) === 429) {
         const diagnostic = getSafeUpstreamErrorDiagnostic(error);
         const code = String(diagnostic?.code || diagnostic?.type || '').toLowerCase();
         const exhausted = ['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached'].includes(code);
         const delay = getRetryAfterMs(error);
+        if (exhausted && providerPoolManager.markQuotaExhaustedUntilReset?.(providerType,
+            { uuid: providerUuid }, 'OpenAI quota exhausted; waiting for a scheduled business attempt')) return true;
         if (delay !== null || exhausted) {
             providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, { uuid: providerUuid },
                 exhausted ? 'Upstream quota exhausted; recovery requires explicit reset or verification' : 'Upstream rate limit',

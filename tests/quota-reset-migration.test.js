@@ -24,3 +24,15 @@ test.each([
 test('does not enable an account when the proposed reset already passed', () => {
     expect(plan(provider({}),Date.parse('2026-11-13T00:00:00Z')).records[0]).toMatchObject({action:'review',reason:'PROPOSED_RECOVERY_ALREADY_PASSED'});
 });
+
+test.each(['2026-11-10T04:00:00Z', '2026-11-13T04:00:00Z'])(
+    'plans legacy quota recovery without enabling the account at %s', timestamp => {
+        const p = provider({ scheduledRecoveryTime: null, lastErrorMessage: 'Upstream quota exhausted; recovery requires explicit reset or verification' });
+        const result = plan(p, Date.parse(timestamp));
+        expect(result.records[0]).toMatchObject({ action: 'update', proposedRecoveryTime: '2026-11-12T04:00:00.000Z',
+            proposedQuotaRecovery: { phase: 'waiting', reason: 'quota_exhausted' } });
+        expect(plan(p, Date.parse(timestamp))).toEqual(result);
+        p.openaiQuotaRecovery = result.records[0].proposedQuotaRecovery;
+        p.scheduledRecoveryTime = null;
+        expect(plan(p).records[0]).toMatchObject({ action: 'review', reason: 'RECOVERY_ALREADY_TRACKED' });
+    });

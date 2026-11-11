@@ -1,5 +1,6 @@
 import { validateMixedSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
 import requestContext from '../../utils/context.js';
+import { beginOpenAIQuotaAttempt, finishOpenAIQuotaAttempt } from '../../services/openai-quota-recovery.js';
 import { beginRequestAttempt, finishRequestAttempt } from '../../utils/request-attempts.js';
 import axios from 'axios';
 import { StringDecoder } from 'node:string_decoder';
@@ -52,8 +53,8 @@ export class OpenAIResponsesApiService {
         return configureTLSSidecar(axiosConfig, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES, this.baseUrl);
     }
 
-    async _beginMixedAttempt(body, stream) {
-        await validateMixedSend(MIXED_KEY, this.config.uuid);
+    async _beginMixedAttempt(body, stream, quotaClaimed = false) {
+        if (!quotaClaimed) await validateMixedSend(MIXED_KEY, this.config.uuid);
         if (!hasMixedNativeAttempts(MIXED_KEY)) return null;
         const state = requestContext.get('gptMixedState');
         body.model = state.selection.model;
@@ -65,8 +66,11 @@ export class OpenAIResponsesApiService {
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
-        const attempt = await this._beginMixedAttempt(body, false);
+        await validateMixedSend(MIXED_KEY, this.config.uuid);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
+        let attempt;
         try {
+            attempt = await this._beginMixedAttempt(body, false, quotaTicket?.trial);
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
@@ -74,16 +78,22 @@ export class OpenAIResponsesApiService {
             };
             this._applySidecar(axiosConfig);
             const response = await this.axiosInstance.request(axiosConfig);
+            if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
+                throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
+            }
+            await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: response.status,
                 upstreamResponseModel: response.data?.model || null });
             return response.data;
         } catch (error) {
-            const diagnostic = attempt ? await captureSafeUpstreamErrorDiagnostic(error) : null;
+            const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+            await finishOpenAIQuotaAttempt(quotaTicket, error);
             finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null });
+            if (quotaTicket?.trial) throw error;
             const status = error.response?.status;
             const data = error.response?.data;
-            if (['insufficient_quota', 'credit_balance_exhausted'].includes(diagnostic?.code || data?.error?.code)) throw error;
+            if (error.openaiQuotaHandled || ['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached'].includes(diagnostic?.code || data?.error?.code)) throw error;
             if (status === 401 || status === 403) {
                 logger.error(`[API] Received ${status}. API Key might be invalid or expired.`);
                 throw error;
@@ -122,12 +132,15 @@ export class OpenAIResponsesApiService {
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
         // OpenAI 的流式请求需要将 stream 设置为 true
-        const attempt = await this._beginMixedAttempt(body, true);
+        await validateMixedSend(MIXED_KEY, this.config.uuid);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
+        let attempt;
         const streamRequestBody = { ...body, stream: true };
         let outputStarted = false;
         let completed = false;
 
         try {
+            attempt = await this._beginMixedAttempt(body, true, quotaTicket?.trial);
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
@@ -173,17 +186,20 @@ export class OpenAIResponsesApiService {
                 if (event) { outputStarted = true; yield event; }
             }
             if (!completed) throw streamFailure();
+            await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: 200 });
         } catch (error) {
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+            await finishOpenAIQuotaAttempt(quotaTicket, error);
             finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null,
                 errorType: diagnostic?.type || null, errorMessage: diagnostic?.message || null });
             if (outputStarted || body.previous_response_id) error.shouldSwitchCredential = false;
+            if (quotaTicket?.trial) throw error;
             if (outputStarted || body.previous_response_id || error.isResponsesStreamFailure) throw error;
             const status = error.response?.status;
             const data = error.response?.data;
-            if (['insufficient_quota', 'credit_balance_exhausted'].includes(diagnostic?.code || data?.error?.code)) throw error;
+            if (error.openaiQuotaHandled || ['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached'].includes(diagnostic?.code || data?.error?.code)) throw error;
             if (status === 401 || status === 403) {
                 logger.error(`[API] Received ${status} during stream. API Key might be invalid or expired.`);
                 throw error;
@@ -217,6 +233,8 @@ export class OpenAIResponsesApiService {
             logger.error(`Error calling OpenAI Responses streaming API (Status: ${status}):`, error.message);
             throw error;
         } finally {
+            if (!completed) await finishOpenAIQuotaAttempt(quotaTicket,
+                Object.assign(new Error('Business stream interrupted'), { code: 'UPSTREAM_STREAM_INTERRUPTED' }));
             if (attempt?.status === 'started') {
                 finishRequestAttempt(attempt, { status: completed ? 'success' : 'error',
                     httpStatus: outputStarted ? 200 : null,

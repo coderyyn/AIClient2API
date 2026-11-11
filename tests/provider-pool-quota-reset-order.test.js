@@ -80,12 +80,12 @@ describe('provider pool quota reset ordering', () => {
     });
 });
 
-describe('insufficient_quota requires explicit recovery evidence', () => {
+describe('insufficient_quota follows configured monthly recovery', () => {
     const quotaError = (status = 429) => Object.assign(new Error('You exceeded your current quota'), {
         response: { status, data: { error: { type: 'insufficient_quota', code: 'insufficient_quota', message: 'You exceeded your current quota' } } }
     });
 
-    test('marks the key unhealthy without guessing a monthly reset and skips it afterwards', async () => {
+    test('marks the key unhealthy until configured following-day noon and skips it afterwards', async () => {
         const manager = createManager([
             { uuid: 'reset-3', customName: 'B', quotaResetDay: 3 },
             { uuid: 'reset-14', customName: 'A', quotaResetDay: 14 }
@@ -103,7 +103,8 @@ describe('insufficient_quota requires explicit recovery evidence', () => {
         const exhausted = manager.providerStatus['openaiResponses-custom'].find(p => p.uuid === 'reset-3');
         expect(handled).toBe(true);
         expect(exhausted.config.isHealthy).toBe(false);
-        expect(exhausted.config.scheduledRecoveryTime).toBeNull();
+        expect(exhausted.config.scheduledRecoveryTime).toBe('2026-11-04T04:00:00.000Z');
+        expect(exhausted.config.openaiQuotaRecovery.phase).toBe('waiting');
         expect((await manager.selectProvider('openaiResponses-custom', 'gpt-6-sol')).uuid).toBe('reset-14');
     });
 
@@ -131,4 +132,17 @@ test('monthly quota cooldown and candidate ordering share following-day noon', a
     expect(exhausted.isHealthy).toBe(false);
     expect(exhausted.scheduledRecoveryTime).toBe('2026-11-12T04:00:00.000Z');
     expect((await manager.selectProvider('openaiResponses-custom','gpt-6-sol')).uuid).toBe('reset-14');
+});
+
+test('startup and periodic health checks leave due quota recovery for a business request', async () => {
+    const manager = createManager([{ uuid: 'reset-11', quotaResetDay: 11 }]);
+    manager.markQuotaExhaustedUntilReset('openaiResponses-custom', { uuid: 'reset-11' });
+    const config = manager._findProvider('openaiResponses-custom', 'reset-11').config;
+    jest.setSystemTime(Date.parse(config.scheduledRecoveryTime));
+    manager._checkAndRecoverScheduledProviders();
+    expect(config.isHealthy).toBe(true);
+    expect(await manager._checkProviderHealth('openaiResponses-custom', config)).toMatchObject({ skipped: true });
+    manager.markProviderHealthCheckFailed('openaiResponses-custom', config, 'old health check failure', null, true);
+    expect(config.isHealthy).toBe(true);
+    expect(config.openaiQuotaRecovery.phase).toBe('waiting');
 });

@@ -1,6 +1,25 @@
 import { createProviderStateEvent, applyProviderStateEvent } from '../src/runtime/provider-state-event.js';
 
 describe('provider state persistence events', () => {
+    test('an old worker without recovery metadata cannot mark a waiting account healthy', () => {
+        const target = { uuid: 'one', isHealthy: false, lastHealthStateTime: '2026-11-12T04:00:00Z',
+            openaiQuotaRecovery: { phase: 'waiting', version: 'new', revision: 2 } };
+        const event = createProviderStateEvent('provider', { uuid: 'one', isHealthy: true,
+            lastHealthStateTime: '2026-11-12T04:01:00Z' });
+        applyProviderStateEvent({ provider: [target] }, event);
+        expect(target.isHealthy).toBe(false);
+        expect(target.openaiQuotaRecovery.revision).toBe(2);
+    });
+    test('persists quota recovery and rejects stale recovery state along with stale health', () => {
+        const target = { uuid: 'one', isHealthy: false, lastHealthStateTime: '2026-11-12T04:01:00Z',
+            openaiQuotaRecovery: { phase: 'attempting', version: 'new' } };
+        const event = createProviderStateEvent('provider', { uuid: 'one', isHealthy: true,
+            lastHealthStateTime: '2026-11-12T04:00:00Z', openaiQuotaRecovery: { phase: 'normal', version: 'old' } });
+        expect(event.state.openaiQuotaRecovery.version).toBe('old');
+        applyProviderStateEvent({ provider: [target] }, event);
+        expect(target.openaiQuotaRecovery.version).toBe('new');
+        expect(target.isHealthy).toBe(false);
+    });
     test('contains mutable scheduling state but excludes credentials and proxy data', () => {
         const event = createProviderStateEvent('provider', {
             uuid: 'one',

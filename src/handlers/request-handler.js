@@ -23,6 +23,7 @@ import { formatSuccessLog } from '../runtime/success-log.js';
 import { extractApiKey, hashKeyId } from '../edge-auth/edge-auth-service.js';
 import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
+import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
 
 /**
  * Generate a collision-resistant server-side request ID.
@@ -231,6 +232,11 @@ export function createRequestHandler(config, providerPoolManager) {
                 if(mainlandRequired(currentConfig))currentConfig.REQUEST_AUDIT_NETWORK_METADATA_ENABLED=true;
                 runtimeRequest.setMetadata({ providerType: currentConfig.MODEL_PROVIDER });
                 const auditLifecycle = instrumentResponseForAudit(res, async ({ normalizedPath, response, errorClass }) => {
+                    try {
+                        await completeOpenAIQuotaBusiness(requestStore, response, errorClass);
+                    } catch {
+                        logger.warn('[OpenAI Quota] Completion state update failed; retaining the attempt cooldown');
+                    }
                     const pluginManager = getPluginManager();
                     const auditContext = requestContext.get('requestAudit') || {};
                     const terminal = auditContext.terminal || {};
