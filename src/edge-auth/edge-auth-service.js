@@ -9,6 +9,23 @@ if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return {count, tonumber(ARGV[1])}
 `;
 
+// Key RPM counts admitted requests only: a request over the limit is rejected
+// without consuming the window, so retry storms cannot starve the key.
+const KEY_RATE_RESERVE_SCRIPT = `
+local limit = tonumber(ARGV[1])
+local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+if count >= limit then return {count, limit, 0} end
+count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+return {count, limit, 1}
+`;
+
+const KEY_RATE_REFUND_SCRIPT = `
+local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+if count > 0 then return redis.call('DECR', KEYS[1]) end
+return 0
+`;
+
 const KEY_PREFIX = 'maki_';
 
 export function hashKeyId(keyId) {
@@ -136,6 +153,18 @@ export class EdgeAuthService {
         return { count: Number(result?.[0] || 0), limit: Number(result?.[1] || limit) };
     }
 
+    async _reserveKeyRate(keyHash, limit) {
+        const bucketKey = `edge:key-rate:${keyHash}:${Math.floor(Date.now() / 60000)}`;
+        const result = await this.redis.evalScript('edge-auth-rate:key-reserve', KEY_RATE_RESERVE_SCRIPT, [bucketKey], [limit, 60]);
+        return { bucketKey, count: Number(result?.[0] || 0), limit: Number(result?.[1] || limit), reserved: Number(result?.[2]) === 1 };
+    }
+
+    async _refundKeyRate(bucketKey) {
+        try {
+            await this.redis.evalScript('edge-auth-rate:key-refund', KEY_RATE_REFUND_SCRIPT, [bucketKey], []);
+        } catch {}
+    }
+
     _localFailOpen(ip) {
         const now = Date.now();
         const entry = this.localRate.get(ip) || { startedAt: now, count: 0 };
@@ -205,18 +234,22 @@ export class EdgeAuthService {
         let keyRate;
         let ipRate;
         try {
-            keyRate = await this._redisRate('key-rate', keyHash, policy.rpmLimit);
             ipRate = await this._redisRate('ip-rate', clientIp, this.ipRpm);
             this.redisFailureNotified = false;
         } catch (error) {
             return this._failOpenDecision(error, clientIp, keyHash, localPolicy, requestId);
         }
         const ipWouldReject = ipRate.count > ipRate.limit;
-        if (keyRate.count > keyRate.limit) {
-            return { allowed: false, statusCode: 429, reason: 'key_rate_exceeded', keyHash, ipWouldReject };
-        }
         if (this.ipEnforce && ipWouldReject) {
             return { allowed: false, statusCode: 429, reason: 'ip_rate_exceeded', keyHash };
+        }
+        try {
+            keyRate = await this._reserveKeyRate(keyHash, policy.rpmLimit);
+        } catch (error) {
+            return this._failOpenDecision(error, clientIp, keyHash, localPolicy, requestId);
+        }
+        if (!keyRate.reserved) {
+            return { allowed: false, statusCode: 429, reason: 'key_rate_exceeded', keyHash, ipWouldReject };
         }
         let lease = null;
         if (policy.edgeAdmissionMode === 'enforce' && policy.edgeAdmissionConcurrencyLimit > 0) {
@@ -229,6 +262,7 @@ export class EdgeAuthService {
                 if (/redis|socket|coordination|unavailable|timeout/i.test(String(error.message || error.code || ''))) {
                     return this._failOpenDecision(error, clientIp, keyHash, localPolicy, requestId);
                 }
+                await this._refundKeyRate(keyRate.bucketKey);
                 return { allowed: false, statusCode: error.status || 429, reason: error.code || 'edge_admission_rejected', keyHash, ipWouldReject };
             }
         }

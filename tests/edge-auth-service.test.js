@@ -49,6 +49,18 @@ class FakeRedis {
 
     async evalScript(name, script, keys, args) {
         if (this.fail || this.failEval) throw new Error('redis unavailable');
+        if (name === 'edge-auth-rate:key-reserve') {
+            const count = this.rateCounts.get(keys[0]) || 0;
+            const limit = Number(args[0]);
+            if (count >= limit) return [count, limit, 0];
+            this.rateCounts.set(keys[0], count + 1);
+            return [count + 1, limit, 1];
+        }
+        if (name === 'edge-auth-rate:key-refund') {
+            const count = this.rateCounts.get(keys[0]) || 0;
+            if (count > 0) this.rateCounts.set(keys[0], count - 1);
+            return Math.max(0, count - 1);
+        }
         const counts = keys.map(key => {
             const next = (this.rateCounts.get(key) || 0) + 1;
             this.rateCounts.set(key, next);
@@ -194,6 +206,44 @@ describe('edge auth service', () => {
             statusCode: 429,
             reason: 'key_rate_exceeded'
         });
+    });
+
+    test('rejected requests do not consume the key RPM window', async () => {
+        const redis = new FakeRedis();
+        const service = new EdgeAuthService({ redis, ipEnforce: false });
+        const apiKey = 'maki_rpm_admitted_only';
+        await service.replacePolicies([activePolicy(apiKey, { rpmLimit: 2 })]);
+        const request = { headers: { authorization: `Bearer ${apiKey}` }, clientIp: '203.0.113.20' };
+
+        await expect(service.authorize(request)).resolves.toMatchObject({ allowed: true });
+        await expect(service.authorize(request)).resolves.toMatchObject({ allowed: true });
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+            await expect(service.authorize(request)).resolves.toMatchObject({ allowed: false, reason: 'key_rate_exceeded' });
+        }
+        const keyBuckets = [...redis.rateCounts.entries()].filter(([key]) => key.startsWith('edge:key-rate:'));
+        expect(keyBuckets.map(([, count]) => count)).toEqual([2]);
+    });
+
+    test('refunds the key RPM slot when Edge Admission rejects for capacity', async () => {
+        const redis = new FakeRedis();
+        const capacityError = Object.assign(new Error('full'), { code: 'EDGE_ADMISSION_CAPACITY_EXHAUSTED', status: 429 });
+        const admission = {
+            acquire: jest.fn()
+                .mockRejectedValueOnce(capacityError)
+                .mockResolvedValue({ leaseId: 'lease-after-refund' })
+        };
+        const apiKey = 'maki_rpm_refund';
+        const service = new EdgeAuthService({ redis, admission, ipEnforce: false });
+        await service.replacePolicies([activePolicy(apiKey, {
+            rpmLimit: 1, edgeAdmissionMode: 'enforce', edgeAdmissionConcurrencyLimit: 1
+        })]);
+        const request = { headers: { authorization: `Bearer ${apiKey}` }, clientIp: '203.0.113.21' };
+
+        await expect(service.authorize(request)).resolves.toMatchObject({
+            allowed: false, statusCode: 429, reason: 'EDGE_ADMISSION_CAPACITY_EXHAUSTED'
+        });
+        await expect(service.authorize(request)).resolves.toMatchObject({ allowed: true, leaseId: 'lease-after-refund' });
+        await expect(service.authorize(request)).resolves.toMatchObject({ allowed: false, reason: 'key_rate_exceeded' });
     });
 
     test('observes IP rate without rejecting when IP enforcement is disabled', async () => {
