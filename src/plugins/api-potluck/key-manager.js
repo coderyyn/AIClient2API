@@ -2059,6 +2059,14 @@ export async function getKey(keyId, options = {}) {
 }
 
 /**
+ * Key 的 Edge Admission 模式（请求热路径使用，不做用量补全）
+ */
+export function getKeyEdgeAdmissionMode(keyId) {
+    ensureLoaded();
+    return keyStore?.keys?.[keyId]?.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled';
+}
+
+/**
  * 删除 Key
  */
 export async function deleteKey(keyId) {

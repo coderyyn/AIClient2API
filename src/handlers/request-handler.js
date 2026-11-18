@@ -22,6 +22,7 @@ import { runtimeMetrics } from '../runtime/runtime-metrics.js';
 import { formatSuccessLog } from '../runtime/success-log.js';
 import { extractApiKey, hashKeyId } from '../edge-auth/edge-auth-service.js';
 import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
+import { getKeyEdgeAdmissionMode } from '../plugins/api-potluck/key-manager.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
 
@@ -98,18 +99,33 @@ function edgeAdmissionRequired() {
     return process.env.EDGE_ADMISSION_ENABLED === 'true' && process.env.EDGE_ADMISSION_REQUIRED === 'true';
 }
 
+function edgeLeaseMatchesKey(apiKey, keyHash) {
+    if (!apiKey?.startsWith('maki_')) return true;
+    const expectedHash = hashKeyId(apiKey).toLowerCase();
+    const normalizedHash = keyHash.replace(/^sha256:/i, '').toLowerCase();
+    return expectedHash === normalizedHash || expectedHash.slice(0, 16) === normalizedHash;
+}
+
 function validateEdgeAdmissionHeaders(req, method, path) {
-    if (!edgeAdmissionRequired() || !isEdgeAdmissionProtectedRequest(method, path)) return null;
+    if (process.env.EDGE_ADMISSION_ENABLED !== 'true' || !isEdgeAdmissionProtectedRequest(method, path)) return null;
     const keyHash = String(req.headers['x-edge-key-hash'] || '');
     const leaseId = String(req.headers['x-edge-lease-id'] || '');
     const requestId = String(req.headers['x-edge-request-id'] || req.headers['x-request-id'] || '');
+    const mode = String(req.headers['x-edge-lease-mode'] || 'enforce');
     const apiKey = extractApiKey(req.headers, req.url);
+    const wellFormed = /^(?:sha256:)?[a-f0-9]{16,64}$/i.test(keyHash) && leaseId && leaseId.length <= 128 && requestId;
+    if (!edgeAdmissionRequired()) {
+        // Not required: never reject, but still renew/release leases edge-auth granted so they
+        // free capacity when the request ends instead of lingering until the lease TTL.
+        if (!wellFormed || !edgeLeaseMatchesKey(apiKey, keyHash)) return null;
+        return { keyHash, leaseId, requestId, mode, trackOnly: true };
+    }
+    // Keys without Edge Admission get no lease; only the key's own policy may waive it.
+    if (!leaseId && mode === 'disabled' && apiKey?.startsWith('maki_') && getKeyEdgeAdmissionMode(apiKey) !== 'enforce') return null;
     if (!keyHash || !/^(?:sha256:)?[a-f0-9]{16,64}$/i.test(keyHash) || !leaseId || leaseId.length > 128 || !requestId) {
         return { statusCode: 403, body: { error: { message: 'Valid Edge Admission lease is required', code: 'EDGE_LEASE_REQUIRED' } } };
     }
-    const expectedHash = hashKeyId(apiKey || '').toLowerCase();
-    const normalizedHash = keyHash.replace(/^sha256:/i, '').toLowerCase();
-    if (apiKey?.startsWith('maki_') && expectedHash !== normalizedHash && expectedHash.slice(0, 16) !== normalizedHash) {
+    if (!edgeLeaseMatchesKey(apiKey, keyHash)) {
         return { statusCode: 403, body: { error: { message: 'Edge Admission key mismatch', code: 'EDGE_LEASE_KEY_MISMATCH' } } };
     }
     return { keyHash, leaseId, requestId, mode: String(req.headers['x-edge-lease-mode'] || 'enforce') };
@@ -172,7 +188,7 @@ export function createRequestHandler(config, providerPoolManager) {
         const initialRequestUrl = new URL(req.url, `http://${req.headers.host}`);
         const originalPath = initialRequestUrl.pathname;
         const edgeLease = validateEdgeAdmissionHeaders(req, req.method, originalPath);
-        const validatedEdgeLease = edgeLease?.statusCode ? edgeLease : await validateEdgeAdmissionLease(edgeLease);
+        const validatedEdgeLease = edgeLease?.statusCode || edgeLease?.trackOnly ? edgeLease : await validateEdgeAdmissionLease(edgeLease);
         const workerId = process.env.RUNTIME_WORKER_ID || (process.env.RUNTIME_WORKER_ROLE === 'execution' ? `execution-${process.pid}` : 'standalone');
         const requestKind = /\/images\/(?:generations|edits)/.test(originalPath) ? 'image' : 'model';
         const runtimeRequest = runtimeMetrics.beginRequest({
