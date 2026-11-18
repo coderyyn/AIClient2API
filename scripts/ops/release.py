@@ -19,7 +19,8 @@ PHASES = ('preflight', 'prepare', 'cutover', 'verify', 'rollback', 'cleanup')
 NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]+$')
 FLAGS = {'--network', '--env', '--env-file', '--mount', '--volume', '--publish',
          '--log-driver', '--log-opt', '--cpus', '--memory', '--restart', '--add-host',
-         '--ulimit', '--user', '--workdir', '--stop-timeout', '--shm-size'}
+         '--ulimit', '--user', '--workdir', '--stop-timeout', '--shm-size',
+         '--cap-drop', '--security-opt'}
 
 
 def require(condition, message):
@@ -72,6 +73,10 @@ def compatible(old, new, expected_env_changes=None):
         # Docker represents an unset DNS list as either null or [].
         if key == 'Dns' and old_value in (None, []) and new_value in (None, []):
             continue
+        # Docker may record the same capability as NET_RAW or CAP_NET_RAW.
+        if key in ('CapAdd', 'CapDrop'):
+            old_value, new_value = ({c.upper().removeprefix('CAP_') for c in v or []}
+                                    for v in (old_value, new_value))
         require(old_value == new_value, 'container setting drift: ' + key)
     for key in ('User', 'WorkingDir', 'Entrypoint', 'Cmd'):
         require(old['Config'].get(key) == new['Config'].get(key), 'container command drift: ' + key)
