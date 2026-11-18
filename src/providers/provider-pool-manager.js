@@ -1,3 +1,4 @@
+import { GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
 import { isLunaModel, isMixedTextModel } from '../services/gpt-mixed-routing.js';
 import * as fs from 'fs';
 import path from 'path';
@@ -1748,6 +1749,25 @@ export class ProviderPoolManager {
         return null;
     }
 
+    async filterCodex62UltrafastProviders(providerType, providers, model, tier) {
+        if (!model || (tier !== 'ultrafast' && !requiresCodex62Ultrafast(model, tier))) return providers;
+        const gated = requiresCodex62Ultrafast(model, tier);
+        if (!isCodexProviderType(providerType)) return providers;
+
+        const baseModel = model.replace(/-(?:fast|ultrafast)$/i, '');
+        const eligible = await Promise.all(providers.map(async provider => {
+            const config = { ...this.globalConfig, ...provider.config, MODEL_PROVIDER: providerType };
+            try {
+                if (!gated && !isGpt62Model(resolveCodexOutboundModel(baseModel, config))) return true;
+                const adapter = this.serviceAdapterFactory(config);
+                return await adapter.codexApiService?.supportsCodex62Ultrafast(model);
+            } catch {
+                return false;
+            }
+        }));
+        return providers.filter((_, index) => eligible[index]);
+    }
+
     async _getHealthyProvidersForType(providerType, requestedModel, options = {}) {
         const excludedProviderTypes = new Set(options.excludeProviderTypes || []);
         if (excludedProviderTypes.has(providerType)) {
@@ -1797,10 +1817,13 @@ export class ProviderPoolManager {
                 if (!p.config.notSupportedModels || !Array.isArray(p.config.notSupportedModels)) {
                     return true;
                 }
-                return !p.config.notSupportedModels.includes(requestedModel);
+                return !p.config.notSupportedModels.includes(requestedModel) &&
+                    (!isCodexProviderType(providerType) || !isGpt62Model(requestedModel) ||
+                        !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
             });
         }
 
+        candidates = await this.filterCodex62UltrafastProviders(providerType, candidates, requestedModel, options.serviceTier);
         if (isCodexProviderType(providerType) && candidates.length > 0) {
             candidates = this._filterCodexProvidersByTokenQuota(providerType, candidates, requestedModel, options.selectionDiagnostics);
         }
@@ -2898,7 +2921,9 @@ export class ProviderPoolManager {
                     return true;
                 }
                 // 检查 notSupportedModels 数组中是否包含请求的模型，如果包含则排除
-                return !p.config.notSupportedModels.includes(requestedModel);
+                return !p.config.notSupportedModels.includes(requestedModel) &&
+                    (!isCodexProviderType(providerType) || !isGpt62Model(requestedModel) ||
+                        !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
             });
 
             if (modelFilteredProviders.length === 0) {
@@ -2920,6 +2945,11 @@ export class ProviderPoolManager {
             this._log('warn', `No available and healthy providers for type: ${providerType}`);
             return null;
         }
+
+        availableAndHealthyProviders = await this.filterCodex62UltrafastProviders(
+            providerType, availableAndHealthyProviders, requestedModel, options.serviceTier
+        );
+        if (availableAndHealthyProviders.length === 0) return null;
 
         if (isCodexProviderType(providerType)) {
             await this._hydrateCodexPoolSnapshot(providerType, this.providerStatus[providerType] || availableAndHealthyProviders, requestedModel);
@@ -5082,6 +5112,10 @@ export class ProviderPoolManager {
                     }
                 }
 
+                if (isCodexProviderType(providerType)) {
+                    models = normalizeModelIds([...models, ...GPT62_MODELS
+                        .filter(model => models.includes(model)).map(model => `${model}-fast`)]);
+                }
                 for (const model of models) {
                     allModels.push({
                         id: `${providerType}:${model}`,

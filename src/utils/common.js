@@ -3556,6 +3556,7 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
             if (!resolvedService) {
                 const { getApiService } = await import('../services/service-manager.js');
                 resolvedService = await getApiService(CONFIG, null, { skipUsageCount: true });
+                service = resolvedService;
             }
 
             if (!resolvedService || typeof resolvedService.listModels !== 'function') {
@@ -3586,6 +3587,23 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
         if (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO) {
             const customEntries = getCustomModelEntriesForProvider(CONFIG, null, { prefixProvider: true });
             clientModelList = appendCustomModelsToModelList(clientModelList, customEntries, MODEL_PROVIDER.AUTO, endpointType);
+        }
+
+        if (endpointType === ENDPOINT_TYPE.OPENAI_MODEL_LIST &&
+            (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO || isCodexProvider(CONFIG.MODEL_PROVIDER))) {
+            const { listCodex62UltrafastModels } = await import('../services/service-manager.js');
+            const availableAliases = await listCodex62UltrafastModels(CONFIG, providerPoolManager, service);
+            clientModelList = { ...clientModelList };
+            const allowed = new Set(availableAliases);
+            clientModelList.data = (clientModelList.data || []).filter(({ id }) => {
+                const [prefix, slug] = id.split(':');
+                const codex = slug ? isCodexProvider(prefix) : isCodexProvider(CONFIG.MODEL_PROVIDER);
+                return !codex || !/^gpt-6\.2-(?:astra|sol)-ultrafast$/i.test(slug || prefix) || allowed.has(id);
+            });
+            const existing = new Set(clientModelList.data.map(({ id }) => id));
+            clientModelList.data.push(...availableAliases.filter(id => !existing.has(id)).map(id => ({
+                id, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: MODEL_PROVIDER.CODEX_API
+            })));
         }
 
         // logger.info(`[ModelList Response] Sending model list to client: ${JSON.stringify(clientModelList)}`);
@@ -3639,6 +3657,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         throw new Error("Request body is missing for content generation.");
     }
 
+    CONFIG._codexRequestedServiceTier = originalRequestBody.service_tier;
     CONFIG._codexCacheAffinityScope = extractCodexCacheAffinityScope(originalRequestBody);
     CONFIG._codexOverloadFailoverKey = resolveCodexOverloadFailoverKey(CONFIG._codexCacheAffinityScope);
     const inboundCodexFingerprintContext = extractInboundCodexFingerprintContext(req, originalRequestBody);

@@ -104,14 +104,24 @@ function getLongContextRates(parts) {
     };
 }
 
-function resolvePricedModel(model) {
+export function hasTimeDependentPrice(model) {
+    return Boolean(MODEL_PRICE_MULTIPLIERS[String(model || '').trim().toLowerCase()]?.promotion);
+}
+
+function resolvePriceMultiplier(config, at) {
+    const promotion = config?.promotion;
+    return promotion && new Date(at ?? Date.now()) < new Date(promotion.before)
+        ? promotion.multiplier : toNumber(config?.multiplier) || 1;
+}
+
+function resolvePricedModel(model, at = new Date()) {
     const normalized = normalizeModelName(model);
     const multiplierConfig = MODEL_PRICE_MULTIPLIERS[normalized];
     if (multiplierConfig?.baseModel) {
         return {
             displayModel: normalized,
             pricedModel: normalizePricedModelName(multiplierConfig.baseModel),
-            multiplier: toNumber(multiplierConfig.multiplier) || 1,
+            multiplier: resolvePriceMultiplier(multiplierConfig, at),
             multiplierSource: multiplierConfig.source || ''
         };
     }
@@ -213,7 +223,7 @@ function estimateFromAverageProfile(usage, profile) {
 }
 
 export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, options = {}) {
-    const resolvedModel = resolvePricedModel(model);
+    const resolvedModel = resolvePricedModel(model, options.at);
     const pricing = getModelPricing(resolvedModel.pricedModel, options.at);
     const parts = normalizeUsageParts(usage, resolvedModel.pricedModel);
 

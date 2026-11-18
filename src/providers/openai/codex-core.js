@@ -49,7 +49,7 @@ import requestContext from '../../utils/context.js';
 import { performance } from 'node:perf_hooks';
 import { getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
-import { getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model } from './codex-model-capabilities.js';
+import { getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
 import {
     CODEX_TURN_STATE_HEADER,
     REUSABLE_CODEX_TURN_STATE_BYTES,
@@ -75,6 +75,11 @@ function defaultCodexUserAgent(version) {
 }
 const CODEX_CLIENT_UA_PATTERN = /^(codex_cli_rs|codex-tui|codex_vscode|codex_exec|Codex Desktop)\/(\d+\.\d+\.\d+\S*)\s/;
 function codexVersionForModel(model, version) {
+    if (isGpt62Model(model)) {
+        const parts = String(version).match(/^(\d+)\.(\d+)\.\d+/);
+        return parts && (Number(parts[1]) > 0 || Number(parts[2]) >= 169)
+            ? version : CODEX_62_CATALOG_VERSION;
+    }
     // GPT-6.1 Terra 官方要求 Codex CLI 0.159.0+。
     const minMinor = /^gpt-6\.1-terra$/i.test(model) ? 159
         : /^gpt-6-(?:sol|luna)$/i.test(model) ? 155 : 0;
@@ -590,7 +595,7 @@ export class CodexApiService {
 
         if (isImage26(model)) return this.generateNativeImage(model, requestBody);
         let selectedModel = model;
-        if (!CODEX_MODELS.includes(model)) {
+        if (!CODEX_MODELS.includes(model) && !isGpt62Model(model)) {
             throw createUnsupportedCodexModelError(model);
         }
 
@@ -611,6 +616,10 @@ export class CodexApiService {
         const url = `${this.baseUrl}/responses`;
         const fingerprintState = this.resolveFingerprintState(requestBody);
         const body = await this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids);
+        if (body.service_tier === 'ultrafast' && (isGpt62Model(selectedModel) || isGpt62Model(body.model))
+            && !(await this.getCodex62UltrafastModels()).has(body.model)) {
+            throw codex62UltrafastUnavailable(selectedModel);
+        }
         codexPromptCacheObservability.recordPresence({
             providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
             promptCacheOptions: body.prompt_cache_options
@@ -759,7 +768,7 @@ export class CodexApiService {
             return;
         }
         let selectedModel = model;
-        if (!CODEX_MODELS.includes(model)) {
+        if (!CODEX_MODELS.includes(model) && !isGpt62Model(model)) {
             throw createUnsupportedCodexModelError(model);
         }
 
@@ -780,6 +789,10 @@ export class CodexApiService {
         const url = `${this.baseUrl}/responses`;
         const fingerprintState = this.resolveFingerprintState(requestBody);
         const body = await this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids);
+        if (body.service_tier === 'ultrafast' && (isGpt62Model(selectedModel) || isGpt62Model(body.model))
+            && !(await this.getCodex62UltrafastModels()).has(body.model)) {
+            throw codex62UltrafastUnavailable(selectedModel);
+        }
         codexPromptCacheObservability.recordPresence({
             providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
             promptCacheOptions: body.prompt_cache_options
@@ -1324,6 +1337,8 @@ export class CodexApiService {
             }
         }
 
+        const independentReasoning = isGpt61Model(effectiveUpstreamModel) || isGpt62Model(effectiveUpstreamModel);
+
         // 注意：requestBody 已经去除了 metadata
         const result = {
             ...cleanedBody,
@@ -1335,9 +1350,9 @@ export class CodexApiService {
                 : (cleanedBody.service_tier || defaultServiceTier),
             reasoning: {
                 ...cleanedBody.reasoning,
-                effort: ((effort) => (remapApplied && effort === 'max' ? 'xhigh' : effort))(
+                effort: ((effort) => (remapApplied && !isGpt62Model(effectiveUpstreamModel) && effort === 'max' ? 'xhigh' : effort))(
                     normalizeCodexReasoningEffort(effectiveUpstreamModel,
-                        isGpt61Model(effectiveUpstreamModel)
+                        independentReasoning
                             ? (cleanedBody.reasoning?.effort ?? cleanedBody.reasoning_effort)
                             : cleanedBody.reasoning?.effort, isSpeedModel) || defaultReasoningEffort),
                 summary: cleanedBody.reasoning?.summary || 'auto'
@@ -1366,7 +1381,7 @@ export class CodexApiService {
             delete result.reasoning_effort;
         }
         delete result.messages;
-        if (isGpt61Model(effectiveUpstreamModel)) delete result.reasoning_effort;
+        if (independentReasoning) delete result.reasoning_effort;
 
         if (!["default", "priority", "fast", "ultrafast"].includes(result.service_tier)) {
             delete result.service_tier;
@@ -1823,6 +1838,54 @@ export class CodexApiService {
     /**
      * 列出可用模型
      */
+    async getCodex62UltrafastModels() {
+        try {
+            await this.initialize();
+        } catch {
+            return new Set();
+        }
+        if (!this.accessToken) return new Set();
+        const cache = this.codex62Catalog;
+        if (cache?.token === this.accessToken && cache.accountId === this.accountId && cache.expires > Date.now()) {
+            return cache.result;
+        }
+
+        const catalog = { token: this.accessToken, accountId: this.accountId, expires: Infinity };
+        this.codex62Catalog = catalog;
+        catalog.result = (async () => {
+            try {
+                const version = codexVersionForModel('gpt-6.2-astra', this.config.CODEX_VERSION || CODEX_VERSION);
+                const request = {
+                    method: 'get',
+                    url: `${this.baseUrl}/models`,
+                    params: { client_version: version },
+                    headers: { ...this.buildUsageHeaders(), accept: 'application/json',
+                        'user-agent': defaultCodexUserAgent(version) },
+                    timeout: 5000
+                };
+                this._applySidecar(request);
+                const { data } = await axios.request(request);
+                if (!Array.isArray(data?.models)) throw new Error('Invalid Codex model catalog');
+                catalog.expires = Date.now() + 15 * 60 * 1000;
+                if (catalog.token !== this.accessToken || catalog.accountId !== this.accountId) return new Set();
+                return new Set(data.models.filter(model => typeof model?.slug === 'string' &&
+                    ((Array.isArray(model.service_tiers) && model.service_tiers.some(tier => tier?.id === 'ultrafast')) ||
+                        (Array.isArray(model.additional_speed_tiers) && model.additional_speed_tiers.includes('ultrafast'))))
+                    .map(model => model.slug));
+            } catch {
+                catalog.expires = Date.now() + 15 * 1000;
+                return new Set();
+            }
+        })();
+        return catalog.result;
+    }
+
+    async supportsCodex62Ultrafast(model) {
+        const target = resolveCodexOutboundModel(model.replace(/-(?:ultrafast|fast)$/i, ''), this.config);
+        const models = await this.getCodex62UltrafastModels();
+        return models.has(target);
+    }
+
     async listModels() {
         return {
             object: 'list',

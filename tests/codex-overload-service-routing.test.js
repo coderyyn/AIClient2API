@@ -25,6 +25,7 @@ import {
 import { codexOverloadFailoverStore } from '../src/providers/openai/codex-overload-failover.js';
 
 const providerType = 'openai-codex-oauth';
+const testModel = 'gpt-6-luna';
 const failoverKey = 'session:service-routing-test';
 
 function createConfig(providerUuids) {
@@ -38,7 +39,7 @@ function createConfig(providerUuids) {
                 customName: uuid,
                 codexAccountKey: `account-${uuid}`,
                 lastKnownCodexPlan: 'pro',
-                supportedModels: ['gpt-5.4-mini']
+                supportedModels: [testModel]
             }))
         }
     };
@@ -64,14 +65,14 @@ describe('Codex overload service routing', () => {
         await initApiService(config);
         codexOverloadFailoverStore.recordFailure(failoverKey, 'codex-a');
 
-        const result = await getApiServiceWithFallback(config, 'gpt-5.4-mini', { acquireSlot: true });
+        const result = await getApiServiceWithFallback(config, testModel, { acquireSlot: true });
 
         expect(result.uuid).toBe('codex-b');
         expect(codexOverloadFailoverStore.getPendingExclusion(failoverKey)).toBeNull();
         expect(codexOverloadFailoverStore.getPinnedProvider(failoverKey)).toBe('codex-b');
         getProviderPoolManager().releaseSlot(providerType, result.uuid);
 
-        const pinnedResult = await getApiServiceWithFallback(config, 'gpt-5.4-mini', { acquireSlot: true });
+        const pinnedResult = await getApiServiceWithFallback(config, testModel, { acquireSlot: true });
         expect(pinnedResult.uuid).toBe('codex-b');
         getProviderPoolManager().releaseSlot(providerType, pinnedResult.uuid);
     });
@@ -81,7 +82,7 @@ describe('Codex overload service routing', () => {
         await initApiService(config);
         codexOverloadFailoverStore.recordFailure(failoverKey, 'codex-a');
 
-        const result = await getApiServiceWithFallback(config, 'gpt-5.4-mini', { acquireSlot: true });
+        const result = await getApiServiceWithFallback(config, testModel, { acquireSlot: true });
 
         expect(result.uuid).toBe('codex-a');
         expect(codexOverloadFailoverStore.getPendingExclusion(failoverKey)).toBeNull();
@@ -96,7 +97,7 @@ describe('Codex overload service routing', () => {
         manager.providerStatus[providerType].find(provider => provider.uuid === 'codex-b').config.isHealthy = false;
         codexOverloadFailoverStore.recordFailure(failoverKey, 'codex-a');
 
-        const result = await getApiServiceWithFallback(config, 'gpt-5.4-mini', { acquireSlot: true });
+        const result = await getApiServiceWithFallback(config, testModel, { acquireSlot: true });
 
         expect(result.uuid).toBe('codex-a');
         expect(codexOverloadFailoverStore.getPendingExclusion(failoverKey)).toBeNull();
@@ -108,7 +109,7 @@ describe('Codex overload service routing', () => {
         await initApiService(config);
         const manager = getProviderPoolManager();
 
-        const firstRetry = await getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const firstRetry = await getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             excludeProviderUuids: ['codex-a'],
             allowExcludedProviderFallback: true
@@ -116,7 +117,7 @@ describe('Codex overload service routing', () => {
         expect(firstRetry.uuid).toBe('codex-b');
         manager.releaseSlot(providerType, firstRetry.uuid);
 
-        const secondRetry = await getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const secondRetry = await getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             excludeProviderUuids: ['codex-a', 'codex-b'],
             allowExcludedProviderFallback: true
@@ -124,7 +125,7 @@ describe('Codex overload service routing', () => {
         expect(secondRetry.uuid).toBe('codex-a');
         manager.releaseSlot(providerType, secondRetry.uuid);
 
-        const thirdRetry = await getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const thirdRetry = await getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             excludeProviderUuids: ['codex-a', 'codex-b'],
             allowExcludedProviderFallback: true
@@ -144,7 +145,7 @@ describe('Codex overload service routing', () => {
         providerA.config.isHealthy = false;
         providerB.state.activeCount = 1;
 
-        const request = getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const request = getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             excludeProviderUuids: ['codex-a', 'codex-b'],
             allowExcludedProviderFallback: true
@@ -168,7 +169,7 @@ describe('Codex overload service routing', () => {
             capacityExhausted: true
         };
 
-        const request = getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const request = getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             selectionDiagnostics
         });
@@ -199,7 +200,7 @@ describe('Codex overload service routing', () => {
         }
 
         const selectionDiagnostics = {};
-        const request = getApiServiceWithFallback(config, 'gpt-5.4-mini', {
+        const request = getApiServiceWithFallback(config, testModel, {
             acquireSlot: true,
             selectionDiagnostics
         });
@@ -238,8 +239,8 @@ describe('Codex overload service routing', () => {
 
         try {
             const results = await Promise.allSettled([
-                manager.acquireSlot(providerType, 'gpt-5.4-mini'),
-                manager.acquireSlot(providerType, 'gpt-5.4-mini')
+                manager.acquireSlot(providerType, testModel),
+                manager.acquireSlot(providerType, testModel)
             ]);
             const fulfilled = results.filter(result => result.status === 'fulfilled');
             const rejected = results.filter(result => result.status === 'rejected');

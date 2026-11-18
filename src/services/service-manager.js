@@ -24,8 +24,9 @@ import {
 } from '../utils/provider-utils.js';
 import { readCodexCredentialDisplayName, readCodexCredentialIdentity } from '../utils/codex-utils.js';
 import { withFileLock, atomicWriteFile } from '../utils/file-lock.js';
+import { GPT62_MODELS, isGpt62Model, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
-import { getProviderModels } from '../providers/provider-models.js';
+import { getProviderModels, getConfiguredSupportedModels } from '../providers/provider-models.js';
 import { codexOverloadFailoverStore } from '../providers/openai/codex-overload-failover.js';
 import { readGeminiCredentialEmail } from '../utils/gemini-account.js';
 import { normalizeCodexFingerprintProviderConfig } from '../utils/codex-fingerprint-migration.js';
@@ -214,8 +215,8 @@ function resolveCodexKeyRoutingContext(config, providerType) {
     return { handled: true, keyRouting: resolveKeyRoutingAssignment(config.potluckKeyData) };
 }
 
-function getProviderCredentialCatalog(providerType) {
-    return (providerPoolManager?.providerStatus?.[providerType] || [])
+function getProviderCredentialCatalog(providerType, pool = providerPoolManager) {
+    return (pool?.providerStatus?.[providerType] || [])
         .map(provider => {
             const config = provider?.config || provider;
             const uuid = provider?.uuid || config?.uuid;
@@ -1473,6 +1474,49 @@ async function getApiServiceInternal(config, requestedModel = null, options = {}
     return getServiceAdapter(serviceConfig);
 }
 
+export async function listCodex62UltrafastModels(config, pool, service) {
+    const providerType = config.MODEL_PROVIDER;
+    const types = providerType === MODEL_PROVIDER.AUTO
+        ? Object.keys(pool?.providerStatus || {}).filter(isCodexProviderType)
+        : isCodexProviderType(providerType) ? [providerType] : [];
+    const lists = await Promise.all(types.map(async type => {
+        const providers = pool?.providerStatus?.[type];
+        if (!providers) {
+            const direct = service?.codexApiService;
+            return direct ? (await Promise.all(GPT62_MODELS.map(async model => {
+                try {
+                    return await direct.supportsCodex62Ultrafast(model) ? `${model}-ultrafast` : null;
+                } catch {
+                    return null;
+                }
+            }))).filter(Boolean) : [];
+        }
+
+        const route = routeKeyToCredentialCandidates({
+            keyRouting: resolveKeyRoutingAssignment(config.potluckKeyData || {}),
+            credentials: getProviderCredentialCatalog(type, pool)
+        });
+        const allowed = new Set(route.candidateProviderUuids);
+        const eligible = providers.filter(provider => allowed.has(provider.uuid || provider.config.uuid) &&
+            !provider.config.isArchived);
+        const models = await Promise.all(GPT62_MODELS.map(async model => {
+            const alias = `${model}-ultrafast`;
+            const candidates = eligible.filter(({ config: credential }) => {
+                const supported = config.potluckKeyData?.routingMode === 'fixed'
+                    ? (Array.isArray(credential.supportedModels) ? credential.supportedModels : [])
+                    : getConfiguredSupportedModels(type, credential);
+                return supported.length ? supported.includes(model) || supported.includes(alias)
+                    : !credential.notSupportedModels?.includes(model) && !credential.notSupportedModels?.includes(alias);
+            });
+            const capable = await pool.filterCodex62UltrafastProviders(type, candidates, alias);
+            if (!capable.length) return null;
+            return providerType === MODEL_PROVIDER.AUTO ? `${type}:${alias}` : alias;
+        }));
+        return models.filter(Boolean);
+    }));
+    return lists.flat();
+}
+
 /**
  * Get API service adapter with fallback support and return detailed result
  * @param {Object} config - The current request configuration
@@ -1531,14 +1575,21 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
         excludeProviderUuids: [...new Set([...(options.excludeProviderUuids || []), ...rpmExcluded])],
         allowExcludedProviderFallback: false };
 
-    const mixed = await getMixedApiService(config, requestedModel, options);
+    const requestedServiceTier = options.serviceTier ?? config._codexRequestedServiceTier;
+    const [prefix, slug] = String(requestedModel || '').split(':');
+    const codex62 = isGpt62Model(slug || prefix) && isCodexProviderType(slug ? prefix : config.MODEL_PROVIDER);
+    const mixed = codex62 ? null : await getMixedApiService(config, requestedModel, options);
     if (mixed) return mixed;
 
     // 1. 鍓嶇疆璺敱瑙ｆ瀽
     const { effectiveProvider, actualModelName, entryModelReason, requestedEntryModel } = await _resolveEffectiveRouting(config, requestedModel, options);
     config.MODEL_PROVIDER = effectiveProvider;
 
-    const codexFallbackTarget = isCodexProviderType(effectiveProvider)
+    const requiresUltrafast = isCodexProviderType(effectiveProvider) &&
+        requiresCodex62Ultrafast(actualModelName, requestedServiceTier);
+    options = { ...options, serviceTier: requestedServiceTier,
+        ...(requiresUltrafast ? { disableProviderFallback: true } : {}) };
+    const codexFallbackTarget = !requiresUltrafast && isCodexProviderType(effectiveProvider)
         ? getCodexModelFallbackTarget(actualModelName, config)
         : null;
     if (codexFallbackTarget && options.forceCodexModelFallback === true && options.modelFallbackAttempted !== true) {
@@ -1620,6 +1671,9 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
                 });
             }
             if (genericKeyLease) await releasePotluckKeyConcurrencyLease();
+            if (requiresUltrafast && ['FIXED_CREDENTIAL_UNAVAILABLE', 'RESTRICTED_CREDENTIALS_UNAVAILABLE'].includes(error.code)) {
+                throw codex62UltrafastUnavailable(actualModelName);
+            }
             throw error;
         }
 
@@ -1777,6 +1831,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
                 serviceConfig.MODEL_PROVIDER = actualProviderType;
             }
         } else {
+            if (requiresUltrafast && !availabilityError) throw codex62UltrafastUnavailable(actualModelName);
             throwProviderSelectionFailure(
                 config,
                 actualModelName,

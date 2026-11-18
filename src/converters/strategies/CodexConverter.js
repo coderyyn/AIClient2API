@@ -1,3 +1,4 @@
+import { isGpt62Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
 /**
  * Codex 转换器
@@ -313,7 +314,7 @@ export class CodexConverter extends BaseConverter {
         
         // 添加 reasoning 配置
         codexRequest.reasoning = {
-          "effort": responsesRequest.reasoning_effort || responsesRequest.reasoning?.effort || "medium",
+          "effort": responsesRequest.reasoning_effort || responsesRequest.reasoning?.effort || (isGpt62Model(resolvedSpeed.model) ? undefined : "medium"),
           "summary": responsesRequest.reasoning?.summary || "auto"
         };
         
@@ -384,7 +385,7 @@ export class CodexConverter extends BaseConverter {
             store: false,
             metadata: data.metadata || {},
             reasoning: {
-                effort: data.reasoning_effort || data.reasoning?.effort || 'medium',
+                effort: data.reasoning_effort || data.reasoning?.effort || (isGpt62Model(resolvedSpeed.model) ? undefined : 'medium'),
                 summary: data.reasoning?.summary || 'auto'
             },
             parallel_tool_calls: true,

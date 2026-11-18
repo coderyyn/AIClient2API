@@ -3,7 +3,29 @@ import { getProviderModels } from '../provider-models.js';
 export const GPT6_ASTRA_MODEL = 'gpt-6-astra';
 export const GPT61_SOL_MODEL = 'gpt-6.1-sol';
 export const GPT61_TERRA_MODEL = 'gpt-6.1-terra';
-export const CODEX_GPT6_OVERRIDE_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6-sol', GPT61_SOL_MODEL, GPT61_TERRA_MODEL, 'gpt-6-luna']);
+export const GPT62_MODELS = Object.freeze(['gpt-6.2-astra', 'gpt-6.2-sol']);
+export const CODEX_GPT6_OVERRIDE_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6-sol', GPT61_SOL_MODEL, GPT61_TERRA_MODEL, 'gpt-6-luna', ...GPT62_MODELS]);
+export const CODEX_62_CATALOG_VERSION = '0.169.0';
+
+export function isGpt62Model(model) {
+    return GPT62_MODELS.includes(String(model || '').trim().toLowerCase().replace(/-(?:fast|ultrafast)$/, ''));
+}
+
+export function requiresCodex62Ultrafast(model, tier) {
+    return isGpt62Model(model) && (tier === 'ultrafast' ||
+        ((!tier || tier === 'default') && /-ultrafast$/i.test(model)));
+}
+
+export function codex62UltrafastUnavailable(model) {
+    return Object.assign(new Error(`No available Codex OAuth account supports Ultrafast for ${model}`), {
+        status: 503,
+        code: 'CODEX_ULTRAFAST_UNAVAILABLE',
+        responseFailureCode: 'CODEX_ULTRAFAST_UNAVAILABLE',
+        skipErrorCount: true,
+        skipRetry: true
+    });
+}
+
 const GPT6_SOL_LUNA_MODELS = new Set(['gpt-6-sol', 'gpt-6-luna']);
 
 const GPT6_ASTRA_REASONING_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -55,6 +77,9 @@ export function isCodexGpt6OverrideApplied(model, config = {}) {
 
 export function normalizeCodexReasoningEffort(model, effort, isFast = /-(?:fast|ultrafast)$/i.test(String(model || ''))) {
     const requested = String(effort || '').trim().toLowerCase();
+    if (isGpt62Model(model)) {
+        return GPT6_ASTRA_REASONING_LEVELS.has(requested) || requested === 'ultra' ? requested : 'low';
+    }
     // GPT-6.1 speed tiers do not select a reasoning effort.
     if (isGpt61Model(model)) {
         if (requested === 'minimal') return 'low';
@@ -78,7 +103,7 @@ export function sanitizeCodexModelParameters(model, body = {}) {
     const sanitized = { ...body };
     const isSolOrLuna = GPT6_SOL_LUNA_MODELS.has(String(model || '').trim().toLowerCase());
     const reasoningEffort = String(body.reasoning?.effort || body.reasoning_effort || 'medium').trim().toLowerCase();
-    if (isGpt6AstraModel(model) || isGpt61Model(model) || (isSolOrLuna && reasoningEffort !== 'none')) {
+    if (isGpt6AstraModel(model) || isGpt61Model(model) || isGpt62Model(model) || (isSolOrLuna && reasoningEffort !== 'none')) {
         delete sanitized.temperature;
         delete sanitized.top_p;
         delete sanitized.top_logprobs;

@@ -282,10 +282,12 @@ export function buildRequestAuditEvent(context = {}) {
         || context._temporaryKeyModelRouteResult?.targetModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
-    const billingModel = lastAttempt?.modelOverrideApplied
-        ? upstreamResponseModel || outboundModel
-        : actualModel;
-    const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false });
+    const codex62 = /^gpt-6\.2-(?:astra|sol)$/.test(outboundModel);
+    const tier = lastAttempt?.serviceTier;
+    const billingModel = codex62
+        ? outboundModel + (tier === 'ultrafast' ? '-ultrafast' : ['priority', 'fast'].includes(tier) ? '-fast' : '')
+        : lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel;
+    const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });
     const hasExtendedRouting = [
         'spilloverCause', 'groupWaitMs', 'groupRetryCount', 'fallbackAttemptCount',
         'availabilityReason', 'candidateGroupId', 'candidateProviderCount', 'unavailableProviderCount'

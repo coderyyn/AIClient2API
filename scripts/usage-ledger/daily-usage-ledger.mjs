@@ -59,13 +59,19 @@ function normalizeModelName(model) {
   return MODEL_PRICE_ALIASES[normalized] || normalized || 'unknown';
 }
 
-function resolvePricedModel(model) {
+function resolvePriceMultiplier(config, at) {
+    const promotion = config?.promotion;
+    return promotion && new Date(at ?? Date.now()) < new Date(promotion.before)
+        ? promotion.multiplier : toNumber(config?.multiplier) || 1;
+}
+
+function resolvePricedModel(model, at = new Date()) {
   const normalized = String(model || 'unknown').trim().toLowerCase();
   const multiplierConfig = MODEL_PRICE_MULTIPLIERS[normalized];
   return {
     displayModel: normalizeModelName(normalized),
     pricedModel: normalizeModelName(multiplierConfig?.baseModel || normalized),
-    multiplier: toNumber(multiplierConfig?.multiplier) || 1,
+    multiplier: resolvePriceMultiplier(multiplierConfig, at),
   };
 }
 
@@ -317,7 +323,7 @@ export function resolveAuditProvider(event = {}, providerByEmail = new Map()) {
 }
 
 function estimateUsageCost(usage, model, { averageProfile = null, averageScope = null, date = null } = {}) {
-  const resolvedModel = resolvePricedModel(model);
+  const resolvedModel = resolvePricedModel(model, date);
   const pricing = resolvePrice(resolvedModel.pricedModel, date);
   if (!pricing) {
     const normalized = normalizeUsage(usage);
@@ -409,6 +415,7 @@ function applyAveragePricing(rows) {
   const globalProfiles = new Map([...globalSamples].map(([key, models]) => [key, buildAveragePricingProfile(models)]));
   return rows.map(row => {
     const date = row.date || 'unknown-date';
+    if (MODEL_PRICE_MULTIPLIERS[row.model]?.promotion) return row;
     const providerProfile = providerProfiles.get(`${date}\u0000${row.provider || 'unknown'}`);
     const globalProfile = globalProfiles.get(date);
     const averageProfile = providerProfile || globalProfile;
@@ -431,9 +438,10 @@ function baseRow({
   providerName = null,
   model,
   usage,
+  pricedAt = date,
 }) {
   const normalizedUsage = normalizeUsage(usage);
-  const cost = estimateUsageCost(normalizedUsage, model, { date });
+  const cost = estimateUsageCost(normalizedUsage, model, { date: pricedAt });
   return {
     schemaVersion: 1,
     ledgerType: hour === null ? 'daily-key-account-model' : 'hourly-key-account-model',
@@ -497,7 +505,7 @@ function mergeRows(rows) {
   return applyAveragePricing([...grouped.values()].sort((a, b) => rowGroupKey(a).localeCompare(rowGroupKey(b))));
 }
 
-function rowsFromAccounts(accounts = {}, { date, hour = null, source, keyRef }) {
+function rowsFromAccounts(accounts = {}, { date, hour = null, source, keyRef, pricedAt }) {
   const rows = [];
   for (const accountRecord of Object.values(accounts || {})) {
     const account = canonicalAccount(accountRecord, accountRecord.provider);
@@ -512,6 +520,7 @@ function rowsFromAccounts(accounts = {}, { date, hour = null, source, keyRef }) 
         account,
         providerUuids: accountRecord.providerUuids || [accountRecord.providerUuid],
         providerName: accountRecord.providerName || null,
+        pricedAt: MODEL_PRICE_MULTIPLIERS[model]?.promotion ? pricedAt : date,
         model,
         usage,
       }));
@@ -708,15 +717,18 @@ function auditEventToRows(event, options = {}) {
     providerName: event.account?.providerNameDisplay || null,
     providerUuids: [event.account?.providerUuidHash || event.account?.providerUuid].filter(Boolean),
     models: {
-      [event.request?.actualModel || event.request?.model || 'unknown']: {
+      [/^gpt-6\.2-(?:astra|sol)(?:-|$)/.test(event.request?.billingModel)
+        ? event.request.billingModel : event.request?.actualModel || event.request?.model || 'unknown']: {
         ...normalizeUsage(event.usage || {}),
         requestCount: 1,
       },
     },
   };
   const keyRef = makeAuditKeyRef(event.potluckKey || {}, options.keyLookup);
-  const daily = rowsFromAccounts({ account: accountRecord }, { date, source: 'request-audit', keyRef });
-  const hourly = rowsFromAccounts({ account: accountRecord }, { date, hour, source: 'request-audit', keyRef });
+  const rowOptions = { date, source: 'request-audit', keyRef,
+    pricedAt: event.request?.pricingStartedAt || event.attempts?.at(-1)?.startedAt || event.timestamp || date };
+  const daily = rowsFromAccounts({ account: accountRecord }, rowOptions);
+  const hourly = rowsFromAccounts({ account: accountRecord }, { ...rowOptions, hour });
   return { daily, hourly };
 }
 
@@ -1033,6 +1045,8 @@ function compactRepairEvent(event = {}) {
       toProvider: event.request?.toProvider || null,
       model: event.request?.model || null,
       actualModel: event.request?.actualModel || event.request?.model || 'unknown',
+      billingModel: event.request?.billingModel || null,
+      pricingStartedAt: event.attempts?.at(-1)?.startedAt || event.request?.pricingStartedAt || null,
     },
     potluckKey: {
       present: Boolean(event.potluckKey?.present),
