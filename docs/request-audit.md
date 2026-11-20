@@ -11,6 +11,31 @@
 - usage: prompt, cached, completion, reasoning, total, cache hit ratio
 - approximate context breakdown: instructions, tools, conversation, attachments, metadata, cached input
 
+## Compact local 429 records
+
+`REQUEST_AUDIT_COMPACT_LOCAL_429` defaults to `false`. Deploy compatible readers before enabling it on the audit writers. The JSONL ledger and GPT SQLite projection keep the request and event IDs, original status, Key identity, model, token and cost fields for every eligible rejection. The detail drawer labels these records. A deterministic SHA-256 bucket retains about 1% of complete events across restarts. Rate statistics count the individual records directly.
+
+The rule applies to completed, locally rejected HTTP 429 events with explicit empty attempts, complete capture and zero usage and costs. Upstream evidence, contradictory fields and unrecognized schemas keep the complete record. Switching the flag off restores complete writes for future events. Previously compacted events remain readable.
+
+## Historical conversion and verification
+
+Run the following on the verification host using the application's Node runtime and dependencies. The replay prints aggregate numbers and compares the existing ledger aggregation for each minute of a closed Shanghai business day.
+
+```sh
+node scripts/ops/replay-compact-audit.mjs /snapshot/gpt-requests.sqlite YYYY-MM-DD
+node scripts/ops/audit-storage.mjs usage /snapshot/usage-events.sqlite
+node scripts/ops/audit-storage.mjs rebuild /snapshot/gpt-requests.sqlite /isolated-storage
+```
+
+Use a consistent, checkpointed, offline SQLite snapshot for the rebuild. Budget two source-file sizes at the destination for construction and index work, in addition to the source and retained rollback copy. The tool creates a unique directory and publishes `verified.sqlite` after checking application schema, each table row, attempt associations, SQLite sequences, foreign keys and database integrity. Results include elapsed time, converted rows and file bytes. An interrupted run leaves an unpublished candidate. Original compressed JSONL archives keep their existing retention policy.
+
+**Maintenance handoff.** Rehearse against a production-sized isolated copy, including the measured time to restore the original service. For a fresh rebuild during the window, the entire rehearsal plus rollback reserve must fit within 300 seconds. A prebuilt candidate requires a separately verified catch-up of every committed insert, update and deletion in every audit/GLM table up to the final writer boundary. A request timestamp alone cannot identify that boundary.
+
+1. After production authorization, gate ingress and management writes. Enumerate all containers and host processes with writable handles to the main database and its WAL. Drain in-flight requests, the audit queue, hook spool and persistence backlog. Stop the writers and verify the main, WAL and SHM files have no remaining open writers.
+2. Retain a consistent rollback set including SQLite sidecars as applicable. Install the verified final database with the original ownership, permissions and mount paths. Keep old and new WAL/SHM files with their respective database. Verify latest records, compact and full detail lookups, GLM totals, health and worker convergence before reopening ingress.
+3. Abort in time to reopen the original service within the five-minute window if any gate fails. After traffic resumes, a rollback must first gate and drain again and preserve/reconcile every post-switch commit. A blind file replacement loses those commits.
+4. For 24 hours after an authorized cutover, compare audit growth, counts by Key/minute/reason, write errors, projection backlog and disk headroom against the pre-change baseline.
+
 ## Query Examples
 
 ```text

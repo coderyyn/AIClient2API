@@ -23,7 +23,11 @@ const event = i => ({
   usage: { promptTokens: 48152, completionTokens: 165, cachedTokens: 46848, cacheHitRatio: 0.9729, totalTokens: 48317 },
   cost: { usd: 0.0349, pricingSource: 'official', estimatedUsd: i === 3 ? 0.01 : 0 },
   status: { outcome: i === 4 ? 'upstream_error' : 'success', httpStatus: 200 },
-  failure: i === 4 ? { upstreamHttpStatus: 400, errorType: 'invalid_request_error' } : undefined
+  failure: i === 4 ? { upstreamHttpStatus: 400, errorType: 'invalid_request_error' } : undefined,
+  ...(i % 50 === 5 ? {
+    detailLevel: 'compact', status: { outcome: 'stream_error', httpStatus: 429, errorClass: 'PROVIDER_CONCURRENCY_EXHAUSTED' },
+    request: { path: '/v1/chat/completions', model: 'gpt-test' }, response: { httpStatus: 429 }, usage: { totalTokens: 0 }, cost: { usd: 0 }
+  } : {})
 });
 await page.addInitScript(() => localStorage.setItem('authToken', 'mock-only'));
 await page.route('**/*', async route => {
@@ -107,9 +111,15 @@ try {
   await page.locator('#requestRows tr').first().focus();
   await page.keyboard.press('Enter');
   assert.equal(await page.locator('#detailDrawer').getAttribute('aria-hidden'), 'false');
+  assert.doesNotMatch(await page.locator('#detailDrawerSubtitle').innerText(), /精简明细/);
   await page.keyboard.press('Escape');
   assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('#requestRows tr')), true);
   pass('keyboard detail opening and focus restoration');
+
+  await page.locator('#requestRows tr').nth(5).click();
+  assert.match(await page.locator('#detailDrawerSubtitle').innerText(), /本地限流，已保留精简明细/);
+  await page.keyboard.press('Escape');
+  pass('local 429 detail label');
 
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.locator('.mobile-request-card').count(), 20);

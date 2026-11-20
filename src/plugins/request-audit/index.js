@@ -1,3 +1,4 @@
+import { compactLocalRejection } from './compact-local-rejection.js';
 import logger from '../../utils/logger.js';
 import { buildRequestAuditEvent, hashSecret, maskPotluckKey, normalizeUsage, resolveAuditAccountCandidate } from './audit-event.js';
 import { extractUsage as extractNormalizedUsage, mergeUsage as mergeNormalizedUsage } from '../../utils/usage-normalizer.js';
@@ -16,6 +17,7 @@ const auditQueue = [];
 const executionRawCaptureQueue = [];
 let auditQueueBytes = 0;
 let enabled = true;
+let compactLocalRejections = false;
 let store = null;
 let flushPromise = null;
 let lastCleanupAt = 0;
@@ -207,6 +209,12 @@ function resolveSelectedAccount(context = {}) {
     }
 }
 
+async function persistAuditEvent(event) {
+    const record = compactLocalRejections ? compactLocalRejection(event) : event;
+    await store.append(record);
+    gptRequestStore?.append(record);
+}
+
 async function enqueueFinalAudit(context = {}) {
     const requestId = getRequestId(context);
     if (!requestId || finalizedRequestIds.has(requestId)) return;
@@ -243,8 +251,7 @@ async function enqueueFinalAudit(context = {}) {
             runtimeProjectionBatch.push({ event, rawCaptureEvent, requestId });
             return;
         }
-        await store.append(event);
-        gptRequestStore?.append(event);
+        await persistAuditEvent(event);
         if (rawCaptureEvent && rawCaptureStore) {
             const result = await rawCaptureStore.capture(rawCaptureEvent);
             if (result?.stopReason) await disableRawCapture(result.stopReason);
@@ -335,8 +342,7 @@ async function flushAuditQueue() {
 
             try {
                 const { event, rawCaptureEvent } = work;
-                await store.append(event);
-                gptRequestStore?.append(event);
+                await persistAuditEvent(event);
                 if (event.capture?.status === 'failed') {
                     captureFailureCount += 1;
                     logger.error(`[Request Audit] Capture failed requestId=${event.requestId} fields=${event.capture.missingFields.join(',')}`);
@@ -576,8 +582,9 @@ const requestAuditPlugin = {
         const batch = runtimeProjectionBatch || [];
         runtimeProjectionBatch = null;
         if (batch.length === 0) return;
-        await store.appendBatch(batch.map(item => item.event));
-        gptRequestStore?.appendBatch(batch.map(item => item.event));
+        const records = batch.map(({ event }) => compactLocalRejections ? compactLocalRejection(event) : event);
+        await store.appendBatch(records);
+        gptRequestStore?.appendBatch(records);
         for (const item of batch) {
             if (item.event.capture?.status === 'failed') {
                 captureFailureCount += 1;
@@ -617,6 +624,7 @@ const requestAuditPlugin = {
     ],
 
     async init(config = {}) {
+        compactLocalRejections = [true, 'true'].includes(config.REQUEST_AUDIT_COMPACT_LOCAL_429);
         enabled = config.REQUEST_AUDIT_ENABLED !== false && config.REQUEST_AUDIT_ENABLED !== 'false';
         acceptingAuditContext = enabled;
         destroyPromise = null;
@@ -670,8 +678,7 @@ const requestAuditPlugin = {
             recordProbe: async context => {
                 try {
                     const event = buildRequestAuditEvent(context);
-                    await store.append(event);
-                    gptRequestStore?.append(event);
+                    await persistAuditEvent(event);
                 } catch (error) {
                     logger.warn(`[GPT Diagnostics] Failed to persist linked request record (${error.code || error.name})`);
                 }
