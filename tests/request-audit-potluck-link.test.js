@@ -16,7 +16,9 @@ beforeEach(() => {
   fs.mkdirSync(path.join(tempDir, 'configs'), { recursive: true });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  const { closeUsageHistoryStore } = await import('../src/plugins/api-potluck/usage-history-store.js');
+  closeUsageHistoryStore();
   process.chdir(originalCwd);
   fs.rmSync(tempDir, { recursive: true, force: true });
 });

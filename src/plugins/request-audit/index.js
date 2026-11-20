@@ -267,7 +267,7 @@ async function enqueueFinalAudit(context = {}) {
 function cleanupPendingUsage(preserveRequestId = null) {
     const cutoff = Date.now() - PENDING_AUDIT_TTL_MS;
     for (const [requestId, entry] of pendingUsage.entries()) {
-        if (requestId !== preserveRequestId && (entry.updatedAt || 0) < cutoff) {
+        if (requestId !== preserveRequestId && (entry.updatedAt || 0) <= cutoff) {
             const context = pendingAuditContexts.get(requestId);
             if (context && !finalizedRequestIds.has(requestId)) {
                 const event = buildRequestAuditEvent({

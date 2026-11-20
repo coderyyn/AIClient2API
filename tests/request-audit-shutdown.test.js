@@ -439,7 +439,7 @@ describe('request audit shutdown drain', () => {
     expect(shutdownError.message).toMatch(/pending usage overflow/i);
   });
 
-  test('periodic cleanup expires stale pending usage without waiting for another completed request', async () => {
+  test.each([[-1, 44], [0, 1], [1, 1]])('pending usage at TTL offset %i ms yields %i tokens', async (offset, expected) => {
     jest.useFakeTimers({ doNotFake: ['setImmediate'] });
     jest.setSystemTime(new Date('2026-07-23T00:00:00.000Z'));
     const auditStore = {
@@ -453,7 +453,7 @@ describe('request audit shutdown drain', () => {
         nativeResponse: usageResponse(44)
       });
 
-      await jest.advanceTimersByTimeAsync(15 * 60 * 1000);
+      await jest.advanceTimersByTimeAsync(15 * 60 * 1000 + offset);
       await plugin.hooks.onUnaryResponse({
         requestId: 'stale-pending',
         nativeResponse: usageResponse(1)
@@ -463,7 +463,7 @@ describe('request audit shutdown drain', () => {
 
       expect(auditStore.append).toHaveBeenCalledWith(expect.objectContaining({
         requestId: 'stale-pending',
-        usage: expect.objectContaining({ promptTokens: 1 })
+        usage: expect.objectContaining({ promptTokens: expected })
       }));
     } finally {
       jest.useRealTimers();
