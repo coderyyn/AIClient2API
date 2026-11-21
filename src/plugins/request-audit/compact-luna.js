@@ -1,0 +1,40 @@
+import { isLunaModel } from '../../services/gpt-mixed-routing.js';
+import { compactLocalRejection } from './compact-local-rejection.js';
+import { captureStatus } from './capture-status.js';
+
+function cleanSuccess(event) {
+    const { status, response, usage, cost, attempts } = event;
+    if (status?.outcome !== 'success' || status.errorClass || status.retryCount !== 0 || event.failure
+        || !Number.isInteger(status.httpStatus) || status.httpStatus < 200 || status.httpStatus >= 300
+        || response?.httpStatus !== status.httpStatus || response.completed !== true || response.clientAborted !== false
+        || response.errorCode || event.capture?.status !== 'complete' || event.capture.missingFields?.length !== 0
+        || captureStatus(event).status !== 'complete' || !Array.isArray(attempts) || attempts.length !== 1) return false;
+    const [attempt] = attempts;
+    if (!attempt?.attemptId || attempt.status !== 'success' || !Number.isInteger(attempt.httpStatus)
+        || attempt.httpStatus < 200 || attempt.httpStatus >= 300 || attempt.errorCode || attempt.errorType
+        || attempt.errorMessage || !attempt.startedAt || !Number.isInteger(attempt.sequence)) return false;
+    return ['promptTokens','cachedTokens','completionTokens','reasoningTokens','totalTokens']
+        .every(key => Number.isSafeInteger(usage?.[key]) && usage[key] >= 0)
+        && usage.totalTokens > 0 && usage.totalTokens === usage.promptTokens + usage.completionTokens
+        && usage.cachedTokens <= usage.promptTokens && usage.reasoningTokens <= usage.completionTokens
+        && ['usd','estimatedUsd','actualUsd','estimatedPriceTokens','missingPriceTokens']
+            .every(key => Number.isFinite(cost?.[key]) && cost[key] >= 0)
+        && cost.missingPriceTokens === 0 && Math.abs(cost.usd - cost.actualUsd - cost.estimatedUsd) < 1e-9;
+}
+
+export function compactAuditRecord(event, local429, luna) {
+    if (luna && event?.schemaVersion === 7 && !event.detailLevel && event.eventId && event.requestId
+        && event.timestamp && event.request?.path && isLunaModel(event.request.requestedModel)
+        && (cleanSuccess(event) || compactLocalRejection(event, { retainSample: false }) !== event)) {
+        const { schemaVersion, eventId, requestId, timestamp, beijingDate, beijingHour, request,
+            potluckKey, account, usage, cost, status, capture, response } = event;
+        const attempts = event.attempts.map(({ attemptId, sequence, startedAt, providerType, providerUuidHash,
+            plannedModel, outboundModel, upstreamResponseModel, status, httpStatus }) => ({
+            attemptId, sequence, startedAt, providerType, providerUuidHash, plannedModel,
+            outboundModel, upstreamResponseModel, status, httpStatus
+        }));
+        return { schemaVersion, detailLevel: 'luna-summary', eventId, requestId, timestamp, beijingDate,
+            beijingHour, request, potluckKey, account, usage, cost, status, capture, response, attempts };
+    }
+    return local429 ? compactLocalRejection(event) : event;
+}

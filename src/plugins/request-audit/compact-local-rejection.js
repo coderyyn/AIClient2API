@@ -12,7 +12,7 @@ function allZero(record, required, metadata = emptyMetadata) {
         && Object.entries(record).every(([key, value]) => metadata.has(key) || value === 0);
 }
 
-export function compactLocalRejection(event) {
+export function compactLocalRejection(event, { retainSample = true } = {}) {
     if (event?.schemaVersion !== 7 || event.detailLevel || typeof event.eventId !== 'string' || !event.eventId
         || !event.requestId || !event.timestamp || !event.request?.path) return event;
     const { status, response, failure, account, capture, routing, request, attempts } = event;
@@ -34,7 +34,7 @@ export function compactLocalRejection(event) {
         || Object.keys(event.runtime?.stages || {}).some(key => /upstream/i.test(key))
         || !allZero(event.usage, usageFields) || !allZero(event.cost, costFields, costMetadata)) return event;
 
-    if (createHash('sha256').update(event.eventId).digest().readUInt32BE() % 100 === 0) return event;
+    if (retainSample && createHash('sha256').update(event.eventId).digest().readUInt32BE() % 100 === 0) return event;
     const compact = { ...event, detailLevel: 'compact' };
     // Preserve nonempty diagnostics and the original fields used by filters, billing and SQL summaries.
     for (const field of ['cache', 'routing', 'parameters', 'runtime', 'failure']) {

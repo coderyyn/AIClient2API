@@ -1434,7 +1434,7 @@
     }
 
     function openRequestDetail(event, trigger) {
-      const detailNote = event.detailLevel === 'compact' ? ' · 本地限流，已保留精简明细' : '';
+      const detailNote = ({ compact: ' · 本地限流，已保留精简明细', 'luna-summary': ' · Luna 请求摘要' })[event.detailLevel] || '';
       document.getElementById('detailDrawerSubtitle').textContent = `${shortTime(event.timestamp)} · ${event.requestId || '无请求 ID'}${detailNote}`;
       document.getElementById('detailDrawerContent').innerHTML = detailHtml(event);
       setDrawer(document.getElementById('detailDrawer'), true, trigger);

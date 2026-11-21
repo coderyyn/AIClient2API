@@ -9,6 +9,7 @@ import { RequestAuditStore } from '../src/plugins/request-audit/audit-store.js';
 import { GptRequestStore } from '../src/plugins/request-audit/gpt-request-store.js';
 import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
 import { compactLocalRejection } from '../src/plugins/request-audit/compact-local-rejection.js';
+import { compactAuditRecord } from '../src/plugins/request-audit/compact-luna.js';
 import { measureUsage, rebuildAudit } from '../scripts/ops/audit-storage.mjs';
 
 function context(id) {
@@ -17,6 +18,41 @@ function context(id) {
         response: { completed: true, httpStatus: 429 }, _runtimeEventId: id,
         failure: { source: 'internal', code: 'PROVIDER_CONCURRENCY_EXHAUSTED', message: 'local rejection' } };
 }
+
+test('Luna summaries preserve lookup and billing, and retain ambiguous events in full', async t => {
+    const local = buildRequestAuditEvent({ ...context('luna-case'), model: 'gpt-6-luna' });
+    const success = structuredClone(local);
+    success.status = { outcome: 'success', retryCount: 0, httpStatus: 200 };
+    success.response = { httpStatus: 200, completed: true, clientAborted: false };
+    success.usage = { promptTokens: 3, completionTokens: 2, reasoningTokens: 1, cachedTokens: 1, totalTokens: 5, cacheHitRatio: 1/3 };
+    success.cost = { ...local.cost, actualUsd: 0.01, usd: 0.01 };
+    success.attempts = [{ attemptId: 'attempt-1', sequence: 1, startedAt: success.timestamp, status: 'success', httpStatus: 200 }];
+    delete success.failure;
+    const db = await new GptRequestStore({ dbPath: ':memory:' }).init();
+    t.after(() => db.close());
+    for (const event of [local, success]) {
+        assert.equal(compactAuditRecord(event, false, false), event);
+        const summary = compactAuditRecord(event, false, true);
+        assert.equal(summary.detailLevel, 'luna-summary');
+        for (const key of ['eventId','requestId','timestamp','request','potluckKey','account','status','usage','cost']) {
+            assert.deepEqual(summary[key], event[key]);
+        }
+        db.appendBatch([summary, summary]);
+        assert.equal(db.get(event.requestId).detailLevel, 'luna-summary');
+        assert.equal(db.queryRequestIds({ requestId: event.requestId }).length, 1);
+        assert.equal(compactAuditRecord(summary, true, true), summary);
+    }
+    for (const mutate of [
+        e => { e.request.requestedModel = 'gpt-6-sol'; e.request.outboundModel = 'gpt-6-luna'; },
+        e => { e.usage.totalTokens++; }, e => { e.cost.actualUsd = -1; },
+        e => { e.cost.missingPriceTokens = 2; }, e => { e.capture.status = 'failed'; },
+        e => { e.attempts[0].httpStatus = 429; }, e => { e.status.retryCount = 1; }
+    ]) {
+        const e = structuredClone(success);
+        mutate(e);
+        assert.equal(compactAuditRecord(e, true, true), e);
+    }
+});
 
 test('only known terminal zero-cost local rejections are eligible', () => {
     const event = buildRequestAuditEvent(context('compact-test'));

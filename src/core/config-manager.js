@@ -239,6 +239,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         GPT_REQUEST_AUDIT_DB_PATH: 'configs/request-audit/gpt-requests.sqlite',
         GPT_REQUEST_AUDIT_RETENTION_DAYS: 7,
         REQUEST_AUDIT_COMPACT_LOCAL_429: false,
+        REQUEST_AUDIT_COMPACT_LUNA: false,
         GPT_DIAGNOSTICS_DIR: 'configs/gpt-diagnostics',
         GPT_DIAGNOSTICS_RETENTION_DAYS: 35,
         PROVIDER_POOLS_FILE_PATH: null, // 新增号池配置文件路径

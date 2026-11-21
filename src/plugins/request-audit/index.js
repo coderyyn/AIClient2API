@@ -1,4 +1,4 @@
-import { compactLocalRejection } from './compact-local-rejection.js';
+import { compactAuditRecord } from './compact-luna.js';
 import logger from '../../utils/logger.js';
 import { buildRequestAuditEvent, hashSecret, maskPotluckKey, normalizeUsage, resolveAuditAccountCandidate } from './audit-event.js';
 import { extractUsage as extractNormalizedUsage, mergeUsage as mergeNormalizedUsage } from '../../utils/usage-normalizer.js';
@@ -18,6 +18,7 @@ const executionRawCaptureQueue = [];
 let auditQueueBytes = 0;
 let enabled = true;
 let compactLocalRejections = false;
+let compactLuna = false;
 let store = null;
 let flushPromise = null;
 let lastCleanupAt = 0;
@@ -210,7 +211,7 @@ function resolveSelectedAccount(context = {}) {
 }
 
 async function persistAuditEvent(event) {
-    const record = compactLocalRejections ? compactLocalRejection(event) : event;
+    const record = compactAuditRecord(event, compactLocalRejections, compactLuna);
     await store.append(record);
     gptRequestStore?.append(record);
 }
@@ -582,7 +583,7 @@ const requestAuditPlugin = {
         const batch = runtimeProjectionBatch || [];
         runtimeProjectionBatch = null;
         if (batch.length === 0) return;
-        const records = batch.map(({ event }) => compactLocalRejections ? compactLocalRejection(event) : event);
+        const records = batch.map(({ event }) => compactAuditRecord(event, compactLocalRejections, compactLuna));
         await store.appendBatch(records);
         gptRequestStore?.appendBatch(records);
         for (const item of batch) {
@@ -625,6 +626,7 @@ const requestAuditPlugin = {
 
     async init(config = {}) {
         compactLocalRejections = [true, 'true'].includes(config.REQUEST_AUDIT_COMPACT_LOCAL_429);
+        compactLuna = [true, 'true'].includes(config.REQUEST_AUDIT_COMPACT_LUNA);
         enabled = config.REQUEST_AUDIT_ENABLED !== false && config.REQUEST_AUDIT_ENABLED !== 'false';
         acceptingAuditContext = enabled;
         destroyPromise = null;
