@@ -19,6 +19,31 @@ The rule applies to completed, locally rejected HTTP 429 events with explicit em
 
 ## Historical conversion and verification
 
+### Optional SQLite retention for Luna
+
+`GPT_REQUEST_AUDIT_LUNA_RETENTION_ENABLED` defaults to `false`. When enabled, the
+writer uses the client-requested model and the existing Luna routing aliases.
+Ordinary Luna rows and exception receipts expire after 24 hours in the periodic
+cleanup. Other models and unknown model names use the configured GPT retention
+window (seven days by default). JSONL remains available for its configured lifetime.
+
+The writer retains three detailed exceptions per UTC hour and reason through the
+GPT retention window. Additional exceptions keep a recent receipt with billing
+dimensions. The authenticated `GET /api/request-audit/luna-exceptions` returns
+counts for every distinct exception event and the number of samples. Its optional
+`since` (inclusive) and `until` (exclusive) parameters accept UTC ISO timestamps.
+`backfillComplete` indicates whether existing rows have been classified. The
+normal SQLite summary describes the retained rows. Use the ledger for historical
+accounting across expiration.
+
+Cleanup uses resumable batches of 128 and recycles SQLite pages. Disabling the
+switch stops the Luna policy for future writes. Recover expired detail from the
+original JSONL within its retention window. For a closed-day rehearsal, run
+`node scripts/ops/replay-compact-audit.mjs /snapshot/gpt-requests.sqlite YYYY-MM-DD --luna-retention`.
+This writes the rehearsal projections in memory and opens the source read-only.
+
+### Replay and rebuild commands
+
 Run the following on the verification host using the application's Node runtime and dependencies. The replay prints aggregate numbers and compares the existing ledger aggregation for each minute of a closed Shanghai business day.
 
 ```sh

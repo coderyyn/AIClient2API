@@ -391,6 +391,16 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
     const materialized = getAnalysisStore(config);
     const filters = parseQuery(requestUrl);
 
+    if (path === '/api/request-audit/luna-exceptions' && gptRequestStore?.lunaRetention) {
+        const retention = gptRequestStore.lunaRetention;
+        const { cursor, high } = retention.progress.get();
+        sendJson(res, 200, { success: true, data: {
+            backfillComplete: cursor >= high,
+            buckets: retention.buckets.all(filters.since || '', filters.until || '9999')
+        } });
+        return true;
+    }
+
     if (path === '/api/request-audit/summary') {
         const summaryFilters = { ...filters };
         delete summaryFilters.cursor;
@@ -414,7 +424,8 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
                 meta: {
                     source: sqliteAvailable ? 'gpt_requests_sqlite' : 'jsonl_fallback',
                     retentionDays: Number(config.GPT_REQUEST_AUDIT_RETENTION_DAYS || 7),
-                    complete: sqliteAvailable
+                    complete: sqliteAvailable && !gptRequestStore?.lunaRetention,
+                    ...(gptRequestStore?.lunaRetention && { lunaDetailHours: 24, lunaExceptionsSampled: true })
                 },
                 analysisFreshness: freshness,
                 diagnosticsSummary: summarizeDiagnostics(diagnostics)

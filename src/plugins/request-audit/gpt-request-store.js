@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { captureStatus } from './capture-status.js';
+import { exceptionReceipt, LunaRetention } from './luna-retention.js';
+import { setImmediate as yieldWriter } from 'node:timers/promises';
 
 const CAPTURE_FAILURE_SQL = `COALESCE((
     json_extract(payload_json, '$.capture.status') = 'failed'
@@ -29,14 +31,18 @@ function decodeCursor(value) {
 }
 
 export class GptRequestStore {
-    constructor({ dbPath = path.join(process.cwd(), 'configs', 'request-audit', 'gpt-requests.sqlite'), retentionDays = 7 } = {}) {
+    constructor({ dbPath = path.join(process.cwd(), 'configs', 'request-audit', 'gpt-requests.sqlite'),
+        retentionDays = 7, lunaRetention = false, clock = Date.now } = {}) {
         this.dbPath = dbPath;
         this.retentionDays = Math.max(1, Number(retentionDays) || 7);
         this.db = null;
         this.statements = null;
+        this.lunaRetentionEnabled = lunaRetention;
+        this.clock = clock;
     }
 
     async init() {
+        this.stopCleanup = false;
         await fs.mkdir(path.dirname(this.dbPath), { recursive: true });
         const imported = await import('better-sqlite3');
         const Database = imported.default || imported;
@@ -88,12 +94,28 @@ export class GptRequestStore {
                 planned_model, outbound_model, upstream_response_model, status, http_status, payload_json
             ) VALUES (@attemptId, @requestId, @sequence, @timestamp, @provider, @credentialHash,
                 @plannedModel, @outboundModel, @upstreamResponseModel, @status, @httpStatus, @payloadJson)`),
-            detail: this.db.prepare('SELECT payload_json FROM gpt_requests WHERE request_id = ? ORDER BY timestamp DESC LIMIT 1'),
+            detail: this.db.prepare('SELECT event_id,timestamp,payload_json FROM gpt_requests WHERE request_id = ? ORDER BY timestamp DESC,rowid DESC LIMIT 1'),
             attempts: this.db.prepare('SELECT payload_json FROM gpt_request_attempts WHERE request_id = ? ORDER BY sequence ASC'),
             deleteAttempts: this.db.prepare('DELETE FROM gpt_request_attempts WHERE request_id = ?'),
-            pruneAttempts: this.db.prepare('DELETE FROM gpt_request_attempts WHERE request_id IN (SELECT request_id FROM gpt_requests WHERE timestamp < ?)'),
-            pruneRequests: this.db.prepare('DELETE FROM gpt_requests WHERE timestamp < ?')
+            expired: this.db.prepare('SELECT event_id FROM gpt_requests WHERE timestamp < ? ORDER BY timestamp LIMIT 128'),
+            removeRequest: this.db.prepare('DELETE FROM gpt_requests WHERE event_id=? RETURNING request_id,timestamp')
         };
+        this.reducePayload = this.db.prepare('UPDATE gpt_requests SET payload_json=? WHERE event_id=?');
+        this.otherRequest = this.db.prepare('SELECT 1 FROM gpt_requests WHERE request_id=? AND event_id<>? LIMIT 1');
+        if (this.lunaRetentionEnabled) this.lunaRetention = new LunaRetention(this.db, id => this.removeEvent(id),
+            (id, event) => {
+                this.reducePayload.run(JSON.stringify(exceptionReceipt(event)), id);
+                if (!this.otherRequest.get(event.requestId, id)) this.statements.deleteAttempts.run(event.requestId);
+            });
+        else if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='luna_backfill'").get()) {
+            // Reclassify rows written during a rollback when the policy is enabled again.
+            this.db.prepare('UPDATE luna_backfill SET cursor=0,high=0 WHERE id=1').run();
+            this.pausedRetention = ['luna_expiry','luna_exceptions'].map(table => ({
+                forget: this.db.prepare(`DELETE FROM ${table} WHERE event_id=?`),
+                prune: this.db.prepare(`DELETE FROM ${table} WHERE event_id IN
+                    (SELECT event_id FROM ${table} WHERE timestamp < ? LIMIT 128)`)
+            }));
+        }
         this.writeTransaction = this.db.transaction(events => {
             for (const event of events) this._append(event);
         });
@@ -106,8 +128,18 @@ export class GptRequestStore {
         const models = [event.request?.requestedModel, event.request?.plannedModel, event.request?.outboundModel, event.request?.upstreamResponseModel];
         const codexPath = /^\/openai-codex-oauth\/v1\/(?:responses|chat\/completions)$/.test(String(event.request?.path || ''));
         if (!codexPath && !/openai|codex/i.test(provider) && !models.some(model => /^gpt[-_]/i.test(String(model || '')))) return;
+        const eventId = event.eventId || `request:${event.requestId}`;
+        for (const table of this.pausedRetention || []) table.forget.run(eventId);
+        if (this.lunaRetention) {
+            const full = this.lunaRetention.track(eventId, event);
+            if (this.lunaRetention.expiredOnArrival(eventId, event, this.clock(), this.retentionDays)) {
+                this.removeEvent(eventId);
+                return;
+            }
+            if (!full) event = exceptionReceipt(event);
+        }
         this.statements.request.run({
-            eventId: event.eventId || `request:${event.requestId}`,
+            eventId,
             requestId: event.requestId,
             timestamp: event.timestamp,
             keyHash: event.potluckKey?.hash || null,
@@ -122,6 +154,14 @@ export class GptRequestStore {
             httpStatus: event.status?.httpStatus ?? null,
             payloadJson: JSON.stringify(event)
         });
+        if (this.lunaRetention && this.otherRequest.get(event.requestId, eventId)) {
+            const latest = this.statements.detail.get(event.requestId);
+            if (latest.event_id !== eventId || event.detailLevel === 'luna-exception-summary') return;
+        }
+        this.replaceAttempts(event);
+    }
+
+    replaceAttempts(event) {
         this.statements.deleteAttempts.run(event.requestId);
         for (const attempt of event.attempts || []) {
             this.statements.attempt.run({
@@ -269,14 +309,38 @@ export class GptRequestStore {
         const row = this.statements.detail.get(requestId);
         if (!row) return null;
         const request = JSON.parse(row.payload_json);
-        request.attempts = this.statements.attempts.all(requestId).map(item => JSON.parse(item.payload_json));
+        if (request.detailLevel !== 'luna-exception-summary') {
+            request.attempts = this.statements.attempts.all(requestId).map(item => JSON.parse(item.payload_json));
+        }
         return request;
     }
 
-    cleanup(now = new Date()) {
-        const cutoff = new Date(now.getTime() - this.retentionDays * 86400_000).toISOString();
-        this.db.transaction(() => { this.statements.pruneAttempts.run(cutoff); this.statements.pruneRequests.run(cutoff); })();
+    removeEvent(eventId) {
+        const removed = this.statements.removeRequest.get(eventId);
+        if (!removed) return;
+        const survivor = this.statements.detail.get(removed.request_id);
+        if (!survivor) {
+            this.statements.deleteAttempts.run(removed.request_id);
+        } else if (removed.timestamp >= survivor.timestamp) {
+            const event = JSON.parse(survivor.payload_json);
+            if (Array.isArray(event.attempts)) this.replaceAttempts(event);
+        }
     }
 
-    close() { this.db?.close(); this.db = null; }
+    async cleanup(now = new Date(this.clock())) {
+        const cutoff = new Date(now.getTime() - this.retentionDays * 86400_000).toISOString();
+        const dayCutoff = new Date(now.getTime() - 86400_000).toISOString();
+        const batch = this.db.transaction(() => {
+            const expired = this.statements.expired.all(cutoff);
+            for (const { event_id } of expired) this.removeEvent(event_id);
+            const moreLuna = this.lunaRetention?.batch(dayCutoff, cutoff);
+            const morePaused = this.pausedRetention?.map(table => table.prune.run(cutoff).changes).includes(128);
+            return expired.length === 128 || moreLuna || morePaused;
+        });
+        while (this.db && !this.stopCleanup && batch.immediate()) await yieldWriter();
+    }
+
+    cancelCleanup() { this.stopCleanup = true; }
+
+    close() { this.cancelCleanup(); this.db?.close(); this.db = null; }
 }

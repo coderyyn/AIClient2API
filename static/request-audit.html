@@ -1231,8 +1231,11 @@
       const sourceBadge = document.getElementById('dataSourceBadge');
       sourceBadge.className = `pill ${meta.complete ? 'good' : 'warn'}`;
       sourceBadge.textContent = meta.complete ? 'SQLite 完整汇总' : '降级汇总';
+      if (meta.lunaDetailHours) sourceBadge.textContent = 'SQLite 保留期内汇总';
       sourceBadge.title = `source=${meta.source || 'unknown'}`;
-      document.getElementById('retentionLabel').textContent = `明细保留 ${fmt(meta.retentionDays || 7)} 天`;
+      document.getElementById('retentionLabel').textContent = meta.lunaDetailHours
+        ? `Luna 常规记录 ${fmt(meta.lunaDetailHours)} 小时，异常样例及其他模型 ${fmt(meta.retentionDays)} 天`
+        : `明细保留 ${fmt(meta.retentionDays || 7)} 天`;
       renderAnalysisFreshness(data.analysisFreshness);
     }
 
@@ -1434,7 +1437,11 @@
     }
 
     function openRequestDetail(event, trigger) {
-      const detailNote = ({ compact: ' · 本地限流，已保留精简明细', 'luna-summary': ' · Luna 请求摘要' })[event.detailLevel] || '';
+      const detailNote = ({
+        compact: ' · 本地限流，已保留精简明细',
+        'luna-summary': ' · Luna 请求摘要',
+        'luna-exception-summary': ' · Luna 异常摘要，已计入该小时异常总数'
+      })[event.detailLevel] || '';
       document.getElementById('detailDrawerSubtitle').textContent = `${shortTime(event.timestamp)} · ${event.requestId || '无请求 ID'}${detailNote}`;
       document.getElementById('detailDrawerContent').innerHTML = detailHtml(event);
       setDrawer(document.getElementById('detailDrawer'), true, trigger);

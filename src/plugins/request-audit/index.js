@@ -664,6 +664,7 @@ const requestAuditPlugin = {
             try {
                 gptRequestStore = await new GptRequestStore({
                     dbPath: config.GPT_REQUEST_AUDIT_DB_PATH,
+                    lunaRetention: [true, 'true'].includes(config.GPT_REQUEST_AUDIT_LUNA_RETENTION_ENABLED),
                     retentionDays: config.GPT_REQUEST_AUDIT_RETENTION_DAYS || 7
                 }).init();
             } catch (error) {
@@ -740,6 +741,7 @@ const requestAuditPlugin = {
         const analyzerDrain = analyzerRunner?.stop?.() || Promise.resolve({ failureCount: 0 });
         analyzerRunner = null;
         const cleanupDrain = cleanupPromise || Promise.resolve();
+        gptRequestStore?.cancelCleanup?.();
 
         destroyPromise = (async () => {
             const [analyzerResult] = await Promise.all([analyzerDrain, cleanupDrain, drainAuditQueue(), drainExecutionRawCaptureQueue()]);
