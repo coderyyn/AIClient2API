@@ -20,6 +20,7 @@ let cachedProxyPools = [];
 let proxyPoolAssignments = new Map();
 let proxyPoolProviderTypes = [];
 let proxyPoolProviderFilter = 'all';
+let proxyPoolAccountStatus = 'enabled';
 
 const PROXY_POOL_PROVIDER_LABELS = {
     'gemini-antigravity': 'Antigravity',
@@ -159,7 +160,7 @@ function buildProxyPoolAssignments(providerGroups = {}) {
 
         providers.forEach(provider => {
             const proxyId = String(provider?.PROXY_ID || '').trim();
-            if (!proxyId) return;
+            if (!proxyId || provider.isArchived) return;
 
             if (!assignments.has(proxyId)) {
                 assignments.set(proxyId, []);
@@ -167,6 +168,7 @@ function buildProxyPoolAssignments(providerGroups = {}) {
 
             assignments.get(proxyId).push({
                 providerType,
+                status: provider.isDisabled ? 'disabled' : 'enabled',
                 uuid: provider.uuid || '',
                 name: getProviderDisplayName(provider)
             });
@@ -196,12 +198,15 @@ async function loadProxyPoolAssignments() {
     return proxyPoolAssignments;
 }
 
+function matchesProxyPoolFilters(account, providerType) {
+    return account.status === proxyPoolAccountStatus
+        && (providerType === 'all' || account.providerType === providerType);
+}
+
 function getProxyPoolProviderAccountCount(providerType = 'all') {
     let count = 0;
     proxyPoolAssignments.forEach(accounts => {
-        count += providerType === 'all'
-            ? accounts.length
-            : accounts.filter(account => account.providerType === providerType).length;
+        count += accounts.filter(account => matchesProxyPoolFilters(account, providerType)).length;
     });
     return count;
 }
@@ -261,12 +266,10 @@ function getProviderProxyBadgeHtml(provider = {}) {
     `;
 }
 
-function renderProxyPoolAssignments(proxyId = '', providerFilter = proxyPoolProviderFilter) {
+function renderProxyPoolAssignments(proxyId = '', providerFilter = proxyPoolProviderFilter, expanded = false) {
     const allAccounts = proxyPoolAssignments.get(proxyId) || [];
-    const accounts = providerFilter === 'all'
-        ? allAccounts
-        : allAccounts.filter(account => account.providerType === providerFilter);
-    const visibleAccounts = accounts.slice(0, 6);
+    const accounts = allAccounts.filter(account => matchesProxyPoolFilters(account, providerFilter));
+    const visibleAccounts = expanded ? accounts : accounts.slice(0, 6);
     const overflowCount = Math.max(0, accounts.length - visibleAccounts.length);
     const emptyText = providerFilter === 'all'
         ? t('modal.proxyPool.noAccounts')
@@ -293,7 +296,7 @@ function renderProxyPoolAssignments(proxyId = '', providerFilter = proxyPoolProv
                             <span class="proxy-pool-account-provider">${escapeHtml(getProxyPoolProviderLabel(account.providerType))}</span>
                         </span>
                 `).join('')}
-                ${overflowCount > 0 ? `<span class="proxy-pool-account-more">+${overflowCount}</span>` : ''}
+                ${overflowCount > 0 ? `<button type="button" class="proxy-pool-account-more" data-expand-accounts="${escapeHtml(proxyId)}" aria-label="${escapeHtml(t('modal.proxyPool.showMore', { count: overflowCount }))}">+${overflowCount}</button>` : ''}
             </div>
         </div>
     `;
@@ -310,7 +313,15 @@ function updateProxyPoolAssignmentViews() {
     });
 
     modal.querySelectorAll('[data-proxy-provider-filter]').forEach(button => {
-        const active = button.dataset.proxyProviderFilter === proxyPoolProviderFilter;
+        const providerType = button.dataset.proxyProviderFilter;
+        const active = providerType === proxyPoolProviderFilter;
+        button.querySelector('.proxy-pool-provider-count').textContent = getProxyPoolProviderAccountCount(providerType);
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+    });
+
+    modal.querySelectorAll('[data-account-status]').forEach(button => {
+        const active = button.dataset.accountStatus === proxyPoolAccountStatus;
         button.classList.toggle('active', active);
         button.setAttribute('aria-pressed', String(active));
     });
@@ -801,6 +812,7 @@ async function showProxyPoolManager() {
     await loadProxyPools(true);
     await loadProxyPoolAssignments();
     proxyPoolProviderFilter = currentProviderType || 'all';
+    proxyPoolAccountStatus = 'enabled';
 
     const existingModal = document.querySelector('.proxy-pool-modal');
     if (existingModal) existingModal.remove();
@@ -825,6 +837,13 @@ async function showProxyPoolManager() {
                     <i class="fas fa-circle-info"></i>
                     <span>${escapeHtml(t('modal.proxyPool.globalScope'))}</span>
                 </div>
+                <div class="proxy-pool-provider-filters" role="group" aria-label="${escapeHtml(t('modal.proxyPool.accountStatus'))}">
+                    ${['enabled', 'disabled'].map(status => `
+                        <button type="button" class="proxy-pool-provider-filter${status === proxyPoolAccountStatus ? ' active' : ''}"
+                                data-account-status="${status}" aria-pressed="${status === proxyPoolAccountStatus}">
+                            ${escapeHtml(t(`modal.proxyPool.accountStatus.${status}`))}
+                        </button>`).join('')}
+                </div>
                 <div class="proxy-pool-provider-filters" role="group" aria-label="${escapeHtml(t('modal.proxyPool.filterLabel'))}">
                     ${renderProxyPoolProviderFilters()}
                 </div>
@@ -844,6 +863,19 @@ async function showProxyPoolManager() {
         </div>
     `;
     document.body.appendChild(modal);
+    modal.querySelectorAll('[data-account-status]').forEach(button => {
+        button.addEventListener('click', () => {
+            proxyPoolAccountStatus = button.dataset.accountStatus;
+            updateProxyPoolAssignmentViews();
+        });
+    });
+    modal.addEventListener('click', event => {
+        const button = event.target.closest('[data-expand-accounts]');
+        if (button) {
+            const slot = button.closest('.proxy-pool-assignment-slot');
+            slot.innerHTML = renderProxyPoolAssignments(button.dataset.expandAccounts, proxyPoolProviderFilter, true);
+        }
+    });
     modal.querySelectorAll('[data-proxy-provider-filter]').forEach(button => {
         button.addEventListener('click', () => setProxyPoolProviderFilter(button.dataset.proxyProviderFilter));
     });
