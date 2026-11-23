@@ -6,6 +6,7 @@ import { promisify } from 'util';
 import { createHash } from 'crypto';
 
 const gzip = promisify(zlib.gzip);
+const gunzip = promisify(zlib.gunzip);
 
 function toDate(value) {
     const date = value instanceof Date ? value : new Date(value);
@@ -323,6 +324,27 @@ export class RequestAuditRawCaptureStore {
 
     async countFiles() {
         return (await this.getStats()).fileCount;
+    }
+
+    async readLegacy(requestId, timestamp) {
+        if (!requestId || !Number.isFinite(Date.parse(timestamp))) return null;
+        const file = this.getFilePath({ requestId, timestamp });
+        try {
+            const stat = await fsp.stat(file);
+            if (stat.mtimeMs + this.ttlMinutes * 60_000 <= Date.now()) return null;
+            const frame = JSON.parse(await gunzip(await fsp.readFile(file), { maxOutputLength: 24 * 1024 ** 2 }));
+            // Old writers sometimes cut a serialized object mid-string. Its ID cannot then be verified.
+            let payload;
+            try { payload = JSON.parse(frame.payload); } catch { return null; }
+            if (payload.requestId !== requestId) return null;
+            return { requestId, model: payload.request?.model, startedAt: Date.parse(payload.timestamp),
+                legacy: true, state: 'partial', reason: 'legacy_output_unavailable',
+                parts: { clientInput: {body:payload.originalRequestBody},
+                    attempts: payload.processedRequestBody ? [{input:{body:payload.processedRequestBody}}] : [] } };
+        } catch (error) {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+        }
     }
 
     async getStats() {

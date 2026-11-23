@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
@@ -45,7 +46,7 @@ export class OpenAIApiService {
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             return response.data;
         } catch (error) {
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
@@ -114,7 +115,7 @@ export class OpenAIApiService {
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
             let buffer = '';

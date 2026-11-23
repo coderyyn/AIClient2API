@@ -4,6 +4,8 @@ import { existsSync, readFileSync } from 'fs';
 import { getRequestBody } from '../../utils/common.js';
 import { atomicWriteFile, withFileLock } from '../../utils/file-lock.js';
 import { captureStatus } from './capture-status.js';
+import { handleCaptureSessionRoute } from './capture-api.js';
+export { setCaptureSessionController } from './capture-api.js';
 
 let auditStore = null;
 let analysisStore = null;
@@ -310,6 +312,9 @@ function parseQuery(requestUrl) {
 export async function handleRequestAuditRoutes(method, path, req, res, config = {}) {
     if (!path.startsWith('/api/request-audit') && !path.startsWith('/api/gpt-diagnostics')) return false;
     if (!await ensureRequestAuditAuth(req, res, config)) return true;
+    if (path === '/api/request-audit/captured-request' || path === '/api/request-audit/capture-session' || path.startsWith('/api/request-audit/capture-session/')) {
+        return handleCaptureSessionRoute(method, path, req, res);
+    }
     if (path.startsWith('/api/gpt-diagnostics')) {
         if (!gptDiagnosticsRunner) {
             sendJson(res, 503, { success: false, error: { message: 'GPT diagnostics runner is not ready' } });

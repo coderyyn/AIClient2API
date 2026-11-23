@@ -388,55 +388,6 @@
       margin-bottom: 18px;
     }
 
-    .raw-capture-panel {
-      border-color: rgba(194, 65, 50, .34);
-      background:
-        linear-gradient(135deg, rgba(255, 250, 241, .96), rgba(255, 240, 224, .78)),
-        var(--surface-strong);
-    }
-
-    .capture-shell {
-      display: grid;
-      grid-template-columns: minmax(0, 1.18fr) minmax(280px, .82fr);
-      gap: 16px;
-      align-items: start;
-    }
-
-    .capture-guide {
-      display: grid;
-      gap: 12px;
-    }
-
-    .guide-item {
-      padding: 14px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-md);
-      background: rgba(255, 255, 255, .68);
-    }
-
-    .guide-item h3 {
-      margin-bottom: 6px;
-      color: var(--primary-strong);
-    }
-
-    .guide-item p { margin-bottom: 0; }
-
-    .raw-capture-grid {
-      display: grid;
-      grid-template-columns: minmax(240px, 1.4fr) minmax(130px, .6fr) minmax(150px, .7fr) auto;
-      gap: 12px;
-      align-items: end;
-      margin-top: 12px;
-    }
-
-    .danger-note {
-      margin: 10px 0 0;
-      color: #8a2017;
-      font-size: 12px;
-      font-weight: 700;
-      line-height: 1.55;
-    }
-
     .reason-list {
       display: grid;
       gap: 8px;
@@ -648,7 +599,6 @@
       .grid { grid-template-columns: 1fr; }
       .diagnostics-panel { grid-template-columns: 1fr; }
       .capture-shell { grid-template-columns: 1fr; }
-      .raw-capture-grid { grid-template-columns: 1fr 1fr; }
     }
 
     @media (max-width: 720px) {
@@ -666,7 +616,6 @@
       .context-row .pct { display: none; }
       .detail-panel { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: 1fr 1fr; }
-      .raw-capture-grid { grid-template-columns: 1fr; }
     }
 
     @media (max-width: 480px) {
@@ -699,7 +648,7 @@
     .filter-card, .request-card { margin-bottom: 20px; border: 1px solid var(--border-color); border-radius: var(--radius-xl); background: var(--bg-primary); box-shadow: var(--shadow-sm); }
     .filter-card { padding: 18px; }
     .primary-filters { display: grid; grid-template-columns: minmax(220px, 1.3fr) minmax(180px, 1fr) 170px auto auto; gap: 12px; align-items: end; }
-    .primary-filters label, .advanced-grid label, .raw-capture-grid label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+    .primary-filters label, .advanced-grid label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
     .filter-card input, .filter-card select, .tool-drawer input, .tool-drawer select { width: 100%; min-height: 42px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-secondary); color: var(--text-primary); padding: 9px 12px; }
     .time-presets { display: flex; flex-wrap: wrap; gap: 6px; }
     .preset-btn { min-height: 42px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; }
@@ -770,10 +719,6 @@
     .detail-section:last-child { border-bottom: 0; }
     .detail-section h3 { margin-bottom: 12px; }
     .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .raw-capture-grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 12px; }
-    .danger-zone { padding: 16px; border: 1px solid rgba(239, 68, 68, .32); border-radius: var(--radius-xl); background: rgba(239, 68, 68, .06); }
-    .danger-zone h3 { color: var(--danger-color); }
-    .drawer-note { margin-bottom: 18px; padding: 12px 14px; border-radius: var(--radius-lg); background: var(--primary-10); color: var(--text-secondary); line-height: 1.6; }
     .source-warning { color: var(--warning-color); }
     .load-more-wrap { padding: 14px; display: flex; justify-content: center; border-top: 1px solid var(--border-color); }
     :focus-visible { outline: 3px solid var(--primary-30); outline-offset: 2px; }
@@ -805,7 +750,76 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
     }
-  </style>
+      .capture-workspace { max-width: 1260px; }
+    .capture-workspace [hidden], main > .workspace[hidden] { display: none; }
+    .capture-workspace button, .cap-form button, .cap-evidence button { box-shadow: none; }
+    .capture-workspace .pill, .cap-evidence .pill { width: fit-content; background: var(--bg-secondary); color: var(--text-secondary); }
+    .capture-workspace .pill.good { background: var(--success-bg); color: var(--success-text); }
+    .capture-workspace .pill.warn { background: var(--warning-bg); color: var(--warning-text); }
+    .capture-workspace .pill.bad { background: var(--danger-bg); color: var(--danger-text); }
+    .capture-workspace .source-warning, .cap-evidence .source-warning { color: var(--warning-text); }
+    .cap-head, .cap-setting, .cap-pager, .cap-timeline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .cap-head { margin-bottom: 18px; }
+    .cap-head h2, .cap-head h3, .cap-card h3 { margin: 0; }
+    .cap-head p { margin-top: 5px; }
+    .cap-back { display: inline-flex; gap: 8px; align-items: center; padding: 4px 0; margin: 0 0 15px; background: none; color: var(--text-secondary); }
+    .cap-back:hover { background: none; color: var(--primary-color); }
+    .cap-card { background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: var(--radius-xl); padding: 22px; margin-bottom: 16px; overflow-wrap: anywhere; }
+    .cap-card h3 { font-size: 17px; }
+    .cap-timeline { align-items: start; }
+    .cap-session-name { margin: 9px 0 4px; font-weight: 650; }
+    .cap-budget { min-width: 200px; max-width: 100%; }
+    .cap-budget progress { width: 100%; height: 6px; accent-color: var(--primary-color); }
+    .cap-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-top: 1px solid var(--border-color); margin: 16px 0 10px; padding-top: 16px; }
+    .cap-metrics strong { display: block; color: var(--text-primary); font-size: 23px; font-variant-numeric: tabular-nums; }
+    .cap-filters, #captureSelected { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+    .cap-filter, .cap-chip { border: 1px solid var(--border-color); background: var(--bg-primary); color: var(--text-secondary); padding: 5px 11px; border-radius: var(--radius-lg); }
+    .cap-filter[aria-pressed="true"], .cap-filter:hover, .cap-chip, .cap-chip:hover { color: var(--primary-color); background: var(--primary-10); border-color: var(--primary-30); }
+    .cap-row { display: grid; grid-template-columns: 1.2fr 1.4fr .65fr 1fr .75fr auto; align-items: center; gap: 12px; width: 100%; text-align: left; background: transparent; color: var(--text-primary); border-radius: 0; border-bottom: 1px solid var(--border-color); padding: 10px 4px; font-size: 13px; font-weight: 400; }
+    .cap-row:hover { background: var(--primary-10); transform: none; }
+    .cap-row-heading, .cap-row-heading:hover { background: var(--bg-secondary); color: var(--text-secondary); }
+    .cap-row .pill { justify-self: start; white-space: normal; }
+    .cap-pager { justify-content: flex-end; flex-wrap: wrap; padding-top: 12px; }
+    .cap-pager span { margin-right: auto; font-size: 12px; color: var(--text-secondary); }
+    .tool-drawer { width: min(480px,100vw); }
+    .cap-form { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+    .cap-form .drawer-content { flex: 1; }
+    .cap-form label, .cap-form legend { color: var(--text-primary); font-size: 13px; font-weight: 600; }
+    .cap-form fieldset { border: none; padding: 0; margin: 24px 0 16px; }
+    .cap-search { position: relative; margin-top: 6px; }
+    .cap-search i { position: absolute; inset: 12px auto auto 12px; color: var(--text-secondary); }
+    .cap-search input { width: 100%; padding-left: 34px; }
+    #captureChoices { max-height: 180px; overflow: auto; }
+    .cap-choice { display: flex; justify-content: space-between; gap: 8px; text-align: left; width: 100%; color: var(--text-primary); background: var(--bg-primary); border-radius: 0; border-bottom: 1px solid var(--border-color); }
+    .cap-choice:hover { background: var(--primary-10); }
+    .cap-segment { display: flex; gap: 4px; background: var(--bg-secondary); border-radius: var(--radius-lg); padding: 4px; margin-top: 6px; }
+    .cap-segment label { flex: 1; position: relative; cursor: pointer; text-align: center; }
+    .cap-segment input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .cap-segment span { display: block; border-radius: var(--radius-md); padding: 7px 2px; }
+    .cap-segment input:checked + span { background: var(--bg-primary); color: var(--primary-color); box-shadow: var(--shadow-sm); }
+    .cap-segment input:focus-visible + span { outline: 2px solid var(--primary-color); }
+    .cap-setting, .cap-limits { border-top: 1px solid var(--border-color); padding: 14px 0; font-size: 13px; }
+    .cap-limits label { display: grid; gap: 5px; margin: 12px 0; }
+    .cap-form-footer { padding: 14px 18px; border-top: 1px solid var(--border-color); display: grid; gap: 8px; }
+    .cap-evidence { overflow-wrap: anywhere; min-width: 0; }
+    .cap-evidence h3 { margin: 16px 0 8px; font-size: 15px; }
+    .cap-evidence pre { margin: 4px 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 38vh; overflow: auto; font-size: 12px; padding: 12px; background: var(--bg-secondary); color: var(--text-primary); border-radius: var(--radius-md); }
+    .cap-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+    .cap-mobile-tabs { display: none; }
+    @media (max-width: 650px) {
+      .cap-card { padding: 14px; }
+      .cap-timeline { display: grid; }
+      .cap-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+      .cap-row { grid-template-columns: 1fr 1fr auto; gap: 3px 8px; }
+      .cap-row-heading { display:none; }
+      .cap-row .cap-http { text-align: right; }
+      .cap-row small { text-align: right; }
+      .cap-pair { display: block; }
+      .cap-mobile-tabs { display: flex; gap: 6px; margin: 12px 0; }
+      .cap-evidence[data-tab="input"] .cap-output, .cap-evidence[data-tab="output"] .cap-input { display: none; }
+    }
+
+</style>
 </head>
 <body>
   <main>
@@ -817,7 +831,7 @@
         </div>
         <div class="nav-actions">
           <a class="btn btn-secondary" href="gpt-diagnostics.html" aria-label="GPT 质量检测"><i class="fas fa-stethoscope"></i> <span class="btn-text">GPT 质量检测</span></a>
-          <button id="openTools" class="btn btn-secondary" type="button" aria-label="高级工具"><i class="fas fa-shield-halved"></i> <span class="btn-text">高级工具</span></button>
+          <button id="openTools" class="btn btn-secondary" type="button" aria-label="请求采集"><i class="fas fa-shield-halved" aria-hidden="true"></i> <span class="btn-text">请求采集</span></button>
           <button id="themeToggle" class="icon-btn" type="button" aria-label="切换主题"><i class="fas fa-moon"></i></button>
         </div>
       </div>
@@ -895,6 +909,19 @@
       </section>
     </div>
 
+    <section id="captureWorkspace" class="workspace capture-workspace" hidden aria-label="请求采集">
+      <button id="backToAudit" class="cap-back" type="button"><i class="fas fa-arrow-left"></i> 请求审计</button>
+      <div class="cap-head"><div><h2>请求采集</h2><p class="muted mini">按业务 Key 查看客户端输入输出与上游尝试</p></div><button id="newCapture" class="btn btn-primary" hidden><i class="fas fa-plus"></i> 开始采集</button></div>
+      <p id="captureMessage" role="status" hidden></p>
+      <div id="captureSession" class="cap-card"></div>
+      <section id="captureList" class="cap-card" hidden aria-label="本轮请求">
+        <div class="cap-head"><h3>本轮请求</h3><button id="refreshCapture" class="btn btn-secondary" aria-label="刷新本轮请求"><i class="fas fa-rotate-right"></i></button></div>
+        <div class="cap-filters" id="captureFilters" aria-label="筛选本轮请求"></div>
+        <div id="captureRows"></div>
+        <div class="cap-pager"><span id="capturePageInfo"></span><button id="capturePrev" class="btn btn-secondary">上一页</button><button id="captureNext" class="btn btn-secondary">下一页</button></div>
+      </section>
+    </section>
+
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="detailDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="detailDrawerTitle" aria-hidden="true">
       <div class="drawer-header"><div><h2 id="detailDrawerTitle">请求详情</h2><span id="detailDrawerSubtitle" class="muted mini"></span></div><button id="closeDetailDrawer" class="icon-btn" type="button" aria-label="关闭请求详情"><i class="fas fa-xmark"></i></button></div>
@@ -902,21 +929,27 @@
     </aside>
 
     <aside id="toolsDrawer" class="drawer tool-drawer" role="dialog" aria-modal="true" aria-labelledby="toolsDrawerTitle" aria-hidden="true">
-      <div class="drawer-header"><div><h2 id="toolsDrawerTitle">高级工具</h2><span class="muted mini">高风险操作与日常审计隔离</span></div><button id="closeToolsDrawer" class="icon-btn" type="button" aria-label="关闭高级工具"><i class="fas fa-xmark"></i></button></div>
-      <div class="drawer-content">
-        <div class="drawer-note"><strong>查看请求明细无需开启原始请求采集。</strong><br>只有排查公共前缀、截断或请求结构变化时，才短时开启下方功能。</div>
-        <section class="danger-zone" aria-label="原始请求采集">
-          <div class="card-head"><div><h3>原始请求采集</h3><p class="muted mini">只对白名单 Key 保存受限、脱敏的原始 prompt。</p></div><span id="rawCaptureStatus" class="pill warn">未读取</span></div>
-          <div class="raw-capture-grid">
-            <label>采集 Key<select id="rawCaptureKeySelect" multiple size="4"><option value="">加载 key 列表中...</option></select><input id="rawCaptureKeyInput" autocomplete="off" spellcheck="false" placeholder="最多 2 个 Key，用逗号分隔"><span id="rawCaptureManualHelp" class="field-help">页面只提交 hash。</span></label>
-            <label>采集时长（分钟）<input id="rawCaptureTtl" type="number" min="1" max="60" step="1" value="15" inputmode="numeric"></label>
-            <label>单请求上限 MB<input id="rawCaptureMaxMb" type="number" min="1" max="10" step="1" value="2" inputmode="numeric"></label>
-            <button id="saveRawCapture" class="btn btn-danger" type="button">保存采集设置</button>
-          </div>
-          <p id="rawCaptureInfo" class="muted mini">默认关闭；最长 60 分钟，达到文件或容量限制后自动关闭。</p>
-          <p class="danger-note">该操作会保存原始 prompt 的受限脱敏文本。采集文件权限为 0600，不在本页面展示原文；图片、文件和大段 base64 只保存类型、长度和哈希。</p>
-        </section>
-      </div>
+      <div class="drawer-header"><h2 id="toolsDrawerTitle">开始请求采集</h2><button id="closeToolsDrawer" class="icon-btn" type="button" aria-label="关闭采集设置"><i class="fas fa-xmark"></i></button></div>
+      <form id="captureForm" class="cap-form">
+        <div class="drawer-content">
+          <label for="captureSearch">业务 Key</label>
+          <div class="cap-search"><i class="fas fa-magnifying-glass" aria-hidden="true"></i><input id="captureSearch" type="search" placeholder="搜索名称或掩码" autocomplete="off"></div>
+          <div id="captureChoices" aria-label="搜索结果"></div>
+          <div id="captureSelected" aria-label="已选择的业务 Key"></div>
+          <fieldset><legend>采集时长</legend><div class="cap-segment">
+            <label><input type="radio" name="duration" value="10" checked><span>10 分钟</span></label>
+            <label><input type="radio" name="duration" value="30"><span>30 分钟</span></label>
+            <label><input type="radio" name="duration" value="60"><span>60 分钟</span></label>
+          </div></fieldset>
+          <div class="cap-setting"><span>原文保留期</span><b>24 小时</b></div>
+          <details class="cap-limits"><summary>采集限制</summary>
+            <label>本轮总容量（GiB）<input id="captureQuota" type="number" value="2" min="0.1" step="0.1" required></label>
+            <label>单笔上限（MiB）<input id="captureLimit" type="number" value="2" min="1" max="10" step="1" required></label>
+            <p class="muted mini">根盘可用低于 4 GiB 时停止采集。</p>
+          </details>
+        </div>
+        <footer class="cap-form-footer"><p id="captureFormInfo" class="muted mini" role="status">最多选择两个 Key。仅管理员可查看脱敏原文。</p><button class="btn btn-primary" id="saveRawCapture" type="submit" disabled><i class="fas fa-play"></i> 开始采集</button></footer>
+      </form>
     </aside>
   </main>
 
@@ -1088,102 +1121,234 @@
       if (current) {
         select.value = [...select.options].some(option => option.value === current) ? current : '';
       }
-      renderRawCaptureKeySelect(keys, rawCaptureState?.enabled ? rawCaptureState.keyHashes : []);
+      renderCaptureKeys();
+      if (rawCaptureState) renderCaptureSession(rawCaptureState);
     }
 
-    function renderRawCaptureKeySelect(keys = [], selectedHashes = []) {
-      const select = document.getElementById('rawCaptureKeySelect');
-      const current = new Set(selectedHashes.length ? selectedHashes : [...select.selectedOptions].map(option => option.value));
-      select.innerHTML = '';
-
-      const disabled = document.createElement('option');
-      disabled.value = '';
-      disabled.textContent = '关闭原始请求采集';
-      select.appendChild(disabled);
-
-      for (const key of keys) {
-        const keyHash = key.keyRef || key.audit?.keyHash;
-        if (!keyHash) continue;
-        const option = document.createElement('option');
-        option.value = keyHash;
-        option.textContent = keyOptionLabel(key);
-        select.appendChild(option);
+    const captureApi = '/api/request-audit/capture-session';
+    const cap = id => document.getElementById(id);
+    const captureStates = { processing: '进行中', queued: '等待写盘', complete: '完整保存', partial: '部分保存', failed: '保存失败' };
+    const captureReasons = { duration: '采集时长到期', capacity: '达到本轮容量上限', disk: '根盘可用低于 4 GiB', queue_full: '写入队列已满' };
+    const filterLabels = { all: '全部', 400: '400', 429: '429', partial: '部分保存', failed: '失败' };
+    const pageSize = 50;
+    let captureFilter = 'all', captureOffset = 0, selectedHashes = new Set();
+    let refreshInFlight = 0;
+    let captureVersion = 0, detailVersion = 0, captureDetailOpen = false, startingCapture = false;
+    const captureKeyHash = key => key.keyRef || key.audit?.keyHash;
+    const keyName = key => [key.name || '未命名 Key', key.maskedKey].filter(Boolean).join(' · ');
+    const capReason = reason => captureReasons[reason] || String(reason || '—');
+    function capBytes(bytes) {
+      if (bytes == null) return '—';
+      const size = Number(bytes);
+      for (const [unit, scale] of [['GiB', 2 ** 30], ['MiB', 2 ** 20], ['KiB', 1024]]) {
+        if (size >= scale) return `${Number((size / scale).toFixed(2))} ${unit}`;
       }
-
-      for (const option of select.options) option.selected = current.has(option.value);
+      return `${fmt(size)} B`;
     }
-
-    function renderRawCaptureStatus(status = {}) {
-      rawCaptureState = status;
-      const pill = document.getElementById('rawCaptureStatus');
-      const info = document.getElementById('rawCaptureInfo');
-      const keyHashes = status.keyHashes || [];
-      document.getElementById('rawCaptureTtl').value = status.ttlMinutes || 15;
-      document.getElementById('rawCaptureMaxMb').value = Math.max(1, Math.round(Number(status.maxBytes || 2097152) / 1024 / 1024));
-      renderRawCaptureKeySelect(potluckKeys, status.enabled ? keyHashes : []);
-      const pendingWorkers = Number(status.workerSync?.pendingWorkerCount || 0);
-      pill.className = `pill ${status.enabled ? (pendingWorkers ? 'warn' : 'bad') : 'good'}`;
-      pill.textContent = status.enabled ? (pendingWorkers ? '同步中' : '采集中') : '已关闭';
-      info.textContent = status.enabled
-        ? `正在采集 ${keyHashes.join(', ')}；到期 ${shortTime(status.expiresAt)}；文件 ${fmt(status.fileCount)}/${fmt(status.maxFiles)}；容量 ${(Number(status.totalBytes || 0) / 1024 / 1024).toFixed(1)}/${(Number(status.maxTotalBytes || 0) / 1024 / 1024).toFixed(0)} MB；Worker 待同步 ${pendingWorkers}。`
-        : `已关闭。历史文件 ${fmt(status.fileCount)} 个；停止原因 ${status.stopReason || '手动关闭'}。`;
+    function renderCaptureKeys() {
+      const query = cap('captureSearch').value.trim().toLowerCase();
+      const available = potluckKeys.filter(key => /^sha256:[a-f\d]{16}$/i.test(captureKeyHash(key)) &&
+        !selectedHashes.has(captureKeyHash(key)) && keyName(key).toLowerCase().includes(query));
+      cap('captureChoices').innerHTML = available.slice(0, 30).map(key =>
+        `<button class="cap-choice" type="button" data-add-hash="${escapeHtml(captureKeyHash(key))}" ${selectedHashes.size >= 2 ? 'disabled' : ''}><span>${escapeHtml(key.name || '未命名 Key')}</span><small>${escapeHtml(key.maskedKey || '')}</small></button>`
+      ).join('') || '<span class="muted mini">没有可选的匹配项</span>';
+      cap('captureSelected').innerHTML = [...selectedHashes].map(hash => {
+        const key = potluckKeys.find(k => captureKeyHash(k) === hash);
+        return `<button class="cap-chip" type="button" data-remove-hash="${escapeHtml(hash)}" aria-label="移除 ${escapeHtml(key?.name || hash)}">${escapeHtml(key ? keyName(key) : hash)} <i class="fas fa-xmark" aria-hidden="true"></i></button>`;
+      }).join('');
+      cap('saveRawCapture').disabled = startingCapture || selectedHashes.size === 0;
     }
-
-    async function resolveRawCaptureKeyHash() {
-      const selected = [...document.getElementById('rawCaptureKeySelect').selectedOptions]
-        .map(option => option.value.trim()).filter(Boolean);
-      const manual = document.getElementById('rawCaptureKeyInput').value
-        .split(/[\s,，]+/).map(value => value.trim()).filter(Boolean);
-      const manualHashes = await Promise.all(manual.map(hashPotluckKeyLocally));
-      const hashes = [...new Set([...selected, ...manualHashes].filter(Boolean))];
-      if (hashes.length > 2) throw new Error('最多只能同时采集 2 个 Key。');
-      return hashes;
+    function openCaptureForm() {
+      const s = rawCaptureState || {};
+      selectedHashes = new Set((s.keyHashes || []).filter(hash => potluckKeys.some(key => captureKeyHash(key) === hash)));
+      cap('captureSearch').value = '';
+      cap('captureQuota').value = (s.maxTotalBytes || 2 ** 31) / 2 ** 30;
+      cap('captureLimit').value = (s.maxBytes || 2 ** 21) / 2 ** 20;
+      cap('captureForm').elements.duration.value = [10,30,60].includes(s.durationMinutes) ? String(s.durationMinutes) : '10';
+      cap('captureFormInfo').textContent = '最多选择两个 Key。仅管理员可查看脱敏原文。';
+      renderCaptureKeys();
+      setDrawer(cap('toolsDrawer'), true, cap('newCapture'));
+      cap('captureSearch').focus();
     }
-
-    async function loadRawCaptureStatus() {
-      try {
-        const result = await fetchJson('/api/request-audit/raw-capture', { auth: true });
-        renderRawCaptureStatus(result.data || {});
-      } catch (error) {
-        document.getElementById('rawCaptureStatus').className = 'pill warn';
-        document.getElementById('rawCaptureStatus').textContent = '读取失败';
-        document.getElementById('rawCaptureInfo').textContent = `读取原始请求采集状态失败：${error.message}`;
+    function renderCaptureSession(s) {
+      const active = s.enabled === true, hasSession = Boolean(s.sessionId);
+      const button = cap('newCapture');
+      button.hidden = active;
+      button.innerHTML = `<i class="fas fa-plus"></i> ${hasSession ? '按相同设置新建' : '开始采集'}`;
+      cap('captureList').hidden = !hasSession;
+      if (!hasSession) {
+        cap('captureSession').innerHTML = '<span class="pill">未开启</span><h3 class="cap-session-name">当前没有进行中的采集</h3>';
+        return;
       }
+      const counts = s.counts || {};
+      const waiting = active && counts.matched > 0 && !(counts.complete || counts.partial);
+      const names = (s.keyHashes || []).map(hash => {
+        const key = potluckKeys.find(k => captureKeyHash(k) === hash);
+        return key ? keyName(key) : hash;
+      }).join('、');
+      const elapsed = Math.max(0, (s.endedAt || Date.now()) - s.startedAt);
+      const coverage = active ? `开始 ${shortTime(s.startedAt)} · 剩余 ${Math.max(0,Math.ceil((s.expiresAt-Date.now())/60000))} 分钟`
+        : `${shortTime(s.startedAt)} — ${shortTime(s.endedAt)} · 持续 ${Math.floor(elapsed/60000)} 分 ${Math.floor(elapsed/1000)%60} 秒`;
+      const sync = s.workerSync?.pendingWorkerCount ?? s.pendingWorkerCount;
+      const metrics = [['matched','已匹配'], ['complete','完整保存'], ['partial','部分保存'], ['failed','保存失败']];
+      cap('captureSession').innerHTML = `<div class="cap-timeline"><div><span class="pill ${active ? waiting ? 'warn' : 'good' : ''}">${active ? waiting ? '已匹配 · 零落盘' : '采集中' : '已结束'}</span><h3 class="cap-session-name">${escapeHtml(names)}</h3><small>${escapeHtml(coverage)}</small></div>
+        <div class="cap-budget"><div class="cap-setting"><b>本轮容量</b><small>${capBytes(s.usedBytes)} / ${capBytes(s.maxTotalBytes)}</small></div><progress aria-label="采集容量" value="${Number(s.usedBytes)||0}" max="${Number(s.maxTotalBytes)||1}"></progress></div></div>
+        <div class="cap-metrics">${metrics.map(([key,title])=>`<span class="muted mini">${title}<strong>${fmt(counts[key])}</strong></span>`).join('')}</div>
+        ${waiting ? `<p><strong>已匹配 ${fmt(counts.matched)} 笔，完整保存 0 笔</strong></p>` : ''}
+        ${active ? `<p class="muted mini">进行中 ${fmt(counts.processing)} · 等待写盘 ${fmt(counts.queued)} · Worker 待同步 ${sync == null ? '未知' : fmt(sync)}${s.lastMatchedAt ? ' · 最近匹配 '+escapeHtml(shortTime(s.lastMatchedAt)) : ''}</p>` :
+        `<p><b>停止原因</b>　${escapeHtml(capReason(s.stopReason))}</p><p class="muted mini">原文按请求保留 ${Number(s.retentionHours)||24} 小时${s.endedAt ? '，最迟于 '+escapeHtml(shortTime(Number(s.endedAt)+(Number(s.retentionHours)||24)*3600000))+' 过期' : ''}。</p><button class="cap-back" data-view-requests>查看本轮请求 <i class="fas fa-arrow-down"></i></button>`}
+        ${s.lastFailure ? `<p class="source-warning">最近失败 · ${escapeHtml(capReason(s.lastFailure.reason || s.lastFailure))}</p>` : ''}`;
     }
-
-    async function saveRawCaptureSettings() {
-      const button = document.getElementById('saveRawCapture');
-      const ttlMinutes = Math.min(Math.max(Number(document.getElementById('rawCaptureTtl').value) || 15, 1), 60);
-      const maxMb = Math.min(Math.max(Number(document.getElementById('rawCaptureMaxMb').value) || 2, 1), 10);
-      button.disabled = true;
+    function renderCaptureRows(rows,total) {
+      const container = cap('captureRows');
+      const activeId = container.contains(document.activeElement) && document.activeElement.dataset.captureId;
+      container.innerHTML = rows.length ? `<div class="cap-row cap-row-heading" aria-hidden="true"><span>时间</span><span>模型</span><span>HTTP</span><span>采集结果</span><span>大小</span><span></span></div>`+
+        rows.map(r=>`<button class="cap-row" data-capture-id="${escapeHtml(r.requestId)}"><time>${escapeHtml(shortTime(r.createdAt))}</time><span>${escapeHtml(r.model || '—')}</span><span class="cap-http">${escapeHtml(r.statusCode ?? '—')}</span><span class="pill ${r.state === 'complete' ? 'good' : r.state === 'failed' ? 'bad' : 'warn'}">${escapeHtml(captureStates[r.state] || r.state || '未知')}</span><span>${capBytes(r.storedBytes)}</span><small>查看 ›</small></button>`).join('') : '<p class="muted">当前条件没有匹配请求</p>';
+      if (activeId) Array.from(container.querySelectorAll('button')).find(b=>b.dataset.captureId===activeId)?.focus({preventScroll:true});
+      cap('capturePageInfo').textContent = total ? `${fmt(captureOffset + 1)}–${fmt(captureOffset + rows.length)} / ${fmt(total)} 笔` : '0 笔';
+      cap('capturePrev').disabled = captureOffset === 0;
+      cap('captureNext').disabled = captureOffset + rows.length >= total;
+    }
+    function renderCaptureFilters() {
+      cap('captureFilters').innerHTML = ['all','400','429','partial','failed'].map(filter=>`<button class="cap-filter" data-capture-filter="${filter}" aria-pressed="${captureFilter===filter}">${filterLabels[filter]}</button>`).join('');
+    }
+    async function refreshCapturePage() {
+      const version = ++captureVersion;
+      refreshInFlight = version;
       try {
-        const keyHashes = await resolveRawCaptureKeyHash();
-        if (keyHashes.length && !window.confirm(`将对 ${keyHashes.length} 个 Key 开启短时原始请求采集。该操作会保存受限的 prompt 文本，是否继续？`)) {
-          setStatus('已取消开启原始请求采集。');
-          return;
+        const {data} = await fetchJson(captureApi);
+        if (version !== captureVersion || cap('captureWorkspace').hidden) return;
+        const s = data || {};
+        if (s.sessionId !== rawCaptureState?.sessionId) {
+          captureOffset = 0;
+          captureFilter = 'all';
+          cap('captureRows').replaceChildren();
+          renderCaptureFilters();
         }
-        const result = await fetchJson('/api/request-audit/raw-capture', {
-          auth: true,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            enabled: keyHashes.length > 0,
-            keyHashes,
-            durationMinutes: ttlMinutes,
-            maxBytes: maxMb * 1024 * 1024,
-            maxFiles: 100,
-            maxTotalBytes: 100 * 1024 * 1024
-          })
-        });
-        renderRawCaptureStatus(result.data || {});
-        setStatus(keyHashes.length ? '已开启短时原始请求采集。系统会在到期或达到容量上限时自动关闭。' : '已关闭原始请求采集。');
+        rawCaptureState = s;
+        renderCaptureSession(s);
+        if (s.sessionId) {
+          const params = new URLSearchParams({limit: pageSize, offset: captureOffset});
+          if (captureFilter !== 'all') params.set('filter',captureFilter);
+          const list = await fetchJson(`${captureApi}/${encodeURIComponent(s.sessionId)}/requests?${params}`);
+          if (version !== captureVersion || cap('captureWorkspace').hidden) return;
+          renderCaptureRows(list.data.requests, list.data.total);
+        }
+        cap('captureMessage').hidden = true;
       } catch (error) {
-        setStatus(`保存原始请求采集设置失败：${error.message}`, true);
-      } finally {
-        button.disabled = false;
-      }
+        if (version !== captureVersion) return;
+        cap('captureMessage').hidden = false;
+        cap('captureMessage').textContent = `读取采集状态或请求列表失败：${error.message}　`;
+        const retry = document.createElement('button');
+        retry.className = 'btn btn-secondary';
+        retry.textContent = '重试';
+        retry.onclick = refreshCapturePage;
+        cap('captureMessage').appendChild(retry);
+      } finally { if (refreshInFlight === version) refreshInFlight = 0; }
+    }
+    async function saveRawCaptureSettings(event) {
+      event.preventDefault();
+      if (startingCapture || !selectedHashes.size || !cap('captureForm').reportValidity()) return;
+      const keyHashes = [...selectedHashes];
+      startingCapture = true;
+      cap('saveRawCapture').disabled = true;
+      try {
+        await fetchJson(captureApi, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+          keyHashes, durationMinutes:Number(cap('captureForm').elements.duration.value),
+          maxTotalBytes: Math.round(Number(cap('captureQuota').value) * 2**30), maxBytes:Number(cap('captureLimit').value)*2**20
+        })});
+        closeCaptureDrawer();
+        await refreshCapturePage();
+      } catch (error) {
+        cap('captureFormInfo').textContent = `启动失败：${error.message}`;
+      } finally { startingCapture = false; renderCaptureKeys(); }
     }
 
+
+
+    const bodyText = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    function capBody(value, emptyLabel = '未采集') {
+      return value == null ? `<p class="muted">${emptyLabel}</p>` : `<pre>${escapeHtml(bodyText(value))}</pre>`;
+    }
+    function captureDetailHtml(d) {
+      const comparison = d.urlComparison || {};
+      const labels = {same:'一致',equal:'一致',match:'一致',different:'不同',mismatch:'不同'};
+      const urls = d.statusCode === 400 || comparison.clientUrl || comparison.upstreamUrl;
+      const empty = d.legacy ? '旧版未采集' : '未采集';
+      const parts = (d.parts || []).filter(part=>part.reason);
+      if (d.expired) return '<p class="pill">原文已过期</p>';
+      return `<article class="cap-evidence" data-tab="${d.statusCode===400?'output':'input'}">
+        ${d.reason ? `<p class="source-warning">${escapeHtml(capReason(d.reason))}</p>` : ''}
+        ${urls ? `<div class="cap-head"><h3>URL 对照</h3><span class="pill">${labels[comparison.result] || '缺少证据'}</span></div>
+          <div class="cap-pair"><section><b>客户端 URL</b>${capBody(comparison.clientUrl,empty)}</section><section><b>实际发给上游的 URL</b>${capBody(comparison.upstreamUrl,empty)}</section></div>` : ''}
+        ${parts.length ? `<h3>保存范围</h3>${parts.map(p=>`<p>${escapeHtml(p.direction)} · ${capBytes(p.storedBytes)} / ${capBytes(p.originalBytes)} · ${escapeHtml(capReason(p.reason))}</p>`).join('')}` : ''}
+        <nav class="cap-mobile-tabs" aria-label="输入与输出">${['input','output'].map(t=>`<button class="cap-filter" data-body-tab="${t}" aria-pressed="${(t==='output')===(d.statusCode===400)}">${t==='input'?'输入':'输出'}</button>`).join('')}</nav>
+        <div class="cap-pair"><section class="cap-input"><h3>客户端输入</h3>${capBody(d.clientInput,empty)}</section><section class="cap-output"><h3>客户端收到的响应</h3>${capBody(d.clientOutput,empty)}</section></div>
+        <h3>上游尝试</h3>${(d.attempts || []).map((a,i)=>`<details ${i===0?'open':''}><summary>第 ${i+1} 次尝试 · HTTP ${escapeHtml(a.statusCode ?? '未知')}</summary><div class="cap-pair"><section><h4>上游请求</h4>${capBody(a.input,empty)}</section><section><h4>上游响应</h4>${capBody(a.output,empty)}</section></div></details>`).join('') || '<p class="muted">无已记录的上游尝试</p>'}
+        </article>`;
+    }
+    async function openCaptureDetail(button) {
+      const requestId = button.dataset.captureId;
+      const version = ++detailVersion;
+      captureDetailOpen = true;
+      cap('detailDrawerTitle').textContent = '采集详情';
+      cap('detailDrawerSubtitle').textContent = requestId;
+      cap('detailDrawerContent').textContent = '正在读取原文…';
+      setDrawer(cap('detailDrawer'),true,button);
+      try {
+        const result = await fetchJson(`${captureApi}/${encodeURIComponent(rawCaptureState.sessionId)}/requests/${encodeURIComponent(requestId)}`, {cache:'no-store'});
+        if (detailVersion !== version) return;
+        const d = result.data;
+        cap('detailDrawerSubtitle').textContent = `${requestId} · ${d.model || '模型未知'} · HTTP ${d.statusCode ?? '未知'}`;
+        cap('detailDrawerContent').innerHTML = captureDetailHtml(d);
+      } catch (error) {
+        if (detailVersion === version) cap('detailDrawerContent').textContent = `详情读取失败：${error.message}`;
+      }
+    }
+    cap('newCapture').addEventListener('click',openCaptureForm);
+    cap('captureSearch').addEventListener('input',renderCaptureKeys);
+    cap('toolsDrawer').addEventListener('click',event=>{
+      const add = event.target.closest('[data-add-hash]'), remove = event.target.closest('[data-remove-hash]');
+      if (!add && !remove) return;
+      if (add && selectedHashes.size < 2) selectedHashes.add(add.dataset.addHash);
+      if (remove) selectedHashes.delete(remove.dataset.removeHash);
+      cap('captureSearch').value='';
+      renderCaptureKeys();
+      cap('captureSearch').focus();
+    });
+    cap('captureRows').addEventListener('click',event=>{
+      const row = event.target.closest('[data-capture-id]');
+      if (row) openCaptureDetail(row);
+    });
+    cap('detailDrawerContent').addEventListener('click', event=>{
+      const tab=event.target.closest('[data-body-tab]');
+      if (!tab) return;
+      tab.closest('.cap-evidence').dataset.tab=tab.dataset.bodyTab;
+      tab.parentNode.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b===tab)));
+    });
+    cap('captureFilters').addEventListener('click',event=>{
+      const button=event.target.closest('[data-capture-filter]');
+      if (!button) return;
+      captureFilter=button.dataset.captureFilter;
+      captureOffset=0;
+      renderCaptureFilters();
+      cap('captureFilters').querySelector('[aria-pressed="true"]').focus();
+      refreshCapturePage();
+    });
+    cap('captureSession').addEventListener('click',event=>{
+      if (event.target.closest('[data-view-requests]')) cap('captureList').scrollIntoView();
+    });
+    cap('refreshCapture').addEventListener('click',refreshCapturePage);
+    cap('backToAudit').addEventListener('click',()=>{showView('audit');cap('openTools').focus()});
+    cap('capturePrev').addEventListener('click',()=>{captureOffset=Math.max(0,captureOffset-pageSize);refreshCapturePage()});
+    cap('captureNext').addEventListener('click',()=>{captureOffset+=pageSize;refreshCapturePage()});
+    renderCaptureFilters();
+    setInterval(()=>{
+      if (!refreshInFlight && !document.hidden && !cap('captureWorkspace').hidden && rawCaptureState?.enabled && !document.querySelector('.drawer.open')) refreshCapturePage();
+    }, 5000);
+
+
+/* CAPTURE_CONTROLLER */
     async function loadKeyOptions() {
       const select = document.getElementById('keySelect');
       try {
@@ -1195,8 +1360,7 @@
         }
       } catch (error) {
         select.innerHTML = '<option value="">key 列表加载失败，手动输入完整 key</option>';
-        renderRawCaptureKeySelect([]);
-        document.getElementById('rawCaptureManualHelp').textContent = 'key 列表加载失败。仍可手动输入完整采集 key，页面会本地计算 hash 后提交。';
+        document.getElementById('captureChoices').textContent = '业务 Key 列表读取失败，请刷新重试。';
         setStatus(`key 列表加载失败：${error.message}。通常是未登录管理端；仍可手动输入完整 key，本地计算 hash 后查询。`, true);
       }
     }
@@ -1437,6 +1601,7 @@
     }
 
     function openRequestDetail(event, trigger) {
+      cap('detailDrawerTitle').textContent = '请求详情';
       const detailNote = ({
         compact: ' · 本地限流，已保留精简明细',
         'luna-summary': ' · Luna 请求摘要',
@@ -1444,6 +1609,31 @@
       })[event.detailLevel] || '';
       document.getElementById('detailDrawerSubtitle').textContent = `${shortTime(event.timestamp)} · ${event.requestId || '无请求 ID'}${detailNote}`;
       document.getElementById('detailDrawerContent').innerHTML = detailHtml(event);
+      if (event.requestId && event.timestamp) {
+        const captureButton = document.createElement('button');
+        captureButton.type = 'button';
+        captureButton.className = 'btn btn-secondary';
+        captureButton.textContent = '查看采集原文';
+        document.getElementById('detailDrawerContent').appendChild(captureButton);
+        captureButton.addEventListener('click', async () => {
+          const version = ++detailVersion;
+          const params = new URLSearchParams({requestId:event.requestId, timestamp:event.timestamp});
+          captureButton.disabled = true;
+          captureDetailOpen = true;
+          try {
+            const response = await fetchJson('/api/request-audit/captured-request?' + params, {cache:'no-store'});
+            if (version !== detailVersion) return;
+            const evidence = document.createElement('section');
+            evidence.innerHTML = captureDetailHtml(response.data);
+            captureButton.replaceWith(evidence);
+            evidence.scrollIntoView();
+          } catch (error) {
+            if (version !== detailVersion) return;
+            captureButton.textContent = error.status === 404 ? '此请求没有可读取的采集原文' : '读取失败 · 点击重试';
+            captureButton.disabled = error.status === 404;
+          }
+        });
+      }
       setDrawer(document.getElementById('detailDrawer'), true, trigger);
     }
 
@@ -1557,19 +1747,20 @@
         throw new Error('登录已失效，正在跳转');
       }
       if (!response.ok || data.success === false) {
-        throw new Error(data.error?.message || `请求失败：HTTP ${response.status}`);
+        throw Object.assign(new Error(data.error?.message || `请求失败：HTTP ${response.status}`), {status: response.status});
       }
       return data;
     }
 
     function showView(view, trigger = null) {
-      if (view === 'capture') {
-        setDrawer(document.getElementById('toolsDrawer'), true, trigger || document.getElementById('openTools'));
-        if (location.hash !== '#capture') history.replaceState(null, '', '#capture');
-        return;
-      }
-      setDrawer(document.getElementById('toolsDrawer'), false);
-      if (location.hash !== '#audit') history.replaceState(null, '', '#audit');
+      const capture = view === 'capture';
+      document.querySelector('main > .workspace').hidden = capture;
+      document.getElementById('captureWorkspace').hidden = !capture;
+      document.getElementById('openTools').setAttribute('aria-pressed', String(capture));
+      if (!capture) closeCaptureDrawer();
+      const hash = capture ? '#capture' : '#audit';
+      if (location.hash !== hash) history.replaceState(null, '', hash);
+      if (capture && localStorage.getItem('authToken')) refreshCapturePage();
     }
 
     let queryVersion = 0, listVersion = 0, summaryVersion = 0;
@@ -1707,21 +1898,22 @@
     window.addEventListener('hashchange', () => showView(location.hash.replace('#', '')));
     showView(location.hash.replace('#', ''));
     document.getElementById('openTools').addEventListener('click', event => showView('capture', event.currentTarget));
-    document.getElementById('closeToolsDrawer').addEventListener('click', () => showView('audit'));
-    document.getElementById('closeDetailDrawer').addEventListener('click', () => setDrawer(document.getElementById('detailDrawer'), false));
-    document.getElementById('drawerBackdrop').addEventListener('click', () => {
-      setDrawer(document.getElementById('detailDrawer'), false);
-      showView('audit');
-    });
+    function closeCaptureDrawer() {
+      detailVersion++;
+      const drawer = document.querySelector('.drawer.open');
+      if (drawer) setDrawer(drawer, false);
+      if (captureDetailOpen) document.getElementById('detailDrawerContent').replaceChildren();
+      captureDetailOpen = false;
+    }
+    document.getElementById('closeToolsDrawer').addEventListener('click', closeCaptureDrawer);
+    document.getElementById('closeDetailDrawer').addEventListener('click', closeCaptureDrawer);
+    document.getElementById('drawerBackdrop').addEventListener('click', closeCaptureDrawer);
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape') {
-        setDrawer(document.getElementById('detailDrawer'), false);
-        showView('audit');
-      }
+      if (event.key === 'Escape') closeCaptureDrawer();
       if (event.key === 'Tab') {
         const drawer = document.querySelector('.drawer.open');
         if (!drawer) return;
-        const focusable = [...drawer.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+        const focusable = [...drawer.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])')].filter(el => el.getClientRects().length);
         if (!focusable.length) return;
         const first = focusable[0];
         const last = focusable.at(-1);
@@ -1738,7 +1930,7 @@
     for (const id of ['since', 'until']) document.getElementById(id).addEventListener('change', () => {
       document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
     });
-    document.getElementById('saveRawCapture').addEventListener('click', saveRawCaptureSettings);
+    document.getElementById('captureForm').addEventListener('submit', saveRawCaptureSettings);
     document.querySelectorAll('.preset-btn').forEach(button => {
       button.addEventListener('click', () => {
         document.querySelectorAll('.preset-btn').forEach(item => item.classList.toggle('active', item === button));
@@ -1758,20 +1950,6 @@
         setStatus('已选择 key。完整 key 不会显示在输入框中，查询时使用该 key 的 hash。');
       } else {
         setStatus('已选择全部 Key；也可在高级筛选中手动输入完整 Key。');
-      }
-    });
-    document.getElementById('rawCaptureKeySelect').addEventListener('change', event => {
-      if (event.target.value) {
-        document.getElementById('rawCaptureKeyInput').value = '';
-        document.getElementById('rawCaptureManualHelp').textContent = '已选择 key。保存时只提交该 key 的 hash，不提交完整 key。';
-      } else {
-        document.getElementById('rawCaptureManualHelp').textContent = '选择关闭后保存即可关闭采集；也可手动输入完整采集 key 开启。';
-      }
-    });
-    document.getElementById('rawCaptureKeyInput').addEventListener('input', event => {
-      if (event.target.value.trim()) {
-        document.getElementById('rawCaptureKeySelect').value = '';
-        document.getElementById('rawCaptureManualHelp').textContent = '将使用手动输入的完整 key 在浏览器本地计算 hash 后保存。';
       }
     });
     for (const id of ['keySelect', 'keyInput', 'modelFilter', 'outcome', 'since', 'until', 'clientIp', 'requestPath', 'credential', 'providerFilter', 'modelMismatch']) {
@@ -1801,7 +1979,8 @@
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
-      Promise.allSettled([loadKeyOptions(), loadRawCaptureStatus()]).then(() => loadAudit());
+      loadKeyOptions();
+      loadAudit();
     }
   </script>
 </body>

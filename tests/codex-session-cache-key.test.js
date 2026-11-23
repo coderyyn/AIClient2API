@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import requestContext from '../src/utils/context.js';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { getPluginManager } from '../src/core/plugin-manager.js';
 import { getProviderPoolManager } from '../src/services/service-manager.js';
@@ -254,10 +255,10 @@ describe('Codex session cache key handling', () => {
         });
 
         try {
-            const body = await service.prepareRequestBody('gpt-5.5', {
+            const body = await requestContext.run({ requestId: 'request-degraded' }, () => service.prepareRequestBody('gpt-5.5', {
                 input: [{ role: 'user', content: 'fallback request' }],
                 client_metadata: { session_id: 'session-fallback' }
-            }, true);
+            }, true));
             const executeHook = getPluginManager.mock.results.at(-1).value.executeHook;
 
             expect(body.prompt_cache_key).toBeTruthy();
@@ -270,34 +271,26 @@ describe('Codex session cache key handling', () => {
         }
     });
 
-    test('emits the exact prepared upstream request for execution-local auditing', async () => {
-        const service = new CodexApiService({
-            MODEL_PROVIDER: 'openai-codex-oauth',
-            uuid: 'provider-a',
-            potluckApiKey: 'maki_scope',
-            _monitorRequestId: 'request-audit-1'
-        });
-
-        try {
-            const original = {
-                input: [{ role: 'user', content: 'audit this prompt' }],
-                prompt_cache_key: 'client-key'
-            };
-            const prepared = await service.prepareRequestBody('gpt-5.5', original, true);
-            const executeHook = getPluginManager.mock.results.at(-1).value.executeHook;
-
+    test('interleaved calls on one adapter associate prepared content with the calling request and Key hash', async () => {
+        const service = new CodexApiService({ uuid: 'provider-a', _monitorRequestId: 'stale', potluckApiKey: 'stale' });
+        const executeHook = jest.fn();
+        getPluginManager.mockReturnValue({ executeHook });
+        let release;
+        const wait = new Promise(resolve => { release = resolve; });
+        const prepare = (id, barrier) => requestContext.run({ requestId: id, captureKeyHash: `hash-${id}` }, async () => {
+            await barrier;
+            const input = [{ role: 'user', content: id }];
+            const body = await service.prepareRequestBody('gpt-5.5', { input }, true);
             expect(executeHook).toHaveBeenCalledWith('onUpstreamRequestPrepared', expect.objectContaining({
-                requestId: 'request-audit-1',
-                potluckApiKey: 'maki_scope',
-                providerUuid: 'provider-a',
-                model: 'gpt-5.5',
-                clientPromptCacheKey: 'client-key',
-                finalPromptCacheKey: prepared.prompt_cache_key,
-                originalRequestBody: original,
-                upstreamRequestBody: prepared
+                requestId: id, captureKeyHash: `hash-${id}`, originalRequestBody: { input }, upstreamRequestBody: body
             }));
-        } finally {
-            service.stopCacheCleanup();
-        }
+        });
+        try {
+            const first = prepare('first', wait);
+            await prepare('second');
+            release();
+            await first;
+            expect(executeHook.mock.calls.map(([,ctx]) => ctx.potluckApiKey)).not.toContain('stale');
+        } finally { release(); service.stopCacheCleanup(); }
     });
 });

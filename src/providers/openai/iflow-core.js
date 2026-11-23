@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 /**
  * iFlow API Service
  *
@@ -804,7 +805,8 @@ export class IFlowApiService {
         const processedBody = preprocessRequestBody(body, model, this.config);
 
         try {
-            const response = await this.axiosInstance.post(endpoint, processedBody, {
+            const response = await sendCapturedRequest(this.axiosInstance, {
+                method: 'post', url: endpoint, data: processedBody,
                 headers: this._getHeaders(false)
             });
             return response.data;
@@ -894,7 +896,8 @@ export class IFlowApiService {
         const processedBody = preprocessRequestBody({ ...body, stream: true }, model, this.config);
 
         try {
-            const response = await this.axiosInstance.post(endpoint, processedBody, {
+            const response = await sendCapturedRequest(this.axiosInstance, {
+                method: 'post', url: endpoint, data: processedBody,
                 responseType: 'stream',
                 headers: this._getHeaders(true)
             });

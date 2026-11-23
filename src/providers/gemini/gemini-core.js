@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import { OAuth2Client } from 'google-auth-library';
 import logger from '../../utils/logger.js';
@@ -573,7 +574,7 @@ export class GeminiApiService {
                 body: JSON.stringify(body),
             };
             this._applySidecar(requestOptions);
-            const res = await this.authClient.request(requestOptions);
+            const res = await sendCapturedRequest(this.authClient, requestOptions);
             return res.data;
         } catch (error) {
             const status = error.response?.status;
@@ -661,7 +662,7 @@ export class GeminiApiService {
                 body: JSON.stringify(body),
             };
             this._applySidecar(requestOptions);
-            const res = await this.authClient.request(requestOptions);
+            const res = await sendCapturedRequest(this.authClient, requestOptions);
             if (res.status !== 200) {
                 let errorBody = '';
                 for await (const chunk of res.data) errorBody += chunk.toString();

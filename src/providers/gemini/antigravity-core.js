@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import { OAuth2Client } from 'google-auth-library';
@@ -1855,7 +1856,7 @@ export class AntigravityApiService {
             }
 
             this._applySidecar(requestOptions);
-            const res = await this.authClient.request(requestOptions);
+            const res = await sendCapturedRequest(this.authClient, requestOptions);
             return res.data;
         } catch (error) {
             const status = error.response?.status;
@@ -2011,7 +2012,7 @@ export class AntigravityApiService {
 
             let res;
             try {
-                res = await this.authClient.request(requestOptions);
+                res = await sendCapturedRequest(this.authClient, requestOptions);
             } catch (error) {
                 if (firstByteTimedOut) {
                     const timeoutError = new Error(`[Antigravity] Stream first byte timeout after ${firstByteTimeoutMs}ms.`);

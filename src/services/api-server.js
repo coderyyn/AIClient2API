@@ -1048,7 +1048,9 @@ const shutdownHandlers = registerWorkerShutdownHandlers({
             return true;
         }
         if (message.type === 'request_audit_raw_capture_sync_status' && RUNTIME_WORKER_ROLE === 'control') {
-            globalThis.rawCaptureConfigSyncStatus = message;
+            if (Number(message.currentRevision) >= Number(globalThis.rawCaptureConfigSyncStatus?.currentRevision || 0)) {
+                globalThis.rawCaptureConfigSyncStatus = message;
+            }
             return true;
         }
         if (message.type === 'runtime_hook' && RUNTIME_WORKER_ROLE === 'control') {

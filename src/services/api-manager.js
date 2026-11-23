@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import requestContext from '../utils/context.js';
 import {
     handleModelListRequest,
     handleContentGenerationRequest,
@@ -1044,6 +1046,14 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
     try {
         form = retryContext?.parsedForm ?? await parseMultipartForm(req);
         const { fields, files } = form;
+        const capture = requestContext.get('ioCapture');
+        if (capture && !retryContext?.parsedForm) {
+            const attachments = form.fileEntries.map(({name, file}) => ({
+                name, type: file.mimetype, bytes: file.buffer.length,
+                sha256: createHash('sha256').update(file.buffer).digest('hex')
+            }));
+            capture.input({ ...fields, attachments }, Number(req.headers['content-length']) || undefined);
+        }
         CONFIG._codexCacheAffinityScope = extractCodexCacheAffinityScope(fields);
 
         model = fields.model || 'gpt-image-2';

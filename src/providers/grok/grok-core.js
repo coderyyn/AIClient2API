@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
 import * as http from 'http';
@@ -196,7 +197,7 @@ export class GrokApiService {
     /**
      * 统一的 Axios 请求封装
      */
-    async _request(options) {
+    async _request(options, captureGeneration = false) {
         const {
             method = 'post',
             url,
@@ -219,7 +220,7 @@ export class GrokApiService {
         
         this._applySidecar(axiosConfig);
 
-        return await axios(axiosConfig);
+        return captureGeneration ? sendCapturedRequest(axios, axiosConfig) : axios(axiosConfig);
     }
 
     /**
@@ -430,7 +431,7 @@ export class GrokApiService {
                 headers,
                 data: payload,
                 timeout: 30000
-            });
+            }, true);
             const postId = response.data?.post?.id;
             if (postId) logger.info(`[Grok Post] Media post created: ${postId} (type=${mediaType})`);
             return postId;
@@ -452,7 +453,7 @@ export class GrokApiService {
                 url: `${this.baseUrl}/rest/media/video/upscale`,
                 data: { videoId },
                 timeout: 30000
-            });
+            }, true);
             return response.data?.hdMediaUrl || videoUrl;
         } catch (error) { return videoUrl; }
     }
@@ -473,7 +474,7 @@ export class GrokApiService {
                 url: `${this.baseUrl}/rest/media/post/create-link`,
                 headers,
                 data: payload
-            });
+            }, true);
             const shareLink = response.data?.shareLink;
             if (shareLink) {
                 // 从 shareLink 中提取 ID (通常与输入的 postId 一致)
@@ -1240,7 +1241,7 @@ export class GrokApiService {
                 url: `${this.baseUrl}/rest/app-chat/upload-file`,
                 data: { fileName: `file.${mime.split("/")[1] || "bin"}`, fileMimeType: mime, content: b64 },
                 timeout: 30000
-            });
+            }, true);
             return response.data;
         } catch (error) { return null; }
     }
@@ -1315,7 +1316,7 @@ export class GrokApiService {
                 responseType: 'stream',
                 timeout: 60000,
                 maxRedirects: 0
-            });
+            }, true);
             const rl = readline.createInterface({ input: response.data, terminal: false });
             const fallbackResponseId = uuidv4();
             let lastResponseId = fallbackResponseId;

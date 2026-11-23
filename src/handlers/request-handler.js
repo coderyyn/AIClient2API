@@ -1,3 +1,5 @@
+import { registerAuditCapture } from '../plugins/request-audit/capture-runtime.js';
+import { attachCapture } from '../utils/request-io-capture.js';
 import { mainlandRequired, evaluateMainlandPolicy } from '../utils/mainland-country-policy.js';
 import { requiresManagementAuthentication, isOnlinePluginInstallPath, onlinePluginInstallationEnabled, rejectOnlinePluginInstall } from '../utils/management-access-policy.js';
 import { checkAuth } from '../ui-modules/auth.js';
@@ -248,6 +250,13 @@ export function createRequestHandler(config, providerPoolManager) {
                 if(mainlandRequired(currentConfig))currentConfig.REQUEST_AUDIT_NETWORK_METADATA_ENABLED=true;
                 runtimeRequest.setMetadata({ providerType: currentConfig.MODEL_PROVIDER });
                 const auditLifecycle = instrumentResponseForAudit(res, async ({ normalizedPath, response, errorClass }) => {
+                    if (requestStore.ioCapture) {
+                        try {
+                            const observed = requestStore.requestAudit.attempts || [];
+                            requestStore.ioCapture.finish({ ...response, expectedAttempts: observed.length })
+                                ?.catch(() => logger.warn('[RequestAudit] Failed to finalize capture'));
+                        } catch { logger.warn('[RequestAudit] Failed to finalize capture'); }
+                    }
                     try {
                         await completeOpenAIQuotaBusiness(requestStore, response, errorClass);
                     } catch {
@@ -311,6 +320,18 @@ export function createRequestHandler(config, providerPoolManager) {
                     if (clientBusiness) {
                         auditLifecycle.markEligible();
                         requestStore.requestAudit.potluckKeyHash = hashKeyId(clientKey);
+                        requestStore.captureKeyHash = `sha256:${requestStore.requestAudit.potluckKeyHash.slice(0, 16)}`;
+                        if (isAuditableModelRequest(method, path)) {
+                            try {
+                                const registration = registerAuditCapture(currentConfig, {
+                                    requestId, keyHash: requestStore.captureKeyHash, path
+                                });
+                                if (registration) {
+                                    requestStore.ioCapture = attachCapture(res, registration);
+                                    if (method === 'GET') requestStore.ioCapture.input(null, 0);
+                                }
+                            } catch { logger.warn('[RequestAudit] Capture registration failed'); }
+                        }
                         if (mainlandRequired(currentConfig)) {
                             const decision = evaluateMainlandPolicy(currentConfig, network.clientIp);
                             requestStore.requestAudit.mainlandPolicy = { allowed:decision.allowed, code:decision.code, version:decision.version, sha256:decision.sha256, ...(decision.allowlistSha256?{allowlistSha256:decision.allowlistSha256,asn:decision.asn}: {}) };

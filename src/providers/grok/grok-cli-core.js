@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
@@ -1370,7 +1371,7 @@ export class GrokCliApiService {
             };
             this._applySidecar(axiosRequestConfig);
 
-            const response = await axios.request(axiosRequestConfig);
+            const response = await sendCapturedRequest(axios, axiosRequestConfig);
             return this.parseNonStreamResponse(response.data);
         } catch (error) {
             await this.handleRequestError(error, 'non-stream');
@@ -1413,7 +1414,7 @@ export class GrokCliApiService {
             };
             this._applySidecar(axiosRequestConfig);
 
-            const response = await axios.request(axiosRequestConfig);
+            const response = await sendCapturedRequest(axios, axiosRequestConfig);
             yield* this.parseSSEStream(response.data);
         } catch (error) {
             await this.handleRequestError(error, 'stream');
@@ -1435,7 +1436,7 @@ export class GrokCliApiService {
             this._applySidecar(axiosRequestConfig);
 
             logger.info(`[Grok CLI] Image request model=${model}, endpoint=${endpointPath}, response_format=${body.response_format}`);
-            const response = await axios.request(axiosRequestConfig);
+            const response = await sendCapturedRequest(axios, axiosRequestConfig);
             return this.normalizeImageResponse(response.data, model);
         } catch (error) {
             await this.handleRequestError(error, endpointPath === XAI_IMAGES_EDITS_PATH ? 'image-edit' : 'image-generation');
@@ -1518,7 +1519,7 @@ export class GrokCliApiService {
             this._applySidecar(axiosRequestConfig);
 
             logger.info(`[Grok CLI] Video request model=${selectedModel}, endpoint=${endpointPath}`);
-            const response = await axios.request(axiosRequestConfig);
+            const response = await sendCapturedRequest(axios, axiosRequestConfig);
             return this.normalizeVideoResponse(response.data, selectedModel);
         } catch (error) {
             const mode = endpointPath === XAI_VIDEOS_EDITS_PATH
@@ -1553,7 +1554,7 @@ export class GrokCliApiService {
             };
             this._applySidecar(axiosRequestConfig);
 
-            const response = await axios.request(axiosRequestConfig);
+            const response = await sendCapturedRequest(axios, axiosRequestConfig);
             return this.normalizeVideoResponse(response.data);
         } catch (error) {
             await this.handleRequestError(error, 'video-status');

@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder';
 import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
 import { resolveClientNetwork } from './client-network.js';
 export { MODEL_PROTOCOL_PREFIX, MODEL_PROVIDER } from './constants.js';
@@ -1983,11 +1984,13 @@ export function getClientIp(req, config = {}, options = {}) {
  */
 export function getRequestBody(req, options = {}) {
     return new Promise((resolve, reject) => {
+        const decoder = new StringDecoder('utf8');
         let body = '';
         let receivedBytes = 0;
         let settled = false;
         let bodyIncompleteRecorded = false;
         const runtimeRequest = requestContext.get('runtimeRequest');
+        const capture = requestContext.get('ioCapture');
         const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_REQUEST_BODY_MAX_BYTES;
 
         // 1. Quick check Content-Length header
@@ -2013,6 +2016,7 @@ export function getRequestBody(req, options = {}) {
         const rejectTooLarge = (error) => {
             if (settled) return;
             settled = true;
+            capture?.invalidInput(receivedBytes, 'body_too_large');
             if (typeof req.resume === 'function') {
                 req.resume();
             }
@@ -2021,7 +2025,7 @@ export function getRequestBody(req, options = {}) {
 
         req.on('data', chunk => {
             if (settled) return;
-            receivedBytes += chunk.length;
+            receivedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
             if (maxBytes && receivedBytes > maxBytes) {
                 const error = new Error(`Request body too large. Maximum size is ${maxBytes} bytes.`);
                 error.statusCode = 413;
@@ -2029,7 +2033,7 @@ export function getRequestBody(req, options = {}) {
                 rejectTooLarge(error);
                 return;
             }
-            body += chunk.toString();
+            body += typeof chunk === 'string' ? chunk : decoder.write(chunk);
         });
         // Event callbacks run outside the request's async context, so the runtime handle
         // has to be captured here or the body stages are never recorded.
@@ -2037,6 +2041,7 @@ export function getRequestBody(req, options = {}) {
         const recordBodyIncomplete = () => {
             if (settled || bodyIncompleteRecorded) return;
             bodyIncompleteRecorded = true;
+            capture?.invalidInput(receivedBytes, 'input_interrupted');
             runtimeRequest?.mark?.('bodyAbortedMs');
             runtimeRequest?.setMetadata?.({ requestBodyReceivedBytes: receivedBytes, requestBodyComplete: false });
         };
@@ -2046,8 +2051,10 @@ export function getRequestBody(req, options = {}) {
             if (settled) return;
             settled = true;
             runtimeRequest?.setMetadata?.({ requestBodyReceivedBytes: receivedBytes, requestBodyComplete: true });
+            body += decoder.end();
             if (!body) {
                 runtimeRequest?.mark?.('bodyParsed');
+                capture?.input({}, 0);
                 return resolve({});
             }
             try {
@@ -2055,9 +2062,11 @@ export function getRequestBody(req, options = {}) {
                     requestBodyBytes: Buffer.byteLength(body)
                 });
                 const parsed = JSON.parse(body);
+                capture?.input(parsed, receivedBytes);
                 runtimeRequest?.mark?.('bodyParsed');
                 resolve(parsed);
             } catch (error) {
+                capture?.invalidInput(receivedBytes, 'invalid_json');
                 reject(new Error("Invalid JSON in request body."));
             }
         });

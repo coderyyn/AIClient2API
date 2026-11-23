@@ -8,6 +8,8 @@ import { buildBoundedRawCaptureEvent, RequestAuditRawCaptureStore, shouldCapture
 import { GptRequestStore } from './gpt-request-store.js';
 import { GptDiagnosticsRunner } from './gpt-diagnostics.js';
 import { isCodexTextAudit } from './capture-status.js';
+import { initCaptureRuntime, closeCaptureRuntime, captureController, useCaptureSession, cleanCaptureSessions } from './capture-runtime.js';
+import { setCaptureSessionController } from './capture-api.js';
 
 const pendingUsage = new Map();
 const pendingAuditContexts = new Map();
@@ -465,6 +467,7 @@ function scheduleAuditCleanup() {
     return runCleanupTasks([
         () => store.cleanup(),
         () => gptRequestStore?.cleanup?.(),
+        () => cleanCaptureSessions(),
         async () => {
             await rawCaptureStore?.cleanup?.();
             await createRawCaptureController().getStatus();
@@ -539,6 +542,7 @@ function createRawCaptureController() {
 export function applyRawCaptureRuntimeConfig(event = {}) {
     if (event.type !== 'request_audit_raw_capture_sync') return { applied: false, revision: rawCaptureRevision };
     if (Number(event.revision) <= rawCaptureRevision) return { applied: false, revision: rawCaptureRevision };
+    if (event.captureSession) useCaptureSession(event.captureSession);
     createRawCaptureController().updateOptions({ ...(event.options || {}), revision: event.revision });
     return { applied: true, revision: rawCaptureRevision };
 }
@@ -651,6 +655,22 @@ const requestAuditPlugin = {
         rawCaptureEventSink = config._requestAuditRawCaptureEventSink || null;
         rawCaptureConfigTarget = config;
         setRawCaptureController(createRawCaptureController());
+        if (enabled) {
+            initCaptureRuntime(config);
+            setCaptureSessionController(captureController(async session => {
+                if (rawCaptureOptions.enabled) await disableRawCapture('superseded');
+                rawCaptureRevision = Math.max(rawCaptureRevision + 1, Date.now());
+                globalThis.rawCaptureConfigSyncStatus = {
+                    currentRevision:rawCaptureRevision, pendingWorkerCount:rawCaptureEventSink ? null : 0
+                };
+                rawCaptureEventSink?.({
+                    type: 'request_audit_raw_capture_sync',
+                    revision: rawCaptureRevision,
+                    options: {enabled:false},
+                    captureSession: {enabled:session.enabled, keyHashes:session.keyHashes, expiresAt:session.expiresAt}
+                });
+            }, (requestId, timestamp) => rawCaptureStore?.readLegacy?.(requestId, timestamp)));
+        }
         if (config._requestAuditExecutionLocalOnly === true) {
             store = config._requestAuditStore || null;
             logger.info(`[Request Audit] Initialized execution-local raw capture enabled=${enabled}`);
@@ -737,6 +757,7 @@ const requestAuditPlugin = {
             analyzerRunOnInitHandle = null;
         }
         setRawCaptureController(null);
+        setCaptureSessionController(null);
 
         const analyzerDrain = analyzerRunner?.stop?.() || Promise.resolve({ failureCount: 0 });
         analyzerRunner = null;
@@ -749,6 +770,7 @@ const requestAuditPlugin = {
                 recordAuditLoss('analyzer failure', analyzerResult.failureCount);
             }
             rawCaptureStore = null;
+            await closeCaptureRuntime();
             rawCaptureOptions = { enabled: false, keyHashes: [] };
             rawCaptureEventSink = null;
             rawCaptureConfigTarget = null;
@@ -777,7 +799,9 @@ const requestAuditPlugin = {
                 schemaVersion: 1,
                 requestId: getRequestId(context),
                 timestamp: new Date().toISOString(),
-                potluckKey: maskPotluckKey(context.potluckApiKey),
+                potluckKey: /^sha256:[a-f0-9]{16}$/.test(context.captureKeyHash)
+                    ? {present:true, hash:context.captureKeyHash, prefix:null}
+                    : maskPotluckKey(context.potluckApiKey),
                 request: {
                     model: context.model || null,
                     providerUuidHash: hashSecret(context.providerUuid),

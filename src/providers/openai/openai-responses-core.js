@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import { validateMixedSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
 import requestContext from '../../utils/context.js';
@@ -79,7 +80,7 @@ export class OpenAIResponsesApiService {
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
                 throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
             }
@@ -151,7 +152,7 @@ export class OpenAIResponsesApiService {
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
             const decoder = new StringDecoder('utf8');

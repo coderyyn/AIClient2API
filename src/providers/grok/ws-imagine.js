@@ -1,3 +1,4 @@
+import requestContext from '../../utils/context.js';
 import WebSocket from 'ws';
 import logger from '../../utils/logger.js';
 import { v4 as uuidv4 } from 'uuid';
@@ -47,6 +48,7 @@ export class ImagineWebSocketService {
 
         logger.debug(`[Grok WS] Connecting to ${this.wsUrl} for prompt: ${prompt.substring(0, 50)}...`);
 
+        const attempt = requestContext.get('ioCapture')?.attempt({ method:'WS', url:this.wsUrl, frames:true });
         const ws = new WebSocket(this.wsUrl, {
             headers,
             agent,
@@ -58,7 +60,13 @@ export class ImagineWebSocketService {
         let done = false;
         let resolveNext = null;
 
+        const sendFrame = value => {
+            const frame = JSON.stringify(value);
+            ws.send(frame);
+            if (attempt) { attempt.input.append(frame); attempt.input.append('\n'); }
+        };
         ws.on('open', () => {
+            if (attempt) attempt.httpStatus = 101;
             logger.debug(`[Grok WS] Connected. Sending reset and imagine request.`);
             
             // 遵循协议：首先发送重置消息
@@ -70,7 +78,7 @@ export class ImagineWebSocketService {
                     "content": [{ "type": "reset" }]
                 }
             };
-            ws.send(JSON.stringify(resetPayload));
+            sendFrame(resetPayload);
 
             // 延迟 50ms 发送实际生成请求 (模拟浏览器行为)
             setTimeout(() => {
@@ -100,11 +108,12 @@ export class ImagineWebSocketService {
                         ]
                     }
                 };
-                ws.send(JSON.stringify(payload));
+                sendFrame(payload);
             }, 50);
         });
 
         ws.on('message', (data) => {
+            if (attempt) { attempt.output.append(data); attempt.output.append('\n'); }
             try {
                 const msg = JSON.parse(data.toString());
                 queue.push(msg);
@@ -127,6 +136,7 @@ export class ImagineWebSocketService {
         });
 
         ws.on('error', (err) => {
+            if (attempt) attempt.output.reason = 'upstream_stream_error';
             logger.error(`[Grok WS] WebSocket error: ${err.message}`);
             queue.push({ type: 'error', error: err.message });
             done = true;

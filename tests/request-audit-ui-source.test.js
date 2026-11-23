@@ -35,17 +35,15 @@ describe('request audit workspace source', () => {
     expect(html).not.toContain('colspan="13"');
   });
 
-  test('isolates raw capture in advanced tools and preserves the legacy hash', () => {
-    expect(html).toContain('id="openTools"');
-    expect(html).toContain('id="toolsDrawer"');
-    expect(html).toContain('高风险操作与日常审计隔离');
-    expect(html).toContain('/api/request-audit/raw-capture');
-    expect(html).toContain('rawCaptureKeySelect');
-    expect(html).toContain('rawCaptureKeyInput');
-    expect(html).toContain('resolveRawCaptureKeyHash');
-    expect(html).toContain("view === 'capture'");
-    expect(html).toContain("'#capture'");
-    expect(html).toContain('会保存原始 prompt');
+  test('uses real session status and hash-bound selection in the themed capture workspace', () => {
+    for (const text of ['id="captureWorkspace"', 'id="toolsDrawer"', '/api/request-audit/capture-session',
+      'id="captureSearch"', 'data-add-hash', 'name="duration"', '原文保留期', '按相同设置新建',
+      '旧版未采集', 'data-body-tab', 'fa-shield-halved', 'var(--primary-10)', "'#capture'"]) {
+      expect(html).toContain(text);
+    }
+    for (const stale of ['rawCaptureKeyInput', 'maxFiles: 100', 'ttlMinutes', '高风险操作与日常审计隔离']) {
+      expect(html).not.toContain(stale);
+    }
   });
 
   test('authenticates every audit request, auto-loads, and supports responsive keyboard interaction', () => {
@@ -53,7 +51,7 @@ describe('request audit workspace source', () => {
     expect(html).toContain("localStorage.getItem('authToken')");
     expect(html).toContain('response.status === 401');
     expect(html).toContain('/login.html?returnUrl=');
-    expect(html).toContain('Promise.allSettled([loadKeyOptions(), loadRawCaptureStatus()]).then(() => loadAudit())');
+    expect(html).toContain('loadKeyOptions();');
     expect(html).toContain("event.key === 'Escape'");
     expect(html).toContain("event.key === 'Tab'");
     expect(html).toContain('@media (max-width: 860px)');

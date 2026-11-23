@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
@@ -1761,7 +1762,7 @@ async saveCredentialsToFile(filePath, newData) {
             const releaseThrottle = await acquireKiroRequestSlot(this.config);
             let response;
             try {
-                response = await this.axiosInstance.request(axiosConfig);
+                response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             } finally {
                 releaseThrottle();
             }
@@ -2341,7 +2342,7 @@ async saveCredentialsToFile(filePath, newData) {
             };
             this._applySidecar(axiosConfig);
             releaseThrottle = await acquireKiroRequestSlot(this.config);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             stream = response.data;
             let buffer = '';

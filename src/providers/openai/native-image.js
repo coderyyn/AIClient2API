@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { StringDecoder } from 'node:string_decoder';
 import crypto from 'node:crypto';
 
@@ -68,7 +69,7 @@ export function nativeImageChatResponse(response) {
         choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: response.usage };
 }
 export async function* streamNativeImages(client, config, model) {
-    const response = await client.request({ ...config, data: { ...config.data, stream: true }, responseType: 'stream' });
+    const response = await sendCapturedRequest(client, { ...config, data: { ...config.data, stream: true }, responseType: 'stream' });
     let buffer = '';
     const decoder = new StringDecoder('utf8');
     const images = [];

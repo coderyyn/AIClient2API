@@ -69,3 +69,17 @@ describe('request body read observability', () => {
         expect(event.runtime.requestBody).toEqual({ contentLength: 1000, receivedBytes: 9, complete: false });
     });
 });
+
+test('client capture receives intact multibyte input when the UTF-8 sequence crosses chunks', async () => {
+    const req = new EventEmitter();
+    const input = {model:'fixture',prompt:'测试'};
+    const bytes = Buffer.from(JSON.stringify(input));
+    const split = bytes.indexOf(Buffer.from('测')) + 1;
+    const capture = { input: jest.fn() };
+    const pending = requestContext.run({ioCapture:capture}, () => getRequestBody(req));
+    req.emit('data', bytes.subarray(0,split));
+    req.emit('data', bytes.subarray(split));
+    req.emit('end');
+    expect(await pending).toEqual(input);
+    expect(capture.input).toHaveBeenCalledWith(input,bytes.length);
+});

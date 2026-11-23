@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
@@ -743,7 +744,7 @@ export class QwenApiService {
             };
             this._applySidecar(requestConfig);
             
-            const response = await instance.request(requestConfig);
+            const response = await sendCapturedRequest(instance, requestConfig);
             return response.data;
 
         } catch (error) {

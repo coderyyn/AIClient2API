@@ -3,14 +3,16 @@
 import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { chromium } from 'playwright';
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const output = process.argv[2];
 if (output) await mkdir(output, { recursive: true });
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_EXECUTABLE });
 const page = await browser.newPage({ viewport: { width: 1680, height: 1100 } });
 const errors = [], calls = [], checks = [];
 let failList = false, failSummary = false, fallback = false, empty = false;
+const fixtureHash='sha256:1234567890abcdef';
+let session=null, captureSettings, captureRows=[];
 const pass = name => { checks.push(name); console.log(`PASS ${name}`); };
 page.on('pageerror', error => errors.push(error.message));
 const event = i => ({
@@ -32,10 +34,31 @@ const event = i => ({
 await page.addInitScript(() => localStorage.setItem('authToken', 'mock-only'));
 await page.route('**/*', async route => {
   const url = new URL(route.request().url());
+  const iconFile = path.basename(url.pathname);
+  if (process.env.AUDIT_SMOKE_ICON_DIR && url.hostname === 'cdnjs.cloudflare.com' && ['all.min.css','fa-solid-900.woff2'].includes(iconFile)) {
+    return route.fulfill({body:await readFile(path.join(process.env.AUDIT_SMOKE_ICON_DIR,iconFile)),contentType:iconFile.endsWith('.css')?'text/css':'font/woff2',headers:{'Access-Control-Allow-Origin':'*'}});
+  }
   if (url.hostname !== 'audit.test') return route.fulfill({ status: 200, body: '' });
   const send = (data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(status === 200 ? { success: true, data } : { success: false, error: { message: '模拟加载失败' } }) });
-  if (url.pathname === '/api/potluck/keys') return send({ keys: [] });
-  if (url.pathname === '/api/request-audit/raw-capture') return send({ enabled: false, keyHashes: [] });
+  if (url.pathname === '/api/potluck/keys') return send({keys:[{name:'关键词 · 测试',maskedKey:'•••• 8708',keyRef:fixtureHash}]});
+  if (url.pathname === '/api/request-audit/captured-request') return send({requestId:'request-0',legacy:true,clientInput:{model:'demo'},attempts:[]});
+  if (url.pathname === '/api/request-audit/capture-session') {
+    if (route.request().method() === 'POST') {
+      captureSettings = route.request().postDataJSON();
+      session = {...captureSettings,sessionId:'round-1',enabled:true,retentionHours:24,startedAt:Date.now()-1000,expiresAt:Date.now()+1799000,
+        counts:{matched:6,queued:4,failed:2},usedBytes:0,pendingWorkerCount:0,lastMatchedAt:Date.now(),lastFailure:'queue_full'};
+    }
+    return send(session || {enabled:false});
+  }
+  if (url.pathname === '/api/request-audit/capture-session/round-1/requests') {
+    const filter=url.searchParams.get('filter');
+    const requests=captureRows.filter(r=>!filter || r.state===filter || String(r.statusCode)===filter);
+    return send({requests, total:requests.length});
+  }
+  if (url.pathname === '/api/request-audit/capture-session/round-1/requests/demo-400') {
+    return send({...captureRows[0],urlComparison:{clientUrl:'https://example.invalid/a.png?sig=…',upstreamUrl:'https://example.invalid/a.png?sig=…',result:'same'},
+      clientInput:{image_url:'https://example.invalid/a.png?sig=…'},clientOutput:{message:'Image download failed'},attempts:[{statusCode:404,input:{model:'gpt-6-luna'},output:{message:'Image not found'}}]});
+  }
   if (url.pathname.startsWith('/api/request-audit/')) {
     calls.push({ path: url.pathname, params: Object.fromEntries(url.searchParams) });
     if (url.searchParams.get('model') === 'slow') await new Promise(resolve => setTimeout(resolve, 250));
@@ -143,6 +166,67 @@ try {
   assert.match(await page.locator('#requestRows').innerText(), /当前筛选没有请求/);
   assert.equal(await page.locator('#previousPage').isDisabled(), true);
   pass('explicit fallback and empty states');
+  for (const width of [1440,1024,390]) {
+    session=null; captureRows=[];
+    await page.setViewportSize({width,height:width===390?844:920});
+    await page.goto(`http://audit.test/request-audit.html?viewport=${width}#capture`);
+    const screenshot=async name=>{
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+      if (output) await page.screenshot({path:path.join(output,`capture-${name}-${width}.png`)});
+    };
+    await page.locator('#newCapture').click();
+    await page.locator('#captureSearch').fill('8708');
+    await page.locator('[data-add-hash]').press('Enter');
+    assert.equal(await page.locator('[data-remove-hash]').count(),1);
+    await page.locator('.cap-segment label').nth(1).click();
+    await screenshot('idle');
+    await page.locator('#saveRawCapture').click();
+    await page.getByText('已匹配 6 笔，完整保存 0 笔').waitFor();
+    assert.deepEqual(captureSettings,{keyHashes:[fixtureHash],durationMinutes:30,maxTotalBytes:2**31,maxBytes:2**21});
+    await screenshot('pending');
+    captureRows=[400,429,200,200].map((code,i)=>({requestId:i===0?'demo-400':'demo-'+i,createdAt:Date.now()-i*3000,
+      statusCode:code,state:['complete','complete','partial','failed'][i],model:'gpt-6-luna',storedBytes:8192}));
+    session={...session,counts:{matched:4,complete:2,partial:1,failed:1},usedBytes:24576};
+    await page.reload(); await page.locator('[data-capture-id="demo-400"]').waitFor();
+    await screenshot('active');
+    for (const [filter,expected] of [['429',1],['partial',1],['failed',1],['400',1]]) {
+      await page.locator(`[data-capture-filter="${filter}"]`).click();
+      await page.waitForFunction(n=>document.querySelectorAll('[data-capture-id]').length===n,expected);
+      const regex = filter==='partial' ? /部分保存/ : filter==='failed' ? /保存失败/ : new RegExp(filter);
+      await page.locator('#captureRows button').filter({hasText:regex}).waitFor();
+    }
+    await page.locator('[data-capture-id="demo-400"]').press('Enter');
+    await page.locator('.cap-evidence').waitFor();
+    assert.match(await page.locator('.cap-evidence').innerText(),/一致/);
+    assert.match(await page.locator('.cap-evidence').innerText(),/Image not found/);
+    if(width===390){
+      await page.locator('[data-body-tab="input"]').click();
+      assert.equal(await page.locator('.cap-input').isVisible(),true);
+      await page.locator('[data-body-tab="output"]').click();
+    }
+    await screenshot('detail');
+    await page.keyboard.press('Escape');
+    session={...session,enabled:false,endedAt:Date.now(),stopReason:'capacity',usedBytes:2**31};
+    await page.locator('#refreshCapture').click();
+    await page.getByText('停止原因',{exact:true}).waitFor();
+    await screenshot('ended');
+    await page.locator('#newCapture').click();
+    assert.equal(await page.locator('[data-remove-hash]').count(),1);
+    assert.equal(await page.locator('input[name="duration"]:checked').inputValue(),'30');
+    await page.keyboard.press('Escape');
+    pass(`capture states, status filters, keyboard, refresh and URL evidence at ${width}px`);
+  }
+  await page.locator('#themeToggle').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+  assert.equal(await page.locator('#captureSession').evaluate(node=>getComputedStyle(node).backgroundColor==='rgb(255, 255, 255)'),false);
+  await page.locator('#themeToggle').click();
+  pass('capture workspace follows the existing dark theme');
+  await page.locator('#backToAudit').click();
+  empty=false; await page.locator('#load').click(); await settled();
+  await page.locator('.mobile-request-card').first().click();
+  await page.getByRole('button',{name:'查看采集原文'}).click();
+  await page.getByText('旧版未采集',{exact:true}).waitFor({state:'attached'});
+  pass('legacy request body is loaded on demand with explicit missing output');
   assert.deepEqual(errors, []);
   if (output) await writeFile(path.join(output, 'browser-checks.json'), JSON.stringify({ checks, errors }, null, 2));
 } finally { await browser.close(); }

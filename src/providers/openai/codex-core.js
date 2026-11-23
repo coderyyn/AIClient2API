@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
 import { normalizeCodexPageContext } from './codex-page-context.js';
 import { validateMixedSend } from '../../services/gpt-mixed-routing.js';
@@ -599,11 +600,7 @@ export class CodexApiService {
             throw createUnsupportedCodexModelError(model);
         }
 
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
+        delete requestBody._monitorRequestId;
         if (requestBody._requestBaseUrl) {
             delete requestBody._requestBaseUrl;
         }
@@ -665,7 +662,7 @@ export class CodexApiService {
                 this._applySidecar(axiosRequestConfig);
 
                 const upstreamStartedAt = performance.now();
-                const response = await axios.request(axiosRequestConfig);
+                const response = await sendCapturedRequest(axios, axiosRequestConfig);
                 this.observeTurnStateFromResponse(response?.headers, fingerprintState);
                 const upstreamReceivedAt = performance.now();
                 const runtimeRequest = requestContext.get('runtimeRequest');
@@ -772,11 +769,7 @@ export class CodexApiService {
             throw createUnsupportedCodexModelError(model);
         }
 
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
+        delete requestBody._monitorRequestId;
         if (requestBody._requestBaseUrl) {
             delete requestBody._requestBaseUrl;
         }
@@ -844,7 +837,7 @@ export class CodexApiService {
                 this._applySidecar(axiosRequestConfig);
 
                 const upstreamStartedAt = performance.now();
-                const response = await axios.request(axiosRequestConfig);
+                const response = await sendCapturedRequest(axios, axiosRequestConfig);
                 this.observeTurnStateFromResponse(response?.headers, fingerprintState);
                 const runtimeRequest = requestContext.get('runtimeRequest');
                 runtimeRequest?.recordStage?.('upstreamFirstByteMs', performance.now() - upstreamStartedAt);
@@ -1181,7 +1174,7 @@ export class CodexApiService {
             const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
                 headers: this.buildHeaders(undefined, false), timeout: 300000, signal: requestBody.signal };
             this._applySidecar(config);
-            const result = await axios.request(config);
+            const result = await sendCapturedRequest(axios, config);
             const response = nativeImageResponse(result.data, model);
             requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: response.model });
             finishRequestAttempt(attempt, { status: 'success', httpStatus: result.status, upstreamResponseModel: response.model });
@@ -1392,19 +1385,20 @@ export class CodexApiService {
         }
 
         // 监控钩子：内部请求转换
-        if (this.config?._monitorRequestId) {
+        const requestId = requestContext.get('requestId');
+        if (requestId) {
             try {
                 const {getPluginManager} = await import('../../core/plugin-manager.js');
                 const pluginManager = getPluginManager();
                 if (pluginManager) {
                     await pluginManager.executeHook('onInternalRequestConverted', {
-                        requestId: this.config._monitorRequestId,
+                        requestId,
                         internalRequest: result,
                         converterName: 'prepareRequestBody'
                     });
                     await pluginManager.executeHook('onUpstreamRequestPrepared', {
-                        requestId: this.config._monitorRequestId,
-                        potluckApiKey: this.config.potluckApiKey || null,
+                        requestId,
+                        captureKeyHash: requestContext.get('captureKeyHash') || null,
                         providerUuid: this.config.uuid || null,
                         workerId: process.env.RUNTIME_WORKER_ID || null,
                         model: effectiveUpstreamModel,

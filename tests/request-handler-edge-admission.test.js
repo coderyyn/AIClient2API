@@ -1,3 +1,5 @@
+import { registerAuditCapture } from '../src/plugins/request-audit/capture-runtime.js';
+jest.mock('../src/plugins/request-audit/capture-runtime.js', () => ({ registerAuditCapture: jest.fn(() => null) }));
 jest.mock('../src/ui-modules/auth.js', () => ({ checkAuth: jest.fn(async () => false) }));
 import { EventEmitter } from 'events';
 import { createRequestHandler } from '../src/handlers/request-handler.js';
@@ -94,6 +96,26 @@ describe('Edge Admission lease handling in the API', () => {
         expect(res.statusCode).toBe(403);
         expect(JSON.parse(res.body).error.code).toBe('EDGE_LEASE_REQUIRED');
         expect(handleAPIRequests).not.toHaveBeenCalled();
+    });
+
+    test('an early admission response is captured only for the matching key and stays bound to its response ID', async () => {
+        process.env.EDGE_ADMISSION_REQUIRED = 'true';
+        getKeyEdgeAdmissionMode.mockReturnValue('enforce');
+        const finish = jest.fn();
+        registerAuditCapture.mockImplementation((_config, event) =>
+            event.keyHash === 'sha256:' + hashKeyId(KEY).slice(0, 16)
+                ? { store: {finish}, handle: {requestId:event.requestId, maxBytes:2048} } : null
+        );
+        try {
+            const captured = await send({ 'x-edge-lease-mode':'disabled' });
+            await send({ 'x-api-key':'maki_outside_allowlist', 'x-edge-lease-mode':'disabled' });
+            expect(finish).toHaveBeenCalledTimes(1);
+            expect(finish).toHaveBeenCalledWith(expect.objectContaining({requestId:captured.headers['X-Request-ID']}),
+                expect.objectContaining({httpStatus:403, parts:expect.objectContaining({
+                    clientInput:expect.objectContaining({reason:'input_not_read'}),
+                    clientOutput:expect.objectContaining({body:JSON.parse(captured.body)}), attempts:[]
+                })}));
+        } finally { registerAuditCapture.mockReset(); }
     });
 
     test('still validates and releases enforce leases when required', async () => {

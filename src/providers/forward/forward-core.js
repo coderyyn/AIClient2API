@@ -1,3 +1,4 @@
+import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
 import * as http from 'http';
@@ -55,7 +56,7 @@ export class ForwardApiService {
                 data: body
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             return response.data;
         } catch (error) {
             const status = error.response?.status;
@@ -107,7 +108,7 @@ export class ForwardApiService {
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
-            const response = await this.axiosInstance.request(axiosConfig);
+            const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
             let buffer = '';
