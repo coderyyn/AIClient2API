@@ -6,6 +6,7 @@ import { getRequestAttempts } from '../../utils/request-attempts.js';
 
 const TEST_VERSION = 'gpt-diagnostics-v4';
 const MAX_TARGETS = 10;
+const CHALLENGE_TIMEOUT_MS = 300_000;
 // 每个凭据固定对这组模型逐一执行 ModelTrace 归因，前端不再选择模型。
 export const FIXED_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna']);
 const TESTS = Object.freeze({
@@ -277,7 +278,9 @@ ${b.model}`) ?? 0));
                 response = await Promise.race([
                     adapter.generateContent(target.model, requestBody),
                     new Promise((_, reject) => {
-                        timeout = setTimeout(() => reject(new Error(`Diagnostic ${test} timed out after 180 seconds`)), 180_000);
+                        timeout = setTimeout(() => {
+                            reject(new Error(`Diagnostic ${test} timed out after ${CHALLENGE_TIMEOUT_MS / 1000} seconds`));
+                        }, CHALLENGE_TIMEOUT_MS);
                         timeout.unref?.();
                     })
                 ]).finally(() => clearTimeout(timeout));
