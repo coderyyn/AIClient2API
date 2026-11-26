@@ -148,17 +148,19 @@ test('mixed candidates use the same following-day noon for the 72-hour priority 
     } finally {clock.mockRestore();}
 }));
 
-test('OAuth capacity exhaustion falls back to the same mixed model', async () => requestContext.run({}, async () => {
-    const cfg = config();
-    const m = manager([provider('oauth')], [provider('key')]);
-    m.coordination.acquire.mockRejectedValueOnce(Object.assign(new Error('full'), { status: 429 }));
-    prepareMixedRequest(cfg, model, {}, '/v1/responses');
-    const selected = await selectMixedRoute(m, cfg, model);
-    expect(selected.selection).toMatchObject({ providerType: MIXED_KEY, model });
-    expect(m.coordination.acquire.mock.calls.map(([entries]) => entries[0].uuid)).toEqual(['oauth', 'key']);
-}));
+test.each([model, 'gpt-6.2-sol'])('OAuth capacity exhaustion falls back to the same %s', async requested => {
+    await requestContext.run({}, async () => {
+        const cfg = config();
+        const m = manager([provider('oauth')], [provider('key', { supportedModels: [requested] })]);
+        m.coordination.acquire.mockRejectedValueOnce(Object.assign(new Error('full'), { status: 429 }));
+        prepareMixedRequest(cfg, requested, {}, '/v1/responses');
+        const selected = await selectMixedRoute(m, cfg, requested);
+        expect(selected.selection).toMatchObject({ providerType: MIXED_KEY, model: requested });
+        expect(m.coordination.acquire.mock.calls.map(([entries]) => entries[0].uuid)).toEqual(['oauth', 'key']);
+    });
+});
 
-test.each(['gpt-6-luna', 'gpt-6.2-sol'])('%s keeps the native Codex path while an OAuth candidate exists', async requested => {
+test.each(['gpt-6-luna'])('%s keeps the native Codex path while an OAuth candidate exists', async requested => {
     await requestContext.run({}, async () => {
         const cfg = config();
         const m = manager([provider('oauth')], [provider('key', { supportedModels: [requested] })]);
@@ -188,13 +190,13 @@ test('missing Key catalog and exhausted pools never produce a lease', async () =
     const cfg = config();
     const requested = 'gpt-6.2-sol';
     prepareMixedRequest(cfg, requested, {}, '/v1/responses');
-    // With no mixed candidate, GPT-6.2 returns to the native path and keeps its original error.
     for (const m of [manager([], [provider('key')]), manager([], [])]) {
-        expect(await selectMixedRoute(m, cfg, requested)).toBeNull();
+        await expect(selectMixedRoute(m, cfg, requested)).rejects.toBeDefined();
         expect(m.coordination.acquire).not.toHaveBeenCalled();
     }
-    for (const m of [manager([], [provider('key', { supportedModels: ['other'] })]), manager([], [])]) {
-        await expect(selectMixedRoute(m, cfg, model)).rejects.toBeDefined();
+    // With no mixed candidate, Luna returns to the native path and keeps its original error.
+    for (const m of [manager([], [provider('key')]), manager([], [])]) {
+        expect(await selectMixedRoute(m, cfg, 'gpt-6-luna')).toBeNull();
         expect(m.coordination.acquire).not.toHaveBeenCalled();
     }
     const m = manager([], [provider('key', { supportedModels: [requested] })]);

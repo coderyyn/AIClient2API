@@ -3,7 +3,7 @@ import { resolveCodexAffinityKey } from './codex-affinity.js';
 import requestContext from '../utils/context.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
 import { getProviderModels } from '../providers/provider-models.js';
-import { resolveCodexOutboundModel, isGpt62Model } from '../providers/openai/codex-model-capabilities.js';
+import { resolveCodexOutboundModel } from '../providers/openai/codex-model-capabilities.js';
 import { resolveCodexSparkAlias, createUnsupportedCodexModelError } from '../providers/openai/codex-model-routing.js';
 import { getProviderLeaseScope, registerProviderLease } from '../runtime/provider-lease-scope.js';
 import { resolveKeyRoutingAssignment } from './codex-key-routing.js';
@@ -98,9 +98,9 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     // These paths already enforce their own account ownership and group rules.
     // They never gain access to the API-key pool from mixed routing.
     if (routing.routingMode !== 'pool') return null;
-    // Luna and GPT-6.2 keep the native Codex path (continuations, weights, queues)
-    // and only use mixed routing to reach official Keys when no OAuth candidate exists.
-    const codexFirst = isLunaModel(model) || isGpt62Model(model);
+    // Luna keeps the native Codex path (weights, queues, hot shards) and only uses
+    // mixed routing to reach official Keys when no OAuth candidate exists.
+    const codexFirst = isLunaModel(model);
     if (codexFirst && policy.previousResponseId) return null;
     const affinityOnly = policy.codexAffinityOnly;
     // Affinity is a preference inside the authorized mixed pool, not a provider restriction.
