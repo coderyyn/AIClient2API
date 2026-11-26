@@ -134,21 +134,13 @@ export class CaptureSessionStore {
     }
 
     recover() {
-        const writers = this.query('SELECT * FROM raw_capture_writer WHERE owner<>?').all(this.owner);
-        for (const w of writers) {
-            if (w.host === os.hostname()) {
-                try {
-                    process.kill(w.pid, 0);
-                } catch (e) {
-                    if (e.code === 'ESRCH') this.transaction(() => this.abandon(w.owner));
-                    continue;
-                }
-            }
-            if (w.seenAt < this.clock() - 5 * minute)
-                this.transaction(() => {
-                    const current = this.one('SELECT seenAt FROM raw_capture_writer WHERE owner=?', w.owner);
-                    if (current && current.seenAt < this.clock() - 5 * minute) this.abandon(w.owner);
-                });
+        const cutoff = this.clock() - 5 * minute;
+        const writers = this.query('SELECT owner FROM raw_capture_writer WHERE owner<>? AND seenAt<?').all(this.owner, cutoff);
+        for (const {owner} of writers) {
+            this.transaction(() => {
+                const current = this.one('SELECT seenAt FROM raw_capture_writer WHERE owner=?', owner);
+                if (current && current.seenAt < cutoff) this.abandon(owner);
+            });
         }
     }
 
@@ -253,6 +245,8 @@ export class CaptureSessionStore {
             );
             if (current.endedAt != null) return null;
             const now = this.clock();
+            // A paused process can resume after another worker reclaimed its old records.
+            this.run('INSERT OR IGNORE INTO raw_capture_writer VALUES(?,?,?,?)', this.owner, os.hostname(), process.pid, now);
             const result = this.run(
                 "INSERT OR IGNORE INTO raw_capture_record(sessionId,requestId,keyHash,model,state,startedAt,expiresAt,owner) VALUES(?,?,?,?,'processing',?,?,?)",
                 row.sessionId,
@@ -308,6 +302,8 @@ export class CaptureSessionStore {
                 const data = await compress(json, { level: 1, chunkSize: 64 * 1024 });
                 json = null;
                 const segment = this.transaction(() => {
+                    const pending = this.one("SELECT 1 FROM raw_capture_record WHERE sessionId=? AND requestId=? AND owner=? AND state='queued'", sessionId, requestId, this.owner);
+                    if (!pending) return null;
                     const row = this.check(
                         this.one('SELECT * FROM raw_capture_round WHERE sessionId=?', sessionId),
                     );
@@ -350,15 +346,17 @@ export class CaptureSessionStore {
                     await fd.close();
                 }
                 this.transaction(() => {
-                    this.run(
-                        'UPDATE raw_capture_record SET state=?,reason=?,pos=?,savedBytes=?,reservedBytes=0 WHERE sessionId=? AND requestId=?',
+                    const updated = this.run(
+                        "UPDATE raw_capture_record SET state=?,reason=?,pos=?,savedBytes=?,reservedBytes=0 WHERE sessionId=? AND requestId=? AND state='queued' AND reservedBytes=?",
                         state === 'partial' ? 'partial' : 'complete',
                         reason,
                         offset,
                         data.length,
                         sessionId,
                         requestId,
+                        data.length,
                     );
+                    if (!updated.changes) return;
                     this.run(
                         'UPDATE raw_capture_round SET usedBytes=usedBytes+?,reservedBytes=reservedBytes-? WHERE sessionId=?',
                         data.length,

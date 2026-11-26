@@ -111,9 +111,15 @@ test('filesystem error finishes the row and orphaned worker admission is recover
     });
     const abandoned = a.register({ requestId: 'crash', keyHash: hash });
     expect(abandoned).toBeTruthy();
-    a.db.prepare('UPDATE raw_capture_writer SET pid=? WHERE owner=?').run(2147483647, a.owner);
-    const b = open();
-    expect(b.detail(run.sessionId, 'crash')).toMatchObject({ state: 'failed', reason: 'writer_restarted' });
+    now += 5 * 60000 + 1;
+    const kill = jest.spyOn(process,'kill').mockImplementation(() => { throw new Error('plugin process control denied'); });
+    try {
+        const b = open();
+        expect(kill).not.toHaveBeenCalled();
+        expect(b.detail(run.sessionId, 'crash')).toMatchObject({ state: 'failed', reason: 'writer_restarted' });
+    } finally {
+        kill.mockRestore();
+    }
 });
 
 test('recovery keeps a complete compressed member when a writer exits before the index commit', async () => {
@@ -127,7 +133,7 @@ test('recovery keeps a complete compressed member when a writer exits before the
     a.db.exec(
         "UPDATE raw_capture_record SET state='queued', reservedBytes=savedBytes,savedBytes=0; UPDATE raw_capture_round SET reservedBytes=usedBytes,usedBytes=0",
     );
-    a.db.prepare('UPDATE raw_capture_writer SET pid=? WHERE owner=?').run(2147483647, a.owner);
+    now += 5 * 60000 + 1;
     const b = open();
     expect(b.detail(run.sessionId, 'committed-body')).toMatchObject({
         state: 'partial',
