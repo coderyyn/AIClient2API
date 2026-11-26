@@ -24,7 +24,7 @@ import {
 } from '../utils/provider-utils.js';
 import { readCodexCredentialDisplayName, readCodexCredentialIdentity } from '../utils/codex-utils.js';
 import { withFileLock, atomicWriteFile } from '../utils/file-lock.js';
-import { GPT62_MODELS, isGpt62Model, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
+import { GPT62_MODELS, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
 import { getProviderModels, getConfiguredSupportedModels } from '../providers/provider-models.js';
 import { codexOverloadFailoverStore } from '../providers/openai/codex-overload-failover.js';
@@ -1576,9 +1576,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
         allowExcludedProviderFallback: false };
 
     const requestedServiceTier = options.serviceTier ?? config._codexRequestedServiceTier;
-    const [prefix, slug] = String(requestedModel || '').split(':');
-    const codex62 = isGpt62Model(slug || prefix) && isCodexProviderType(slug ? prefix : config.MODEL_PROVIDER);
-    const mixed = codex62 ? null : await getMixedApiService(config, requestedModel, options);
+    const mixed = await getMixedApiService(config, requestedModel, { ...options, serviceTier: requestedServiceTier });
     if (mixed) return mixed;
 
     // 1. 鍓嶇疆璺敱瑙ｆ瀽

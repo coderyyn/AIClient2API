@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import axios from 'axios';
 import requestContext from '../src/utils/context.js';
 import { beginOpenAIQuotaAttempt, finishOpenAIQuotaAttempt, completeOpenAIQuotaBusiness,
-    createQuotaWait, QUOTA_RETRY_MS } from '../src/services/openai-quota-recovery.js';
+    createQuotaWait, QUOTA_RETRY_MS, probeOpenAIKey } from '../src/services/openai-quota-recovery.js';
 import { OpenAIResponsesApiService } from '../src/providers/openai/openai-responses-core.js';
 
 jest.mock('axios', () => ({ create: jest.fn() }));
@@ -152,4 +152,44 @@ test('stream interruption closes the attempt and waits 24 hours', async () => {
         for await (const event of service.streamApi('/responses', {})) { void event; break; }
     });
     expect(config.openaiQuotaRecovery).toMatchObject({ phase: 'waiting', recoveryAt: initial + QUOTA_RETRY_MS });
+});
+
+describe('manual OpenAI usage refresh', () => {
+    const selected = 'gpt-6-luna';
+    function fixture() {
+        const { manager, config } = setup(createQuotaWait({}));
+        config.isHealthy = false;
+        manager.markProviderHealthCheckSucceeded = jest.fn();
+        const request = jest.fn().mockResolvedValueOnce({ data: { data:
+            ['gpt-image-2', 'gpt-6-sol', 'gpt-unknown', selected].map(id => ({ id })) } });
+        axios.create.mockReturnValue({ request });
+        const adapter = new OpenAIResponsesApiService({ OPENAI_API_KEY: 'fixture' });
+        return { manager, config, request, adapter };
+    }
+    test('completed text from the cheapest priced text model restores a blocked account', async () => {
+        const { manager, config, request, adapter } = fixture();
+        request.mockResolvedValueOnce({ data: { status: 'completed',
+            output: [{ content: [{ type: 'output_text', text: 'OK' }] }] } });
+        expect(await probeOpenAIKey(manager, config, adapter)).toEqual({ success: true, model: selected });
+        expect(request.mock.calls[1][0]).toMatchObject({ method: 'post', url: '/responses',
+            data: { model: selected, store: false, max_output_tokens: 512 } });
+        expect(config).toMatchObject({ isHealthy: true, scheduledRecoveryTime: null, openaiQuotaRecovery: { phase: 'normal' } });
+    });
+    test.each([
+        [exhausted('credit_balance_exhausted'), '额度已耗尽', true],
+        [{ response: { status: 429, data: { error: { code: 'rate_limit_exceeded' } } } }, '临时限流', false]
+    ])('upstream errors remain distinct and cannot recover the credential', async (error, message, changesQuota) => {
+        const { manager, config, request, adapter } = fixture();
+        const version = config.openaiQuotaRecovery.version;
+        request.mockRejectedValueOnce(error);
+        expect(await probeOpenAIKey(manager, config, adapter)).toMatchObject({ success: false, error: message });
+        expect(config.isHealthy).toBe(false);
+        expect(config.openaiQuotaRecovery.version !== version).toBe(changesQuota);
+    });
+    test('empty completed output cannot clear a quota cooldown', async () => {
+        const { manager, config, request, adapter } = fixture();
+        request.mockResolvedValueOnce({ data: { status: 'completed', output: [] } });
+        expect(await probeOpenAIKey(manager, config, adapter)).toMatchObject({ success: false });
+        expect(config.openaiQuotaRecovery.phase).toBe('blocked');
+    });
 });

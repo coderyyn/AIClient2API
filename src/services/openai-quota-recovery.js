@@ -138,6 +138,54 @@ export async function finishOpenAIQuotaAttempt(ticket, error = null) {
     await compare(manager, config, state, next);
 }
 
+// A manual generation probe may confirm recovery before the scheduled business retry.
+export async function probeOpenAIKey(manager, config, adapter) {
+    const previous = await snapshot(manager, config);
+    const identity = [config.OPENAI_API_KEY, config.OPENAI_BASE_URL, config.lastHealthStateTime];
+    const stillCurrent = () => {
+        const live = manager._findProvider(OPENAI_QUOTA_PROVIDER, config.uuid)?.config;
+        return live === config && !live.isDisabled && !live.isArchived &&
+            identity[0] === live.OPENAI_API_KEY && identity[1] === live.OPENAI_BASE_URL &&
+            identity[2] === live.lastHealthStateTime;
+    };
+    let model;
+    try {
+        const { getModelPricing } = await import('../plugins/api-potluck/cost-estimator.js');
+        const catalog = await adapter.listModels();
+        const candidates = (catalog?.data || []).map(entry => entry.id)
+            .filter(id => typeof id === 'string' && /^gpt-/.test(id) && !/image|audio|realtime|transcrib|tts/.test(id))
+            .map(id => ({ id, price: getModelPricing(id) }))
+            .filter(({ price }) => price?.provider === 'openai' && Number.isFinite(price.input) && Number.isFinite(price.output));
+        // Estimate the fixed short prompt and a 512-token budget, which leaves room
+        // for default reasoning tokens before the visible reply.
+        const cost = price => 4 * price.input + 512 * price.output;
+        candidates.sort((a, b) => cost(a.price) - cost(b.price) || a.id.localeCompare(b.id));
+        model = candidates[0]?.id;
+        if (!model) return { success: false, error: '没有可用于探测的已知价格文本模型' };
+        if (!stillCurrent()) return { success: false, error: '凭据状态已变化' };
+        await adapter.probeTextGeneration(model);
+    } catch (err) {
+        const detail = err.response?.data?.error || {};
+        const status = err.response?.status || err.status;
+        const exhausted = QUOTA_EXHAUSTED_CODES.has(detail.code) || QUOTA_EXHAUSTED_CODES.has(detail.type);
+        if (stillCurrent() && exhausted) {
+            await compare(manager, config, previous, createQuotaWait(config));
+        } else if (stillCurrent() && status === 401) {
+            const blocked = { ...createQuotaWait(config), phase: 'blocked', recoveryAt: null, reason: 'credential_rejected' };
+            await compare(manager, config, previous, blocked);
+        }
+        const error = exhausted ? '额度已耗尽' : status === 429 ? '临时限流' :
+            status === 401 ? '凭据认证失败' : status === 403 ? '上游拒绝访问' : '未取得有效生成结果';
+        return { success: false, model, error };
+    }
+    const recovered = stillCurrent() && await compare(manager, config, previous, {
+        phase: 'normal', version: randomUUID(), updatedAt: new Date().toISOString(), recoveryAt: null
+    });
+    if (!recovered) return { success: false, model, error: '凭据状态已变化' };
+    manager.markProviderHealthCheckSucceeded(OPENAI_QUOTA_PROVIDER, config, model);
+    return { success: true, model };
+}
+
 export async function completeOpenAIQuotaBusiness(store, response, errorClass) {
     for (const ticket of store.openaiQuotaTickets || []) {
         ticket.businessCompleted = true;

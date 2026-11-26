@@ -48,7 +48,7 @@ test('mixed selection combines eligible types, preserves restricted routes and o
     const cfg = config();const m = manager([provider('a')], [provider('b')]);
     prepareMixedRequest(cfg, model, {}, '/v1/responses');
     const selected = await selectMixedRoute(m, cfg, model, {});
-    expect(m.coordination.acquire.mock.calls[0][0].map(c => c.providerType)).toEqual([MIXED_CODEX, MIXED_KEY]);
+    expect(m.coordination.acquire.mock.calls[0][0].map(c => c.providerType)).toEqual([MIXED_CODEX]);
     expect(selected.selection.uuid).toBe('a');
     m.providerStatus[MIXED_CODEX][0].config.codexAllowNonLuna = false;
     await expect(validateMixedSend(MIXED_CODEX, 'a')).rejects.toMatchObject({ code: 'PROVIDER_POLICY_CHANGED', skipErrorCount: true });
@@ -146,4 +146,59 @@ test('mixed candidates use the same following-day noon for the 72-hour priority 
         prepareMixedRequest(cfg,model,{},'/v1/responses');await selectMixedRoute(m,cfg,model);
         expect(m.coordination.acquire.mock.calls[1][0][0].mixedResetAt).toBe(Date.parse('2026-12-12T04:00:00Z'));
     } finally {clock.mockRestore();}
+}));
+
+test('OAuth capacity exhaustion falls back to the same mixed model', async () => requestContext.run({}, async () => {
+    const cfg = config();
+    const m = manager([provider('oauth')], [provider('key')]);
+    m.coordination.acquire.mockRejectedValueOnce(Object.assign(new Error('full'), { status: 429 }));
+    prepareMixedRequest(cfg, model, {}, '/v1/responses');
+    const selected = await selectMixedRoute(m, cfg, model);
+    expect(selected.selection).toMatchObject({ providerType: MIXED_KEY, model });
+    expect(m.coordination.acquire.mock.calls.map(([entries]) => entries[0].uuid)).toEqual(['oauth', 'key']);
+}));
+
+test.each(['gpt-6-luna', 'gpt-6.2-sol'])('%s keeps the native Codex path while an OAuth candidate exists', async requested => {
+    await requestContext.run({}, async () => {
+        const cfg = config();
+        const m = manager([provider('oauth')], [provider('key', { supportedModels: [requested] })]);
+        prepareMixedRequest(cfg, requested, {}, '/v1/responses');
+        const policy = requestContext.get('gptRequestPolicy');
+        policy.codexAffinityOnly = true;
+        expect(await selectMixedRoute(m, cfg, requested)).toBeNull();
+        expect(policy.codexAffinityOnly).toBe(true);
+        prepareMixedRequest(cfg, requested, { previous_response_id: 'old' }, '/v1/responses');
+        expect(await selectMixedRoute(m, cfg, requested)).toBeNull();
+        expect(m.coordination.acquire).not.toHaveBeenCalled();
+    });
+});
+
+test.each(['gpt-6-luna', 'gpt-6.2-sol'])('%s uses an official Key only when no OAuth candidate exists', async requested => {
+    await requestContext.run({}, async () => {
+        const cfg = config();
+        const oauth = provider('oauth', requested === 'gpt-6-luna' ? { isHealthy: false } : { codexAllowNonLuna: false });
+        const m = manager([oauth], [provider('key', { supportedModels: [requested] })]);
+        prepareMixedRequest(cfg, requested, {}, '/v1/responses');
+        const selected = await selectMixedRoute(m, cfg, requested);
+        expect(selected.selection).toMatchObject({ providerType: MIXED_KEY, model: requested });
+    });
+});
+
+test('missing Key catalog and exhausted pools never produce a lease', async () => requestContext.run({}, async () => {
+    const cfg = config();
+    const requested = 'gpt-6.2-sol';
+    prepareMixedRequest(cfg, requested, {}, '/v1/responses');
+    // With no mixed candidate, GPT-6.2 returns to the native path and keeps its original error.
+    for (const m of [manager([], [provider('key')]), manager([], [])]) {
+        expect(await selectMixedRoute(m, cfg, requested)).toBeNull();
+        expect(m.coordination.acquire).not.toHaveBeenCalled();
+    }
+    for (const m of [manager([], [provider('key', { supportedModels: ['other'] })]), manager([], [])]) {
+        await expect(selectMixedRoute(m, cfg, model)).rejects.toBeDefined();
+        expect(m.coordination.acquire).not.toHaveBeenCalled();
+    }
+    const m = manager([], [provider('key', { supportedModels: [requested] })]);
+    cfg.potluckKeyData.routingMode = 'restricted';
+    expect(await selectMixedRoute(m, cfg, requested)).toBeNull();
+    expect(m.coordination.acquire).not.toHaveBeenCalled();
 }));

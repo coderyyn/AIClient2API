@@ -3,7 +3,7 @@ import { resolveCodexAffinityKey } from './codex-affinity.js';
 import requestContext from '../utils/context.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
 import { getProviderModels } from '../providers/provider-models.js';
-import { resolveCodexOutboundModel } from '../providers/openai/codex-model-capabilities.js';
+import { resolveCodexOutboundModel, isGpt62Model } from '../providers/openai/codex-model-capabilities.js';
 import { resolveCodexSparkAlias, createUnsupportedCodexModelError } from '../providers/openai/codex-model-routing.js';
 import { getProviderLeaseScope, registerProviderLease } from '../runtime/provider-lease-scope.js';
 import { resolveKeyRoutingAssignment } from './codex-key-routing.js';
@@ -89,7 +89,7 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     const previousState = requestContext.get('gptMixedState');
     if (config._temporaryKeyModelRoute || options.routingStrategy === 'image-round-robin') return null;
     const model = normalizeMixedModel(requestedModel);
-    if (!isMixedTextModel(model) || isLunaModel(model)) return null;
+    if (!isMixedTextModel(model)) return null;
     const explicitPrefix = String(requestedModel || '').split(':');
     if (explicitPrefix.length > 1 && explicitPrefix[0] !== MIXED_CODEX) return null;
     const entryProvider = explicitPrefix.length > 1 ? explicitPrefix[0] : config.MODEL_PROVIDER;
@@ -98,6 +98,11 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     // These paths already enforce their own account ownership and group rules.
     // They never gain access to the API-key pool from mixed routing.
     if (routing.routingMode !== 'pool') return null;
+    // Luna and GPT-6.2 keep the native Codex path (continuations, weights, queues)
+    // and only use mixed routing to reach official Keys when no OAuth candidate exists.
+    const codexFirst = isLunaModel(model) || isGpt62Model(model);
+    if (codexFirst && policy.previousResponseId) return null;
+    const affinityOnly = policy.codexAffinityOnly;
     // Affinity is a preference inside the authorized mixed pool, not a provider restriction.
     policy.codexAffinityOnly = false;
     if (policy.previousResponseId) {
@@ -145,6 +150,8 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         for (const item of manager.providerStatus[type] || []) {
             const provider = item.config;
             let reason = mixedCandidateRejection(type, provider, model);
+            if (!reason && type === MIXED_KEY && options.serviceTier === 'ultrafast' &&
+                !provider.supportedModels.includes(baseModel(model) + '-ultrafast')) reason = 'MODEL_UNSUPPORTED';
             if (!healthyIds.has(provider.uuid)) reason ||= 'QUOTA_OR_HEALTH';
             if (attemptedCandidates.has(`${type}:${provider.uuid}`) || (!previousState && excluded.has(provider.uuid))) reason ||= 'ALREADY_TRIED';
             if (binding && (binding.providerType !== type || binding.uuid !== provider.uuid)) reason ||= 'CONTINUATION_BOUND';
@@ -162,6 +169,10 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
             });
         }
     }
+    if (codexFirst && (!candidates.length || candidates.some(candidate => candidate.providerType === MIXED_CODEX))) {
+        policy.codexAffinityOnly = affinityOnly;
+        return null;
+    }
     if (!candidates.length) {
         if (binding) throw unavailable('GPT_CONTINUATION_UNAVAILABLE');
         if (Object.values(rejected).length && Object.values(rejected).every(r => ['MODEL_UNSUPPORTED', 'MODEL_CATALOG_UNAVAILABLE', 'MODEL_REMAP_CONFLICT'].includes(r))) {
@@ -169,15 +180,23 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         }
         throw unavailable();
     }
-    const scope = `${model}:${candidates.map(c => `${c.providerType}:${c.uuid}`).sort().join(',')}`;
     let lease;
-    try {
-        lease = await manager.coordination.acquire(candidates, { requestedModel: model, mixedScope: scope, affinityKey,
-            legacyAffinityKey: reliableAffinity ? `${MIXED_CODEX}:${requestedModel}:${affinity.key}` : '' });
-    } catch (error) {
-        if (error.status || error.statusCode) throw error;
-        throw coordinationFailure();
+    let capacityError;
+    for (const type of [MIXED_CODEX, MIXED_KEY]) {
+        const eligible = candidates.filter(candidate => candidate.providerType === type);
+        if (!eligible.length) continue;
+        const scope = `${model}:${type}:${eligible.map(candidate => candidate.uuid).sort().join(',')}`;
+        try {
+            lease = await manager.coordination.acquire(eligible, { requestedModel: model, mixedScope: scope, affinityKey,
+                legacyAffinityKey: reliableAffinity ? `${MIXED_CODEX}:${requestedModel}:${affinity.key}` : '' });
+            if (lease) break;
+        } catch (error) {
+            if (Number(error.status || error.statusCode) === 429) capacityError = error;
+            else if (error.status || error.statusCode) throw error;
+            else throw coordinationFailure();
+        }
     }
+    if (!lease && capacityError) throw capacityError;
     if (!lease) throw unavailable();
     const provider = manager._findProvider(lease.providerType, lease.uuid)?.config;
     if (mixedCandidateRejection(lease.providerType, provider, model)) {

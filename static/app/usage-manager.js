@@ -361,7 +361,9 @@ export async function refreshProviderUsage(providerType, refreshButton = null) {
     try {
         showToast(t('usage.refreshingProvider', { name: getProviderDisplayName(providerType) }), 'info');
         const [response, accountUsageSummary] = await Promise.all([
-            fetch(buildProviderUsageRefreshUrl(providerType), { method: 'GET', headers: getAuthHeaders() }),
+            providerType === 'openaiResponses-custom' && refreshButton
+                ? fetch('/api/usage/openaiResponses-custom/probe', { method: 'POST', headers: getAuthHeaders() })
+                : fetch(buildProviderUsageRefreshUrl(providerType), { method: 'GET', headers: getAuthHeaders() }),
             loadAccountUsageSummary()
         ]);
         if (!response.ok) {
@@ -1075,9 +1077,10 @@ function createProviderGroup(providerType, providerData) {
 
     const instances = providerData.instances || [];
     const refreshableInstances = instances.filter(i => !i?.skipped && !i?.isDisabled);
-    const successCount = refreshableInstances.filter(i => i.success && !i.staleUsage).length;
+    const successCount = refreshableInstances.filter(i => i.success && !i.staleUsage
+        && (providerType !== 'openaiResponses-custom' || i.isHealthy !== false)).length;
     const successTotal = refreshableInstances.length;
-    const refreshedAt = providerData.lastSuccessfulRefreshAt;
+    const refreshedAt = providerData.probedAt || providerData.lastSuccessfulRefreshAt;
     const refreshedDate = refreshedAt ? new Date(refreshedAt) : null;
     const hasValidRefreshTime = refreshedDate && Number.isFinite(refreshedDate.getTime());
     const refreshTimeText = hasValidRefreshTime

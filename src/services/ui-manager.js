@@ -408,6 +408,9 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
     }
 
     // Get usage limits for a specific provider type
+    if (method === 'POST' && pathParam === '/api/usage/openaiResponses-custom/probe') {
+        return await usageApi.handleManualOpenAIRefresh(req, res, currentConfig, providerPoolManager);
+    }
     const usageProviderMatch = pathParam.match(/^\/api\/usage\/([^\/]+)$/);
     if (method === 'GET' && usageProviderMatch) {
         const providerType = decodeURIComponent(usageProviderMatch[1]);

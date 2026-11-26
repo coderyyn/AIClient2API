@@ -20,7 +20,7 @@ jest.mock('../src/services/usage-service.js', () => ({
 
 import { serviceInstances, getServiceAdapter } from '../src/providers/adapter.js';
 import { usageService } from '../src/services/usage-service.js';
-import { getAllProvidersUsage } from '../src/ui-modules/usage-api.js';
+import { handleManualOpenAIRefresh, getAllProvidersUsage } from '../src/ui-modules/usage-api.js';
 
 beforeEach(() => {
     jest.clearAllMocks();
@@ -530,4 +530,24 @@ test('OpenAI Key usage is available without constructing an upstream adapter', a
     expect(JSON.stringify(provider)).not.toContain('private-fixture');
     expect(getServiceAdapter).not.toHaveBeenCalled();
     expect(usageService.getFormattedUsage).not.toHaveBeenCalled();
+});
+
+test('manual OpenAI refresh shares in-flight probes and skips disabled and archived keys', async () => {
+    const type = 'openaiResponses-custom';
+    const configs = [{ uuid: 'active', isHealthy: false }, { uuid: 'off', isDisabled: true }, { uuid: 'old', isArchived: true }];
+    const manager = { providerStatus: { [type]: configs.map(config => ({ config })) },
+        providerPools: { [type]: configs }, _findProvider: () => ({ config: configs[0] }),
+        markProviderHealthCheckSucceeded: jest.fn() };
+    const upstream = { listModels: jest.fn(async () => ({ data: [{ id: 'gpt-6-luna' }] })),
+        probeTextGeneration: jest.fn(async () => {}) };
+    getServiceAdapter.mockReturnValue({ openAIResponsesApiService: upstream });
+    const response = () => ({ writeHead: jest.fn(), end: jest.fn() });
+    const one = response(), two = response();
+    await getAllProvidersUsage({}, manager);
+    expect(upstream.listModels).not.toHaveBeenCalled();
+    await Promise.all([one, two].map(res => handleManualOpenAIRefresh({}, res, {}, manager)));
+    expect(upstream.probeTextGeneration).toHaveBeenCalledTimes(1);
+    for (const res of [one, two]) {
+        expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ successCount: 1, skippedCount: 2, refreshErrors: [] });
+    }
 });

@@ -314,11 +314,22 @@ export class OpenAIResponsesApiService {
         yield* this.streamApi('/responses', requestBody);
     }
 
+    async probeTextGeneration(model) {
+        const config = { method: 'post', url: '/responses', timeout: 30000,
+            data: { model, input: 'Reply OK.', max_output_tokens: 512, stream: false, store: false } };
+        this._applySidecar(config);
+        const { data } = await this.axiosInstance.request(config);
+        const hasText = data?.output?.some(item => item.content?.some(part =>
+            part.type === 'output_text' && typeof part.text === 'string' && part.text.trim()));
+        if (data?.error) throw streamFailure(data.error);
+        if (data?.status !== 'completed' || !hasText) throw new Error('No completed text response');
+    }
+
     async listModels() {
         try {
             const axiosConfig = {
                 method: 'get',
-                url: '/models'
+                url: '/models', timeout: 15000
             };
             this._applySidecar(axiosConfig);
             const response = await this.axiosInstance.request(axiosConfig);

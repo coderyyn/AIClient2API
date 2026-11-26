@@ -673,12 +673,11 @@ async function openSupportedModelsPicker(providerType, uuid, event) {
             { providerConfig: draftProviderConfig }
         );
 
-        showSupportedModelsPickerModal(
-            providerType,
-            uuid,
-            response.models || [],
-            draftProviderConfig.supportedModels || response.selectedModels || []
-        );
+        const selected = new Set(draftProviderConfig.supportedModels || response.selectedModels || []);
+        if (providerType === 'openaiResponses-custom' && response.models?.includes('gpt-6.2-sol')) {
+            selected.add('gpt-6.2-sol');
+        }
+        showSupportedModelsPickerModal(providerType, uuid, response.models || [], [...selected]);
     } catch (error) {
         console.error('Failed to detect provider models:', error);
         showToast(t('common.error'), t('modal.provider.detectModelsFailed') + ': ' + error.message, 'error');

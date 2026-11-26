@@ -1,3 +1,4 @@
+import { OPENAI_QUOTA_PROVIDER, probeOpenAIKey } from '../services/openai-quota-recovery.js';
 import { getOpenAIKeyUsage } from '../services/openai-key-usage.js';
 import { CONFIG } from '../core/config-manager.js';
 import logger from '../utils/logger.js';
@@ -1370,6 +1371,39 @@ export async function handlePostCodexRateLimitReset(req, res, currentConfig, pro
 /**
  * 获取特定提供商类型的用量限制
  */
+let manualOpenAIRefresh;
+
+export async function handleManualOpenAIRefresh(req, res, currentConfig, manager) {
+    if (!manager) { sendJson(res, 503, { error: { message: '凭据池尚未就绪' } }); return true; }
+    try {
+        manualOpenAIRefresh ??= (async () => {
+            const statuses = manager.providerStatus[OPENAI_QUOTA_PROVIDER] || [];
+            const instances = await mapWithConcurrency(statuses, 2, async ({ config }) => {
+                const skipped = Boolean(config.isDisabled || config.isArchived);
+                let probe = { success: false };
+                if (!skipped) {
+                    try {
+                        const adapter = getServiceAdapter({ ...currentConfig, ...config, MODEL_PROVIDER: OPENAI_QUOTA_PROVIDER });
+                        probe = await probeOpenAIKey(manager, config, adapter.openAIResponsesApiService);
+                    } catch {
+                        probe = { success: false, error: '凭据探测或状态同步失败' };
+                    }
+                }
+                return { uuid: config.uuid, name: config.customName || config.uuid, skipped,
+                    isArchived: !!config.isArchived, isDisabled: !!config.isDisabled,
+                    isHealthy: config.isHealthy !== false, usage: getOpenAIKeyUsage(config), ...probe };
+            });
+            return recalculateProviderUsageCounts({ providerType: OPENAI_QUOTA_PROVIDER, instances,
+                probedAt: new Date().toISOString(), serverTime: new Date().toISOString(), refreshErrors: instances.filter(x => x.error)
+                    .map(({ uuid, name, error }) => ({ uuid, name, error })) });
+        })().finally(() => { manualOpenAIRefresh = null; });
+        sendJson(res, 200, await manualOpenAIRefresh);
+    } catch {
+        sendJson(res, 500, { error: { message: '手动探测失败' } });
+    }
+    return true;
+}
+
 export async function handleGetProviderUsage(req, res, currentConfig, providerPoolManager, providerType) {
     try {
         // 解析查询参数，检查是否需要强制刷新

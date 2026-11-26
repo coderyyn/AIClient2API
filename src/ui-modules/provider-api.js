@@ -665,7 +665,13 @@ async function _handleUpdateProvider(req, res, currentConfig, providerPoolManage
             providerType,
             normalizeProviderConfigFields(filterMaskedData(providerConfig))
         );
-        if (usesManagedModelList(providerType)) {
+        // Merge independently verified models with the current catalog under the file lock.
+        if (usesManagedModelList(providerType) && Array.isArray(body.addSupportedModels)) {
+            const selected = Object.hasOwn(filteredConfig, 'supportedModels')
+                ? filteredConfig.supportedModels : existingProvider.supportedModels;
+            filteredConfig.supportedModels = [...normalizeModelIds(selected), ...normalizeModelIds(body.addSupportedModels)];
+        }
+        if (usesManagedModelList(providerType) && Object.hasOwn(filteredConfig, 'supportedModels')) {
             filteredConfig.supportedModels = normalizeModelIds(filteredConfig.supportedModels);
             filteredConfig.notSupportedModels = [];
         }

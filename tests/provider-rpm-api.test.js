@@ -66,3 +66,29 @@ test.each(['false', null, 0])('create and edit reject non-boolean Codex particip
     }
     expect(atomicWriteFile).not.toHaveBeenCalled();
 });
+
+
+test.each([[{}, ['gpt-6-sol']], [{ supportedModels: [] }, []],
+    [{ supportedModels: ['gpt-6-sol', 'gpt-6.2-sol'] }, ['gpt-6-sol', 'gpt-6.2-sol']]])
+('partial managed catalog update %j preserves its intended selection', async (patch, expected) => {
+    const type = 'openaiResponses-custom';
+    jest.requireMock('fs').readFileSync.mockReturnValueOnce(JSON.stringify({
+        [type]: [{ uuid: 'key', supportedModels: ['gpt-6-sol'] }]
+    }));
+    const res = response();
+    await handleUpdateProvider(request({ providerConfig: patch }), res, {}, null, type, 'key');
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expect(JSON.parse(atomicWriteFile.mock.calls[0][1])[type][0].supportedModels).toEqual(expected);
+});
+
+test('verified additions merge with the stored catalog under the update lock', async () => {
+    const type = 'openaiResponses-custom';
+    jest.requireMock('fs').readFileSync.mockReturnValueOnce(JSON.stringify({
+        [type]: [{ uuid: 'key', supportedModels: ['gpt-6-sol'] }]
+    }));
+    const res = response();
+    await handleUpdateProvider(request({ providerConfig: {}, addSupportedModels: ['gpt-6.2-sol'] }), res, {}, null, type, 'key');
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expect(JSON.parse(atomicWriteFile.mock.calls[0][1])[type][0].supportedModels).toEqual(
+        expect.arrayContaining(['gpt-6-sol', 'gpt-6.2-sol']));
+});
