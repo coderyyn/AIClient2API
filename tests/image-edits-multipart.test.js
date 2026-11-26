@@ -1148,6 +1148,29 @@ describe('/v1/images/generations request handling', () => {
         expect(providerPoolManager.markProviderUnhealthyWithRecoveryTime).not.toHaveBeenCalled();
     });
 
+    test.each([
+        ['statusCode-only 400 (unsupported model)', { status: 400, statusCode: 400, code: 'model_not_found' }],
+        ['upstream 422', { response: { status: 422 } }]
+    ])('does not mark the account unhealthy for a %s parameter error', async (_label, fields) => {
+        const generate = jest.fn().mockRejectedValueOnce(Object.assign(new Error('invalid request'), fields));
+        getApiServiceWithFallback
+            .mockResolvedValueOnce({ service: { generateContent: generate }, actualProviderType: 'openai-codex-oauth', uuid: 'codex-a' });
+        const providerPoolManager = makeProviderPoolManager();
+        const req = makeJsonRequest({ model: 'gpt-image-2', prompt: 'draw one green circle', response_format: 'b64_json' });
+        const res = makeResponse();
+
+        await handleAPIRequests('POST', '/v1/images/generations', req, res, {
+            MODEL_PROVIDER: 'openai-codex-oauth',
+            REQUEST_MAX_RETRIES: 2,
+            providerPools: { 'openai-codex-oauth': [{ uuid: 'codex-a' }, { uuid: 'codex-b' }] }
+        }, null, providerPoolManager, null);
+
+        expect(generate).toHaveBeenCalledTimes(1);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(res.statusCode).toBe(fields.response?.status || fields.statusCode);
+        expect(providerPoolManager.markProviderUnhealthy).not.toHaveBeenCalled();
+    });
+
     test('reroutes an explicit image generation safety rejection without marking the first account unhealthy', async () => {
         const firstGenerate = jest.fn().mockResolvedValueOnce(makeSafetyRejectionResponse());
         const secondGenerate = jest.fn().mockResolvedValueOnce(makeImageResponse('recovered-generation'));

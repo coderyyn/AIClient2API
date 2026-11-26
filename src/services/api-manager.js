@@ -829,8 +829,10 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             })) {
                 credentialMarkedUnhealthy = true;
             } else if (!credentialMarkedUnhealthy && !error.skipErrorCount && !isTransientProviderJitterError(error) && slotProviderType !== 'gemini-antigravity') {
-                if (error.response?.status !== 400) {
-                    logger.info(`[Provider Pool] Marking ${slotProviderType} as unhealthy due to image generation error (status: ${error.response?.status || 'unknown'})`);
+                // 参数错误与凭据健康无关；状态码可能只挂在 statusCode/status 上（如不支持的模型）。
+                const errorStatus = Number(error.response?.status ?? error.statusCode ?? error.status);
+                if (errorStatus !== 400 && errorStatus !== 422) {
+                    logger.info(`[Provider Pool] Marking ${slotProviderType} as unhealthy due to image generation error (status: ${Number.isFinite(errorStatus) ? errorStatus : 'unknown'})`);
                     providerPoolManager.markProviderUnhealthy(slotProviderType, {uuid: slotUuid}, error.message);
                     credentialMarkedUnhealthy = true;
                 }

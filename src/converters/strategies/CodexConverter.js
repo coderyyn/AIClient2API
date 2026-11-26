@@ -1228,10 +1228,15 @@ export class CodexConverter extends BaseConverter {
         }
 
         if (type === 'response.output_item.done' && chunk.item?.type === 'image_generation_call') {
+            // 未带图片时不标记已发送，让 response.completed 中同一项的结果仍能补发。
+            const imageMarkdown = this.codexImageGenerationToMarkdown(chunk.item);
+            if (!imageMarkdown) {
+                return null;
+            }
             const template = buildTemplate();
             template.choices[0].delta = {
                 role: 'assistant',
-                content: this.codexImageGenerationToMarkdown(chunk.item),
+                content: imageMarkdown,
                 reasoning_content: null,
                 tool_calls: null
             };
