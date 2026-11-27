@@ -1606,6 +1606,11 @@
                         </div>
                     </div>
                 </div>
+                <div class="form-group">
+                    <label>每月金额上限（美元）</label>
+                    <input type="number" id="keyMonthlyUsd" placeholder="默认 100，0 表示不限金额" min="0" step="0.01" inputmode="decimal">
+                    <div class="limit-mode-help">按北京时间自然月累计，合并所有模型和渠道；与每日次数任一达到即拒绝</div>
+                </div>
                 <button class="btn btn-primary btn-block" onclick="createKey()">
                     <i class="fas fa-check"></i> 生成 Key
                 </button>
@@ -1657,6 +1662,11 @@
                             <input type="checkbox" id="newLimitUnlimited" class="limit-unlimited-checkbox" onchange="toggleLimitInput('newLimit', 'newLimitUnlimited')">
                         </div>
                     </div>
+                </div>
+                <div class="form-group">
+                    <label>每月金额上限（美元）</label>
+                    <input type="number" id="newMonthlyUsd" placeholder="0 表示不限金额" min="0" step="0.01" inputmode="decimal">
+                    <div class="limit-mode-help">按北京时间自然月累计；达到后返回 429，次月 1 日 00:00 自动恢复</div>
                 </div>
                 <input type="hidden" id="editKeyId">
                 <button class="btn btn-primary btn-block" onclick="updateLimit()">
@@ -3537,6 +3547,12 @@
                 const progressMarkup = isUnlimited
                     ? ''
                     : `<div class="progress-bar"><div class="fill ${progressClass}" style="width:${usagePercent}%"></div></div>`;
+                const monthlyUsdLimit = Number(key.monthlyUsdLimit || 0);
+                const monthlyUsd = Number(key.monthlyUsd || 0);
+                const monthlyClass = monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit ? 'danger' : (monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit * 0.8 ? 'warning' : 'muted');
+                const monthlyMarkup = monthlyUsdLimit > 0
+                    ? `<div class="value ${monthlyClass}" title="本月金额 / 月上限（北京时间自然月）">本月 $${monthlyUsd.toFixed(2)}/$${monthlyUsdLimit.toFixed(2)}</div>`
+                    : '';
 
                 const rangeSummary = currentUsageRange === 'custom'
                     ? getCustomKeyRangeSummary(key)
@@ -3574,6 +3590,7 @@
                             <div class="value ${valueClass}" title="${todayLimitTitle}">${todayLimitText}</div>
                             <div class="value muted">${formatTokenCompact(key.todayTotalTokens || 0)} Tokens · 缓存 ${formatPercentRatio(key.todayCacheHitRatio)}</div>
                             ${progressMarkup}
+                            ${monthlyMarkup}
                             </div>
                             <div class="key-stat">
                                 <div class="label">${rangeLabel} Token</div>
@@ -3606,7 +3623,7 @@
                         <button class="btn btn-secondary btn-sm" onclick="showKeyDetail('${key.id}')" title="查看用户端视图"><i class="fas fa-chart-line"></i> <span class="btn-text">详情</span></button>
                         <button class="btn btn-secondary btn-sm key-action-secondary" onclick="resetUsage('${key.id}')" title="重置今日用量"><i class="fas fa-redo"></i> <span class="btn-text">重置</span></button>
                         <button class="btn btn-secondary btn-sm key-action-secondary" onclick="resetTokenStats('${key.id}')" title="重置 Token 统计"><i class="fas fa-eraser"></i> <span class="btn-text">Token</span></button>
-                        <button class="btn btn-secondary btn-sm" onclick="openEditLimit('${key.id}', ${key.dailyLimit})" title="修改限额"><i class="fas fa-sliders-h"></i> <span class="btn-text">限额</span></button>
+                        <button class="btn btn-secondary btn-sm" onclick="openEditLimit('${key.id}', ${key.dailyLimit}, ${Number(key.monthlyUsdLimit || 0)})" title="修改限额"><i class="fas fa-sliders-h"></i> <span class="btn-text">限额</span></button>
                         <button class="btn btn-secondary btn-sm" onclick="openEditRouting('${key.id}')" title="修改凭据路由"><i class="fas fa-route"></i> <span class="btn-text">路由</span></button>
                         <button class="btn btn-secondary btn-sm" onclick="toggleKey('${key.id}')" title="${key.enabled ? '禁用' : '启用'}">${key.enabled ? '<i class="fas fa-toggle-on"></i>' : '<i class="fas fa-toggle-off"></i>'} <span class="btn-text">${key.enabled ? '禁用' : '启用'}</span></button>
                         <button class="btn btn-danger btn-sm key-action-danger" onclick="deleteKey('${key.id}')" title="删除"><i class="fas fa-trash"></i> <span class="btn-text">删除</span></button>
@@ -3617,14 +3634,28 @@
 
         function showCreateModal() {
             setLimitControl('keyLimit', 'keyUnlimited', systemConfig.defaultDailyLimit ?? 500);
+            document.getElementById('keyMonthlyUsd').value = '';
             openModal('createModal');
+        }
+
+        function readMonthlyUsdInput(inputId) {
+            const raw = document.getElementById(inputId)?.value?.trim() ?? '';
+            if (!raw) return { provided: false, value: undefined };
+            const value = Number.parseFloat(raw);
+            if (!Number.isFinite(value) || value < 0) {
+                showToast('请输入有效的每月金额上限，0 表示不限金额', 'error');
+                return { provided: true, invalid: true };
+            }
+            return { provided: true, value };
         }
 
         async function createKey() {
             const name = document.getElementById('keyName').value;
             const dailyLimit = readDailyLimitInput('keyLimit', 'keyUnlimited', systemConfig.defaultDailyLimit);
             if (!validateDailyLimit(dailyLimit)) return;
-            const result = await apiRequest(`${API_BASE}/keys`, { method: 'POST', body: JSON.stringify({ name, dailyLimit }) });
+            const monthly = readMonthlyUsdInput('keyMonthlyUsd');
+            if (monthly.invalid) return;
+            const result = await apiRequest(`${API_BASE}/keys`, { method: 'POST', body: JSON.stringify({ name, dailyLimit, ...(monthly.provided ? { monthlyUsdLimit: monthly.value } : {}) }) });
             if (result && result.success) {
                 const detailResult = await apiRequest(`${API_BASE}/keys/${encodeURIComponent(result.data.id)}/detail`);
                 currentNewKey = detailResult?.success ? detailResult.data?.secret : '';
@@ -4028,9 +4059,10 @@
             else { showToast(result?.error?.message || '操作失败', 'error'); }
         }
 
-        function openEditLimit(keyId, currentLimit) {
+        function openEditLimit(keyId, currentLimit, currentMonthlyUsd = 0) {
             document.getElementById('editKeyId').value = keyId;
             setLimitControl('newLimit', 'newLimitUnlimited', currentLimit);
+            document.getElementById('newMonthlyUsd').value = Number(currentMonthlyUsd) > 0 ? currentMonthlyUsd : '0';
             openModal('editLimitModal');
         }
 
@@ -4038,7 +4070,9 @@
             const keyId = document.getElementById('editKeyId').value;
             const dailyLimit = readDailyLimitInput('newLimit', 'newLimitUnlimited');
             if (!validateDailyLimit(dailyLimit)) return;
-            const result = await apiRequest(`${API_BASE}/keys/${encodeURIComponent(keyId)}/limit`, { method: 'PUT', body: JSON.stringify({ dailyLimit }) });
+            const monthly = readMonthlyUsdInput('newMonthlyUsd');
+            if (monthly.invalid) return;
+            const result = await apiRequest(`${API_BASE}/keys/${encodeURIComponent(keyId)}/limit`, { method: 'PUT', body: JSON.stringify({ dailyLimit, ...(monthly.provided ? { monthlyUsdLimit: monthly.value } : {}) }) });
             if (result && result.success) { closeModal('editLimitModal'); handleManagementMutationResult(result, '限额已更新'); }
             else { showToast(result?.error?.message || '操作失败', 'error'); }
         }

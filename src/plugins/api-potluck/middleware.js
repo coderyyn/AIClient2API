@@ -148,6 +148,15 @@ export function sendPotluckError(res, error) {
         };
     }
 
+    if (error.code === 'monthly_budget_exceeded' && error.monthlyBudget) {
+        response.error.quota = {
+            usedUsd: error.monthlyBudget.usedUsd,
+            limitUsd: error.monthlyBudget.limitUsd,
+            month: error.monthlyBudget.month,
+            resetAt: error.monthlyBudget.resetAt
+        };
+    }
+
     // 检查响应流是否已关闭
     if (res.writableEnded || res.destroyed) {
         logger.warn('[API Potluck] Response already ended, skipping error response');

@@ -29,6 +29,9 @@ import {
     flushPendingChanges,
     resolveKeyIdByHash,
     setKeyStoreSyncPublisher,
+    setMonthlyUsdPublisher,
+    republishAllMonthlyUsd,
+    getBeijingMonthKey,
     applyKeyStoreSyncEvent,
     getKeyRoutingRevision,
     getKeyConfigSyncState
@@ -79,6 +82,47 @@ async function getPotluckCoordination() {
 
 function distributedQuotaEnabled() {
     return process.env.POTLUCK_DISTRIBUTED_QUOTA_ENABLED !== 'false';
+}
+
+let monthlyUsdReaderOverride = null;
+
+async function readSharedMonthlyUsd(keyId, monthKey) {
+    if (monthlyUsdReaderOverride) return monthlyUsdReaderOverride(keyId, monthKey);
+    if (!distributedQuotaEnabled()) return 0;
+    const coordination = await getPotluckCoordination();
+    if (!coordination?.getPotluckMonthlyUsd) return 0;
+    return coordination.getPotluckMonthlyUsd(keyId, monthKey);
+}
+
+function getMonthlyBudgetResetAt(monthKey) {
+    const [year, month] = String(monthKey).split('-').map(Number);
+    const nextYear = month >= 12 ? year + 1 : year;
+    const nextMonth = month >= 12 ? 1 : month + 1;
+    return `${nextYear}-${String(nextMonth).padStart(2, '0')}-01T00:00:00+08:00`;
+}
+
+/**
+ * 每月金额上限：本地 usageHistory（control/单进程）与共享存储（execution worker）取较大值。
+ * 共享存储读取失败时退回本地值，不因协调故障拒绝请求。
+ */
+async function checkMonthlyBudget(keyData) {
+    const limit = Number(keyData?.monthlyUsdLimit || 0);
+    if (!(limit > 0)) return { exceeded: false };
+    const monthKey = getBeijingMonthKey();
+    let used = Number(keyData.monthlyUsd || 0);
+    try {
+        used = Math.max(used, Number(await readSharedMonthlyUsd(keyData.id, monthKey)) || 0);
+    } catch (error) {
+        quotaMetrics.coordinationErrors += 1;
+        logger.warn(`[API Potluck] Monthly budget lookup failed; using local value: ${error.message}`);
+    }
+    return {
+        exceeded: used >= limit,
+        used,
+        limit,
+        monthKey,
+        resetAt: getMonthlyBudgetResetAt(monthKey)
+    };
 }
 
 function quotaFailureMode() {
@@ -164,8 +208,18 @@ const apiPotluckPlugin = {
         setConfigGetter(() => ({
             persistInterval: config?.API_POTLUCK_PERSIST_INTERVAL ?? 30_000,
             maxDirtyAge: config?.API_POTLUCK_MAX_DIRTY_AGE ?? 60_000,
-            defaultDailyLimit: config?.API_POTLUCK_DEFAULT_DAILY_LIMIT ?? 500
+            defaultDailyLimit: config?.API_POTLUCK_DEFAULT_DAILY_LIMIT ?? 500,
+            defaultMonthlyUsdLimit: config?.API_POTLUCK_DEFAULT_MONTHLY_USD_LIMIT ?? 100
         }));
+        // 只有持有 usageHistory 的进程（control / 单进程）才能发布本月总额；execution worker 的本地值恒为 0，不能写。
+        if (process.env.RUNTIME_WORKER_ROLE !== 'execution') {
+            setMonthlyUsdPublisher(async (keyId, monthKey, usd) => {
+                if (!distributedQuotaEnabled()) return;
+                const coordination = await getPotluckCoordination();
+                await coordination?.setPotluckMonthlyUsd?.(keyId, monthKey, usd);
+            });
+            republishAllMonthlyUsd();
+        }
         logger.info('[API Potluck Plugin] Initializing...');
     },
 
@@ -271,6 +325,24 @@ const apiPotluckPlugin = {
                 message: 'Quota exceeded for this API key',
                 code: 'quota_exceeded',
                 keyData: validation.keyData
+            };
+            sendPotluckError(res, error);
+            return { handled: true, authorized: false, error };
+        }
+
+        const monthlyBudget = await checkMonthlyBudget(validation.keyData);
+        if (monthlyBudget.exceeded) {
+            const error = {
+                statusCode: 429,
+                message: `Monthly budget of $${monthlyBudget.limit.toFixed(2)} exceeded for this API key; resets at ${monthlyBudget.resetAt} (UTC+8)`,
+                code: 'monthly_budget_exceeded',
+                keyData: validation.keyData,
+                monthlyBudget: {
+                    usedUsd: Math.round(monthlyBudget.used * 100) / 100,
+                    limitUsd: monthlyBudget.limit,
+                    month: monthlyBudget.monthKey,
+                    resetAt: monthlyBudget.resetAt
+                }
             };
             sendPotluckError(res, error);
             return { handled: true, authorized: false, error };
@@ -452,6 +524,10 @@ const apiPotluckPlugin = {
             }
         }
 
+    },
+
+    __setMonthlyUsdReaderForTest(reader) {
+        monthlyUsdReaderOverride = typeof reader === 'function' ? reader : null;
     },
 
     getRuntimeMetrics() {

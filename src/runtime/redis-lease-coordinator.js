@@ -903,6 +903,30 @@ export class RedisLeaseCoordinator {
         return lease;
     }
 
+    _potluckMonthlyUsdKey(keyId, monthKey) {
+        return `aiclient2api:potluck-monthly-usd:${hashAffinityKey(String(keyId))}:${String(monthKey)}`;
+    }
+
+    /** 写入重算后的本月绝对总额（幂等覆盖，不累加）。仅 control / 单进程调用。 */
+    async setPotluckMonthlyUsd(keyId, monthKey, usd) {
+        const normalizedKey = String(keyId || '').trim();
+        const normalizedMonth = String(monthKey || '').trim();
+        const value = Number(usd);
+        if (!normalizedKey || !/^\d{4}-\d{2}$/.test(normalizedMonth) || !Number.isFinite(value) || value < 0) {
+            throw new TypeError('Potluck monthly USD requires keyId, monthKey (YYYY-MM) and a non-negative amount');
+        }
+        await this.redis.command(['SET', this._potluckMonthlyUsdKey(normalizedKey, normalizedMonth), String(value), 'EX', '3456000']);
+    }
+
+    async getPotluckMonthlyUsd(keyId, monthKey) {
+        const normalizedKey = String(keyId || '').trim();
+        const normalizedMonth = String(monthKey || '').trim();
+        if (!normalizedKey || !normalizedMonth) return 0;
+        const value = await this.redis.command(['GET', this._potluckMonthlyUsdKey(normalizedKey, normalizedMonth)]);
+        const parsed = Number(value);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    }
+
     async getMixedResponseBinding(keyRef, responseId) {
         const key = `aiclient2api:gpt-response:${hashAffinityKey(`${keyRef}:${responseId}`)}`;
         const value = await this.redis.command(['GET', key]);

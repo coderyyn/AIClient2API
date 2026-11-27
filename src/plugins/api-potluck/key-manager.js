@@ -26,6 +26,7 @@ import { hashSecret, sanitizeProviderName } from '../request-audit/audit-event.j
 import {
     DEFAULT_CONVERSION_MODEL,
     buildCost,
+    estimateActualCostFromModels,
     getConversionModels,
     normalizeConversionModel
 } from './cost-estimator.js';
@@ -42,7 +43,8 @@ const edgeAdmissionConflictWarnings = new Set();
 const DEFAULT_CONFIG = {
     persistInterval: 30_000,
     maxDirtyAge: 60_000,
-    defaultDailyLimit: 500
+    defaultDailyLimit: 500,
+    defaultMonthlyUsdLimit: 100
 };
 const PERSIST_RETRY_DELAY_MS = 5_000;
 
@@ -121,6 +123,75 @@ export function setKeyStoreSyncPublisher(publisher, options = {}) {
     } else if (keyStoreSyncPublisher && !keyConfigSyncEpoch) {
         keyConfigSyncEpoch = `control-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
     }
+}
+
+let monthlyUsdPublisher = null;
+const monthlyUsdCache = new Map();
+const MONTHLY_USD_CACHE_TTL_MS = 5_000;
+
+/**
+ * 注册月度金额发布器：control worker 每次结算后把重算出的本月总额写到共享存储，
+ * execution worker 在请求入口读取它（它们自己没有 usageHistory）。
+ */
+export function setMonthlyUsdPublisher(publisher) {
+    monthlyUsdPublisher = typeof publisher === 'function' ? publisher : null;
+}
+
+export function normalizeMonthlyUsdLimit(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return 0;
+    return Math.round(number * 100) / 100;
+}
+
+export function isValidMonthlyUsdLimit(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function getBeijingMonthKey() {
+    return getTodayDateString().slice(0, 7);
+}
+
+/**
+ * 某个 Key 在北京时间自然月内的账本美元金额（所有模型、所有渠道）。
+ * 复用管理页同一套 usageHistory + 定价，不读离线账本。
+ */
+export function getKeyMonthlyUsd(keyId, { monthKey = null } = {}) {
+    ensureLoaded();
+    const keyData = keyStore.keys[keyId];
+    if (!keyData) return 0;
+    const month = monthKey || getBeijingMonthKey();
+    const cached = !monthKey ? monthlyUsdCache.get(keyId) : null;
+    if (cached && cached.month === month && Date.now() - cached.at < MONTHLY_USD_CACHE_TTL_MS) {
+        return cached.usd;
+    }
+    let usd = 0;
+    for (const [date, day] of Object.entries(keyData.usageHistory || {})) {
+        if (!date.startsWith(`${month}-`)) continue;
+        usd += estimateActualCostFromModels(day?.models || {}).usd;
+    }
+    if (!monthKey) monthlyUsdCache.set(keyId, { month, usd, at: Date.now() });
+    return usd;
+}
+
+function publishMonthlyUsd(keyId) {
+    if (!monthlyUsdPublisher) return;
+    const keyData = keyStore?.keys?.[keyId];
+    if (!keyData || !(normalizeMonthlyUsdLimit(keyData.monthlyUsdLimit) > 0)) return;
+    try {
+        const monthKey = getBeijingMonthKey();
+        const result = monthlyUsdPublisher(keyId, monthKey, getKeyMonthlyUsd(keyId, { monthKey }));
+        if (result && typeof result.catch === 'function') {
+            result.catch(error => logger.warn(`[API Potluck] Failed to publish monthly USD: ${error.message}`));
+        }
+    } catch (error) {
+        logger.warn(`[API Potluck] Failed to publish monthly USD: ${error.message}`);
+    }
+}
+
+/** 把所有设了月限额的 Key 的本月总额重新发布一次（启动或批量重置后，用于恢复共享存储）。 */
+export function republishAllMonthlyUsd() {
+    ensureLoaded();
+    for (const keyId of Object.keys(keyStore.keys)) publishMonthlyUsd(keyId);
 }
 
 function normalizeEdgeAuthRpmLimit(value) {
@@ -202,6 +273,7 @@ function keyConfigSnapshot(keyData) {
         name: typeof keyData.name === 'string' ? keyData.name : '',
         enabled: keyData.enabled !== false,
         dailyLimit: Math.max(0, toNumber(keyData.dailyLimit)),
+        monthlyUsdLimit: normalizeMonthlyUsdLimit(keyData.monthlyUsdLimit),
         ...edgeAdmission,
         edgeAuthRpmLimit: normalizeEdgeAuthRpmLimit(keyData.edgeAuthRpmLimit),
         routingMode: keyData.routingMode || 'pool',
@@ -256,12 +328,15 @@ function normalizeKeyConfigRecord(record) {
     if (typeof record.name !== 'string' || typeof record.enabled !== 'boolean') return null;
     const dailyLimit = Number(record.dailyLimit);
     if (!Number.isFinite(dailyLimit) || dailyLimit < 0) return null;
+    const monthlyUsdLimit = record.monthlyUsdLimit === undefined ? 0 : Number(record.monthlyUsdLimit);
+    if (!Number.isFinite(monthlyUsdLimit) || monthlyUsdLimit < 0) return null;
     try {
         return {
             keyId,
             name: record.name,
             enabled: record.enabled,
             dailyLimit,
+            monthlyUsdLimit: normalizeMonthlyUsdLimit(monthlyUsdLimit),
             ...normalizeEdgeAdmissionConfig(record),
             edgeAuthRpmLimit: normalizeEdgeAuthRpmLimit(record.edgeAuthRpmLimit),
             ...normalizeKeyRouting(record, { strict: true })
@@ -314,6 +389,7 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 name: record.name,
                 enabled: record.enabled,
                 dailyLimit: record.dailyLimit,
+                monthlyUsdLimit: record.monthlyUsdLimit,
                 edgeAdmissionMode: record.edgeAdmissionMode,
                 edgeAdmissionConcurrencyLimit: record.edgeAdmissionConcurrencyLimit,
                 edgeAdmissionQueueLimit: record.edgeAdmissionQueueLimit,
@@ -333,6 +409,7 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 name: record.name,
                 createdAt: new Date().toISOString(),
                 dailyLimit: record.dailyLimit,
+                monthlyUsdLimit: record.monthlyUsdLimit,
                 edgeAdmissionMode: record.edgeAdmissionMode,
                 edgeAdmissionConcurrencyLimit: record.edgeAdmissionConcurrencyLimit,
                 edgeAdmissionQueueLimit: record.edgeAdmissionQueueLimit,
@@ -604,6 +681,7 @@ function normalizeKeyData(keyData = {}) {
         ...keyData,
         ...routing,
         ...edgeAdmission,
+        monthlyUsdLimit: normalizeMonthlyUsdLimit(keyData.monthlyUsdLimit),
         edgeAuthRpmLimit: normalizeEdgeAuthRpmLimit(keyData.edgeAuthRpmLimit),
         todayUsage: toNumber(keyData.todayUsage),
         totalUsage: toNumber(keyData.totalUsage),
@@ -1565,6 +1643,7 @@ function enrichKeyUsage(keyData, options = {}) {
             defaultWindow: 'last20m',
             relatedNames: collectRelatedAccountNames(relatedAccountHistory)
         },
+        monthlyUsd: normalizeMonthlyUsdLimit(keyData.monthlyUsdLimit) > 0 ? getKeyMonthlyUsd(keyData.id) : 0,
         weeklyUsage: weeklySummary.requestCount,
         weeklyPromptTokens: weeklySummary.promptTokens,
         weeklyCompletionTokens: weeklySummary.completionTokens,
@@ -1903,6 +1982,7 @@ function publishPersistedKeyConfig(result, reason, targetVersion) {
  * 标记数据已修改
  */
 function markDirty() {
+    monthlyUsdCache.clear();
     mutationVersion += 1;
     if (!isDirty) dirtySince = Date.now();
     isDirty = true;
@@ -1959,6 +2039,9 @@ async function createKeyUnlocked(name, dailyLimit, options) {
     ensureLoaded();
     const config = getConfig();
     const actualDailyLimit = dailyLimit ?? config.defaultDailyLimit ?? DEFAULT_CONFIG.defaultDailyLimit;
+    const actualMonthlyUsdLimit = normalizeMonthlyUsdLimit(
+        options?.monthlyUsdLimit ?? config.defaultMonthlyUsdLimit ?? DEFAULT_CONFIG.defaultMonthlyUsdLimit
+    );
     
     const apiKey = generateApiKey();
     const now = new Date().toISOString();
@@ -1971,6 +2054,7 @@ async function createKeyUnlocked(name, dailyLimit, options) {
         name: name || `Key-${Object.keys(keyStore.keys).length + 1}`,
         createdAt: now,
         dailyLimit: actualDailyLimit,
+        monthlyUsdLimit: actualMonthlyUsdLimit,
         todayUsage: 0,
         totalUsage: 0,
         todayPromptTokens: 0,
@@ -2091,13 +2175,16 @@ export async function deleteKey(keyId) {
 /**
  * 更新 Key 的每日限额
  */
-export async function updateKeyLimit(keyId, newLimit) {
+export async function updateKeyLimit(keyId, newLimit, { monthlyUsdLimit } = {}) {
     ensureLoaded();
     if (!keyStore.keys[keyId]) return null;
-    keyStore.keys[keyId].dailyLimit = newLimit;
+    if (newLimit !== undefined && newLimit !== null) keyStore.keys[keyId].dailyLimit = newLimit;
+    const monthlyChanged = monthlyUsdLimit !== undefined && monthlyUsdLimit !== null;
+    if (monthlyChanged) keyStore.keys[keyId].monthlyUsdLimit = normalizeMonthlyUsdLimit(monthlyUsdLimit);
     const targetVersion = markDirty();
     const result = await buildManagementMutationResult(targetVersion, keyStore.keys[keyId]);
     publishPersistedKeyConfig(result, 'key-limit-updated', targetVersion);
+    if (monthlyChanged) publishMonthlyUsd(keyId);
     return result;
 }
 
@@ -2118,6 +2205,7 @@ export async function resetKeyUsage(keyId) {
     keyStore.keys[keyId].usageHistory[getTodayDateString()] = normalizeUsageHistoryDay();
     dirtyUsageKeys.add(keyId);
     const targetVersion = markDirty();
+    publishMonthlyUsd(keyId);
     return buildManagementMutationResult(targetVersion, keyStore.keys[keyId]);
 }
 
@@ -2147,6 +2235,7 @@ export async function resetKeyTokenStats(keyId) {
     rateManager.remove(`key:${keyId}`);
 
     const targetVersion = markDirty();
+    publishMonthlyUsd(keyId);
     const result = await buildManagementMutationResult(targetVersion, keyData);
     logger.info(`[API Potluck] Reset token stats for key: ${keyId.substring(0, 12)}...`);
     return result;
@@ -2180,6 +2269,7 @@ export async function resetAllTokenStats() {
     rateManager.clear();
 
     const targetVersion = updated > 0 ? markDirty() : null;
+    if (updated > 0) republishAllMonthlyUsd();
     const result = targetVersion === null
         ? attachPersistenceStatus({ total: Object.keys(keyStore.keys).length, updated }, false)
         : await buildManagementMutationResult(targetVersion, {
@@ -2543,6 +2633,7 @@ export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown
     dirtyUsageKeys.add(apiKey);
 
     markDirty();
+    publishMonthlyUsd(apiKey);
     
     return {
         ...keyData,
@@ -2677,6 +2768,8 @@ export async function getStats(options = {}) {
                 name: key.name || '',
                 enabled: key.enabled !== false,
                 dailyLimit: Number(key.dailyLimit || 0),
+                monthlyUsdLimit: normalizeMonthlyUsdLimit(key.monthlyUsdLimit),
+                monthlyUsd: normalizeMonthlyUsdLimit(key.monthlyUsdLimit) > 0 ? getKeyMonthlyUsd(key.id) : 0,
                 todayUsage: hasCurrentDailyCounters ? toNumber(key.todayUsage) : 0,
                 todayPromptTokens: hasCurrentDailyCounters ? toNumber(key.todayPromptTokens) : 0,
                 todayCompletionTokens: hasCurrentDailyCounters ? toNumber(key.todayCompletionTokens) : 0,
@@ -2950,6 +3043,8 @@ export async function validateKey(apiKey) {
         id: updated.id,
         name: updated.name,
         dailyLimit: updated.dailyLimit,
+        monthlyUsdLimit: normalizeMonthlyUsdLimit(updated.monthlyUsdLimit),
+        monthlyUsd: normalizeMonthlyUsdLimit(updated.monthlyUsdLimit) > 0 ? getKeyMonthlyUsd(updated.id) : 0,
         todayUsage: updated.todayUsage,
         lastResetDate: updated.lastResetDate,
         enabled: updated.enabled,

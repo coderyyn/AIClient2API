@@ -24,7 +24,10 @@ import {
     getAllKeyIds,
     getLedgerKeyIdentities,
     resetAllTokenStats,
-    resolveKeyIdByHash
+    resolveKeyIdByHash,
+    getKeyMonthlyUsd,
+    getBeijingMonthKey,
+    isValidMonthlyUsdLimit
 } from './key-manager.js';
 import { getRequestBody } from '../../utils/common.js';
 import { extractCodexCredentialIdentity } from '../../utils/codex-utils.js';
@@ -88,7 +91,7 @@ function clearStatsCache() {
 }
 
 const LIST_KEY_FIELDS = [
-    'name', 'enabled', 'dailyLimit', 'todayUsage', 'todayPromptTokens', 'todayCompletionTokens',
+    'name', 'enabled', 'dailyLimit', 'monthlyUsdLimit', 'monthlyUsd', 'todayUsage', 'todayPromptTokens', 'todayCompletionTokens',
     'todayReasoningTokens', 'todayTotalTokens', 'todayCachedTokens', 'totalUsage', 'totalPromptTokens',
     'totalCompletionTokens', 'totalReasoningTokens', 'totalTokens', 'totalCachedTokens', 'lastResetDate',
     'lastUsedAt', 'qps', 'tps', 'rpm', 'maxQps', 'maxTps', 'maxRpm', 'routingMode',
@@ -924,8 +927,12 @@ export async function handlePotluckApiRoutes(method, path, req, res) {
         // POST /api/potluck/keys - 创建新 Key
         if (method === 'POST' && path === '/api/potluck/keys') {
             const body = await getRequestBody(req, { maxBytes: 1024 * 1024 });
-            const { name, dailyLimit } = body;
-            const keyData = await createKey(name, dailyLimit);
+            const { name, dailyLimit, monthlyUsdLimit } = body;
+            if (monthlyUsdLimit !== undefined && !isValidMonthlyUsdLimit(monthlyUsdLimit)) {
+                sendJson(res, 400, { success: false, error: { message: 'monthlyUsdLimit 必须是非负数字，0 表示不限金额' } });
+                return true;
+            }
+            const keyData = await createKey(name, dailyLimit, { monthlyUsdLimit });
             sendManagementMutationResponse(res, {
                 result: keyData,
                 message: 'API Key 创建成功',
@@ -1016,17 +1023,33 @@ export async function handlePotluckApiRoutes(method, path, req, res) {
             // PUT /api/potluck/keys/:keyId/limit - 更新每日限额
             if (method === 'PUT' && subPath === '/limit') {
                 const body = await getRequestBody(req, { maxBytes: 1024 * 1024 });
-                const { dailyLimit } = body;
-                
-                if (typeof dailyLimit !== 'number' || dailyLimit < 0) {
-                    sendJson(res, 400, { 
-                        success: false, 
-                        error: { message: '无效的每日限额值' } 
+                const { dailyLimit, monthlyUsdLimit } = body;
+                const hasDaily = dailyLimit !== undefined;
+                const hasMonthly = monthlyUsdLimit !== undefined;
+
+                if (!hasDaily && !hasMonthly) {
+                    sendJson(res, 400, {
+                        success: false,
+                        error: { message: '需要提供 dailyLimit 或 monthlyUsdLimit' }
+                    });
+                    return true;
+                }
+                if (hasDaily && (typeof dailyLimit !== 'number' || dailyLimit < 0)) {
+                    sendJson(res, 400, {
+                        success: false,
+                        error: { message: '无效的每日限额值' }
+                    });
+                    return true;
+                }
+                if (hasMonthly && !isValidMonthlyUsdLimit(monthlyUsdLimit)) {
+                    sendJson(res, 400, {
+                        success: false,
+                        error: { message: '无效的每月金额上限，需为非负数字，0 表示不限金额' }
                     });
                     return true;
                 }
 
-                const keyData = await updateKeyLimit(keyId, dailyLimit);
+                const keyData = await updateKeyLimit(keyId, hasDaily ? dailyLimit : undefined, { monthlyUsdLimit });
                 if (!keyData) {
                     sendJson(res, 404, { success: false, error: { message: '未找到 Key' } });
                     return true;
@@ -1352,6 +1375,11 @@ export async function handlePotluckUserApiRoutes(method, path, req, res) {
                 data: {
                     name: keyData.name,
                     enabled: keyData.enabled,
+                    monthly: {
+                        usedUsd: Math.round(Number(keyData.monthlyUsd || 0) * 100) / 100,
+                        limitUsd: Number(keyData.monthlyUsdLimit || 0),
+                        month: getBeijingMonthKey()
+                    },
                     usage: {
                         today: keyData.todayUsage,
                         limit: keyData.dailyLimit,
