@@ -91,7 +91,7 @@ beforeEach(() => {
     mockAtomicWriteFileSync.mockImplementation((filePath, data, options) => fs.writeFileSync(filePath, data, options));
 });
 
-afterEach(() => {
+afterEach(async () => {
     for (const signal of signalNames) {
         for (const listener of process.listeners(signal)) {
             if (!originalSignalListeners[signal].includes(listener)) {
@@ -103,6 +103,7 @@ afterEach(() => {
     consoleSpies.forEach(spy => spy.mockRestore());
     consoleSpies = [];
     process.chdir(originalCwd);
+    try { (await import('../src/plugins/model-usage-stats/sqlite-store.js')).closeModelUsageStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
     jest.useRealTimers();
 });

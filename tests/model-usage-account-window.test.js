@@ -47,11 +47,12 @@ beforeEach(() => {
     consoleSpies = ['log', 'warn', 'error'].map((method) => jest.spyOn(console, method).mockImplementation(() => {}));
 });
 
-afterEach(() => {
+afterEach(async () => {
     consoleSpies.forEach((spy) => spy.mockRestore());
     consoleSpies = [];
     jest.useRealTimers();
     process.chdir(originalCwd);
+    try { (await import('../src/plugins/model-usage-stats/sqlite-store.js')).closeModelUsageStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
 });
 

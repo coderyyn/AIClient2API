@@ -12,16 +12,23 @@ async function loadStatsManager() {
     return await import('../src/plugins/model-usage-stats/stats-manager.js');
 }
 
+// 逐请求审计日志已降为 debug 级别，直接监听 logger.debug，避免依赖全局日志级别。
+async function spyAuditLog() {
+    const { default: logger } = await import('../src/utils/logger.js');
+    return jest.spyOn(logger, 'debug').mockImplementation(() => {});
+}
+
 beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiclient2api-model-usage-'));
     process.chdir(tempDir);
     consoleSpies = ['log', 'warn', 'error'].map((method) => jest.spyOn(console, method).mockImplementation(() => {}));
 });
 
-afterEach(() => {
+afterEach(async () => {
     consoleSpies.forEach((spy) => spy.mockRestore());
     consoleSpies = [];
     process.chdir(originalCwd);
+    try { (await import('../src/plugins/model-usage-stats/sqlite-store.js')).closeModelUsageStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -291,8 +298,8 @@ describe('model usage account statistics', () => {
                 }
             }
         }), 'utf8');
-        const logSpy = jest.spyOn(console, 'log');
         const statsManager = await loadStatsManager();
+        const logSpy = await spyAuditLog();
 
         statsManager.recordUnaryUsage({
             requestId: 'req-codex-audit',
@@ -365,8 +372,8 @@ describe('model usage account statistics', () => {
                 }
             }
         }), 'utf8');
-        const logSpy = jest.spyOn(console, 'log');
         const statsManager = await loadStatsManager();
+        const logSpy = await spyAuditLog();
 
         statsManager.recordUnaryUsage({
             requestId: 'req-codex-weekly-only',

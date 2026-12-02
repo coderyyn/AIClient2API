@@ -19,13 +19,19 @@ function coolingUntil(delayMs = 500) {
     };
 }
 
-function geminiProvider(uuid, cooldowns = {}) {
+// 降级链见 src/providers/antigravity-model-order.js：只向链中靠后的模型前进，不回退到更弱模型。
+const CHAIN_MODELS = [
+    'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash',
+    'gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-3.8-flash-low'
+];
+
+function geminiProvider(uuid, cooldowns = {}, supportedModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']) {
     return {
         uuid,
         customName: uuid,
         isHealthy: true,
         lastKnownAntigravityPlan: 'pro',
-        supportedModels: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite'],
+        supportedModels,
         antigravityQuotaHealth: { families: {}, models: cooldowns }
     };
 }
@@ -52,16 +58,16 @@ describe('restricted Gemini same-provider routing', () => {
         expect(result).toMatchObject({ actualModel: 'gemini-2.5-flash', isFallback: false });
     });
 
-    test('falls back from unavailable 2.5 Flash only to 3.1 Flash Lite', async () => {
+    test('falls forward from unavailable 2.5 Flash to 3.5 Flash Lite, never back to 3.1 Flash Lite', async () => {
         const result = await createManager([geminiProvider('a', { 'gemini-2.5-flash': coolingUntil() })])
             .acquireSlotWithFallback(GEMINI, 'gemini-2.5-flash');
-        expect(result).toMatchObject({ actualModel: 'gemini-3.1-flash-lite', isFallback: true });
+        expect(result).toMatchObject({ actualModel: 'gemini-3.5-flash-lite', isFallback: true });
     });
 
     test('falls back from unavailable 2.5 Flash Lite in the configured order', async () => {
         const result = await createManager([geminiProvider('a', { 'gemini-2.5-flash-lite': coolingUntil() })])
             .acquireSlotWithFallback(GEMINI, 'gemini-2.5-flash-lite');
-        expect(result).toMatchObject({ actualModel: 'gemini-2.5-flash', isFallback: true });
+        expect(result).toMatchObject({ actualModel: 'gemini-3.1-flash-lite', isFallback: true });
     });
 
     test('continues from unavailable 2.5 Flash to 3.1 Flash Lite', async () => {
@@ -72,9 +78,15 @@ describe('restricted Gemini same-provider routing', () => {
         expect(result.actualModel).toBe('gemini-3.1-flash-lite');
     });
 
-    test('does not fallback from unavailable 3.1 Flash Lite', async () => {
-        await expect(createManager([geminiProvider('a', { 'gemini-3.1-flash-lite': coolingUntil() })])
-            .acquireSlotWithFallback(GEMINI, 'gemini-3.1-flash-lite'))
+    test('falls forward from unavailable 3.1 Flash Lite and never back to 2.5 Flash Lite', async () => {
+        const result = await createManager([geminiProvider('a', { 'gemini-3.1-flash-lite': coolingUntil() })])
+            .acquireSlotWithFallback(GEMINI, 'gemini-3.1-flash-lite');
+        expect(result).toMatchObject({ actualModel: 'gemini-2.5-flash', isFallback: true });
+    });
+
+    test('does not fallback from the last model in the chain', async () => {
+        await expect(createManager([geminiProvider('a', { 'gemini-3.8-flash-low': coolingUntil() }, CHAIN_MODELS)])
+            .acquireSlotWithFallback(GEMINI, 'gemini-3.8-flash-low'))
             .rejects.toMatchObject({ status: 429 });
     });
 

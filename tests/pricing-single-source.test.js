@@ -12,6 +12,9 @@ import {
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pricingPath = path.join(repoRoot, 'src', 'plugins', 'api-potluck', 'pricing.json');
 
+// 基础价目表与带生效日期的 priceSchedule 分开校验：固定在所有排期生效之前取价，避免随日期失效。
+const BEFORE_ANY_SCHEDULE = new Date('2000-01-01T00:00:00Z');
+
 function readPricingFile() {
     return JSON.parse(fs.readFileSync(pricingPath, 'utf8'));
 }
@@ -41,7 +44,7 @@ describe('pricing single source', () => {
     test('cost estimator prices every shared table model with shared rates', () => {
         const pricing = readPricingFile();
         for (const [model, entry] of Object.entries(pricing.pricePerMillion)) {
-            const resolved = getModelPricing(model);
+            const resolved = getModelPricing(model, BEFORE_ANY_SCHEDULE);
             // Aliased direct entries (e.g. gpt-5.1) resolve through the alias table first.
             const aliasTarget = pricing.modelPriceAliases[model];
             const expected = aliasTarget ? pricing.pricePerMillion[aliasTarget] : entry;
@@ -56,7 +59,7 @@ describe('pricing single source', () => {
     test('cost estimator resolves every shared alias to its priced target', () => {
         const pricing = readPricingFile();
         for (const [alias, target] of Object.entries(pricing.modelPriceAliases)) {
-            const aliasPricing = getModelPricing(alias);
+            const aliasPricing = getModelPricing(alias, BEFORE_ANY_SCHEDULE);
             const targetPricing = pricing.pricePerMillion[target];
             expect(targetPricing).toBeTruthy();
             expect(aliasPricing).toMatchObject({

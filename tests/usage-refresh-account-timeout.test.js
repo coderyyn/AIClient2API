@@ -16,6 +16,8 @@ import { usageService } from '../src/services/usage-service.js';
 import { getAllProvidersUsage } from '../src/ui-modules/usage-api.js';
 
 const PROVIDER_TYPE = 'gemini-antigravity';
+// 其他 provider 类型会回退读取 configs/provider_pools.json；指向不存在的文件，避免本机真实账号池混入用例。
+const NO_POOL_FILE = 'configs/__test_no_such_provider_pools__.json';
 
 beforeEach(() => {
     jest.useFakeTimers();
@@ -34,6 +36,7 @@ describe('usage refresh account isolation', () => {
         });
         const config = {
             USAGE_REFRESH_ACCOUNT_TIMEOUT_MS: 100,
+            PROVIDER_POOLS_FILE_PATH: NO_POOL_FILE,
             providerPools: {
                 [PROVIDER_TYPE]: [
                     { uuid: 'slow', isHealthy: true },
@@ -68,6 +71,7 @@ describe('usage refresh account isolation', () => {
         const config = {
             USAGE_REFRESH_ACCOUNT_TIMEOUT_MS: 1_000,
             USAGE_REFRESH_CONCURRENCY_PER_PROVIDER: 2,
+            PROVIDER_POOLS_FILE_PATH: NO_POOL_FILE,
             providerPools: {
                 [PROVIDER_TYPE]: [
                     { uuid: 'a', isHealthy: true },
@@ -100,6 +104,7 @@ describe('usage refresh account isolation', () => {
         }));
         const config = {
             USAGE_REFRESH_ACCOUNT_TIMEOUT_MS: 30_000,
+            PROVIDER_POOLS_FILE_PATH: NO_POOL_FILE,
             providerPools: {
                 [PROVIDER_TYPE]: [{ uuid: 'delayed', isHealthy: true }]
             }
