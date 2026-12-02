@@ -25,10 +25,11 @@ beforeEach(() => {
     consoleSpies = ['log', 'warn', 'error'].map((method) => jest.spyOn(console, method).mockImplementation(() => {}));
 });
 
-afterEach(() => {
+afterEach(async () => {
     consoleSpies.forEach((spy) => spy.mockRestore());
     consoleSpies = [];
     process.chdir(originalCwd);
+    try { (await import('../src/plugins/api-potluck/usage-history-store.js')).closeUsageHistoryStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
     jest.useRealTimers();
 });
@@ -953,7 +954,7 @@ describe('api potluck key usage summary', () => {
             actualUsd: expect.closeTo(1.065, 6),
             convertedUsd: expect.closeTo(0.496, 6),
             conversionModel: 'gemini-2.5-flash',
-            pricingVersion: 'official-2026-09-22-gpt6-sol-luna-r1',
+            pricingVersion: 'official-2026-11-17-gpt62-r1',
             missingPriceTokens: 0
         });
         expect(listedKey.usageHistory['2026-06-22'].summary.cost).toMatchObject({

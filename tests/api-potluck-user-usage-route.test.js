@@ -20,6 +20,7 @@ jest.mock('../src/plugins/api-potluck/key-manager.js', () => ({
     getAccountUsageSummary: jest.fn(),
     validateKey: mockValidateKey,
     KEY_PREFIX: 'maki_',
+    getBeijingMonthKey: jest.fn(() => '2026-08'),
     applyDailyLimitToAllKeys: jest.fn(),
     getAllKeyIds: jest.fn(),
     getLedgerKeyIdentities: jest.fn(() => []),
@@ -34,6 +35,8 @@ describe('potluck user usage route', () => {
     beforeEach(async () => {
         jest.resetModules();
         jest.clearAllMocks();
+        // 用量历史按北京时间当天取值，固定时间避免用例随日期失效
+        jest.useFakeTimers({ now: new Date('2026-08-25T04:00:00.000Z') });
         ({ handlePotluckUserApiRoutes } = await import('../src/plugins/api-potluck/api-routes.js'));
         mockValidateKey.mockResolvedValue({ valid: true, keyData: {} });
         mockGetKey.mockResolvedValue({
@@ -82,6 +85,7 @@ describe('potluck user usage route', () => {
     });
 
     afterEach(() => {
+        jest.useRealTimers();
         jest.restoreAllMocks();
     });
 

@@ -28,7 +28,7 @@ describe('potluck request rate SQLite buckets', () => {
         recordRequestRateEvent('key-a', { timestamp: '2026-09-05T10:00:09.000Z', successful: false }, 'e2');
         const snapshot = loadRequestRateSnapshot('key-a', { now, windowSeconds: 10 });
         expect(snapshot.currentQps).toBe(0.2);
-        expect(snapshot.currentRpm).toBe(1.2);
+        expect(snapshot.currentRpm).toBe(12);
         expect(snapshot.peakQps).toBeGreaterThanOrEqual(snapshot.currentQps);
         expect(snapshot.peakRpm).toBeGreaterThanOrEqual(snapshot.currentRpm);
     });

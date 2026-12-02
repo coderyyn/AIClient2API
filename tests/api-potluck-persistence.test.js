@@ -131,11 +131,12 @@ beforeEach(() => {
     mockAtomicWriteFileSync.mockImplementation((filePath, data, options) => fs.writeFileSync(filePath, data, options));
 });
 
-afterEach(() => {
+afterEach(async () => {
     jest.clearAllMocks();
     consoleSpies.forEach((spy) => spy.mockRestore());
     consoleSpies = [];
     process.chdir(originalCwd);
+    try { (await import('../src/plugins/api-potluck/usage-history-store.js')).closeUsageHistoryStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
     jest.useRealTimers();
 });
@@ -859,7 +860,7 @@ describe('api potluck persistence', () => {
     });
 
     test('returns HTTP 202 when an accepted key mutation is waiting for persistence and retries later', async () => {
-        const { plugin, apiRoutes } = await loadPotluckModules();
+        const { plugin, keyManager, apiRoutes } = await loadPotluckModules();
         await plugin.init({
             API_POTLUCK_PERSIST_INTERVAL: 5_000,
             API_POTLUCK_MAX_DIRTY_AGE: 5_000
@@ -884,10 +885,13 @@ describe('api potluck persistence', () => {
         expect(response.body.data).not.toHaveProperty('persistencePending');
         expect(response.body.message).toContain('变更已在内存生效');
         expect(response.body.message).toContain('服务重启前请稍后确认');
-        expect((await plugin.exports.getKey(response.body.data.id)).name).toBe('Pending Route Key');
+        // 管理接口只返回 Key 的哈希引用，需解析回真实 Key 再核对内存与落盘状态
+        const createdKeyId = keyManager.resolveKeyIdByHash(response.body.data.id);
+        expect(createdKeyId).toEqual(expect.stringMatching(/^maki_/));
+        expect((await plugin.exports.getKey(createdKeyId)).name).toBe('Pending Route Key');
 
         await jest.advanceTimersByTimeAsync(5_000);
-        expect(readStore().keys[response.body.data.id].name).toBe('Pending Route Key');
+        expect(readStore().keys[createdKeyId].name).toBe('Pending Route Key');
     });
 
     test('persists key administration changes immediately', async () => {
