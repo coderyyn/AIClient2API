@@ -2796,6 +2796,7 @@ export async function getStats(options = {}) {
                 id: key.id,
                 name: key.name || '',
                 enabled: key.enabled !== false,
+                allowAnyPublicIp: key.allowAnyPublicIp === true,
                 dailyLimit: Number(key.dailyLimit || 0),
                 monthlyUsdLimit: normalizeMonthlyUsdLimit(key.monthlyUsdLimit),
                 monthlyUsd: normalizeMonthlyUsdLimit(key.monthlyUsdLimit) > 0 ? getKeyMonthlyUsd(key.id) : 0,

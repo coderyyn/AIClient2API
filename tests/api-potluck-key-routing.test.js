@@ -479,6 +479,29 @@ describe('API Potluck key credential routing', () => {
         expect(response.body.success).toBe(false);
     });
 
+    test('reads and toggles public IP access using the management overview key', async () => {
+        const { keyManager, apiRoutes } = await loadPotluckModules();
+        const token = writeAdminToken();
+        const created = await keyManager.createKey('Public IP round trip', 1000);
+        const route = apiRoutes.handlePotluckApiRoutes;
+        const readOverviewKey = async () => {
+            const response = await callPotluckRoute(route, 'GET', '/api/potluck/overview', undefined, token);
+            expect(response.statusCode).toBe(200);
+            return response.body.data.keys.find(key => key.name === created.name);
+        };
+
+        let key = await readOverviewKey();
+        expect(key.allowAnyPublicIp).toBe(false);
+        for (const allowAnyPublicIp of [true, false]) {
+            const response = await callPotluckRoute(
+                route, 'PUT', `/api/potluck/keys/${encodeURIComponent(key.id)}/ip-access`, { allowAnyPublicIp }, token
+            );
+            expect(response.statusCode).toBe(200);
+            key = await readOverviewKey();
+            expect(key.allowAnyPublicIp).toBe(allowAnyPublicIp);
+        }
+    });
+
     test('round-trips edge RPM through the overview used by the management UI', async () => {
         const { keyManager, apiRoutes } = await loadPotluckModules();
         const token = writeAdminToken();
