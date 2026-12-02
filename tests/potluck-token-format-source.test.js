@@ -84,15 +84,14 @@ describe('API Potluck token display formatting', () => {
         expect(source).toContain('formatLimitCompact(key.dailyLimit)');
     });
 
-    test('admin key list uses fixed identity and two-row action layout', () => {
+    test('admin key list uses identity column, five-metric strip and compact actions', () => {
         const source = fs.readFileSync(path.join(process.cwd(), 'static/potluck.html'), 'utf8');
 
         expect(source).toContain('max-width: 1680px');
-        expect(source).toContain('grid-template-columns: 260px minmax(560px, 1fr) 312px');
-        expect(source).toContain('grid-template-columns: repeat(4, minmax(135px, 1fr))');
-        expect(source).toContain('grid-template-columns: repeat(3, 92px)');
+        expect(source).toContain('grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) auto');
+        expect(source).toContain('grid-template-columns: repeat(5, minmax(0, 1fr))');
         expect(source).toContain('.key-actions .btn-sm');
-        expect(source).toContain('width: 92px');
         expect(source).toContain('@media (max-width: 1500px)');
+        expect(source).not.toContain('请求频率（最近 10 秒平均）');
     });
 });

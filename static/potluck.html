@@ -514,32 +514,28 @@
             background: var(--bg-primary);
             border: 1px solid var(--border-color);
             border-radius: var(--radius-xl);
-            padding: 16px 18px;
+            padding: 14px 16px;
             display: grid;
-            grid-template-columns: 260px minmax(560px, 1fr) 312px;
-            column-gap: 22px;
-            row-gap: 14px;
+            grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) auto;
+            column-gap: 20px;
+            row-gap: 10px;
             align-items: center;
             transition: var(--transition);
             box-shadow: var(--shadow-sm);
         }
         .key-card:hover {
-            border-color: var(--primary-color);
+            border-color: color-mix(in srgb, var(--primary-color) 45%, var(--border-color));
             box-shadow: var(--shadow-md);
         }
         .key-card.disabled { opacity: 0.6; }
         .key-card-header {
             display: flex;
-            align-items: flex-start;
-            justify-content: space-between;
-            gap: 10px;
+            align-items: center;
+            gap: 8px;
             min-width: 0;
         }
         .key-card-header .key-name { flex: 1; min-width: 0; }
-        .key-info {
-            min-width: 0;
-            grid-row: span 2;
-        }
+        .key-info { min-width: 0; }
         .key-name {
             display: flex;
             align-items: center;
@@ -547,7 +543,6 @@
             font-size: 15px;
             font-weight: 600;
             color: var(--text-primary);
-            margin-bottom: 6px;
             white-space: nowrap;
             overflow: hidden;
         }
@@ -556,6 +551,26 @@
             overflow: hidden;
             text-overflow: ellipsis;
         }
+        .key-name .btn-copy { padding: 2px 6px; border-color: transparent; background: transparent; }
+        .key-activity-dot {
+            flex: 0 0 auto;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--text-tertiary);
+        }
+        .key-activity-dot.is-live {
+            background: var(--success-color);
+            box-shadow: 0 0 0 3px color-mix(in srgb, var(--success-color) 22%, transparent);
+        }
+        .key-tags {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin: 6px 0;
+        }
+        .key-tags .key-ip-chip,
+        .key-tags .key-concurrency-summary { margin-left: 0; }
         .key-id {
             font-family: 'JetBrains Mono', monospace;
             font-size: 13px;
@@ -693,7 +708,7 @@
             .ip-modal-actions .btn { flex: 1; }
         }
         @media (prefers-reduced-motion: reduce) {
-            .ip-switch, .ip-switch::after, .key-ip-chip { transition: none; }
+            .ip-switch, .ip-switch::after, .key-ip-chip, .key-toggle-switch, .key-toggle-switch::after { transition: none; }
         }
         .pool-concurrency-section {
             margin: 18px 0 20px;
@@ -764,95 +779,78 @@
         /* Key 统计 */
         .key-stats {
             display: grid;
-            grid-template-columns: repeat(4, minmax(135px, 1fr));
-            gap: 12px 16px;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
             align-items: flex-start;
             min-width: 0;
+            border-left: 1px solid var(--border-color);
         }
-        .key-primary-stats,
-        .key-secondary-stats { min-width: 0; }
-        .key-primary-stats,
-        .key-secondary-stats { grid-column: 2; }
-        .key-primary-stats { margin-bottom: 2px; }
-        .key-secondary-stats { opacity: 0.9; }
-        .key-primary-stats .key-stat { min-height: 62px; }
-        .key-primary-stats .key-stat .value { font-size: 15px; }
-        .key-primary-stats .key-stat:first-child { border-left: none; }
         .key-stat {
             min-width: 0;
-            padding: 4px 8px;
-            border-left: 2px solid var(--border-color);
+            padding: 2px 16px;
+            border-right: 1px solid var(--border-color);
         }
-        .key-stat:first-child {
-            border-left: none;
-        }
+        .key-stat:last-child { border-right: none; }
         .key-stat .label {
-            font-size: 11px;
-            color: var(--text-secondary);
-            margin-bottom: 4px;
+            font-size: 12px;
+            color: var(--text-tertiary);
+            margin-bottom: 3px;
+            white-space: nowrap;
         }
         .key-stat .value {
-            font-size: 14px;
+            font-size: 18px;
             font-weight: 600;
             color: var(--text-primary);
             white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
+        .key-stat .value small {
+            margin-left: 3px;
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--text-tertiary);
         }
         .key-stat .value.warning { color: var(--warning-color); }
         .key-stat .value.danger { color: var(--danger-color); }
+        .key-stat .value.is-text { font-size: 15px; }
         .key-stat .value.muted {
+            margin-top: 2px;
             color: var(--text-tertiary);
             font-size: 12px;
+            font-weight: 400;
             line-height: 1.45;
             white-space: normal;
+            overflow-wrap: anywhere;
         }
-        
-        /* Key 详情中的分布 */
-        .key-dist-mini {
-            margin-top: 10px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-        }
-        .dist-badge {
-            font-size: 10px;
-            padding: 2px 6px;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-md);
-            color: var(--text-secondary);
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-        }
-        .dist-badge b { color: var(--primary-color); }
+        .key-stat .value.muted.warning { color: var(--warning-color); }
+        .key-stat .value.muted.danger { color: var(--danger-color); }
         .key-daily-usage {
-            margin-top: 8px;
+            grid-column: 1 / -1;
             display: flex;
             flex-wrap: wrap;
             gap: 6px;
+            padding-top: 8px;
+            border-top: 1px dashed var(--border-color);
         }
         .daily-chip {
-            min-width: 58px;
-            padding: 4px 6px;
+            display: inline-flex;
+            align-items: baseline;
+            gap: 5px;
+            padding: 2px 7px;
             border: 1px solid var(--border-color);
             border-radius: var(--radius-sm);
-            background: var(--bg-primary);
-            font-size: 10px;
-            color: var(--text-secondary);
+            background: var(--bg-secondary);
+            font-size: 11px;
+            color: var(--text-tertiary);
+            font-variant-numeric: tabular-nums;
         }
         .daily-chip b {
-            display: block;
-            margin-top: 2px;
             color: var(--text-primary);
-            font-size: 11px;
+            font-weight: 600;
         }
         .daily-chip small {
-            display: block;
-            margin-top: 1px;
             color: var(--primary-color);
-            font-size: 10px;
-            font-weight: 700;
-            font-variant-numeric: tabular-nums;
+            font-size: 11px;
+            font-weight: 600;
         }
         
         .progress-bar {
@@ -873,27 +871,84 @@
 
         /* Key 操作 */
         .key-actions {
-            display: grid;
-            grid-template-columns: repeat(3, 92px);
-            gap: 8px;
+            display: flex;
+            align-items: center;
             justify-content: flex-end;
-            align-content: center;
+            gap: 6px;
             min-width: 0;
-            grid-column: 3;
-            grid-row: 1 / span 2;
         }
         .key-actions .btn-sm {
-            width: 92px;
-            padding-left: 10px;
-            padding-right: 10px;
+            height: 34px;
+            padding: 0 12px;
             justify-content: center;
-            min-height: 40px;
         }
-        .key-actions .key-action-secondary { opacity: 0.82; }
-        .key-actions .key-action-secondary:hover,
-        .key-actions .key-action-secondary:focus-visible { opacity: 1; }
-        .key-actions .key-action-danger { grid-column: 1 / 2; }
+        .key-actions .key-action-icon { width: 34px; padding: 0; }
+        .key-actions-sep { width: 1px; height: 20px; margin: 0 4px; background: var(--border-color); }
+        .key-toggle-switch {
+            flex: 0 0 auto;
+            position: relative;
+            width: 36px;
+            height: 20px;
+            padding: 0;
+            border: none;
+            border-radius: 999px;
+            background: var(--border-color);
+            cursor: pointer;
+            transition: background-color .15s ease;
+        }
+        .key-toggle-switch::after {
+            content: '';
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            background: #fff;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, .2);
+            transition: transform .15s ease;
+        }
+        .key-toggle-switch[aria-checked="true"] { background: var(--primary-color); }
+        .key-toggle-switch[aria-checked="true"]::after { transform: translateX(16px); }
+        .key-more-menu { position: relative; }
+        .key-more-menu > summary { list-style: none; }
+        .key-more-menu > summary::-webkit-details-marker { display: none; }
+        .key-more-panel {
+            position: absolute;
+            right: 0;
+            top: calc(100% + 6px);
+            z-index: 20;
+            min-width: 180px;
+            padding: 6px;
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-lg);
+            box-shadow: var(--shadow-lg, 0 10px 30px rgba(15, 23, 42, .14));
+        }
+        .key-more-panel button {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            padding: 8px 10px;
+            border: none;
+            border-radius: var(--radius-md);
+            background: none;
+            color: var(--text-primary);
+            font: inherit;
+            font-size: 13px;
+            text-align: left;
+            cursor: pointer;
+        }
+        .key-more-panel button i { width: 14px; color: var(--text-secondary); }
+        .key-more-panel button:hover,
+        .key-more-panel button:focus-visible { background: var(--bg-tertiary); outline: none; }
+        .key-more-panel .key-action-danger,
+        .key-more-panel .key-action-danger i { color: var(--danger-color); }
+        .key-more-panel hr { margin: 4px 0; border: none; border-top: 1px solid var(--border-color); }
         .key-actions .btn:focus-visible,
+        .key-toggle-switch:focus-visible,
+        .key-more-menu > summary:focus-visible,
         .btn-copy:focus-visible,
         .search-box:focus-visible,
         .sort-select:focus-visible,
@@ -1244,37 +1299,23 @@
 
         /* 响应式 */
         @media (max-width: 1500px) {
-            .key-card {
-                grid-template-columns: 248px minmax(0, 1fr);
-            }
-            .key-actions {
-                grid-column: 2;
-                grid-row: auto;
-                justify-content: flex-start;
-                padding-top: 4px;
-            }
-            .key-info { grid-row: span 2; }
+            .key-card { grid-template-columns: minmax(200px, 240px) minmax(0, 1fr) auto; column-gap: 16px; }
+            .key-stat { padding: 2px 12px; }
+            .key-stat .value { font-size: 16px; }
         }
 
         @media (max-width: 1280px) {
-            .key-stats {
-                grid-template-columns: repeat(3, minmax(135px, 1fr));
-            }
-            .key-primary-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-            .key-secondary-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .key-card { grid-template-columns: minmax(0, 1fr) auto; }
+            .key-info { grid-column: 1; }
+            .key-actions { grid-column: 2; grid-row: 1; }
+            .key-stats { grid-column: 1 / -1; grid-row: 2; border-left: none; }
+            .key-stat:first-child { padding-left: 0; }
         }
 
         @media (max-width: 1024px) {
-            .key-card {
-                grid-template-columns: 232px minmax(0, 1fr);
-                gap: 16px;
-            }
-            .key-stats {
-                grid-template-columns: repeat(2, minmax(135px, 1fr));
-                gap: 16px;
-            }
-            .key-primary-stats,
-            .key-secondary-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .key-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }
+            .key-stat:nth-child(3) { border-right: none; }
+            .key-stat:nth-child(4) { padding-left: 0; }
             .stats-grid { grid-template-columns: repeat(2, 1fr); }
             .usage-insights-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .usage-calendar-card,
@@ -1295,24 +1336,15 @@
             .key-card {
                 grid-template-columns: 1fr;
                 align-items: stretch;
-                gap: 16px;
-            }
-            .key-info { margin-bottom: 4px; }
-            .key-stats {
-                width: 100%;
-                grid-template-columns: repeat(2, minmax(135px, 1fr));
-                gap: 20px;
+                gap: 12px;
             }
             .key-info,
-            .key-primary-stats,
-            .key-secondary-stats,
+            .key-stats,
             .key-actions { grid-column: auto; grid-row: auto; }
-            .key-primary-stats,
-            .key-secondary-stats { gap: 12px; }
-            .key-stat { text-align: left; }
+            .key-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .key-stat,
+            .key-stat:nth-child(n) { padding: 0 12px 0 0; border-right: none; }
             .key-actions {
-                grid-column: auto;
-                width: 100%;
                 justify-content: flex-start;
                 padding-top: 12px;
                 border-top: 1px solid var(--border-color);
@@ -1370,23 +1402,8 @@
                 width: 100%;
                 justify-content: center;
             }
-            .key-stats {
-                display: grid;
-                grid-template-columns: repeat(2, 1fr);
-                gap: 12px;
-            }
-            .key-stat {
-                min-width: unset;
-                text-align: center;
-                border-left: none;
-                padding: 4px;
-            }
-            .key-actions {
-                display: grid;
-                grid-template-columns: repeat(2, 1fr);
-                gap: 8px;
-            }
-            .key-card-header { flex-direction: column; }
+            .key-stat .value { font-size: 15px; }
+            .key-actions .btn-sm:not(.key-action-icon) { flex: 1; }
             .toolbar-filters { flex-direction: column; }
             .toolbar-filters .search-wrapper { width: 100%; }
             .navbar-brand .badge { display: none; }
@@ -1421,11 +1438,8 @@
 
         /* 移动端 Key 操作按钮样式 */
         @media (max-width: 480px) {
-            .key-actions .btn-sm {
-                padding: 10px 12px;
-                font-size: 13px;
-                height: 44px;
-            }
+            .key-actions .btn-sm { height: 44px; }
+            .key-actions .key-action-icon { width: 44px; }
         }
 
         /* 主题切换按钮 */
@@ -2011,6 +2025,17 @@
             const value = Number(limit || 0);
             if (!Number.isFinite(value) || value <= 0) return '不限量';
             return formatCountCompact(value);
+        }
+        function formatRequestCount(num) {
+            const value = Number(num || 0);
+            return Math.abs(value) >= 1e6 ? formatTokenCompact(value) : formatNumber(value);
+        }
+        const PROVIDER_SHORT_NAMES = {
+            'openai-codex-oauth': 'Codex',
+            'openaiResponses-custom': 'Responses'
+        };
+        function formatProviderShortName(name) {
+            return PROVIDER_SHORT_NAMES[name] || name;
         }
         function usageCount(entry) { return typeof entry === 'number' ? entry : Number(entry?.requestCount || 0); }
         function usageTokens(entry) { return typeof entry === 'number' ? 0 : Number(entry?.totalTokens || 0); }
@@ -3669,16 +3694,19 @@
                 const usagePercent = !isUnlimited ? (key.todayUsage / dailyLimit * 100) : 0;
                 const progressClass = usagePercent >= 90 ? 'danger' : usagePercent >= 70 ? 'warning' : '';
                 const valueClass = usagePercent >= 90 ? 'danger' : usagePercent >= 70 ? 'warning' : '';
-                const todayLimitText = `${formatCountCompact(key.todayUsage || 0)}/${formatLimitCompact(key.dailyLimit)}`;
+                const todayLimitText = `${formatRequestCount(key.todayUsage || 0)}${isUnlimited ? '' : `<small>/ ${formatLimitCompact(key.dailyLimit)}</small>`}`;
                 const todayLimitTitle = `今日 ${formatNumber(key.todayUsage || 0)} 次 / 限额 ${isUnlimited ? '不限量' : formatNumber(dailyLimit)}`;
                 const progressMarkup = isUnlimited
+                    ? '<div class="value muted">不限量</div>'
+                    : `<div class="progress-bar"><div class="fill ${progressClass}" style="width:${Math.min(100, usagePercent)}%"></div></div>`;
+                const todayTokensMarkup = currentUsageRange === 'today'
                     ? ''
-                    : `<div class="progress-bar"><div class="fill ${progressClass}" style="width:${usagePercent}%"></div></div>`;
+                    : `<div class="value muted">今日 ${formatTokenCompact(key.todayTotalTokens || 0)} Tokens · 缓存 ${formatPercentRatio(key.todayCacheHitRatio)}</div>`;
                 const monthlyUsdLimit = Number(key.monthlyUsdLimit || 0);
                 const monthlyUsd = Number(key.monthlyUsd || 0);
-                const monthlyClass = monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit ? 'danger' : (monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit * 0.8 ? 'warning' : 'muted');
+                const monthlyClass = monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit ? 'danger' : (monthlyUsdLimit > 0 && monthlyUsd >= monthlyUsdLimit * 0.8 ? 'warning' : '');
                 const monthlyMarkup = monthlyUsdLimit > 0
-                    ? `<div class="value ${monthlyClass}" title="本月金额 / 月上限（北京时间自然月）">本月 $${monthlyUsd.toFixed(2)}/$${monthlyUsdLimit.toFixed(2)}</div>`
+                    ? `<div class="value muted ${monthlyClass}" title="本月金额 / 月上限（北京时间自然月）">本月 $${monthlyUsd.toFixed(2)} / $${monthlyUsdLimit.toFixed(2)}</div>`
                     : '';
 
                 const rangeSummary = currentUsageRange === 'custom'
@@ -3693,68 +3721,78 @@
                     .sort((a, b) => b[1] - a[1])
                     .slice(0, 3);
                 
-                const providerBadges = topProviders.map(([name, count]) => 
-                    `<span class="dist-badge">${escapeHtml(name)}: <b>${formatTokenCompact(count)}</b></span>`
-                ).join('');
-                const dailyUsage = renderKeyDailyUsage(
-                    rangeSummary.daily || key.usageHistory,
-                    currentUsageRange
-                );
+                const providerSummary = topProviders
+                    .map(([name, count]) => `${formatProviderShortName(name)} ${formatTokenCompact(count)}`)
+                    .join(' · ');
+                const providerTitle = topProviders
+                    .map(([name, count]) => `${name}: ${formatTokenCompact(count)}`)
+                    .join('\n');
+                const dailyUsage = currentUsageRange === 'today'
+                    ? ''
+                    : renderKeyDailyUsage(rangeSummary.daily || key.usageHistory, currentUsageRange);
+                const isLive = key.enabled && (Number(key.rpm || 0) > 0 || Number(key.qps || 0) > 0);
+                const edgeSummary = key?.edgeAdmissionMode === 'enforce' || Number(key?.edgeAuthRpmLimit || 0) > 0
+                    ? renderEdgeAdmissionSummary(key)
+                    : '';
+                const keyNameArg = escapeHtml(key.name).replace(/'/g, "\\'");
 
                 return `<div class="key-card ${key.enabled ? '' : 'disabled'}">
                     <div class="key-info">
                         <div class="key-card-header">
-                            <div class="key-name"><span class="key-name-text">${escapeHtml(key.name)}</span><button class="btn-copy" style="padding: 2px 6px;" onclick="openEditName('${key.id}', '${escapeHtml(key.name).replace(/'/g, "\\'")}')" title="修改名称" aria-label="修改 Key 名称"><i class="fas fa-edit"></i></button>${renderKeyRoutingSummary(key)}${renderKeyIpChip(key)}${renderEdgeAdmissionSummary(key)}</div>
+                            <div class="key-name"><span class="key-activity-dot${isLive ? ' is-live' : ''}" title="${isLive ? '最近 10 秒有请求' : '最近 10 秒无请求'}" aria-hidden="true"></span><span class="key-name-text" title="${escapeHtml(key.name)}">${escapeHtml(key.name)}</span><button class="btn-copy" onclick="openEditName('${key.id}', '${keyNameArg}')" title="修改名称" aria-label="修改 Key 名称"><i class="fas fa-pen"></i></button></div>
                         </div>
-                        <div class="key-id">${key.maskedKey} <button class="btn-copy" onclick="copyKeyFromDetail('${key.id}')" title="按需获取并复制完整 Key"><i class="fas fa-copy"></i></button></div>
-                        ${providerBadges ? `<div class="key-dist-mini">${providerBadges}</div>` : ''}
-                        ${dailyUsage}
+                        <div class="key-tags">${renderKeyRoutingSummary(key)}${renderKeyIpChip(key)}${edgeSummary}</div>
+                        <div class="key-id">${key.maskedKey} <button class="btn-copy" onclick="copyKeyFromDetail('${key.id}')" title="按需获取并复制完整 Key" aria-label="复制完整 Key"><i class="fas fa-copy"></i></button></div>
                     </div>
                     <div class="key-stats key-primary-stats">
-
                         <div class="key-stat">
-                            <div class="label">今日/限额</div>
+                            <div class="label">今日请求${isUnlimited ? '' : ' / 限额'}</div>
                             <div class="value ${valueClass}" title="${todayLimitTitle}">${todayLimitText}</div>
-                            <div class="value muted">${formatTokenCompact(key.todayTotalTokens || 0)} Tokens · 缓存 ${formatPercentRatio(key.todayCacheHitRatio)}</div>
                             ${progressMarkup}
+                            ${todayTokensMarkup}
                             ${monthlyMarkup}
-                            </div>
-                            <div class="key-stat">
-                                <div class="label">${rangeLabel} Token</div>
-                                <div class="value">${formatTokenCompact(rangeMetrics.totalTokens || 0)}</div>
-                                <div class="value muted">${formatNumber(rangeMetrics.requestCount || 0)} 次 · 缓存 ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatUsd(getDisplayCostUsd(rangeMetrics.cost))}` : ''}</div>
-                            </div>
-                            <div class="key-stat">
-                            <div class="label">累计数据</div>
-                            <div class="value">${key.totalUsage} 次请求</div>
-                            <div class="value muted">${formatTokenCompact(key.totalTokens || 0)} Tokens · 缓存 ${formatPercentRatio(key.totalCacheHitRatio)}${key.cost ? ` · ${formatUsd(getDisplayCostUsd(key.cost))}` : ''}</div>
                         </div>
                         <div class="key-stat">
-                            <div class="label">请求频率（最近 10 秒平均）</div>
-                            <div class="value">${rangeRate.qps.toFixed(2)} QPS / ${rangeRate.rpm.toFixed(0)} RPM</div>
-                            <div class="value muted">所选范围平均 · 峰值: ${(rangeSummary.summary?.maxQps || 0).toFixed(2)} QPS / ${(rangeSummary.summary?.maxRpm || 0).toFixed(0)} RPM</div>
+                            <div class="label">${rangeLabel} Token</div>
+                            <div class="value">${formatTokenCompact(rangeMetrics.totalTokens || 0)}</div>
+                            <div class="value muted">${formatRequestCount(rangeMetrics.requestCount || 0)} 次 · 缓存 ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatUsd(getDisplayCostUsd(rangeMetrics.cost))}` : ''}</div>
                         </div>
-                    </div>
-                    <div class="key-stats key-secondary-stats">
                         <div class="key-stat">
-                            <div class="label">Token 速率</div>
-                            <div class="value">${(key.tps || 0).toFixed(1)} TPS</div>
-                            <div class="value muted">峰值: ${(rangeSummary.summary?.maxTps || 0).toFixed(1)} TPS</div>
+                            <div class="label">实时速率 · 10 秒</div>
+                            <div class="value">${Number(key.rpm || 0).toFixed(0)}<small>RPM</small></div>
+                            <div class="value muted">${Number(key.qps || 0).toFixed(2)} QPS · ${formatTokenCompact(Number(key.tps || 0).toFixed(1))} TPS</div>
+                            <div class="value muted" title="所选范围内的平均请求频率">${rangeLabel}平均 ${rangeRate.rpm.toFixed(0)} RPM</div>
+                        </div>
+                        <div class="key-stat">
+                            <div class="label">累计</div>
+                            <div class="value">${formatTokenCompact(key.totalTokens || 0)}<small>Tokens</small></div>
+                            <div class="value muted">${formatRequestCount(key.totalUsage || 0)} 次 · 缓存 ${formatPercentRatio(key.totalCacheHitRatio)}${key.cost ? ` · ${formatUsd(getDisplayCostUsd(key.cost))}` : ''}</div>
                         </div>
                         <div class="key-stat">
                             <div class="label">最后调用</div>
-                            <div class="value muted">${formatTime(key.lastUsedAt)}</div>
+                            <div class="value is-text">${formatTime(key.lastUsedAt)}</div>
+                            <div class="value muted" title="${escapeHtml(providerTitle)}">${escapeHtml(providerSummary) || '—'}</div>
                         </div>
                     </div>
                     <div class="key-actions">
                         <button class="btn btn-secondary btn-sm" onclick="showKeyDetail('${key.id}')" title="查看用户端视图"><i class="fas fa-chart-line"></i> <span class="btn-text">详情</span></button>
-                        <button class="btn btn-secondary btn-sm key-action-secondary" onclick="resetUsage('${key.id}')" title="重置今日用量"><i class="fas fa-redo"></i> <span class="btn-text">重置</span></button>
-                        <button class="btn btn-secondary btn-sm key-action-secondary" onclick="resetTokenStats('${key.id}')" title="重置 Token 统计"><i class="fas fa-eraser"></i> <span class="btn-text">Token</span></button>
                         <button class="btn btn-secondary btn-sm" onclick="openEditLimit('${key.id}', ${key.dailyLimit}, ${Number(key.monthlyUsdLimit || 0)})" title="修改限额"><i class="fas fa-sliders-h"></i> <span class="btn-text">限额</span></button>
-                        <button class="btn btn-secondary btn-sm" onclick="openEditRouting('${key.id}')" title="修改凭据路由"><i class="fas fa-route"></i> <span class="btn-text">路由</span></button>
-                        <button class="btn btn-secondary btn-sm" onclick="toggleKey('${key.id}')" title="${key.enabled ? '禁用' : '启用'}">${key.enabled ? '<i class="fas fa-toggle-on"></i>' : '<i class="fas fa-toggle-off"></i>'} <span class="btn-text">${key.enabled ? '禁用' : '启用'}</span></button>
-                        <button class="btn btn-danger btn-sm key-action-danger" onclick="deleteKey('${key.id}')" title="删除"><i class="fas fa-trash"></i> <span class="btn-text">删除</span></button>
+                        <span class="key-actions-sep" aria-hidden="true"></span>
+                        <button type="button" class="key-toggle-switch" role="switch" aria-checked="${key.enabled ? 'true' : 'false'}" onclick="toggleKey('${key.id}')" title="${key.enabled ? '已启用，点击禁用' : '已禁用，点击启用'}" aria-label="启用 Key"></button>
+                        <details class="key-more-menu">
+                            <summary class="btn btn-secondary btn-sm key-action-icon" title="更多操作" aria-label="更多操作"><i class="fas fa-ellipsis"></i></summary>
+                            <div class="key-more-panel" role="menu">
+                                <button type="button" role="menuitem" onclick="openEditRouting('${key.id}')"><i class="fas fa-route"></i>修改路由</button>
+                                <button type="button" role="menuitem" onclick="openIpAccess('${key.id}')"><i class="fas fa-shield-halved"></i>来源 IP 设置</button>
+                                <hr>
+                                <button type="button" role="menuitem" onclick="resetUsage('${key.id}')"><i class="fas fa-redo"></i>重置今日用量</button>
+                                <button type="button" role="menuitem" onclick="resetTokenStats('${key.id}')"><i class="fas fa-eraser"></i>重置 Token 统计</button>
+                                <hr>
+                                <button type="button" role="menuitem" class="key-action-danger" onclick="deleteKey('${key.id}')"><i class="fas fa-trash"></i>删除 Key…</button>
+                            </div>
+                        </details>
                     </div>
+                    ${dailyUsage}
                 </div>`;
             }).join('');
         }
@@ -4561,8 +4599,19 @@
                 localStorage.setItem('theme', 'dark');
             }
         });
+        function closeKeyMoreMenus(except = null) {
+            document.querySelectorAll('.key-more-menu[open]').forEach(menu => {
+                if (menu !== except) menu.removeAttribute('open');
+            });
+        }
+        document.addEventListener('click', event => {
+            const menu = event.target.closest('.key-more-menu');
+            closeKeyMoreMenus(menu);
+            if (menu && event.target.closest('.key-more-panel button')) menu.removeAttribute('open');
+        });
         document.addEventListener('keydown', event => {
             if (event.key === 'Escape') {
+                closeKeyMoreMenus();
                 closeCustomRangePanel();
                 if (document.getElementById('ipAccessModal').classList.contains('active')) closeIpAccessModal();
             }

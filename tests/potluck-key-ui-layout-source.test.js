@@ -8,8 +8,8 @@ describe('Potluck Key list UI layout source contract', () => {
         const html = read('static/potluck.html');
 
         expect(html).toContain('.key-card-header');
-        expect(html).toContain('.key-primary-stats');
-        expect(html).toContain('.key-secondary-stats');
+        expect(html).toContain('key-primary-stats');
+        expect(html).toContain('.key-tags');
         expect(html).toContain('class="toolbar-group toolbar-filters"');
         expect(html).toContain('class="toolbar-group toolbar-bulk-actions');
         expect(html).toContain('aria-label="搜索 Key 名称或内容"');
@@ -21,7 +21,8 @@ describe('Potluck Key list UI layout source contract', () => {
 
         expect(html).toContain('.key-card.disabled { opacity: 0.6; }');
         expect(html).not.toContain('key-status-badge');
-        expect(html).toContain('key-action-secondary');
+        expect(html).toContain('class="key-toggle-switch" role="switch"');
+        expect(html).toContain('class="key-more-menu"');
         expect(html).toContain('key-action-danger');
         expect(html).toContain('@media (prefers-reduced-motion: reduce)');
     });
