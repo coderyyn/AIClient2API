@@ -604,6 +604,97 @@
             color: var(--warning-color);
             border-color: color-mix(in srgb, var(--warning-color) 35%, var(--border-color));
         }
+        .key-ip-chip {
+            flex: 0 0 auto;
+            margin-left: 6px;
+            padding: 3px 7px;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font: inherit;
+            font-size: 11px;
+            line-height: 1.2;
+            white-space: nowrap;
+            cursor: pointer;
+            color: var(--text-secondary);
+            background: transparent;
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-md);
+            transition: background-color .15s ease, border-color .15s ease;
+        }
+        .key-ip-chip:hover { background: var(--bg-tertiary); }
+        .key-ip-chip:focus-visible, .ip-switch:focus-visible { outline: 2px solid var(--info-color); outline-offset: 2px; }
+        .key-ip-chip.is-open {
+            color: var(--warning-color);
+            background: color-mix(in srgb, var(--warning-color) 16%, transparent);
+            border-color: color-mix(in srgb, var(--warning-color) 45%, var(--border-color));
+        }
+        .ip-key-name { font-weight: 600; word-break: break-all; }
+        .ip-key-meta { margin-top: 2px; color: var(--text-secondary); font-size: 12px; }
+        .ip-switch-card {
+            margin: 16px 0 12px;
+            padding: 14px 16px;
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 16px;
+            cursor: pointer;
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-lg);
+            background: var(--bg-secondary);
+        }
+        .ip-switch-card.is-on {
+            border-color: color-mix(in srgb, var(--warning-color) 45%, var(--border-color));
+            background: color-mix(in srgb, var(--warning-color) 8%, var(--bg-secondary));
+        }
+        .ip-switch-title { font-weight: 600; }
+        .ip-switch-desc { margin-top: 4px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+        .ip-switch {
+            flex: 0 0 auto;
+            position: relative;
+            width: 44px;
+            height: 24px;
+            padding: 0;
+            cursor: pointer;
+            border: 1px solid var(--border-color);
+            border-radius: 999px;
+            background: var(--bg-tertiary);
+            transition: background-color .15s ease, border-color .15s ease;
+        }
+        .ip-switch::after {
+            content: '';
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: var(--text-secondary);
+            transition: transform .15s ease, background-color .15s ease;
+        }
+        .ip-switch[aria-checked="true"] {
+            background: color-mix(in srgb, var(--warning-color) 35%, transparent);
+            border-color: var(--warning-color);
+        }
+        .ip-switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--warning-color); }
+        .ip-switch-note { margin: 0 0 12px; color: var(--text-secondary); font-size: 12px; }
+        .ip-switch-error {
+            margin: 0 0 12px;
+            padding: 8px 10px;
+            color: var(--danger-color);
+            font-size: 13px;
+            border: 1px solid color-mix(in srgb, var(--danger-color) 35%, var(--border-color));
+            border-radius: var(--radius-md);
+        }
+        .ip-switch-error[hidden], .ip-switch-note[hidden] { display: none; }
+        .ip-modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+        @media (max-width: 480px) {
+            .ip-switch-card { flex-direction: column-reverse; align-items: flex-start; }
+            .ip-modal-actions .btn { flex: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .ip-switch, .ip-switch::after, .key-ip-chip { transition: none; }
+        }
         .pool-concurrency-section {
             margin: 18px 0 20px;
             padding: 16px;
@@ -1761,6 +1852,34 @@
                 <button id="saveRoutingButton" type="button" class="btn btn-primary btn-block" onclick="updateRouting()" aria-busy="false">
                     <i class="fas fa-save"></i> <span id="saveRoutingButtonLabel">保存路由</span>
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 来源 IP 访问模态框 -->
+    <div id="ipAccessModal" class="modal-overlay" onclick="if (event.target === this) closeIpAccessModal()">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ipAccessTitle">
+            <div class="modal-header">
+                <h3 id="ipAccessTitle"><i class="fas fa-globe"></i> 来源 IP 访问</h3>
+                <button class="modal-close" type="button" aria-label="关闭" onclick="closeIpAccessModal()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="ipAccessKeyId">
+                <div class="ip-key-name" id="ipAccessKeyName"></div>
+                <div class="ip-key-meta" id="ipAccessKeyMeta"></div>
+                <div class="ip-switch-card" id="ipSwitchCard" onclick="toggleIpDraft()">
+                    <div>
+                        <div class="ip-switch-title" id="ipSwitchLabel">允许任意公网 IP</div>
+                        <div class="ip-switch-desc" id="ipSwitchDesc" aria-live="polite"></div>
+                    </div>
+                    <button type="button" id="ipSwitch" class="ip-switch" role="switch" aria-checked="false" aria-labelledby="ipSwitchLabel" onclick="event.stopPropagation(); toggleIpDraft()"></button>
+                </div>
+                <p class="ip-switch-note" id="ipDisabledNote" hidden>此 Key 已停用，开关在启用后才生效。</p>
+                <div class="ip-switch-error" id="ipAccessError" role="alert" hidden></div>
+                <div class="ip-modal-actions">
+                    <button type="button" class="btn btn-secondary" onclick="closeIpAccessModal()">取消</button>
+                    <button type="button" id="ipAccessSave" class="btn btn-primary" onclick="saveIpAccess()" aria-busy="false" disabled>保存</button>
+                </div>
             </div>
         </div>
     </div>
@@ -3514,6 +3633,14 @@
             return `<span class="key-routing-summary is-invalid" title="${escapeHtml(summary)}" aria-label="${escapeHtml(summary)}">异常</span>`;
         }
 
+        function renderKeyIpChip(key) {
+            const open = key?.allowAnyPublicIp === true;
+            const label = open ? '任意 IP' : 'IP 受限';
+            const title = open ? '来源 IP：任意公网，点击修改' : '来源 IP：仅大陆公网和白名单，点击修改';
+            const icon = open ? 'fa-globe' : 'fa-shield-halved';
+            return `<button type="button" class="key-ip-chip${open ? ' is-open' : ''}" onclick="openIpAccess('${key.id}')" title="${title}" aria-label="${title}"><i class="fas ${icon}" aria-hidden="true"></i>${label}</button>`;
+        }
+
         function renderEdgeAdmissionSummary(key) {
             const mode = key?.edgeAdmissionMode === 'enforce' ? 'Enforce' : '关闭';
             const limit = Number(key?.edgeAdmissionConcurrencyLimit || 0);
@@ -3577,7 +3704,7 @@
                 return `<div class="key-card ${key.enabled ? '' : 'disabled'}">
                     <div class="key-info">
                         <div class="key-card-header">
-                            <div class="key-name"><span class="key-name-text">${escapeHtml(key.name)}</span><button class="btn-copy" style="padding: 2px 6px;" onclick="openEditName('${key.id}', '${escapeHtml(key.name).replace(/'/g, "\\'")}')" title="修改名称" aria-label="修改 Key 名称"><i class="fas fa-edit"></i></button>${renderKeyRoutingSummary(key)}${renderEdgeAdmissionSummary(key)}</div>
+                            <div class="key-name"><span class="key-name-text">${escapeHtml(key.name)}</span><button class="btn-copy" style="padding: 2px 6px;" onclick="openEditName('${key.id}', '${escapeHtml(key.name).replace(/'/g, "\\'")}')" title="修改名称" aria-label="修改 Key 名称"><i class="fas fa-edit"></i></button>${renderKeyRoutingSummary(key)}${renderKeyIpChip(key)}${renderEdgeAdmissionSummary(key)}</div>
                         </div>
                         <div class="key-id">${key.maskedKey} <button class="btn-copy" onclick="copyKeyFromDetail('${key.id}')" title="按需获取并复制完整 Key"><i class="fas fa-copy"></i></button></div>
                         ${providerBadges ? `<div class="key-dist-mini">${providerBadges}</div>` : ''}
@@ -4280,6 +4407,85 @@
             }
         }
 
+        let ipDraft = false;
+        let ipOriginal = false;
+        let ipSaveInFlight = false;
+
+        function renderIpDraft() {
+            const sw = document.getElementById('ipSwitch');
+            sw.setAttribute('aria-checked', String(ipDraft));
+            document.getElementById('ipSwitchCard').classList.toggle('is-on', ipDraft);
+            document.getElementById('ipSwitchDesc').textContent = ipDraft
+                ? '持有此 Key 的人可从任意公网 IP 调用，仍受额度和限流约束。这会放宽来源限制，仅用于共享给非技术用户的 Key。'
+                : '仅允许中国大陆公网 IP 和白名单来源。';
+            document.getElementById('ipAccessSave').disabled = ipSaveInFlight || ipDraft === ipOriginal;
+        }
+
+        function openIpAccess(keyId) {
+            const key = allKeys.find(item => item.id === keyId);
+            if (!key) return;
+            ipOriginal = key.allowAnyPublicIp === true;
+            ipDraft = ipOriginal;
+            ipSaveInFlight = false;
+            document.getElementById('ipAccessKeyId').value = keyId;
+            document.getElementById('ipAccessKeyName').textContent = key.name || '未命名 Key';
+            document.getElementById('ipAccessKeyMeta').textContent = key.maskedKey || '';
+            document.getElementById('ipDisabledNote').hidden = key.enabled !== false;
+            const error = document.getElementById('ipAccessError');
+            error.hidden = true; error.textContent = '';
+            renderIpDraft();
+            openModal('ipAccessModal');
+            document.getElementById('ipSwitch').focus();
+        }
+
+        function closeIpAccessModal() {
+            if (ipSaveInFlight) return;
+            closeModal('ipAccessModal');
+        }
+
+        function toggleIpDraft() {
+            if (ipSaveInFlight) return;
+            ipDraft = !ipDraft;
+            renderIpDraft();
+        }
+
+        async function saveIpAccess() {
+            if (ipSaveInFlight || ipDraft === ipOriginal) return;
+            const keyId = document.getElementById('ipAccessKeyId').value;
+            const saveButton = document.getElementById('ipAccessSave');
+            const error = document.getElementById('ipAccessError');
+            error.hidden = true;
+            ipSaveInFlight = true;
+            saveButton.setAttribute('aria-busy', 'true');
+            renderIpDraft();
+            try {
+                const result = await apiRequest(`${API_BASE}/keys/${encodeURIComponent(keyId)}/ip-access`, {
+                    method: 'PUT',
+                    body: JSON.stringify({ allowAnyPublicIp: ipDraft })
+                });
+                if (result && result.success) {
+                    ipSaveInFlight = false;
+                    closeModal('ipAccessModal');
+                    if (result.persistencePending) {
+                        showToast('已保存，但磁盘写入未完成，边缘入口暂未生效，请稍后刷新确认', 'warning');
+                        loadData();
+                    } else {
+                        handleManagementMutationResult(result, '已保存，约 2 秒内在入口生效');
+                    }
+                } else {
+                    error.textContent = result?.error?.message || '保存失败，请稍后重试';
+                    error.hidden = false;
+                }
+            } catch (err) {
+                error.textContent = err?.code === 'REQUEST_TIMEOUT' ? '保存结果未知，请关闭后刷新确认' : (err?.message || '保存失败，请稍后重试');
+                error.hidden = false;
+            } finally {
+                ipSaveInFlight = false;
+                saveButton.setAttribute('aria-busy', 'false');
+                renderIpDraft();
+            }
+        }
+
         async function toggleKey(keyId) {
             const result = await apiRequest(`${API_BASE}/keys/${encodeURIComponent(keyId)}/toggle`, { method: 'POST' });
             if (result && result.success) { handleManagementMutationResult(result, result.message); }
@@ -4356,7 +4562,10 @@
             }
         });
         document.addEventListener('keydown', event => {
-            if (event.key === 'Escape') closeCustomRangePanel();
+            if (event.key === 'Escape') {
+                closeCustomRangePanel();
+                if (document.getElementById('ipAccessModal').classList.contains('active')) closeIpAccessModal();
+            }
         });
 
         // 初始化

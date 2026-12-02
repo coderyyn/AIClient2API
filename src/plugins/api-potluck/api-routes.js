@@ -15,6 +15,7 @@ import {
     updateKeyName,
     updateKeyRouting,
     updateKeyEdgeAdmission,
+    updateKeyIpAccess,
     regenerateKey,
     getStats,
     getAccountUsageSummary,
@@ -95,7 +96,7 @@ const LIST_KEY_FIELDS = [
     'todayReasoningTokens', 'todayTotalTokens', 'todayCachedTokens', 'totalUsage', 'totalPromptTokens',
     'totalCompletionTokens', 'totalReasoningTokens', 'totalTokens', 'totalCachedTokens', 'lastResetDate',
     'lastUsedAt', 'qps', 'tps', 'rpm', 'maxQps', 'maxTps', 'maxRpm', 'routingMode',
-    'manualLock', 'edgeAdmissionMode', 'edgeAdmissionConcurrencyLimit', 'edgeAdmissionQueueLimit',
+    'manualLock', 'allowAnyPublicIp', 'edgeAdmissionMode', 'edgeAdmissionConcurrencyLimit', 'edgeAdmissionQueueLimit',
     'edgeAdmissionQueueTimeoutMs', 'edgeAuthRpmLimit', 'maskedKey',
     'weeklyUsage', 'weeklyPromptTokens', 'weeklyCompletionTokens', 'weeklyReasoningTokens',
     'weeklyTotalTokens', 'weeklyCachedTokens', 'todayCacheHitRatio', 'weeklyCacheHitRatio',
@@ -400,6 +401,7 @@ function compactKeyManagementMutationData(keyData = {}) {
         fixedCredential: compactFixedCredential(keyData.fixedCredential),
         credentialRefs: compactRestrictedCredentialRefs(keyData.restrictedCredentialUuids),
         manualLock: keyData.manualLock === true,
+        allowAnyPublicIp: keyData.allowAnyPublicIp === true,
         edgeAdmissionMode: keyData.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled',
         edgeAdmissionConcurrencyLimit: Number(keyData.edgeAdmissionConcurrencyLimit ?? keyData.concurrencyLimit ?? 0),
         edgeAdmissionQueueLimit: Number(keyData.edgeAdmissionQueueLimit ?? keyData.queueLimit ?? 0),
@@ -1204,6 +1206,22 @@ export async function handlePotluckApiRoutes(method, path, req, res) {
                 sendManagementMutationResponse(res, {
                     result: keyData,
                     message: 'Key 路由更新成功',
+                    data: compactKeyManagementMutationData(keyData)
+                });
+                return true;
+            }
+
+            // PUT /api/potluck/keys/:keyId/ip-access - 允许/取消任意公网 IP
+            if (method === 'PUT' && subPath === '/ip-access') {
+                const body = await getRequestBody(req, { maxBytes: 1024 * 1024 });
+                const keyData = await updateKeyIpAccess(keyId, body?.allowAnyPublicIp);
+                if (!keyData) {
+                    sendJson(res, 404, { success: false, error: { message: '未找到 Key' } });
+                    return true;
+                }
+                sendManagementMutationResponse(res, {
+                    result: keyData,
+                    message: keyData.allowAnyPublicIp ? '已允许该 Key 从任意公网 IP 使用' : '已恢复该 Key 的来源 IP 限制',
                     data: compactKeyManagementMutationData(keyData)
                 });
                 return true;

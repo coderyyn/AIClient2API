@@ -83,4 +83,8 @@ export function evaluateMainlandPolicy(config,ip) {
     if(alibabaEnabled(config)&&!alibaba.status().available)return {...decision,allowed:false,status:503,code:'ALIBABA_ALLOWLIST_UNAVAILABLE'};
     return decision;
 }
+export function evaluateKeyIpPolicy(config,ip,allowAnyPublicIp){
+    if(allowAnyPublicIp===true&&publicIp(ip))return {allowed:true,status:200,code:'KEY_ANY_PUBLIC_IP',version:null,sha256:null};
+    return evaluateMainlandPolicy(config,ip);
+}
 const poll=setInterval(()=>{if(mainlandRequired())getMainlandPolicyStatus();},1000);poll.unref?.();

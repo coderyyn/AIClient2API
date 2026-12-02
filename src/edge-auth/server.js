@@ -1,7 +1,7 @@
-import { mainlandRequired, evaluateMainlandPolicy, getMainlandPolicyStatus } from '../utils/mainland-country-policy.js';
+import { mainlandRequired, evaluateKeyIpPolicy, getMainlandPolicyStatus } from '../utils/mainland-country-policy.js';
 import { resolveClientNetwork } from '../utils/client-network.js';
 import http from 'node:http';
-import { EdgeAuthService, loadPoliciesFromFile, extractApiKey } from './edge-auth-service.js';
+import { EdgeAuthService, loadPoliciesFromFile, extractApiKey, hashKeyId } from './edge-auth-service.js';
 import { RedisRespClient } from '../runtime/redis-resp-client.js';
 
 function redisFromUrl(value) {
@@ -44,6 +44,7 @@ export function createEdgeAuthServer(options = {}) {
     });
     let loadedMtime = 0;
     let previousHashes = new Set();
+    let anyPublicIpHashes = new Set();
     let reloadPromise = null;
     let policyPollTimer = null;
 
@@ -53,6 +54,7 @@ export function createEdgeAuthServer(options = {}) {
             const loaded = loadPoliciesFromFile(policyFile);
             if (loaded.mtimeMs === loadedMtime) return false;
             await service.replacePolicies(loaded.policies);
+            anyPublicIpHashes = new Set(loaded.policies.filter(policy => policy.status === 'active' && policy.allowAnyPublicIp === true).map(policy => policy.id));
             if (redis) {
                 try {
                     const nextHashes = new Set(loaded.policies.map(policy => policy.id));
@@ -105,7 +107,7 @@ export function createEdgeAuthServer(options = {}) {
         const clientKey=extractApiKey(req.headers,req.headers['x-edge-original-uri'] || '');
         if(mainlandRequired(options.config || {}) && clientKey?.startsWith('maki_')) {
             const network=resolveClientNetwork({...req,headers:{'x-real-ip':req.headers['x-edge-client-ip']}},{TRUST_PROXY:true,TRUSTED_PROXY_IPS:options.trustedProxyIps || process.env.EDGE_AUTH_TRUSTED_PROXY_IPS || []},{detailed:true});
-            const decision=evaluateMainlandPolicy(options.config || {},network.clientIp);
+            const decision=evaluateKeyIpPolicy(options.config || {},network.clientIp,anyPublicIpHashes.has(hashKeyId(clientKey)));
             if(!decision.allowed){res.writeHead(403,{'content-type':'application/json','cache-control':'no-store','x-edge-response-status':String(decision.status)});res.end(JSON.stringify({error:decision.code}));return;}
         }
         const abortController = new AbortController();

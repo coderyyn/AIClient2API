@@ -66,6 +66,7 @@ function normalizePolicy(policy = {}) {
     return {
         id: typeof policy.id === 'string' ? policy.id : '',
         status: policy.status || (policy.enabled === false ? 'disabled' : 'active'),
+        allowAnyPublicIp: policy.allowAnyPublicIp === true,
         rpmLimit: positiveNumber(policy.rpmLimit, 100000),
         concurrencyLimit: positiveNumber(policy.concurrencyLimit, 1000),
         edgeAdmissionMode: policy.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled',
@@ -83,6 +84,7 @@ export function policiesFromPotluckStore(store = {}) {
         return [normalizePolicy({
             id: hashKeyId(id),
             status: record.enabled === false ? 'disabled' : 'active',
+            allowAnyPublicIp: record.allowAnyPublicIp === true,
             rpmLimit: record.edgeAuthRpmLimit || record.rpmLimit,
             concurrencyLimit: record.edgeAuthConcurrencyLimit || record.concurrencyLimit,
             edgeAdmissionMode: record.edgeAdmissionMode,

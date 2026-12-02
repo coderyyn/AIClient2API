@@ -280,7 +280,8 @@ function keyConfigSnapshot(keyData) {
         fixedCredential: keyData.routingMode === 'fixed' && keyData.fixedCredential ? { ...keyData.fixedCredential } : null,
         restrictedCredentialUuids: keyData.routingMode === 'restricted'
             ? [...(keyData.restrictedCredentialUuids || [])] : [],
-        manualLock: keyData.manualLock === true
+        manualLock: keyData.manualLock === true,
+        allowAnyPublicIp: keyData.allowAnyPublicIp === true
     };
 }
 
@@ -339,7 +340,8 @@ function normalizeKeyConfigRecord(record) {
             monthlyUsdLimit: normalizeMonthlyUsdLimit(monthlyUsdLimit),
             ...normalizeEdgeAdmissionConfig(record),
             edgeAuthRpmLimit: normalizeEdgeAuthRpmLimit(record.edgeAuthRpmLimit),
-            ...normalizeKeyRouting(record, { strict: true })
+            ...normalizeKeyRouting(record, { strict: true }),
+            allowAnyPublicIp: record.allowAnyPublicIp === true
         };
     } catch {
         return null;
@@ -402,7 +404,8 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 routingMode: record.routingMode,
                 fixedCredential: record.fixedCredential,
                 restrictedCredentialUuids: record.restrictedCredentialUuids,
-                manualLock: record.manualLock
+                manualLock: record.manualLock,
+                allowAnyPublicIp: record.allowAnyPublicIp
             })
             : normalizeKeyData({
                 id: record.keyId,
@@ -428,6 +431,7 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 fixedCredential: record.fixedCredential,
                 restrictedCredentialUuids: record.restrictedCredentialUuids,
                 manualLock: record.manualLock,
+                allowAnyPublicIp: record.allowAnyPublicIp,
                 usageHistory: {}
             });
         nextKeys[record.keyId] = next;
@@ -681,6 +685,7 @@ function normalizeKeyData(keyData = {}) {
         ...keyData,
         ...routing,
         ...edgeAdmission,
+        allowAnyPublicIp: keyData.allowAnyPublicIp === true,
         monthlyUsdLimit: normalizeMonthlyUsdLimit(keyData.monthlyUsdLimit),
         edgeAuthRpmLimit: normalizeEdgeAuthRpmLimit(keyData.edgeAuthRpmLimit),
         todayUsage: toNumber(keyData.todayUsage),
@@ -2071,6 +2076,7 @@ async function createKeyUnlocked(name, dailyLimit, options) {
         lastResetDate: today,
         lastUsedAt: null,
         enabled: true,
+        allowAnyPublicIp: false,
         edgeAdmissionMode: 'disabled',
         edgeAdmissionConcurrencyLimit: 0,
         edgeAdmissionQueueLimit: 0,
@@ -2148,6 +2154,15 @@ export async function getKey(keyId, options = {}) {
 export function getKeyEdgeAdmissionMode(keyId) {
     ensureLoaded();
     return keyStore?.keys?.[keyId]?.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled';
+}
+
+/**
+ * Key 是否允许任意公网 IP（请求热路径使用；停用的 Key 不享受豁免）
+ */
+export function getKeyAllowAnyPublicIp(keyId) {
+    ensureLoaded();
+    const keyData = keyStore?.keys?.[keyId];
+    return keyData?.enabled !== false && keyData?.allowAnyPublicIp === true;
 }
 
 /**
@@ -2324,6 +2339,20 @@ async function updateKeyRoutingUnlocked(keyId, routing) {
     const targetVersion = markDirty();
     const result = await buildManagementMutationResult(targetVersion, keyData);
     publishPersistedKeyConfig(result, 'key-routing-updated', targetVersion);
+    return result;
+}
+
+export async function updateKeyIpAccess(keyId, allowAnyPublicIp) {
+    ensureLoaded();
+    const keyData = keyStore.keys[keyId];
+    if (!keyData) return null;
+    if (typeof allowAnyPublicIp !== 'boolean') {
+        throw createInvalidKeyRoutingError('allowAnyPublicIp 必须是布尔值');
+    }
+    keyData.allowAnyPublicIp = allowAnyPublicIp;
+    const targetVersion = markDirty();
+    const result = await buildManagementMutationResult(targetVersion, keyData);
+    publishPersistedKeyConfig(result, 'key-ip-access-updated', targetVersion);
     return result;
 }
 

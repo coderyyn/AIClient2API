@@ -1,6 +1,6 @@
 import { registerAuditCapture } from '../plugins/request-audit/capture-runtime.js';
 import { attachCapture } from '../utils/request-io-capture.js';
-import { mainlandRequired, evaluateMainlandPolicy } from '../utils/mainland-country-policy.js';
+import { mainlandRequired, evaluateKeyIpPolicy } from '../utils/mainland-country-policy.js';
 import { requiresManagementAuthentication, isOnlinePluginInstallPath, onlinePluginInstallationEnabled, rejectOnlinePluginInstall } from '../utils/management-access-policy.js';
 import { checkAuth } from '../ui-modules/auth.js';
 import deepmerge from '../vendor/deepmerge/index.js';
@@ -24,7 +24,7 @@ import { runtimeMetrics } from '../runtime/runtime-metrics.js';
 import { formatSuccessLog } from '../runtime/success-log.js';
 import { extractApiKey, hashKeyId } from '../edge-auth/edge-auth-service.js';
 import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
-import { getKeyEdgeAdmissionMode } from '../plugins/api-potluck/key-manager.js';
+import { getKeyEdgeAdmissionMode, getKeyAllowAnyPublicIp } from '../plugins/api-potluck/key-manager.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
 
@@ -333,7 +333,7 @@ export function createRequestHandler(config, providerPoolManager) {
                             } catch { logger.warn('[RequestAudit] Capture registration failed'); }
                         }
                         if (mainlandRequired(currentConfig)) {
-                            const decision = evaluateMainlandPolicy(currentConfig, network.clientIp);
+                            const decision = evaluateKeyIpPolicy(currentConfig, network.clientIp, getKeyAllowAnyPublicIp(clientKey));
                             requestStore.requestAudit.mainlandPolicy = { allowed:decision.allowed, code:decision.code, version:decision.version, sha256:decision.sha256, ...(decision.allowlistSha256?{allowlistSha256:decision.allowlistSha256,asn:decision.asn}: {}) };
                             if (!decision.allowed) {
                                 requestStore.requestAudit.terminal = { outcome:'geo_rejected', errorClass:decision.code };
