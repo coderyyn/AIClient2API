@@ -1065,6 +1065,10 @@
 .usage-toggle-icon { font-size: 0.6rem; color: var(--text-secondary); transition: transform 0.3s ease; flex-shrink: 0; }
 .usage-instance-card:not(.collapsed) .usage-toggle-icon { transform: rotate(90deg); }
 
+.grok-billing-card.collapsed { align-self: start; }
+.grok-billing-card .collapsed-summary-name-row { flex-wrap: wrap; }
+.grok-billing-card .collapsed-name { min-width: 90px; }
+.grok-billing-card:not(.collapsed) .collapsed-summary-usage-row { display: none; }
 .usage-instance-card.collapsed .usage-card-expanded-content { display: none; }
 .usage-instance-card.collapsed .usage-card-collapsed-summary { border-bottom: none; }
 

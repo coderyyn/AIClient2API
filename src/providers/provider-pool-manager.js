@@ -549,7 +549,7 @@ export class ProviderPoolManager {
         'openai-codex-oauth': 'gpt-6-luna',
         'openaiResponses-custom': 'gpt-4o-mini',
         'forward-api': 'gpt-4o-mini',
-        'grok-cli-oauth': 'grok-4.6',
+        'grok-cli-oauth': 'grok-4.7',
         'grok-web': 'grok-4.1-mini',
     };
 

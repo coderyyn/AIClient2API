@@ -287,7 +287,11 @@ function getCacheWriteTokens(usage = {}) {
   );
 }
 
-function getLongContextRates(promptTokens) {
+function getLongContextRates(promptTokens, pricing) {
+    if (pricing?.longContextFrom) {
+        const rate = promptTokens >= pricing.longContextFrom ? pricing.longContextMultiplier : 1;
+        return { inputMultiplier: rate, cachedInputMultiplier: rate, outputMultiplier: rate };
+    }
   const threshold = toNumber(LONG_CONTEXT_PRICING.threshold);
   const isLongContext = threshold > 0 && promptTokens > threshold;
   return {
@@ -369,7 +373,8 @@ function estimateUsageCost(usage, model, { averageProfile = null, averageScope =
   const normalized = normalizeUsage(usage);
   const cachedTokens = Math.min(normalized.promptTokens, normalized.cachedTokens);
   const billableInputTokens = Math.max(0, normalized.promptTokens - cachedTokens);
-  const longContextRates = getLongContextRates(normalized.promptTokens);
+  const aggregateOnly = pricing.longContextFrom && normalized.requestCount > 1 && normalized.promptTokens >= pricing.longContextFrom;
+  const longContextRates = getLongContextRates(aggregateOnly ? 0 : normalized.promptTokens, pricing);
   const outputTokens = resolvedModel.pricedModel.startsWith('gemini-') &&
     normalized.totalTokens >= normalized.promptTokens + normalized.completionTokens + normalized.reasoningTokens
     ? normalized.completionTokens + normalized.reasoningTokens : normalized.completionTokens;
@@ -385,9 +390,9 @@ function estimateUsageCost(usage, model, { averageProfile = null, averageScope =
 
   return {
     usd: actualUsd,
-    actualUsd,
-    estimatedUsd: 0,
-    estimatedPriceTokens: 0,
+    actualUsd: aggregateOnly ? 0 : actualUsd,
+    estimatedUsd: aggregateOnly ? actualUsd : 0,
+    estimatedPriceTokens: aggregateOnly ? normalized.totalTokens : 0,
     missingPriceTokens: unknownImageTokens,
     pricingModel: resolvedModel.displayModel,
     pricingSource: unknownImageTokens ? `partial:${pricing.source}` : pricing.source,
@@ -415,7 +420,8 @@ function applyAveragePricing(rows) {
   const globalProfiles = new Map([...globalSamples].map(([key, models]) => [key, buildAveragePricingProfile(models)]));
   return rows.map(row => {
     const date = row.date || 'unknown-date';
-    if (MODEL_PRICE_MULTIPLIERS[row.model]?.promotion) return row;
+    const { pricedModel } = resolvePricedModel(row.model);
+    if (MODEL_PRICE_MULTIPLIERS[row.model]?.promotion || PRICE_PER_MILLION[pricedModel]?.longContextFrom) return row;
     const providerProfile = providerProfiles.get(`${date}\u0000${row.provider || 'unknown'}`);
     const globalProfile = globalProfiles.get(date);
     const averageProfile = providerProfile || globalProfile;

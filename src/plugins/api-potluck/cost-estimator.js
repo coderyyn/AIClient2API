@@ -94,7 +94,11 @@ function resolvePrice(pricedModel, at = new Date()) {
     return rate ? { ...base, ...rate } : base;
 }
 
-function getLongContextRates(parts) {
+function getLongContextRates(parts, pricing, requestCount = 1) {
+    if (pricing?.longContextFrom) {
+        const rate = requestCount <= 1 && parts.promptTokens >= pricing.longContextFrom ? pricing.longContextMultiplier : 1;
+        return { inputMultiplier: rate, cachedInputMultiplier: rate, outputMultiplier: rate };
+    }
     const threshold = toNumber(LONG_CONTEXT_PRICING.threshold);
     const isLongContext = threshold > 0 && parts.promptTokens > threshold;
     return {
@@ -104,8 +108,9 @@ function getLongContextRates(parts) {
     };
 }
 
-export function hasTimeDependentPrice(model) {
-    return Boolean(MODEL_PRICE_MULTIPLIERS[String(model || '').trim().toLowerCase()]?.promotion);
+export function usesPerRequestPricing(model) {
+    const name = normalizePricedModelName(model);
+    return Boolean(MODEL_PRICE_MULTIPLIERS[name]?.promotion || PRICE_PER_MILLION[name]?.longContextFrom);
 }
 
 function resolvePriceMultiplier(config, at) {
@@ -172,7 +177,7 @@ export function buildAveragePricingProfile(models = {}) {
         const parts = normalizeUsageParts(usage);
         if (parts.totalTokens <= 0) continue;
         const multiplier = resolvedModel.multiplier;
-        const longContextRates = getLongContextRates(parts);
+        const longContextRates = getLongContextRates(parts, pricing, usage.requestCount);
         const inputUsd = parts.billableInputTokens * pricing.input * multiplier * longContextRates.inputMultiplier / 1_000_000;
         const cachedInputUsd = parts.cachedTokens * pricing.cachedInput * multiplier * longContextRates.cachedInputMultiplier / 1_000_000;
         const outputUsd = parts.outputTokens * pricing.output * multiplier * longContextRates.outputMultiplier / 1_000_000;
@@ -269,7 +274,8 @@ export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, 
         };
     }
 
-    const longContextRates = getLongContextRates(parts);
+    const aggregateOnly = pricing.longContextFrom && usage.requestCount > 1 && parts.promptTokens >= pricing.longContextFrom;
+    const longContextRates = getLongContextRates(parts, pricing, usage.requestCount);
     const unknownImageTokens = pricing.imageOutput && !parts.imageOutputTokens
         ? Math.max(0, toNumber(usage.completionTokens)) : 0;
     const textOutputTokens = parts.outputTokens - parts.imageOutputTokens - unknownImageTokens;
@@ -288,13 +294,14 @@ export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, 
 
     return {
         usd,
-        actualUsd: usd,
-        estimatedUsd: 0,
-        estimatedPriceTokens: 0,
+        actualUsd: aggregateOnly ? 0 : usd,
+        estimatedUsd: aggregateOnly ? usd : 0,
+        estimatedPriceTokens: aggregateOnly ? parts.totalTokens : 0,
         missingPriceTokens: unknownImageTokens,
         model: resolvedModel.displayModel,
         pricingVersion: PRICING_VERSION,
         pricingSource: unknownImageTokens ? `partial:${pricing.source}` : (resolvedModel.multiplierSource || pricing.source),
+        ...(aggregateOnly ? { estimationMethod: 'standard-rate-without-request-lengths' } : {}),
         priceMultiplier: resolvedModel.multiplier
     };
 }

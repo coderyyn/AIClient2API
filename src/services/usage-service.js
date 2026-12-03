@@ -272,6 +272,7 @@ function getPlanClass(plan) {
     if (p.includes('plus') || p.includes('+')) return 'plan-plus';
     if (p.includes('free')) return 'plan-free';
     if (p.includes('basic')) return 'plan-basic';
+    if (p === 'supergrok heavy') return 'plan-heavy';
     if (p.includes('super')) return 'plan-super';
     if (p.includes('heavy')) return 'plan-heavy';
     if (p.includes('standard')) return 'plan-standard';
@@ -700,45 +701,42 @@ export function formatGrokCliUsage(usageData) {
     const summaryData = usageData.summary || {};
     const config = usageData.config || {};
     const products = Array.isArray(summaryData.products) ? summaryData.products : [];
-    const weeklyLimitPercent = summaryData.weeklyLimitPercent ?? config.creditUsagePercent ?? 0;
-    const periodEnd = summaryData.periodEnd || config.currentPeriod?.end || config.billingPeriodEnd || usageData.expiresAt || null;
-    const plan = summaryData.grokAccountTier || summaryData.subscriptionTier || config.subscription_tier || null;
-
-    const items = products.map(item => {
-        const percent = item.usagePercent ?? 0;
-        return {
-            id: item.product || 'product',
-            label: item.product || 'Product Usage',
-            used: percent,
-            limit: 100,
-            percent,
-            unit: 'percent',
-            status: getStatus(percent),
-            resetAt: periodEnd
-        };
+    const periodType = String(summaryData.periodType ?? config.currentPeriod?.type ?? '').toUpperCase();
+    const periodLabel = { USAGE_PERIOD_TYPE_WEEKLY: '本周', WEEKLY: '本周', USAGE_PERIOD_TYPE_MONTHLY: '本月', MONTHLY: '本月' }[periodType] || '本周期';
+    const weeklyLimitPercent = summaryData.weeklyLimitPercent ?? config.creditUsagePercent ?? null;
+    const periodEnd = summaryData.periodEnd || config.currentPeriod?.end || null;
+    const plan = summaryData.grokAccountTier || summaryData.subscriptionTier || config.subscription_tier || '未知';
+    const quotaItem = (id, label, percent, resetAt) => ({
+        id, label, used: percent, limit: 100, percent, unit: 'percent',
+        status: Number.isFinite(percent) ? getStatus(percent) : 'unknown',
+        ...(Number.isFinite(percent) ? {} : { displayValue: '上游未提供' }),
+        resetAt
     });
-
-    if (items.length === 0) {
-        items.push({
-            id: 'weekly_limit',
-            label: 'Weekly Limit',
-            used: weeklyLimitPercent,
-            limit: 100,
-            percent: weeklyLimitPercent,
-            unit: 'percent',
-            status: getStatus(weeklyLimitPercent),
-            resetAt: periodEnd
-        });
+    const items = products.map(item => quotaItem(item.product || 'product', item.product || 'Product Usage',
+        item.usagePercent ?? null, periodEnd));
+    const { monthlyUsed, monthlyLimit, monthlyResetAt } = summaryData;
+    const monthlyPercent = monthlyLimit > 0 && Number.isFinite(monthlyUsed)
+        ? monthlyUsed * 100 / monthlyLimit : null;
+    const monthlyItem = quotaItem('monthly_limit', periodLabel === '本月' ? '月度账单已用' : '本月已用', monthlyPercent, monthlyResetAt || null);
+    if (monthlyLimit === 0) {
+        monthlyItem.displayValue = '未设置月度额度';
+        monthlyItem.resetAt = null;
+    } else if (Number.isFinite(monthlyUsed) && Number.isFinite(monthlyLimit)) {
+        monthlyItem.displayValue = `$${(monthlyUsed / 100).toFixed(2)} / $${(monthlyLimit / 100).toFixed(2)} · 剩余 ${Math.max(0, 100 - monthlyPercent).toFixed(1)}%`;
     }
-
+    items.push(monthlyItem);
     return {
         summary: {
             usedPercent: weeklyLimitPercent,
-            status: getStatus(weeklyLimitPercent),
-            resetAt: periodEnd,
-            plan,
-            planClass: plan ? getPlanClass(plan) : 'plan-default',
-            unit: 'percent'
+            status: Number.isFinite(weeklyLimitPercent) ? getStatus(weeklyLimitPercent) : 'unknown',
+            resetAt: periodEnd, plan, planClass: getPlanClass(plan), unit: 'percent',
+            label: `${periodLabel}已用`,
+            periodLabel,
+            monthlyLimitUnset: monthlyLimit === 0,
+            grokBilling: true,
+            subscriptionsStale: !!summaryData.subscriptionsStale,
+            weeklyRemainingPercent: Number.isFinite(weeklyLimitPercent) ? Math.max(0, 100 - weeklyLimitPercent) : null,
+            monthlyRemainingPercent: Number.isFinite(monthlyPercent) ? Math.max(0, 100 - monthlyPercent) : null
         },
         user: {
             email: usageData.account || null

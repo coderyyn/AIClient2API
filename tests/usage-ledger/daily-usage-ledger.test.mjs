@@ -16,6 +16,20 @@ import {
   PRICING_VERSION,
 } from '../../scripts/usage-ledger/daily-usage-ledger.mjs';
 
+test('Grok long-context pricing is applied before combining requests', () => {
+  const date = '2026-12-03';
+  const events = [100000, 100000, 200000].map((promptTokens, i) => ({
+    timestamp: date + 'T01:00:00Z', beijingDate: date, beijingHour: '09', requestId: 'grok-' + i,
+    request: {toProvider:'grok-cli-oauth', actualModel:'grok-4.7'},
+    account: {providerUuidHash:'one-account'}, usage: {promptTokens,totalTokens:promptTokens}
+  }));
+  const {dailyRows,hourlyRows} = aggregateAuditEvents(events, {from:date,to:date});
+  for (const rows of [dailyRows,hourlyRows]) {
+    assert.equal(rows.length, 1);
+    assert.ok(Math.abs(rows[0].cost.actualUsd - 1.2) < 1e-12);
+  }
+});
+
 test('daily and hourly image costs preserve modality tokens and match the live estimator', () => {
   const date = '2026-10-14';
   for (const imageOutputTokens of [undefined, 400, 500]) {

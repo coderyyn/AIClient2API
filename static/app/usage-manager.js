@@ -1149,6 +1149,7 @@ function createInstanceUsageCard(instance, providerType) {
     const usage = instance.usage || {};
     const accountUsageSummary = getAccountUsageSummary(providerType, instance);
     const summary = usage.summary || { usedPercent: 0, status: 'normal' };
+    if (summary.grokBilling) card.classList.add('grok-billing-card');
     const user = usage.user || {};
     const displayName = getUsageInstanceDisplayName(instance);
     const providerDisplayName = getProviderDisplayName(providerType);
@@ -1170,16 +1171,16 @@ function createInstanceUsageCard(instance, providerType) {
             <div class="collapsed-summary-row collapsed-summary-name-row">
                 <i class="fas fa-chevron-right usage-toggle-icon"></i>
                 <span class="collapsed-name" title="${displayName} ${t('usage.clickToManage')}" onclick="event.stopPropagation(); window.jumpToProviderNode('${providerType}', '${instance.uuid}', event)">${displayName}</span>
-                ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}${instance.subscriptionExpired ? ' is-expired' : ''}"${instance.subscriptionExpired ? ' title="历史订阅数据：Pro 订阅已过期"' : ''}>${summary.plan}${instance.subscriptionExpired ? '（已过期）' : ''}</span>` : ''}
+                ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}${instance.subscriptionExpired ? ' is-expired' : ''}"${instance.subscriptionExpired ? ' title="历史订阅数据：Pro 订阅已过期"' : ''}>${escapeHtml(summary.plan)}${instance.subscriptionExpired ? '（已过期）' : ''}</span>` : ''}
                 ${renderCodexSubscriptionUntil(instance)}
                 ${renderCollapsedStatusIcons(instance, providerType)}
             </div>
             ${hasVisibleUsage && !summary.localUsage ? `
             <div class="collapsed-summary-row collapsed-summary-usage-row">
-                <div class="collapsed-progress-bar ${summary.status}"><div class="progress-fill" style="width: ${summary.usedPercent}%"></div></div>
+                <div class="collapsed-progress-bar ${summary.status}">${Number.isFinite(summary.usedPercent) ? `<div class="progress-fill" style="width: ${summary.usedPercent}%"></div>` : ''}</div>
                 <span class="collapsed-percent">
                     ${summary.unit === 'percent' 
-                        ? `${summary.usedPercent.toFixed(1)}%` 
+                        ? (Number.isFinite(summary.usedPercent) ? `${summary.usedPercent.toFixed(1)}%` : '未知')
                         : `${formatNumber(summary.totalUsed || 0)} / ${formatNumber(summary.totalLimit || 0)}`
                     }
                 </span>
@@ -1335,18 +1336,37 @@ function renderUsageDetails(usage, accountSummary = null, instance = {}) {
 
     const { summary, items } = usage;
 
-    if (accountSummary) {
-        container.appendChild(renderAccountUsageSummary(accountSummary, instance));
+    if (accountSummary || summary?.grokBilling) {
+        container.appendChild(renderAccountUsageSummary(accountSummary || { today: null, week: null, month: null }, instance));
     }
-    
-    if (summary?.usedPercent !== undefined) {
+    if (summary?.grokBilling) {
+        const subscription = document.createElement('div');
+        subscription.className = 'usage-breakdown-title-meta';
+        subscription.textContent = '订阅到期：无法获取';
+        container.appendChild(subscription);
+        if (summary.subscriptionsStale) {
+            const warning = document.createElement('div');
+            warning.className = 'usage-error-message usage-stale-warning';
+            warning.innerHTML = '<i class="fas fa-exclamation-triangle"></i> <span>订阅缓存已过期</span>';
+            container.appendChild(warning);
+        }
+        if (!Number.isFinite(summary.usedPercent)) {
+            const unavailable = document.createElement('div');
+            unavailable.className = 'usage-section';
+            unavailable.textContent = '本周期额度：上游未提供';
+            container.appendChild(unavailable);
+        }
+    }
+    if (Number.isFinite(summary?.usedPercent)) {
         const total = document.createElement('div');
         total.className = 'usage-section total-usage';
-        const summaryLabel = summary.label || t('usage.card.quotaOverview');
+        const summaryLabel = summary.grokBilling ? (summary.periodLabel || '本周期') + '额度' : summary.label || t('usage.card.quotaOverview');
+        const used = summary.usedPercent.toFixed(1) + '%';
+        const totalValue = summary.grokBilling ? `已用 ${used} · 剩余 ${Math.max(0, 100 - summary.usedPercent).toFixed(1)}%` : used;
         total.innerHTML = `
             <div class="total-usage-header">
                 <span class="total-label"><i class="fas fa-chart-pie"></i> <span>${escapeHtml(summaryLabel)}</span></span>
-                <span class="total-value">${summary.usedPercent.toFixed(1)}%</span>
+                <span class="total-value">${totalValue}</span>
             </div>
             <div class="progress-bar ${summary.status}"><div class="progress-fill" style="width: ${summary.usedPercent}%"></div></div>
             <div class="total-footer">
@@ -1392,7 +1412,7 @@ function renderUsageDetails(usage, accountSummary = null, instance = {}) {
 
     const visibleItems = summary?.rateLimitResetCredits
         ? items?.filter(item => item.id !== 'rate_limit_reset_credits')
-        : items;
+        : summary?.grokBilling ? items?.filter(item => item.id !== 'weekly_limit') : items;
 
     if (visibleItems?.length > 0) {
         const telemetryItems = visibleItems.filter(item => item.category === 'telemetry');
@@ -1420,22 +1440,28 @@ function renderUsageDetails(usage, accountSummary = null, instance = {}) {
                     : (isTelemetry && !commonUpdatedAt && item.updatedAt
                         ? t('usage.card.updatedAt', { time: formatUsageUpdatedHour(item.updatedAt) })
                         : '');
-                const val = isUnavailable
+                const monthlyBill = summary?.grokBilling && item.id === 'monthly_limit';
+                const unsetLimit = monthlyBill && summary.monthlyLimitUnset;
+                const val = unsetLimit ? '未设置月度额度' : isUnavailable
                     ? '—'
                     : item.displayValue !== undefined && item.displayValue !== null
                     ? item.displayValue
                     : item.unit === 'percent'
                     ? `${item.percent.toFixed(1)}%`
                     : (item.limit === null || item.limit === undefined ? formatNumber(item.used) : `${formatNumber(item.used)} / ${formatNumber(item.limit)}`);
+                // Older cached bills have the amounts but omit the remaining percentage.
+                const displayValue = monthlyBill && !unsetLimit && String(val).startsWith('$') &&
+                    !String(val).includes('剩余') && Number.isFinite(summary.monthlyRemainingPercent)
+                    ? `${val} · 剩余 ${summary.monthlyRemainingPercent.toFixed(1)}%` : val;
                 const delayedText = isUnavailable && Number.isFinite(Number(item.delayDays))
                     ? t('usage.card.dataDelayedBy', { difference: formatTelemetryDataDelay(item.delayDays) })
                     : t('usage.card.dataDelayed');
                 const itemEl = document.createElement('div');
                 itemEl.className = `breakdown-item-compact${isTelemetry ? ' telemetry-item' : ''}`;
                 itemEl.innerHTML = `
-                    <div class="breakdown-header-compact"><span class="breakdown-name">${escapeHtml(item.label)}</span><span class="breakdown-usage">${escapeHtml(String(val))}</span></div>
-                    ${isTelemetry ? '' : `<div class="progress-bar-small ${item.status}"><div class="progress-fill" style="width: ${item.percent}%"></div></div>`}
-                    ${item.resetAt ? `<div class="extra-usage-info reset-time"><i class="fas fa-history"></i> ${formatDate(item.resetAt)}</div>` : ''}
+                    <div class="breakdown-header-compact"><span class="breakdown-name">${escapeHtml(item.label)}</span><span class="breakdown-usage">${escapeHtml(String(displayValue))}</span></div>
+                    ${isTelemetry || !Number.isFinite(item.percent) ? '' : `<div class="progress-bar-small ${item.status}"><div class="progress-fill" style="width: ${item.percent}%"></div></div>`}
+                    ${item.resetAt && !unsetLimit ? `<div class="extra-usage-info reset-time"><i class="fas fa-history"></i> ${formatDate(item.resetAt)}</div>` : ''}
                     ${isUnavailable ? `<div class="extra-usage-info telemetry-as-of"><i class="fas fa-circle-exclamation"></i> ${delayedText}</div>` : ''}
                     ${individualUpdateText ? `<div class="extra-usage-info telemetry-as-of${updateIsOutlier || updateIsMissing ? ' telemetry-update-outlier' : ''}"><i class="fas fa-clock"></i> ${individualUpdateText}</div>` : ''}
                 `;
@@ -1481,8 +1507,9 @@ function renderAccountUsageSummary(accountSummary, instance = {}) {
             ${lastUsedAt ? `<div class="account-usage-recent-request-row"><div class="account-usage-last-used"><i class="fas fa-clock"></i> 最近请求 ${formatDate(lastUsedAt)}</div></div>` : ''}
             <div class="account-usage-estimated-weekly-row">${renderEstimatedWeeklyQuota(accountSummary, instance)}</div>
         </div>
+            ${instance.usage?.summary?.grokBilling ? '<div class="usage-breakdown-title-meta">本服务统计</div>' : ''}
             <div class="account-usage-period-grid">
-                ${renderAccountUsagePeriod('今日', accountSummary.today)}
+                ${renderAccountUsagePeriod('今日', accountSummary.today, instance.usage?.summary?.grokBilling && accountSummary.today?.totalTokens == null && accountSummary.today?.requestCount == null)}
                 ${renderAccountUsagePeriod('近1周', accountSummary.week)}
                 ${renderAccountUsagePeriod('近1月', accountSummary.month)}
             </div>
@@ -1491,7 +1518,7 @@ function renderAccountUsageSummary(accountSummary, instance = {}) {
 }
 
 function renderEstimatedWeeklyQuota(accountSummary, instance = {}) {
-    if (instance.usage?.summary?.localUsage) return '';
+    if (instance.usage?.summary?.localUsage || instance.usage?.summary?.grokBilling) return '';
     const estimate = instance.weeklyQuotaEstimate;
     if (estimate && estimate.status === 'exhausted' && estimate.method === 'exhausted-period-total') {
         const weeklyAmount = Number(estimate.estimatedWeeklyUsd);
@@ -1513,7 +1540,8 @@ function renderEstimatedWeeklyQuota(accountSummary, instance = {}) {
     return `<div class="account-usage-estimated-weekly" title="${escapeHtml(tooltip)}"><i class="fas fa-chart-line"></i><span>预估周额度</span><strong>$${weeklyAmount.toLocaleString(getCurrentLanguage())}</strong></div><div class="account-usage-estimated-weekly account-usage-estimated-monthly" title="按预估周额度 × 4 推算，不代表官方月度限额"><i class="fas fa-calendar-alt"></i><span>预估月额度</span><strong>$${monthlyAmount.toLocaleString(getCurrentLanguage())}</strong></div>`;
 }
 
-function renderAccountUsagePeriod(label, usage = {}) {
+function renderAccountUsagePeriod(label, usage = {}, unknown = false) {
+    if (unknown || usage === null) return `<div class="account-usage-period"><div class="account-usage-period-label">${label}</div><div class="account-usage-period-value">未知</div></div>`;
     const tokens = formatTokenCompact(usage.totalTokens || 0);
     const requests = formatInteger(usage.requestCount || 0);
     return `
@@ -1624,6 +1652,7 @@ export function formatCodexSubscriptionUntilLabel(until) {
 }
 
 function renderCodexSubscriptionUntil(instance = {}, now = Date.now()) {
+    if (instance.usage?.summary?.grokBilling) return '';
     const until = instance.subscription_active_until;
     const label = formatCodexSubscriptionUntilLabel(until);
     if (!label) return '';

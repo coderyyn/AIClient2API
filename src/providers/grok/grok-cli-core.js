@@ -15,9 +15,9 @@ const XAI_DEFAULT_BASE_URL = 'https://api.x.ai/v1';
 const XAI_DEFAULT_TOKEN_ENDPOINT = 'https://auth.x.ai/oauth/token';
 const GROK_CLI_DEFAULT_BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
 const GROK_CLI_DEFAULT_SUBSCRIPTIONS_URL = 'https://grok.com/rest/subscriptions';
-const GROK_CLI_CLIENT_VERSION = '0.2.87';
+const GROK_CLI_CLIENT_VERSION = '1.0.46';
 const XAI_REDIRECT_URI = 'http://127.0.0.1:56121/callback';
-const GROK_CLI_DEFAULT_MODEL = 'grok-4.6';
+const GROK_CLI_DEFAULT_MODEL = 'grok-4.7';
 const GROK_CLI_MODELS = getProviderModels(MODEL_PROVIDER.GROK_CLI || 'grok-cli-oauth');
 const GROK_CLI_IMAGE_MODELS = new Set([
     'grok-imagine-image-quality',
@@ -98,18 +98,23 @@ function formatPtReset(iso) {
     return `${month} ${day}, ${hour}:${minute} PT`;
 }
 
-function normalizeSubscriptionTier(tier) {
-    switch (tier) {
-        case 'SUBSCRIPTION_TIER_X_PREMIUM_PLUS':
-            return 'X Premium+';
-        case 'SUBSCRIPTION_TIER_X_PREMIUM':
-            return 'X Premium';
-        case 'SUBSCRIPTION_TIER_SUPERGROK':
-            return 'SuperGrok';
-        case 'SUBSCRIPTION_TIER_SUPERGROK_HEAVY':
-            return 'SuperGrok Heavy';
-        default:
-            return tier;
+const SUBSCRIPTIONS_TTL_MS = 15 * 60_000;
+const GROK_TIERS = ['Free', 'SuperGrok', 'X Basic', 'X Premium', 'X Premium+', 'SuperGrok Heavy', 'SuperGrok Lite', 'SuperGrok Plus'];
+
+function normalizeSubscriptionTier(value) {
+    if (value == null || value === '') return undefined;
+    const raw = String(value);
+    if (/^[0-9]+$/.test(raw)) return GROK_TIERS[Number(raw)] || raw;
+    const key = raw.toLowerCase().replace(/^subscription_?tier_?/, '').replace(/[ _-]/g, '').replace('+', 'plus');
+    if (key === 'grokpro') return 'SuperGrok';
+    return GROK_TIERS.find(tier => tier.toLowerCase().replace(/ /g, '').replace('+', 'plus') === key) || raw;
+}
+
+function tokenTier(token) {
+    try {
+        return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).tier;
+    } catch {
+        return undefined;
     }
 }
 
@@ -117,38 +122,13 @@ function isActiveSubscription(status) {
     return status === 'SUBSCRIPTION_STATUS_ACTIVE' || status === 'SubscriptionStatusActive';
 }
 
-function tierContains(tier, needle) {
-    return String(tier || '').replace(/_/g, '').toLowerCase().includes(needle.toLowerCase());
-}
-
-function resolveGrokAccountTier(subscriptions) {
-    const active = Array.isArray(subscriptions?.subscriptions)
-        ? subscriptions.subscriptions.filter(item => isActiveSubscription(item.status))
-        : [];
-
-    const hasMax =
-        active.some(item => item.enterprise || item.eapi || item.braintree) ||
-        active.some(item => tierContains(item.tier, 'SuperGrokPro') || tierContains(item.tier, 'SuperGrokHeavy'));
-    if (hasMax) return 'SuperGrok Heavy';
-
-    const hasSuperGrok =
-        active.some(item => tierContains(item.tier, 'GrokPro')) ||
-        active.some(item => tierContains(item.tier, 'XPremiumPlus'));
-    if (hasSuperGrok) return 'SuperGrok';
-
-    const hasLite = active.some(item => tierContains(item.tier, 'SuperGrokLite'));
-    if (hasLite) return 'SuperGrok Lite';
-
-    return active.length > 0 ? 'Free' : undefined;
-}
-
-function summarizeBillingUsage(data = {}, subscriptions = undefined) {
+function summarizeBillingUsage(data = {}, subscriptions = undefined, claimTier) {
     const config = data.config || data || {};
     const currentPeriod = config.currentPeriod || {};
-    const periodEnd = currentPeriod.end || config.billingPeriodEnd;
-    const activeSubscription = subscriptions?.subscriptions?.find(item => isActiveSubscription(item.status)) || subscriptions?.subscriptions?.[0];
-    const rawSubscriptionTier = config.subscription_tier || activeSubscription?.tier;
-    const grokAccountTier = resolveGrokAccountTier(subscriptions);
+    const periodEnd = currentPeriod.end;
+    const activeSubscription = subscriptions?.subscriptions?.find(item => isActiveSubscription(item.status));
+    const rawSubscriptionTier = activeSubscription?.tier ?? config.subscription_tier;
+    const grokAccountTier = normalizeSubscriptionTier(claimTier);
     const subscriptionTier = grokAccountTier || normalizeSubscriptionTier(rawSubscriptionTier);
 
     return {
@@ -194,6 +174,7 @@ function modelSupportsReasoning(model) {
     const name = String(model || '').toLowerCase();
     return name.includes('reasoning') ||
         name.includes('grok-3-mini') ||
+        /^grok-4\.[567]$/.test(name) ||
         name.includes('grok-4.3') ||
         name.includes('grok-build') ||
         name.includes('multi-agent');
@@ -295,6 +276,8 @@ function normalizeGrokCliModelAlias(model) {
     const value = String(model || '').trim();
     const lowerValue = value.toLowerCase();
     const aliases = {
+        'grok-4.7-latest': 'grok-4.7',
+        'grok-4.5-latest': 'grok-4.5',
         grok3: 'grok-3',
         'grok 3': 'grok-3',
         grok3mini: 'grok-3-mini',
@@ -1658,11 +1641,21 @@ export class GrokCliApiService {
 
         if (!modelSupportsReasoning(model)) {
             delete cleanedBody.reasoning;
-            delete cleanedBody.reasoning_effort;
-        } else if (cleanedBody.reasoning_effort && !cleanedBody.reasoning) {
-            cleanedBody.reasoning = { effort: cleanedBody.reasoning_effort };
-            delete cleanedBody.reasoning_effort;
+        } else {
+            const effort = cleanedBody.reasoning?.effort ?? cleanedBody.reasoning_effort;
+            if (effort != null) {
+                const reasoning = { ...cleanedBody.reasoning, effort };
+                if (/^grok-4\.[567]$/.test(model)) {
+                    const level = String(effort).trim().toLowerCase();
+                    if (['none', 'minimal'].includes(level)) reasoning.effort = 'low';
+                    else if (['max', 'xhigh'].includes(level)) reasoning.effort = model === 'grok-4.5' ? 'high' : 'xhigh';
+                    else if (['low', 'medium', 'high'].includes(level)) reasoning.effort = level;
+                    else delete reasoning.effort;
+                }
+                cleanedBody.reasoning = reasoning;
+            }
         }
+        delete cleanedBody.reasoning_effort;
 
         const grokTools = buildGrokCliTools(this.config, cleanedBody, model);
         if (grokTools.length > 0) {
@@ -1883,6 +1876,19 @@ export class GrokCliApiService {
         };
     }
 
+    cliIdentity(url) {
+        const version = this.config.GROK_CLI_CLIENT_VERSION || GROK_CLI_CLIENT_VERSION;
+        if (new URL(url).hostname !== 'cli-chat-proxy.grok.com') return {};
+        const platform = process.platform === 'darwin' ? 'macos' : process.platform;
+        const arch = { x64: 'x86_64', arm64: 'aarch64', ia32: 'x86' }[process.arch] || process.arch;
+        return {
+            'user-agent': `grok-pager/${version} grok-shell/${version} (${platform}; ${arch})`,
+            'x-grok-client-identifier': 'grok-pager',
+            'x-grok-client-mode': 'interactive',
+            'x-authenticateresponse': 'authenticate-response'
+        };
+    }
+
     buildHeaders(stream = true, sessionId = '') {
         const headers = {
             'content-type': 'application/json',
@@ -1894,6 +1900,7 @@ export class GrokCliApiService {
             'user-agent': `grok-cli/${this.config.GROK_CLI_CLIENT_VERSION || GROK_CLI_CLIENT_VERSION}`,
         };
 
+        Object.assign(headers, this.cliIdentity(this.baseUrl));
         if (sessionId) {
             headers['x-grok-conv-id'] = sessionId;
         }
@@ -2592,20 +2599,34 @@ export class GrokCliApiService {
 
         try {
             const url = this.config.GROK_CLI_BILLING_URL || GROK_CLI_DEFAULT_BILLING_URL;
-            const axiosRequestConfig = {
-                method: 'get',
-                url,
-                headers: {
-                    ...this.buildJsonHeaders(),
-                    'x-grok-cli-version': this.config.GROK_CLI_CLIENT_VERSION || GROK_CLI_CLIENT_VERSION
-                },
-                timeout: 30000
+            const fetchBilling = async endpoint => {
+                const request = {
+                    method: 'get', url: endpoint,
+                    headers: {
+                        ...this.buildJsonHeaders(), ...this.cliIdentity(endpoint),
+                        'x-grok-cli-version': this.config.GROK_CLI_CLIENT_VERSION || GROK_CLI_CLIENT_VERSION
+                    },
+                    timeout: 30000
+                };
+                this._applySidecar(request);
+                return axios.request(request);
             };
-            this._applySidecar(axiosRequestConfig);
-
-            const response = await axios.request(axiosRequestConfig);
+            const response = await fetchBilling(url);
             const subscriptions = await this.getSubscriptionsForUsage(response.data);
-            const summary = summarizeBillingUsage(response.data, subscriptions);
+            const summary = summarizeBillingUsage(response.data, subscriptions, tokenTier(this.accessToken));
+            summary.subscriptionsStale = this.subscriptionsStale === true;
+            const monthlyUrl = new URL(url);
+            if (monthlyUrl.searchParams.get('format') === 'credits') {
+                monthlyUrl.searchParams.delete('format');
+                try {
+                    const monthly = (await fetchBilling(monthlyUrl.href)).data?.config;
+                    summary.monthlyLimit = moneyValue(monthly?.monthlyLimit);
+                    summary.monthlyUsed = moneyValue(monthly?.used);
+                    summary.monthlyResetAt = monthly?.billingPeriodEnd;
+                } catch {
+                    logger.debug?.('[Grok CLI] Monthly billing unavailable');
+                }
+            }
             this.logGrokAccountTier(summary);
 
             return {
@@ -2636,11 +2657,12 @@ export class GrokCliApiService {
         const embeddedSubscriptions = billingData?.subscriptions || billingData?.config?.subscriptions;
         if (Array.isArray(embeddedSubscriptions)) {
             this.subscriptionsCache = { subscriptions: embeddedSubscriptions };
+            this.subscriptionsStale = false;
             this.subscriptionsSyncedAt = Date.now();
             return this.subscriptionsCache;
         }
 
-        if (!forceRefresh && this.subscriptionsCache) {
+        if (!forceRefresh && this.subscriptionsCache && Date.now() - this.subscriptionsSyncedAt < SUBSCRIPTIONS_TTL_MS) {
             return this.subscriptionsCache;
         }
 
@@ -2659,12 +2681,13 @@ export class GrokCliApiService {
             this._applySidecar(axiosRequestConfig);
 
             const response = await axios.request(axiosRequestConfig);
-            if (Array.isArray(response.data?.subscriptions)) {
-                this.subscriptionsCache = response.data;
-                this.subscriptionsSyncedAt = Date.now();
-            }
+            if (!Array.isArray(response.data?.subscriptions)) throw new Error('Invalid subscription response');
+            this.subscriptionsCache = response.data;
+            this.subscriptionsStale = false;
+            this.subscriptionsSyncedAt = Date.now();
         } catch (error) {
-            logger.debug?.(`[Grok CLI] Subscription tier lookup skipped: ${error.message}`);
+            this.subscriptionsStale = Boolean(this.subscriptionsCache);
+            logger.debug?.('[Grok CLI] Subscription tier lookup unavailable');
         }
 
         return this.subscriptionsCache;

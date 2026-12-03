@@ -159,6 +159,8 @@ export const PROVIDER_MODELS = {
         'grok-4.5',
         'grok-4.5-latest',
         'grok-4.6',
+        'grok-4.7',
+        'grok-4.7-latest',
         'grok-imagine-image-quality',
         'grok-imagine-image',
         'grok-imagine-image-pro',

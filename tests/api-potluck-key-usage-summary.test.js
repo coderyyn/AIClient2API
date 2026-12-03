@@ -890,6 +890,29 @@ describe('api potluck key usage summary', () => {
         expect(JSON.stringify(listedKey.audit.relatedNames)).not.toContain('user@example.com');
     });
 
+    test.each(['unary', 'stream'])('Grok %s usage is assigned once to the selected account', async mode => {
+        const potluck = await loadPotluckPlugin();
+        const { getAccountUsageSummary } = await import('../src/plugins/api-potluck/key-manager.js');
+        const key = await potluck.createKey('Grok test', 10);
+        const requestId = 'grok-test-request';
+        const ctx = { _monitorRequestId: requestId, potluckApiKey: key.id, toProvider: 'grok-cli-oauth',
+            providerUuid: 'grok-account-a', model: 'grok-4.7' };
+        const usage = { input_tokens: 120, output_tokens: 5, total_tokens: 125 };
+        if (mode === 'stream') {
+            for (let i = 0; i < 2; i++) await potluck.default.hooks.onStreamChunk({
+                requestId, nativeChunk: {type:'response.completed', response:{usage}}
+            });
+        } else {
+            await potluck.default.hooks.onUnaryResponse({requestId, nativeResponse:{usage}});
+        }
+        await potluck.default.hooks.onContentGenerated(ctx);
+        await potluck.default.hooks.onContentGenerated(ctx);
+        const summary = await getAccountUsageSummary();
+        expect(summary.accounts).toHaveLength(1);
+        expect(summary.accounts[0].accountKey).toContain('grok-account-a');
+        expect(summary.accounts[0].today).toMatchObject({requestCount:1,totalTokens:125});
+    });
+
     test('records reasoning tokens through Potluck response hooks', async () => {
         const potluck = await loadPotluckPlugin();
         const key = await potluck.createKey('Codex Client', 1000);
@@ -954,7 +977,7 @@ describe('api potluck key usage summary', () => {
             actualUsd: expect.closeTo(1.065, 6),
             convertedUsd: expect.closeTo(0.496, 6),
             conversionModel: 'gemini-2.5-flash',
-            pricingVersion: 'official-2026-11-17-gpt62-r1',
+            pricingVersion: 'official-2026-12-03-grok47-r1',
             missingPriceTokens: 0
         });
         expect(listedKey.usageHistory['2026-06-22'].summary.cost).toMatchObject({

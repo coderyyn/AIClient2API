@@ -10,7 +10,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import Database from 'better-sqlite3';
 
-import { buildAveragePricingProfile, DEFAULT_CONVERSION_MODEL, PRICING_VERSION, estimateUsageCost, hasTimeDependentPrice, normalizeConversionModel } from './cost-estimator.js';
+import { buildAveragePricingProfile, DEFAULT_CONVERSION_MODEL, PRICING_VERSION, estimateUsageCost, usesPerRequestPricing, normalizeConversionModel } from './cost-estimator.js';
 import { buildDailyRowsFromSqliteRows } from '../../../scripts/usage-ledger/daily-usage-ledger.mjs';
 
 const LEDGER_READ_CONCURRENCY = 4;
@@ -198,7 +198,7 @@ export function createLedgerRangeAggregator({
                 const globalProfile = globalProfiles.get(date);
                 const averageProfile = providerProfile || globalProfile;
                 const averageScope = providerProfile ? 'provider-day' : 'global-day';
-                const currentCost = hasTimeDependentPrice(row.model) && row.pricingVersion === PRICING_VERSION && row.cost
+                const currentCost = usesPerRequestPricing(row.model) && row.pricingVersion === PRICING_VERSION && row.cost
                     ? row.cost
                     : estimateUsageCost(row.usage || {}, row.model || 'unknown', { averageProfile, averageScope, at: date });
 

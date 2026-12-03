@@ -12,6 +12,22 @@ import {
 } from '../src/plugins/api-potluck/cost-estimator.js';
 
 describe('api potluck cost estimator', () => {
+    test('uses standard Grok rates to estimate an unpriced model from same-day aggregate usage', () => {
+        const usage = { requestCount: 100, promptTokens: 1_000_000, completionTokens: 100_000 };
+        const averageProfile = buildAveragePricingProfile({ 'grok-4.7': usage });
+        expect(averageProfile).toMatchObject({ input: 2, output: 6 });
+        const cost = estimateUsageCost(usage, 'unpriced-model', { averageProfile, averageScope: 'provider-day' });
+        expect(cost.estimatedUsd).toBeCloseTo(2.6, 8);
+    });
+
+    test('applies Grok context prices per request and preserves unknown historical request sizes', () => {
+        const cost = (promptTokens, requestCount) => estimateUsageCost(
+            {promptTokens, requestCount, cachedTokens: 1000, completionTokens: 10}, 'grok-4.7-latest');
+        expect(cost(199999, 1).actualUsd).toBeCloseTo((198999 * 2 + 500 + 60) / 1e6, 8);
+        expect(cost(200000, 1).actualUsd).toBeCloseTo((199000 * 4 + 1000 + 120) / 1e6, 8);
+        expect(cost(200000, 2)).toMatchObject({actualUsd:0,estimatedUsd:expect.any(Number)});
+        expect(estimateUsageCost({promptTokens:1000,cachedTokens:1000},'grok-4.5').usd).toBeCloseTo(0.0003, 8);
+    });
     test('tracks estimated and missing pricing as internal diagnostics', () => {
         resetPricingDiagnostics();
         const usage = { promptTokens: 1000, completionTokens: 100, totalTokens: 1100 };
