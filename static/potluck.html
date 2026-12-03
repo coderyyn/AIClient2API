@@ -792,7 +792,8 @@
         .key-stat:last-child { border-right: none; }
         .key-stat .label {
             font-size: 12px;
-            color: var(--text-tertiary);
+            font-weight: 500;
+            color: var(--text-secondary);
             margin-bottom: 3px;
             white-space: nowrap;
         }
@@ -807,14 +808,14 @@
             margin-left: 3px;
             font-size: 12px;
             font-weight: 500;
-            color: var(--text-tertiary);
+            color: var(--text-secondary);
         }
         .key-stat .value.warning { color: var(--warning-color); }
         .key-stat .value.danger { color: var(--danger-color); }
         .key-stat .value.is-text { font-size: 15px; }
         .key-stat .value.muted {
             margin-top: 2px;
-            color: var(--text-tertiary);
+            color: var(--text-secondary);
             font-size: 12px;
             font-weight: 400;
             line-height: 1.45;
@@ -2526,7 +2527,7 @@
         function renderKeyDailyUsage(usageHistory = {}, range = currentUsageRange) {
             const activeDates = getUsageRangeDates(range, usageHistory);
             const sourceDates = range === 'total' ? Object.keys(usageHistory || {}).sort().slice(-35) : activeDates.slice(-35);
-            const entries = sourceDates.map(date => [date, usageHistory[date]]).filter(([, day]) => day);
+            const entries = sourceDates.map(date => [date, usageHistory[date]]).filter(([, day]) => day).reverse();
             if (entries.length === 0) return '';
             return `<div class="key-daily-usage">${entries.map(([date, day]) => {
                 const summary = day.summary || {};
