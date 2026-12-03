@@ -206,6 +206,14 @@ function normalizeAttempts(context = {}) {
             errorType: sanitizeDiagnosticCode(attempt.errorType),
             errorMessage: errorMessage.value,
             upstreamRequestId: sanitizeDiagnosticCode(attempt.upstreamRequestId),
+            ...(attempt.imageEditSent === true ? {
+                imageEditChild: toNumber(attempt.imageEditChild),
+                cfRay: sanitizeDiagnosticCode(attempt.cfRay),
+                server: sanitizeDiagnosticCode(attempt.server),
+                proxyRouteChanged: attempt.proxyRouteChanged ?? null,
+                publicEgressChanged: null,
+                retryStopReason: sanitizeDiagnosticCode(attempt.retryStopReason)
+            } : {}),
             errorTruncated: attempt.errorTruncated === true || errorMessage.truncated
         };
     });

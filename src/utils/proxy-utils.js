@@ -123,8 +123,8 @@ export function parseProxyUrl(proxyUrl) {
             agentCache.set(trimmedUrl, result);
         }
         return result;
-    } catch (error) {
-        logger.error(`[Proxy] Failed to parse proxy URL: ${error.message}`);
+    } catch {
+        logger.error('[Proxy] Failed to parse proxy URL');
         return null;
     }
 }
@@ -195,7 +195,7 @@ export function getProxyConfigForProvider(config, providerType) {
         const source = boundProxyUrl
             ? `${nodeDisplay} (IP binding ${clientIp})`
             : (proxyPoolEntry ? `${nodeDisplay} (proxy pool ${proxyPoolEntry.id})` : nodeDisplay);
-        logger.info(`[Proxy] Using ${proxyConfig.proxyType} proxy for ${source}: ${proxyUrl}`);
+        logger.info(`[Proxy] Using ${proxyConfig.proxyType} proxy for ${source}`);
     }
 
     return proxyConfig;
@@ -306,7 +306,7 @@ export function configureTLSSidecar(axiosConfig, config, providerType, defaultBa
         const clientIp = contextIpNodeProxy?.clientIp || config.ipNodeProxy?.clientIp || 'unknown';
         
         const source = boundProxyUrl ? `${nodeDisplay} (IP binding ${clientIp})` : nodeDisplay;
-        logger.info(`[TLS Sidecar] Using sidecar for ${source}${proxyUrl ? ` (proxy: ${proxyUrl})` : ''}`);
+        logger.info(`[TLS Sidecar] Using sidecar for ${source} (proxy enabled: ${Boolean(proxyUrl)})`);
         
         sidecar.wrapAxiosConfig(axiosConfig, proxyUrl);
     }else{

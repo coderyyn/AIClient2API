@@ -252,7 +252,7 @@ export function createRequestHandler(config, providerPoolManager) {
                 const auditLifecycle = instrumentResponseForAudit(res, async ({ normalizedPath, response, errorClass }) => {
                     if (requestStore.ioCapture) {
                         try {
-                            const observed = requestStore.requestAudit.attempts || [];
+                            const observed = (requestStore.requestAudit.attempts || []).filter(attempt => attempt.imageEditSent !== false);
                             requestStore.ioCapture.finish({ ...response, expectedAttempts: observed.length })
                                 ?.catch(() => logger.warn('[RequestAudit] Failed to finalize capture'));
                         } catch { logger.warn('[RequestAudit] Failed to finalize capture'); }
@@ -277,7 +277,8 @@ export function createRequestHandler(config, providerPoolManager) {
                         mainlandPolicy: auditContext.mainlandPolicy || null,
                         response,
                         runtime: runtimeCompletion || finalizeRuntime(response.httpStatus ?? 499),
-                        requestAttempts: requestContext.get('requestAudit')?.attempts || [],
+                        requestAttempts: (auditContext.attempts || []).filter(attempt => attempt.imageEditSent !== false),
+                        retryCount: auditContext.retryCount,
                         providerRpmRejections: auditContext.providerRpmRejections || [],
                         providerPolicyRejections: auditContext.providerPolicyRejections || [],
                         ...(terminal.outcome ? { outcome: terminal.outcome } : {}),

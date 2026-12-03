@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
 import { normalizeCodexPageContext } from './codex-page-context.js';
@@ -346,6 +347,45 @@ function parseRejectedFieldError(error) {
     return message.match(/(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?([^"'\s.]+(?:\[\d+\]\.[a-z_]+)?)/i)?.[1] || null;
 }
 
+function editResponseFields(response) {
+    const header = name => {
+        const value = response?.headers?.get?.(name) ?? response?.headers?.[name];
+        return typeof value === 'string' && /^[a-zA-Z0-9 ._()/+-]{1,128}$/.test(value) ? value : null;
+    };
+    const upstreamId = header('x-request-id') || header('openai-request-id') || header('request-id');
+    return {
+        cfRay: header('cf-ray'),
+        server: header('server'),
+        upstreamRequestId: upstreamId ? crypto.createHash('sha256').update(upstreamId).digest('hex').slice(0, 24) : null
+    };
+}
+
+async function sendCodexImageEdit(config, options, attempt) {
+    options.signal.throwIfAborted();
+    if (options.isReplay && options.responseStarted()) throw new Error('Image edit response has started');
+    if (options.isReplay && options.deadline - Date.now() < options.minRemainingMs) {
+        throw Object.assign(new Error('Image edit retry time exhausted'), { code: 'IMAGE_EDIT_RETRY_DEADLINE' });
+    }
+    config.signal = options.signal;
+    if (options.isReplay) config.timeout = Math.min(config.timeout, options.deadline - Date.now());
+    const proxyRoute = config.headers?.['X-Proxy-Url'] ?? config.httpsAgent?.proxy?.href ?? config.httpsAgent ?? null;
+    options.onSend(attempt, proxyRoute);
+    try {
+        const response = await sendCapturedRequest(axios, config);
+        Object.assign(attempt || {}, editResponseFields(response));
+        return response;
+    } catch (error) {
+        Object.assign(attempt || {}, editResponseFields(error.response));
+        if (!options.signal.aborted) error.imageEditDispatched = true;
+        if (error.response?.status) error.imageEditUpstreamStatus = Number(error.response.status);
+        if (error.imageEditUpstreamStatus === 520) {
+            error.imageEditAttempt = attempt;
+            options.on520();
+        }
+        throw error;
+    }
+}
+
 function requestAttemptErrorFields(error, diagnostic) {
     return {
         httpStatus: Number(diagnostic?.status || error?.response?.status || 0) || null,
@@ -589,12 +629,12 @@ export class CodexApiService {
     /**
      * 生成内容（非流式）
      */
-    async generateContent(model, requestBody) {
+    async generateContent(model, requestBody, imageEdit) {
         if (!this.isInitialized) {
             await this.initialize();
         }
 
-        if (isImage26(model)) return this.generateNativeImage(model, requestBody);
+        if (isImage26(model)) return this.generateNativeImage(model, requestBody, imageEdit);
         let selectedModel = model;
         if (!CODEX_MODELS.includes(model) && !isGpt62Model(model)) {
             throw createUnsupportedCodexModelError(model);
@@ -631,7 +671,9 @@ export class CodexApiService {
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
         while (true) {
+            imageEdit?.signal.throwIfAborted();
             await this.consumeProviderRpm();
+            imageEdit?.signal.throwIfAborted();
             const attempt = beginRequestAttempt(requestBody, {
                 providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                 providerUuid: this.config.uuid || null,
@@ -644,7 +686,8 @@ export class CodexApiService {
                 // turnStateSource: fingerprintState.turnState?.source || 'none',
                 // turnStateRequestLength: fingerprintState.turnState?.length || 0,
                 // turnStateSkipReason: fingerprintState.turnState?.skipReason || null,
-                stream: false
+                stream: false,
+                ...(imageEdit ? { imageEditSent: false } : {})
             });
             try {
                 const config = {
@@ -662,12 +705,14 @@ export class CodexApiService {
                 this._applySidecar(axiosRequestConfig);
 
                 const upstreamStartedAt = performance.now();
-                const response = await sendCapturedRequest(axios, axiosRequestConfig);
+                const response = imageEdit
+                    ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt)
+                    : await sendCapturedRequest(axios, axiosRequestConfig);
                 this.observeTurnStateFromResponse(response?.headers, fingerprintState);
                 const upstreamReceivedAt = performance.now();
                 const runtimeRequest = requestContext.get('runtimeRequest');
                 runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
-                const parsed = this.parseNonStreamResponse(response.data);
+                const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
                 // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                 const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
                 if (upstreamResponseModel) {
@@ -682,10 +727,18 @@ export class CodexApiService {
                 });
                 return parsed;
             } catch (error) {
+                if (imageEdit) {
+                    finishRequestAttempt(attempt, {
+                        status: imageEdit.signal.aborted ? 'client_aborted' : 'error',
+                        httpStatus: error.imageEditUpstreamStatus
+                    });
+                    if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
+                }
                 const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                 finishRequestAttempt(attempt, {
                     status: 'error',
-                    ...requestAttemptErrorFields(error, diagnostic)
+                    ...requestAttemptErrorFields(error, diagnostic),
+                    ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
                 });
                 error.origin = error.origin || 'upstream_codex';
                 codexPromptCacheObservability.recordUpstreamError({
@@ -694,7 +747,7 @@ export class CodexApiService {
                     httpStatus: error.response?.status,
                     errorClass: diagnostic?.type || diagnostic?.code
                 });
-                if (rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                if (!imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                     rejectedFieldRetryCount += 1;
                     logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
                     continue;
@@ -703,24 +756,26 @@ export class CodexApiService {
                     error.responseModel = selectedModel;
                 }
                 const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(this.config);
-                if (error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts) {
+                if (!imageEdit?.hasSeen520() && error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts) {
                     overloadRetryCount += 1;
                     const delayMs = getCodexOverloadRetryDelayMs(this.config);
                     logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
                     if (delayMs > 0) {
-                        await new Promise(resolve => setTimeout(resolve, delayMs));
+                        await delay(delayMs, undefined, { signal: imageEdit?.signal });
                     }
+                    if (imageEdit?.hasSeen520()) throw error;
                     continue;
                 }
 
-                if (shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                if (!imageEdit?.hasSeen520() && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
                     rateLimitRetryCount += 1;
                     const delayMs = getCodexRetryDelayMs(error, {
                         fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
                         maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
                     });
                     logger.warn(`[Codex] Upstream rate limited; retrying same credential once after ${delayMs}ms`);
-                    if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+                    if (delayMs > 0) await delay(delayMs, undefined, { signal: imageEdit?.signal });
+                    if (imageEdit?.hasSeen520()) throw error;
                     continue;
                 }
 
@@ -746,7 +801,7 @@ export class CodexApiService {
                 if (error.response?.status) {
                     await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'non-stream' });
                 }
-                logger.error(`[Codex] Error calling non-stream API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}): ${error.message}`);
+                if (!imageEdit) logger.error(`[Codex] Error calling non-stream API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}): ${error.message}`);
                 throw error;
             }
         }
@@ -1163,18 +1218,23 @@ export class CodexApiService {
         } finally { finishRequestAttempt(attempt, outcome); }
     }
 
-    async generateNativeImage(model, requestBody) {
+    async generateNativeImage(model, requestBody, imageEdit) {
+        imageEdit?.signal.throwIfAborted();
         const prepared = prepareNativeImageRequest(model, requestBody);
         await this.consumeProviderRpm();
+        imageEdit?.signal.throwIfAborted();
         const attempt = beginRequestAttempt(requestBody, {
             providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false
+            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false,
+            ...(imageEdit ? { imageEditSent: false } : {})
         });
         try {
             const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
                 headers: this.buildHeaders(undefined, false), timeout: 300000, signal: requestBody.signal };
             this._applySidecar(config);
-            const result = await sendCapturedRequest(axios, config);
+            const result = imageEdit
+                ? await sendCodexImageEdit(config, imageEdit, attempt)
+                : await sendCapturedRequest(axios, config);
             const response = nativeImageResponse(result.data, model);
             requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: response.model });
             finishRequestAttempt(attempt, { status: 'success', httpStatus: result.status, upstreamResponseModel: response.model });
@@ -1182,7 +1242,7 @@ export class CodexApiService {
         } catch (error) {
             error.shouldSwitchCredential = false;
             error.skipRetry = true;
-            finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status });
+            finishRequestAttempt(attempt, { status: imageEdit?.signal.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status });
             throw error;
         }
     }
@@ -1686,7 +1746,7 @@ export class CodexApiService {
     /**
      * 解析非流式响应
      */
-    parseNonStreamResponse(data) {
+    parseNonStreamResponse(data, { redactError = false } = {}) {
         // 确保 data 是字符串
         const responseText = typeof data === 'string' ? data : String(data);
 
@@ -1717,7 +1777,7 @@ export class CodexApiService {
                     case 'response.incomplete': {
                         const error = createCodexTerminalError(parsed);
                         if (error) {
-                            logger.error('[Codex] API returned terminal error:', parsed.error || parsed.response?.error || parsed);
+                            if (!redactError) logger.error('[Codex] API returned terminal error:', parsed.error || parsed.response?.error || parsed);
                             throw error;
                         }
                         if (parsed.type === 'response.incomplete') {
@@ -1753,7 +1813,8 @@ export class CodexApiService {
                     throw e;
                 }
                 // 继续解析下一行
-                logger.debug('[Codex] Failed to parse SSE line:', e.message);
+                if (redactError) logger.debug('[Codex] Failed to parse image edit SSE line');
+                else logger.debug('[Codex] Failed to parse SSE line:', e.message);
             }
         }
 

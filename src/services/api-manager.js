@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import requestContext from '../utils/context.js';
 import {
@@ -190,7 +191,7 @@ function isImageConnectionResetError(error) {
 }
 
 function writeImageRequestError(res, error) {
-    if (res.writableEnded) return;
+    if (res.writableEnded || res.destroyed || res.headersSent) return;
     const rawStatus = isImageConnectionResetError(error)
         ? 502
         : error?.response?.status || error?.status || error?.statusCode || error?.code || 500;
@@ -199,6 +200,13 @@ function writeImageRequestError(res, error) {
         ? parsedStatus
         : 500;
     const headers = { 'Content-Type': 'application/json' };
+    if (error?.imageEditUpstreamStatus === 520) {
+        res.writeHead(520, { ...headers, 'x-should-retry': 'false' });
+        res.end(JSON.stringify({ error: {
+            message: '调用上游时收到 HTTP 520', type: 'server_error', code: 'upstream_http_520'
+        } }));
+        return;
+    }
     if (error?.retryAfterSeconds) headers['Retry-After'] = String(error.retryAfterSeconds);
     res.writeHead(status, headers);
     if (['IMAGE_CAPACITY_EXCEEDED', 'image_capacity_exceeded'].includes(error?.code)) {
@@ -221,6 +229,7 @@ function createImageRequestAbort(req, res) {
     };
     req.once?.('aborted', abort);
     res.once?.('close', abort);
+    if (req.aborted || res.destroyed) abort();
     return {
         signal: controller.signal,
         cleanup() {
@@ -284,21 +293,23 @@ function getImageRequestMaxRetries(config, fallback = 3) {
     return Number.isFinite(configured) ? Math.max(0, configured) : fallback;
 }
 
-async function generateImageWithInternalRetry(service, model, requestBody, scope) {
+async function generateImageWithInternalRetry(service, model, requestBody, scope, imageEdit, signal = imageEdit?.signal) {
     let internalRetryCount = 0;
 
     while (true) {
         const startedAt = Date.now();
         try {
-            return await service.generateContent(model, { ...requestBody });
+            signal?.throwIfAborted();
+            return await service.generateContent(model, { ...requestBody }, ...(imageEdit ? [imageEdit] : []));
         } catch (error) {
-            if (error.skipRetry) throw error;
+            if (error.skipRetry || signal?.aborted || imageEdit?.hasSeen520()) throw error;
             const elapsedMs = Date.now() - startedAt;
             if (internalRetryCount === 0 && shouldRetryFastImageOverload(error, elapsedMs)) {
                 internalRetryCount = 1;
                 const delayMs = FAST_IMAGE_OVERLOAD_RETRY_DELAY_MIN_MS + Math.floor(Math.random() * FAST_IMAGE_OVERLOAD_RETRY_DELAY_JITTER_MS);
                 logger.warn(`[${scope}] internal overload retry 1/1 after ${elapsedMs}ms; waiting ${delayMs}ms`);
-                await new Promise(resolve => setTimeout(resolve, delayMs));
+                await delay(delayMs, undefined, { signal });
+                if (imageEdit?.hasSeen520()) throw error;
                 continue;
             }
             if (shouldRetryTransientImageError(error)) {
@@ -1029,6 +1040,83 @@ function getMultipartFiles(form, fieldNames) {
  * Accepts multipart/form-data: image (required), prompt (required),
  * mask (ignored), model, n, size, response_format
  */
+const IMAGE_EDIT_MIN_RETRY_REMAINING_MS = 60_000;
+
+async function generateCodexImageEdit(service, model, body, state, res, childIndex, credentialRetryCount) {
+    let sent = 0;
+    let firstRoute;
+    const options = {
+        signal: state.abort.signal,
+        deadline: state.deadline,
+        minRemainingMs: IMAGE_EDIT_MIN_RETRY_REMAINING_MS,
+        hasSeen520: () => state.seen520,
+        responseStarted: () => res.headersSent || res.writableEnded || res.destroyed,
+        on520: () => { state.seen520 = true; },
+        onSend(attempt, route) {
+            if (credentialRetryCount > 0 || sent > 0) {
+                state.retryCount += 1;
+                if (state.audit) state.audit.retryCount = state.retryCount;
+            }
+            Object.assign(attempt, {
+                imageEditSent: true,
+                imageEditChild: childIndex,
+                proxyRouteChanged: sent > 0 ? firstRoute !== route : null
+            });
+            if (sent === 0) firstRoute = route;
+            sent += 1;
+        }
+    };
+    try {
+        return await generateImageWithInternalRetry(service, model, body, 'Image Edits', options);
+    } catch (error) {
+        if (error.imageEditUpstreamStatus !== 520) throw error;
+        state.seen520 = true;
+        const attempt = error.imageEditAttempt;
+        let stopReason;
+        if (options.signal.aborted) stopReason = 'client_aborted';
+        else if (options.responseStarted()) stopReason = 'response_started';
+        else if (state.replayClaimed || Math.max(state.retryCount, credentialRetryCount) >= state.maxRetries) stopReason = 'retry_budget';
+        else if (state.deadline - Date.now() < options.minRemainingMs) stopReason = 'insufficient_time';
+        if (stopReason) {
+            if (attempt) attempt.retryStopReason = stopReason;
+            throw error;
+        }
+
+        state.replayClaimed = true;
+        const sentBeforeReplay = sent;
+        try {
+            const response = await service.generateContent(model, { ...body }, { ...options, isReplay: true });
+            if (attempt) attempt.retryStopReason = 'replayed';
+            return response;
+        } catch (retryError) {
+            if (sent === sentBeforeReplay) {
+                if (attempt) attempt.retryStopReason = options.signal.aborted ? 'client_aborted'
+                    : retryError.origin === 'local_provider_rpm' ? 'local_rate_limit'
+                    : retryError.code === 'IMAGE_EDIT_RETRY_DEADLINE' ? 'insufficient_time'
+                    : options.responseStarted() ? 'response_started' : 'local_send_blocked';
+                throw error;
+            }
+            if (attempt) attempt.retryStopReason = 'replay_failed';
+            if (retryError.imageEditAttempt) retryError.imageEditAttempt.retryStopReason = 'replay_failed';
+            throw retryError;
+        }
+    }
+}
+
+function recordImageEditFailure(error, audit) {
+    if (!audit) return;
+    const upstreamStatus = error.imageEditUpstreamStatus ?? (error.origin === 'upstream_codex' ? error.response?.status : null);
+    audit.terminal = {
+        errorClass: upstreamStatus ? 'upstream_http_' + upstreamStatus : 'image_edit_error',
+        failure: {
+            source: upstreamStatus || error.imageEditDispatched ? 'upstream' : 'internal',
+            upstreamHttpStatus: upstreamStatus ?? null,
+            code: upstreamStatus === 520 ? 'upstream_http_520' : null,
+            requestId: error.imageEditAttempt?.upstreamRequestId ?? null
+        }
+    };
+}
+
 async function handleImageEditsRequest(req, res, currentConfig, providerPoolManager, retryContext = null) {
     const CONFIG = retryContext?.CONFIG ?? currentConfig;
     const maxRetries = retryContext?.maxRetries ?? getImageRequestMaxRetries(CONFIG);
@@ -1043,9 +1131,20 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
     let totalImageBytes = 0;
     let capacityTicket = retryContext?.capacityTicket || null;
     const ownsCapacityTicket = !capacityTicket;
-    const capacityAbort = ownsCapacityTicket ? createImageRequestAbort(req, res) : null;
+    const retryDuration = Math.max(0, Number(CONFIG.CODEX_RETRY_MAX_DURATION_MS ?? 120_000) || 0);
+    const editState = retryContext?.editState ?? {
+        abort: createImageRequestAbort(req, res),
+        audit: requestContext.get('requestAudit'),
+        deadline: retryDuration ? Date.now() + retryDuration : Infinity,
+        maxRetries,
+        retryCount: 0,
+        replayClaimed: false,
+        seen520: false
+    };
+    const { signal } = editState.abort;
 
     try {
+        signal.throwIfAborted();
         form = retryContext?.parsedForm ?? await parseMultipartForm(req);
         const { fields, files } = form;
         const capture = requestContext.get('ioCapture');
@@ -1108,7 +1207,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
                 kind: 'image-edit',
                 coordination: providerPoolManager?.coordination,
                 requestId: currentConfig._monitorRequestId,
-                signal: capacityAbort?.signal
+                signal
             });
         }
 
@@ -1150,6 +1249,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             model,
             body: fields
         });
+        signal.throwIfAborted();
         const result = await getApiServiceWithFallback(currentConfig, model, {
             acquireSlot: shouldUsePool,
             ...(routingStrategy ? { routingStrategy } : {}),
@@ -1173,7 +1273,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             slotAccountEmail = result.serviceConfig?.codexEmail || null;
         }
 
-        const finalProviderProtocol = getProtocolPrefix(slotProviderType || currentConfig.MODEL_PROVIDER);
+        const finalProviderProtocol = getProtocolPrefix(result.actualProviderType || slotProviderType || currentConfig.MODEL_PROVIDER);
         const fromProvider = MODEL_PROTOCOL_PREFIX.OPENAI;
         const toProvider = slotProviderType || currentConfig.MODEL_PROVIDER;
 
@@ -1205,10 +1305,15 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         logger.info(`[Image Edits] model=${model}, protocol=${finalProviderProtocol}, n=${n}, response_format=${response_format}, imageCount=${imageFiles.length}, totalImageSize=${Math.round(totalImageBytes / 1024)}KB${size ? `, size=${size}` : ''}${quality ? `, quality=${quality}` : ''}`);
         logImagePayloadSummary('Image Edits', model, codexRequestBody);
 
-        const imageRequests = Array.from({ length: n }, () =>
-            generateImageWithInternalRetry(service, model, codexRequestBody, 'Image Edits')
-        );
-        const responses = await Promise.all(imageRequests);
+        const isCodex = finalProviderProtocol === MODEL_PROTOCOL_PREFIX.CODEX;
+        const imageRequests = Array.from({ length: n }, (_, index) => isCodex
+            ? generateCodexImageEdit(service, model, codexRequestBody, editState, res, index + 1, currentRetry)
+            : generateImageWithInternalRetry(service, model, codexRequestBody, 'Image Edits', undefined, signal));
+        const settled = await Promise.allSettled(imageRequests);
+        signal.throwIfAborted();
+        const errors = settled.filter(item => item.status === 'rejected').map(item => item.reason);
+        if (errors.length) throw errors.find(error => error.imageEditUpstreamStatus === 520) ?? errors[0];
+        const responses = settled.map(item => item.value);
         const data = [];
 
         for (let i = 0; i < responses.length; i++) {
@@ -1220,9 +1325,10 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             // 检查是否有拒绝消息
             const rejection = extractRejectionMessage(responses, finalProviderProtocol);
             if (rejection) {
-                if (providerPoolManager && slotUuid && currentRetry < maxRetries) {
+                if (!editState.seen520 && providerPoolManager && slotUuid && currentRetry < maxRetries) {
                     throw createImageRejectionRetryError('Image editing', rejection);
                 }
+                recordImageEditFailure({ imageEditUpstreamStatus: 400 }, editState.audit);
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: { message: `Image editing rejected: ${rejection}`, type: 'invalid_request_error' } }));
             } else {
@@ -1293,12 +1399,24 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             }
         }
 
+        signal.throwIfAborted();
         await writeImageJsonResponse(res, clientResponse, {
             headers: processingMetadata ? buildImageProcessingHeaders(processingMetadata) : {}
         });
     } catch (error) {
-        logImageRequestError('Image Edits', error);
+        if (signal.aborted) {
+            if (editState.audit) editState.audit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+            return;
+        }
+        if (editState.seen520) {
+            recordImageEditFailure(error, editState.audit);
+            writeImageRequestError(res, error);
+            return;
+        }
+        if (error.imageEditDispatched) logger.error('[Image Edits] Upstream call failed', error.imageEditUpstreamStatus ?? null);
+        else logImageRequestError('Image Edits', error);
         if (!res.writableEnded && writeImageProcessingError(res, error)) {
+            recordImageEditFailure(error, editState.audit);
             return;
         }
 
@@ -1328,7 +1446,14 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             ].filter(Boolean);
             const randomDelay = error.imageProviderRetryable ? 0 : Math.floor(Math.random() * 10000);
             logger.info(`[Image Edits Retry] Switching credential without changing provider health. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries}...`);
-            await new Promise(resolve => setTimeout(resolve, randomDelay));
+            try {
+                if (randomDelay > 0) await delay(randomDelay, undefined, { signal });
+                signal.throwIfAborted();
+            } catch (abortError) {
+                if (!signal.aborted) throw abortError;
+                if (editState.audit) editState.audit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+                return;
+            }
 
             return await handleImageEditsRequest(req, res, CONFIG, providerPoolManager, {
                 ...retryContext,
@@ -1339,14 +1464,17 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
                 failedProviderTypes,
                 lastRateLimitError: cooldownApplied ? error : retryContext?.lastRateLimitError,
                 allowExcludedProviderFallback: error.imageProviderRetryable === true,
-                parsedForm: form
-                ,capacityTicket
+                parsedForm: form,
+                capacityTicket,
+                editState
             });
         }
 
-        writeImageRequestError(res, resolveFinalImageRequestError(error, retryContext, slotUuid));
+        const finalError = resolveFinalImageRequestError(error, retryContext, slotUuid);
+        recordImageEditFailure(finalError, editState.audit);
+        writeImageRequestError(res, finalError);
     } finally {
-        capacityAbort?.cleanup();
+        if (!retryContext) editState.abort.cleanup();
         if (ownsCapacityTicket && capacityTicket) await runtimeImageCapacity.release(capacityTicket);
         if (providerPoolManager && slotProviderType && slotUuid) {
             providerPoolManager.releaseSlot(slotProviderType, slotUuid);

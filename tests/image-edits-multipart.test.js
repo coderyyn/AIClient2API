@@ -1,5 +1,13 @@
-import { Readable } from 'stream';
 import { jest } from '@jest/globals';
+import { EventEmitter } from 'node:events';
+import axios from 'axios';
+import { configureTLSSidecar } from '../src/utils/proxy-utils.js';
+import { getTLSSidecar } from '../src/utils/tls-sidecar.js';
+import { CodexApiService } from '../src/providers/openai/codex-core.js';
+import requestContext from '../src/utils/context.js';
+import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
+import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
+import { Readable } from 'stream';
 import sharp from 'sharp';
 import '../src/converters/register-converters.js';
 import {
@@ -7,6 +15,12 @@ import {
     handleAPIRequests,
     shouldRetryFastImageOverload
 } from '../src/services/api-manager.js';
+
+jest.mock('../src/auth/oauth-handlers.js', () => ({ refreshCodexTokensWithRetry: jest.fn() }));
+
+jest.mock('../src/utils/tls-sidecar.js', () => ({
+    getTLSSidecar: jest.fn(() => ({ isReady: () => false }))
+}));
 
 const mockGenerateContent = jest.fn();
 
@@ -1593,4 +1607,269 @@ describe('OpenAI and Gemini content image routing', () => {
             })
         );
     });
+});
+
+describe('Codex image edit HTTP 520 transport', () => {
+    let service;
+    let transport;
+    const upstreamError = (status, code) => Object.assign(new Error('Mock upstream HTTP ' + status), {
+        response: { status, headers: { 'cf-ray': 'abc123-HKG', server: 'cloudflare', 'x-request-id': 'private-upstream-id' },
+            data: { error: { code } } }
+    });
+    const nativeSuccess = image => ({
+        status: 200, headers: { 'cf-ray': 'def456-HKG', server: 'cloudflare', 'x-request-id': 'other-upstream-id' },
+        data: { data: [{ b64_json: image }] }
+    });
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth' });
+        service.isInitialized = true;
+        service.accessToken = 'mock-token';
+        service.accountId = 'mock-account';
+        jest.spyOn(service, 'consumeProviderRpm').mockResolvedValue();
+        transport = jest.spyOn(axios, 'request');
+        getApiServiceWithFallback.mockResolvedValue({ service, actualProviderType: 'openai-codex-oauth', uuid: 'codex-a' });
+    });
+
+    afterEach(() => {
+        service.stopCacheCleanup();
+        jest.restoreAllMocks();
+    });
+
+    async function edit({ model = 'gpt-image-2.6', n = 1, config = {}, onResponse } = {}) {
+        const req = makeMultipartRequest([
+            { name: 'model', value: model }, { name: 'n', value: String(n) },
+            { name: 'prompt', value: 'private-edit-prompt' },
+            { name: 'image', file: true, filename: 'test.png', contentType: 'image/png', value: 'private-edit-image' }
+        ]);
+        const res = Object.assign(new EventEmitter(), makeResponse());
+        onResponse?.(res);
+        const audit = { requestId: 'edit-mock' };
+        const pool = makeProviderPoolManager();
+        await requestContext.run({ requestAudit: audit }, () => handleAPIRequests(
+            'POST', '/v1/images/edits', req, res,
+            { MODEL_PROVIDER: 'openai-codex-oauth', providerPools: {}, ...config }, null, pool
+        ));
+        expect(transport.mock.calls.every(([outbound]) => !Object.hasOwn(outbound.data, 'signal'))).toBe(true);
+        const events = [];
+        const bridge = new RuntimeHookBridge({
+            send: jest.fn(), durableTransport: { publish: event => events.push(event), snapshot: () => ({}) }
+        });
+        await bridge.handle('onRequestCompleted', {
+            requestId: audit.requestId,
+            model,
+            path: '/v1/images/edits',
+            requestAttempts: audit.attempts,
+            retryCount: audit.retryCount,
+            ...audit.terminal,
+            response: { httpStatus: res.statusCode, completed: res.writableEnded }
+        });
+        const event = buildRequestAuditEvent(events[0].args[0]);
+        expect(JSON.stringify(event)).not.toMatch(/private-(edit|upstream)|mock-token/);
+        return { res, event, pool };
+    }
+
+    test('only replays the failed child and preserves final audit diagnostics and output order', async () => {
+        transport.mockRejectedValueOnce(upstreamError(520))
+            .mockResolvedValueOnce(nativeSuccess('Ag==')).mockResolvedValueOnce(nativeSuccess('AQ=='));
+        const { res, event } = await edit({ n: 2 });
+        expect(res.statusCode).toBe(200);
+        expect(JSON.parse(res.body).data.map(image => image.b64_json)).toEqual(['AQ==', 'Ag==']);
+        expect(transport).toHaveBeenCalledTimes(3);
+        expect(event.status.retryCount).toBe(1);
+        expect(event.attempts).toMatchObject([
+            { imageEditChild: 1, httpStatus: 520, cfRay: 'abc123-HKG', server: 'cloudflare', durationMs: expect.any(Number), upstreamRequestId: expect.any(String) },
+            { imageEditChild: 2, httpStatus: 200 },
+            { imageEditChild: 1, httpStatus: 200, cfRay: 'def456-HKG', server: 'cloudflare', durationMs: expect.any(Number), proxyRouteChanged: false }
+        ]);
+        expect(event.attempts[0].upstreamRequestId).not.toBe(event.attempts[2].upstreamRequestId);
+    });
+
+    test.each([1, 2])('caps repeated 520s for %i children and reports the upstream failure', async n => {
+        transport.mockImplementation(async () => { throw upstreamError(520); });
+        const { res, event } = await edit({ n });
+        expect(transport).toHaveBeenCalledTimes(n + 1);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(res.statusCode).toBe(520);
+        expect(res.headers['x-should-retry']).toBe('false');
+        expect(JSON.parse(res.body).error.message).toBe('调用上游时收到 HTTP 520');
+        expect(event.failure).toMatchObject({ source: 'upstream', upstreamHttpStatus: 520 });
+    });
+
+    test.each([true, false])('does not switch accounts for a mixed reset and 520 (reset first: %s)', async resetFirst => {
+        const reset = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        transport.mockRejectedValueOnce(resetFirst ? reset : upstreamError(520))
+            .mockRejectedValueOnce(resetFirst ? upstreamError(520) : reset)
+            .mockResolvedValueOnce(nativeSuccess('AQ=='));
+        const { res } = await edit({ n: 2 });
+        expect(res.statusCode).toBe(502);
+        expect(transport).toHaveBeenCalledTimes(3);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+    });
+
+    test('preserves the original 520 if RPM blocks the replay', async () => {
+        service.consumeProviderRpm.mockResolvedValueOnce().mockRejectedValueOnce(Object.assign(new Error('local limit'), { origin: 'local_provider_rpm' }));
+        transport.mockRejectedValueOnce(upstreamError(520));
+        const { res, event } = await edit();
+        expect(res.statusCode).toBe(520);
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(event.status.retryCount).toBe(0);
+        expect(event.attempts).toMatchObject([{ retryStopReason: 'local_rate_limit' }]);
+    });
+
+    test.each([{ REQUEST_MAX_RETRIES: 0 }, { CODEX_RETRY_MAX_DURATION_MS: 59_999 }])('stops when the retry budget is insufficient (%j)', async config => {
+        transport.mockRejectedValueOnce(upstreamError(520));
+        const { res } = await edit({ config });
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(res.headers['x-should-retry']).toBe('false');
+    });
+
+    test('returns the safety error from a dispatched replay without switching', async () => {
+        transport.mockRejectedValueOnce(upstreamError(520)).mockRejectedValueOnce(upstreamError(400, 'content_policy_violation'));
+        const { res, event } = await edit();
+        expect(res.statusCode).toBe(400);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(event.failure).toMatchObject({ source: 'upstream', upstreamHttpStatus: 400 });
+    });
+
+    test('returns the rejection message from a gpt-image-2 replay without switching', async () => {
+        const sse = response => ({ status: 200, data: 'data: ' + JSON.stringify({
+            type: 'response.completed', response: response.response
+        }) + '\n\n' });
+        transport.mockRejectedValueOnce(upstreamError(520)).mockResolvedValueOnce(sse(makeSafetyRejectionResponse()));
+        const { res } = await edit({ model: 'gpt-image-2' });
+        expect(res.statusCode).toBe(400);
+        expect(JSON.parse(res.body).error.message).toMatch(/^Image editing rejected: /);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(transport).toHaveBeenCalledTimes(2);
+    });
+
+    test('keeps a recovered image when a sibling is rejected after a 520', async () => {
+        const sse = response => ({ status: 200, data: 'data: ' + JSON.stringify({
+            type: 'response.completed', response: response.response
+        }) + '\n\n' });
+        transport.mockRejectedValueOnce(upstreamError(520))
+            .mockResolvedValueOnce(sse(makeSafetyRejectionResponse()))
+            .mockResolvedValueOnce(sse(makeImageResponse('AQ==')));
+        const { res } = await edit({ model: 'gpt-image-2', n: 2 });
+        expect(res.statusCode).toBe(200);
+        expect(JSON.parse(res.body).data).toHaveLength(1);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(transport).toHaveBeenCalledTimes(3);
+    });
+
+    test.each(['gpt-image-2', 'gpt-image-2.6'])('cancels an in-flight %s request without an upstream failure', async model => {
+        let response;
+        transport.mockImplementation(config => new Promise((resolve, reject) => {
+            config.signal.addEventListener('abort', () => reject(config.signal.reason), { once: true });
+            response.emit('close');
+        }));
+        const { res, event } = await edit({ model, onResponse: value => { response = value; } });
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(res.writableEnded).toBe(false);
+        expect(event.status.outcome).toBe('client_aborted');
+        expect(event.failure).toBeUndefined();
+        expect(event.attempts).toMatchObject([{ status: 'client_aborted' }]);
+    });
+    test('a safety rejection can switch accounts before a 520 and still replay once', async () => {
+        const responsesSse = response => ({ status: 200, data: 'data: ' + JSON.stringify({
+            type: 'response.completed', response: response.response
+        }) + '\n\n' });
+        getApiServiceWithFallback
+            .mockResolvedValueOnce({ service, actualProviderType: 'openai-codex-oauth', uuid: 'codex-a' })
+            .mockResolvedValueOnce({ service, actualProviderType: 'openai-codex-oauth', uuid: 'codex-b' });
+        transport.mockResolvedValueOnce(responsesSse(makeSafetyRejectionResponse()))
+            .mockRejectedValueOnce(upstreamError(520))
+            .mockResolvedValueOnce(responsesSse(makeImageResponse('AQ==')));
+        const { res, event } = await edit({ model: 'gpt-image-2' });
+        expect(res.statusCode).toBe(200);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(2);
+        expect(transport).toHaveBeenCalledTimes(3);
+        expect(event.status.retryCount).toBe(2);
+    });
+
+    test('stops during switch delay without another selection or HTTP call', async () => {
+        let response;
+        const error = upstreamError(401);
+        transport.mockRejectedValueOnce(error);
+        jest.spyOn(Math, 'random').mockReturnValue(0.5);
+        logger.info.mockImplementation(message => {
+            if (message.startsWith('[Image Edits Retry]')) setImmediate(() => response.emit('close'));
+        });
+        try {
+            const { event } = await edit({ model: 'gpt-image-2', onResponse: value => { response = value; } });
+            expect(event.status.outcome).toBe('client_aborted');
+            expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+            expect(transport).toHaveBeenCalledTimes(1);
+        } finally {
+            logger.info.mockReset();
+        }
+    });
+
+    test('prioritizes an unresolved 520 over a sibling connection reset', async () => {
+        transport.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+            .mockRejectedValueOnce(upstreamError(520)).mockRejectedValueOnce(upstreamError(520));
+        const { res } = await edit({ n: 2 });
+        expect(res.statusCode).toBe(520);
+        expect(res.headers['x-should-retry']).toBe('false');
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(transport).toHaveBeenCalledTimes(3);
+    });
+
+    test('stops during a Codex overload wait', async () => {
+        let response;
+        transport.mockRejectedValueOnce(Object.assign(upstreamError(503), { isCodexOverload: true }));
+        logger.warn.mockImplementation(message => {
+            if (message.startsWith('[Codex] Upstream overloaded')) setImmediate(() => response.emit('close'));
+        });
+        try {
+            const { event } = await edit({ model: 'gpt-image-2', onResponse: value => { response = value; } });
+            expect(event.status.outcome).toBe('client_aborted');
+            expect(event.failure).toBeUndefined();
+            expect(transport).toHaveBeenCalledTimes(1);
+        } finally {
+            logger.warn.mockReset();
+        }
+    });
+
+    test('permits replay at exactly 60 seconds remaining and caps its timeout', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+        transport.mockRejectedValueOnce(upstreamError(520)).mockResolvedValueOnce(nativeSuccess('AQ=='));
+        const { res } = await edit({ config: { CODEX_RETRY_MAX_DURATION_MS: 60_000 } });
+        expect(res.statusCode).toBe(200);
+        expect(transport.mock.calls[1][0].timeout).toBe(60_000);
+    });
+
+    test('native safety rejection stops after the initial call', async () => {
+        transport.mockRejectedValueOnce(upstreamError(400, 'content_policy_violation'));
+        const { res, event } = await edit();
+        expect(res.statusCode).toBe(400);
+        expect(event.attempts).toHaveLength(1);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+    });
+
+    test('a Codex native call without edit route options does not replay 520', async () => {
+        transport.mockRejectedValueOnce(upstreamError(520));
+        await expect(service.generateContent('gpt-image-2.6', {
+            prompt: 'mock', images: ['data:image/png;base64,AA==']
+        })).rejects.toMatchObject({ response: { status: 520 } });
+        expect(transport).toHaveBeenCalledTimes(1);
+    });
+
+    test('sidecar logs proxy use without the address or credentials', () => {
+        const proxy = 'http://mock-user:mock-password@mock-proxy.example:8080';
+        const wrapAxiosConfig = jest.fn();
+        getTLSSidecar.mockReturnValueOnce({ isReady: () => true, wrapAxiosConfig });
+        const config = { url: 'https://mock-upstream.example' };
+        configureTLSSidecar(config, {
+            TLS_SIDECAR_ENABLED: true,
+            TLS_SIDECAR_ENABLED_PROVIDERS: ['openai-codex-oauth'],
+            TLS_SIDECAR_PROXY_URL: proxy
+        }, 'openai-codex-oauth');
+        expect(wrapAxiosConfig).toHaveBeenCalledWith(config, proxy);
+        expect(JSON.stringify(logger.info.mock.calls)).toContain('proxy enabled: true');
+        expect(JSON.stringify(logger.info.mock.calls)).not.toMatch(/mock-user|mock-password|mock-proxy/);
+    });
+
 });

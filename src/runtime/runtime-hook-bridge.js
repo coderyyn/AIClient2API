@@ -200,6 +200,7 @@ function compactMetadata(context = {}) {
         } : undefined,
         runtime,
         outcome: context.outcome || null,
+        retryCount: context.retryCount ?? null,
         failure: context.failure && typeof context.failure === 'object' ? {
             source: context.failure.source === 'internal' ? 'internal' : 'upstream',
             upstreamHttpStatus: Number.isFinite(Number(context.failure.upstreamHttpStatus)) ? Number(context.failure.upstreamHttpStatus) : null,

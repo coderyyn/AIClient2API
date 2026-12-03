@@ -555,12 +555,12 @@ export class CodexApiServiceAdapter extends ApiServiceAdapter {
         this.codexApiService = new CodexApiService(config);
     }
 
-    async generateContent(model, requestBody) {
+    async generateContent(model, requestBody, imageEdit) {
         if (!this.codexApiService.isInitialized) {
             logger.warn("codexApiService not initialized, attempting to re-initialize...");
             await this.codexApiService.initialize();
         }
-        return this.codexApiService.generateContent(model, requestBody);
+        return this.codexApiService.generateContent(model, requestBody, imageEdit);
     }
 
     async *generateContentStream(model, requestBody) {
