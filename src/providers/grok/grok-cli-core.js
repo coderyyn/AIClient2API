@@ -1639,6 +1639,15 @@ export class GrokCliApiService {
         delete cleanedBody.safety_identifier;
         delete cleanedBody.stream_options;
 
+        // Codex replays earlier reasoning items with `content: null`, which the upstream rejects.
+        if (Array.isArray(cleanedBody.input)) {
+            cleanedBody.input = cleanedBody.input.map(item => {
+                if (item?.type !== 'reasoning' || item.content !== null) return item;
+                const { content, ...rest } = item;
+                return rest;
+            });
+        }
+
         if (!modelSupportsReasoning(model)) {
             delete cleanedBody.reasoning;
         } else {

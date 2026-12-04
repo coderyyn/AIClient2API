@@ -125,6 +125,24 @@ describe('Grok 4.7 wire requests', () => {
             ? { summary: 'auto' } : { summary: 'auto', effort: expected });
     });
 
+    test('drops null content from replayed reasoning items only', async () => {
+        const service = new GrokCliApiService({});
+        const encrypted = { type: 'reasoning', id: 'rs_2', summary: [], content: [{ type: 'reasoning_text', text: 'x' }], encrypted_content: 'enc' };
+        const call = { type: 'function_call', call_id: 'c1', name: 'run', arguments: '{}', content: null };
+        const body = await service.prepareRequestBody('grok-4.7', {
+            input: [
+                { role: 'user', content: [{ type: 'input_text', text: 'OK' }] },
+                { type: 'reasoning', id: 'rs_1', summary: [], content: null, encrypted_content: 'enc' },
+                encrypted,
+                call
+            ]
+        }, true);
+        expect(body.input[1]).toEqual({ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'enc' });
+        expect(body.input[1]).not.toHaveProperty('content');
+        expect(body.input[2]).toEqual(encrypted);
+        expect(body.input[3]).toEqual(call);
+    });
+
     test.each([['grok-4.5','xhigh','high'],['grok-4.6','xhigh','xhigh'],['grok-4.7','minimal','low'],['grok-4.7','none','low']])('%s %s -> %s', async (model, effort, expected) => {
         const service = new GrokCliApiService({});
         expect(service.resolveModel(model)).toBe(model);
