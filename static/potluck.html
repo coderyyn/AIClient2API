@@ -991,11 +991,16 @@
             padding: 0;
             max-width: 500px;
             width: 100%;
+            max-height: calc(100vh - 40px);
+            max-height: calc(100dvh - 40px);
+            display: flex;
+            flex-direction: column;
             overflow: hidden;
             box-shadow: var(--shadow-xl);
             animation: slideIn 0.3s ease;
         }
         .modal-header {
+            flex: none;
             padding: 20px 24px;
             border-bottom: 1px solid var(--border-color);
             display: flex;
@@ -1018,8 +1023,15 @@
             transition: var(--transition);
         }
         .modal-close:hover { color: var(--text-primary); }
-        .modal-body { padding: 24px; }
+        .modal-body { padding: 24px; overflow-y: auto; min-height: 0; }
+        #saveRoutingButton {
+            position: sticky;
+            bottom: 0;
+            margin-top: 16px;
+            box-shadow: 0 0 0 12px var(--bg-primary);
+        }
         .modal-footer {
+            flex: none;
             padding: 16px 24px;
             border-top: 1px solid var(--border-color);
             display: flex;
