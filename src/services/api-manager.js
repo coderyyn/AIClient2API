@@ -947,15 +947,50 @@ function extractRejectionMessage(responses, providerProtocol) {
     return null;
 }
 
-/**
- * Parse multipart/form-data from a raw http.IncomingMessage via busboy.
- * Returns { fields: {key: string}, files: {key: file|file[]}, fileEntries: [{name, file}] }
- * File buffers are collected in memory; mask field is accepted but ignored.
- */
+function imageEditInputError(message, statusCode = 400) {
+    return Object.assign(new Error(message), {
+        statusCode, type: 'invalid_request_error', imageEditInputError: true,
+        skipErrorCount: true, shouldSwitchCredential: false
+    });
+}
+
+async function parseImageEditsRequest(req, config) {
+    const contentType = (req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+    if (contentType === 'multipart/form-data') return parseMultipartForm(req);
+    if (contentType !== 'application/json') {
+        throw imageEditInputError('Content-Type must be multipart/form-data or application/json', 415);
+    }
+    let body;
+    try {
+        body = await getRequestBody(req, { maxBytes: config.REQUEST_BODY_MAX_BYTES });
+    } catch (error) {
+        if (error.message === 'Invalid JSON in request body.') throw imageEditInputError(error.message);
+        throw error;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw imageEditInputError('Request body must be a JSON object');
+    }
+    if (!Array.isArray(body.images) || body.images.length === 0) {
+        throw imageEditInputError('images must be a non-empty array');
+    }
+    const imageUrls = body.images.map((image, index) => {
+        const value = image?.image_url;
+        const invalid = () => imageEditInputError(`images[${index}].image_url must be an absolute HTTP/HTTPS URL without credentials`);
+        if (typeof value !== 'string' || !/^https?:\/\/[^/?#]/i.test(value) || /\s|\\/.test(value)) throw invalid();
+        let url;
+        try { url = new URL(value); } catch { throw invalid(); }
+        if (!url.hostname || url.username || url.password) throw invalid();
+        return value;
+    });
+    const { images, ...fields } = body;
+    return { fields, files: {}, fileEntries: [], imageUrls };
+}
+
+/** Parse multipart files in wire order; mask handling remains model-specific. */
 function parseMultipartForm(req) {
     return new Promise((resolve, reject) => {
         const contentType = req.headers['content-type'] || '';
-        if (!contentType.includes('multipart/form-data')) {
+        if (contentType.split(';', 1)[0].trim().toLowerCase() !== 'multipart/form-data') {
             return reject(new Error('Content-Type must be multipart/form-data'));
         }
 
@@ -1145,10 +1180,10 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
 
     try {
         signal.throwIfAborted();
-        form = retryContext?.parsedForm ?? await parseMultipartForm(req);
+        form = retryContext?.parsedForm ?? await parseImageEditsRequest(req, CONFIG);
         const { fields, files } = form;
         const capture = requestContext.get('ioCapture');
-        if (capture && !retryContext?.parsedForm) {
+        if (capture && !retryContext?.parsedForm && !form.imageUrls) {
             const attachments = form.fileEntries.map(({name, file}) => ({
                 name, type: file.mimetype, bytes: file.buffer.length,
                 sha256: createHash('sha256').update(file.buffer).digest('hex')
@@ -1163,13 +1198,14 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         const size = fields.size;
         const quality = fields.quality;
         const includeProcessingMetadata = parseOptionalBoolean(fields.include_processing_metadata);
-        const imageToolOptions = collectImageToolOptions(fields, { includeInputFidelity: true });
+        const imageToolOptions = collectImageToolOptions(fields, { includeInputFidelity: true }) ?? {};
         const n = Math.min(Math.max(1, parseInt(fields.n) || 1), IMAGE_GEN_MAX_N);
 
         // Support both image and image[] field names, preserving repeated file inputs.
         const imageFiles = getMultipartFiles(form, ['image', 'image[]']);
+        const imageCount = form.imageUrls?.length ?? imageFiles.length;
 
-        logger.info(`[Image Edits] Received request: model=${model}, n=${n}, response_format=${response_format}, hasPrompt=${!!prompt}, imageCount=${imageFiles.length}${size ? `, size=${size}` : ''}, fields=${JSON.stringify(Object.keys(fields))}, fileKeys=${JSON.stringify(Object.keys(files))}`);
+        logger.info(`[Image Edits] Received request: model=${model}, n=${n}, response_format=${response_format}, hasPrompt=${!!prompt}, imageCount=${imageCount}${size ? `, size=${size}` : ''}, fields=${JSON.stringify(Object.keys(fields))}, fileKeys=${JSON.stringify(Object.keys(files))}`);
 
         if (!isSupportedImageApiModel(model)) {
             logger.warn(`[Image Edits] Unsupported model: ${model}`);
@@ -1185,7 +1221,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             return;
         }
 
-        if (imageFiles.length === 0) {
+        if (imageCount === 0) {
             logger.warn(`[Image Edits] Missing required field: image (received file keys: ${JSON.stringify(Object.keys(files))})`);
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: { message: 'image is required', type: 'invalid_request_error' } }));
@@ -1215,10 +1251,12 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             const maskFile = Array.isArray(files.mask) ? files.mask[0] : files.mask;
             imageToolOptions.mask = { image_url: `data:${maskFile.mimetype || 'image/png'};base64,${maskFile.buffer.toString('base64')}` };
         }
-        const imageParts = imageFiles.map(({buffer, mimetype}) => ({
+        const imageUrls = form.imageUrls ?? imageFiles.map(({buffer, mimetype}) =>
+            `data:${mimetype || 'image/png'};base64,${buffer.toString('base64')}`);
+        const imageParts = imageUrls.map(url => ({
             type: 'image_url',
             image_url: {
-                url: `data:${mimetype || 'image/png'};base64,${buffer.toString('base64')}`
+                url
             }
         }));
 
@@ -1302,7 +1340,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             });
         }
 
-        logger.info(`[Image Edits] model=${model}, protocol=${finalProviderProtocol}, n=${n}, response_format=${response_format}, imageCount=${imageFiles.length}, totalImageSize=${Math.round(totalImageBytes / 1024)}KB${size ? `, size=${size}` : ''}${quality ? `, quality=${quality}` : ''}`);
+        logger.info(`[Image Edits] model=${model}, protocol=${finalProviderProtocol}, n=${n}, response_format=${response_format}, imageCount=${imageCount}, totalImageSize=${Math.round(totalImageBytes / 1024)}KB${size ? `, size=${size}` : ''}${quality ? `, quality=${quality}` : ''}`);
         logImagePayloadSummary('Image Edits', model, codexRequestBody);
 
         const isCodex = finalProviderProtocol === MODEL_PROTOCOL_PREFIX.CODEX;
@@ -1406,6 +1444,11 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
     } catch (error) {
         if (signal.aborted) {
             if (editState.audit) editState.audit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+            return;
+        }
+        if (error.imageEditInputError) {
+            res.writeHead(error.statusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: error.message, type: error.type } }));
             return;
         }
         if (editState.seen520) {
