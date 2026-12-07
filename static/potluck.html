@@ -1179,6 +1179,87 @@
             font-size: 12px;
             line-height: 1.5;
         }
+        .credential-pick-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 8px;
+        }
+        .form-group .credential-pick-toolbar input[type="search"] {
+            flex: 1 1 200px;
+            width: auto;
+            min-width: 0;
+            padding: 9px 12px;
+        }
+        .credential-pick-count {
+            flex: none;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--primary-color);
+            white-space: nowrap;
+        }
+        .credential-pick-count.is-empty { color: var(--warning-color); }
+        .credential-pick-list {
+            max-height: 240px;
+            overflow-y: auto;
+            padding: 4px;
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-lg);
+        }
+        .form-group .credential-pick-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-height: 36px;
+            margin: 0;
+            padding: 6px 10px;
+            border-radius: var(--radius-md);
+            color: var(--text-primary);
+            font-size: 14px;
+            cursor: pointer;
+            transition: var(--transition);
+        }
+        .credential-pick-item[hidden] { display: none; }
+        .credential-pick-item:hover { background: var(--primary-10); }
+        .credential-pick-item.is-checked { background: var(--primary-10); color: var(--primary-color); font-weight: 600; }
+        .credential-pick-item.is-locked { opacity: 0.45; cursor: not-allowed; }
+        .credential-pick-item.is-locked:hover { background: transparent; }
+        .form-group .credential-pick-item input[type="checkbox"] {
+            flex: none;
+            width: 16px;
+            height: 16px;
+            margin: 0;
+            padding: 0;
+            border: 0;
+            box-shadow: none;
+            accent-color: var(--primary-color);
+            cursor: inherit;
+        }
+        .credential-pick-label {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .credential-pick-badge {
+            flex: none;
+            padding: 1px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--warning-color);
+            border: 1px solid color-mix(in srgb, var(--warning-color) 45%, transparent);
+            background: color-mix(in srgb, var(--warning-color) 12%, transparent);
+        }
+        .credential-pick-empty {
+            padding: 14px 10px;
+            color: var(--text-tertiary);
+            font-size: 13px;
+            text-align: center;
+        }
         .limit-control {
             display: grid;
             grid-template-columns: minmax(0, 1fr);
@@ -1819,8 +1900,12 @@
                     </select>
                 </div>
                 <div class="form-group" id="routingCredentialField" hidden>
-                    <label for="routingFixedCredential">固定凭据（可选 1–5 份）</label>
-                    <select id="routingFixedCredential" class="sort-select" style="width:100%" multiple size="5"></select>
+                    <label id="routingFixedCredentialLabel" for="routingCredentialSearch">固定凭据</label>
+                    <div class="credential-pick-toolbar">
+                        <input type="search" id="routingCredentialSearch" placeholder="搜索邮箱或名称" autocomplete="off" oninput="filterRoutingCredentials()">
+                        <span id="routingCredentialCount" class="credential-pick-count" aria-live="polite">已选 0 / 5</span>
+                    </div>
+                    <div id="routingFixedCredential" class="credential-pick-list" role="group" aria-labelledby="routingFixedCredentialLabel" onchange="syncRoutingCredentialPicker()"></div>
                     <div id="routingFixedCredentialHelp" class="form-help" aria-live="polite"></div>
                 </div>
                 <div class="pool-concurrency-section" id="edgeAdmissionSection">
@@ -4335,10 +4420,8 @@
                     return;
                 }
                 const view = result.data || {};
-                const credentialSelect = document.getElementById('routingFixedCredential');
-                const credentialHelp = document.getElementById('routingFixedCredentialHelp');
+                const credentialList = document.getElementById('routingFixedCredential');
                 const credentials = Array.isArray(view.credentials) ? view.credentials : [];
-                const availableCredentials = credentials.filter(credential => credential.uiAvailable === true);
                 const selectedRefs = new Set(currentCredentialRefs);
                 const unavailableReasonLabels = {
                     disabled: '已禁用',
@@ -4347,36 +4430,89 @@
                     quota_exhausted: '额度已耗尽'
                 };
                 const credentialLabel = credential => credential.accountEmail || credential.customName || credential.credentialRef;
-                const options = availableCredentials.map(credential =>
-                    `<option value="${escapeHtml(credential.credentialRef)}">${escapeHtml(credentialLabel(credential))}</option>`
-                );
 
-                let helpText = '按 Ctrl（Mac 为 Command）或 Shift 多选；选 1 份严格固定，选 2–5 份仅在所选凭据内切换。';
+                // 已选项置顶（保持原绑定顺序），其余可用凭据按原顺序排在后面
+                const items = [];
+                let unavailableNote = '';
                 for (const ref of currentCredentialRefs) {
                     const currentCredential = credentials.find(credential => credential.credentialRef === ref);
-                    if (currentCredential?.uiAvailable === true) continue;
+                    if (currentCredential?.uiAvailable === true) {
+                        items.push({ ref, label: credentialLabel(currentCredential), badge: '' });
+                        continue;
+                    }
                     const reason = currentCredential
                         ? (unavailableReasonLabels[currentCredential.uiUnavailableReason] || '当前不可用')
                         : '原绑定凭据不存在';
-                    const label = currentCredential ? credentialLabel(currentCredential) : '原绑定凭据';
-                    options.unshift(`<option value="${escapeHtml(ref)}">${escapeHtml(`${label}（${reason}）`)}</option>`);
-                    helpText = currentMode === 'fixed'
+                    items.push({ ref, label: currentCredential ? credentialLabel(currentCredential) : '原绑定凭据', badge: reason });
+                    unavailableNote = currentMode === 'fixed'
                         ? `${reason}；保留当前绑定，不会自动换绑。`
                         : '所选凭据中有暂不可用成员；保存会保留选择，运行时只使用可用成员。';
                 }
-                if (options.length === 0) {
-                    options.push('<option value="" selected disabled>暂无可用凭据</option>');
-                    helpText = '暂无可用凭据，请先在提供商管理中恢复或启用凭据。';
+                for (const credential of credentials) {
+                    if (credential.uiAvailable !== true || selectedRefs.has(credential.credentialRef)) continue;
+                    items.push({ ref: credential.credentialRef, label: credentialLabel(credential), badge: '' });
                 }
-                credentialSelect.innerHTML = options.join('');
-                credentialSelect.disabled = options.length === 1 && selectedRefs.size === 0 && availableCredentials.length === 0;
-                for (const option of credentialSelect.options) option.selected = selectedRefs.has(option.value);
-                if (credentialHelp) credentialHelp.textContent = helpText;
+
+                const attr = value => escapeHtml(String(value)).replace(/"/g, '&quot;');
+                credentialList.innerHTML = items.length === 0
+                    ? '<div class="credential-pick-empty">暂无可用凭据，请先在提供商管理中恢复或启用凭据。</div>'
+                    : items.map(item => `
+                        <label class="credential-pick-item" data-search="${attr(String(item.label).toLowerCase())}">
+                            <input type="checkbox" value="${attr(item.ref)}"${selectedRefs.has(item.ref) ? ' checked' : ''}>
+                            <span class="credential-pick-label" title="${attr(item.label)}">${escapeHtml(item.label)}</span>
+                            ${item.badge ? `<span class="credential-pick-badge">${escapeHtml(item.badge)}</span>` : ''}
+                        </label>`).join('') + '<div class="credential-pick-empty" data-role="no-match" hidden>无匹配凭据</div>';
+                credentialList.dataset.unavailableNote = unavailableNote;
+                document.getElementById('routingCredentialSearch').value = '';
+                syncRoutingCredentialPicker();
                 updateRoutingFields();
                 openModal('editRoutingModal');
             } catch (error) {
                 showToast(error?.message || '凭据列表加载失败', 'error');
             }
+        }
+
+        const ROUTING_CREDENTIAL_MAX = 5;
+
+        function getSelectedRoutingCredentialRefs() {
+            return [...document.querySelectorAll('#routingFixedCredential input[type="checkbox"]:checked')]
+                .map(input => input.value).filter(Boolean);
+        }
+
+        function syncRoutingCredentialPicker() {
+            const list = document.getElementById('routingFixedCredential');
+            const count = getSelectedRoutingCredentialRefs().length;
+            const full = count >= ROUTING_CREDENTIAL_MAX;
+            for (const item of list.querySelectorAll('.credential-pick-item')) {
+                const input = item.querySelector('input[type="checkbox"]');
+                const locked = full && !input.checked;
+                input.disabled = locked;
+                item.classList.toggle('is-checked', input.checked);
+                item.classList.toggle('is-locked', locked);
+                item.title = locked ? `最多选择 ${ROUTING_CREDENTIAL_MAX} 份` : '';
+            }
+            const countEl = document.getElementById('routingCredentialCount');
+            countEl.textContent = `已选 ${count} / ${ROUTING_CREDENTIAL_MAX}`;
+            countEl.classList.toggle('is-empty', count === 0);
+            let help = count === 0 ? '请选择 1–5 份凭据。'
+                : count === 1 ? '严格固定到所选凭据。'
+                : `仅在所选 ${count} 份凭据内切换。`;
+            if (list.dataset.unavailableNote) help += list.dataset.unavailableNote;
+            document.getElementById('routingFixedCredentialHelp').textContent = help;
+        }
+
+        function filterRoutingCredentials() {
+            const query = document.getElementById('routingCredentialSearch').value.trim().toLowerCase();
+            const list = document.getElementById('routingFixedCredential');
+            let visible = 0;
+            for (const item of list.querySelectorAll('.credential-pick-item')) {
+                // 已选项始终保留，避免过滤后看不到当前选择
+                const show = !query || item.querySelector('input').checked || item.dataset.search.includes(query);
+                item.hidden = !show;
+                if (show) visible++;
+            }
+            const noMatch = list.querySelector('[data-role="no-match"]');
+            if (noMatch) noMatch.hidden = visible > 0;
         }
 
         function setRoutingSaveState(saving) {
@@ -4395,8 +4531,7 @@
             const routingMode = document.getElementById('routingMode').value;
             const body = { routingMode, fixedCredential: null, manualLock: false };
             if (routingMode === 'fixed') {
-                const credentialRefs = [...document.getElementById('routingFixedCredential').selectedOptions]
-                    .map(option => option.value).filter(Boolean);
+                const credentialRefs = getSelectedRoutingCredentialRefs();
                 if (credentialRefs.length < 1 || credentialRefs.length > 5) {
                     showToast('请选择 1–5 份固定凭据', 'error'); return;
                 }
