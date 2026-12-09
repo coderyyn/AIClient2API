@@ -51,6 +51,11 @@ function parseResp(buffer, offset = 0) {
     throw new Error(`Unsupported Redis response prefix: ${prefix}`);
 }
 
+export function redisUnavailable(error) {
+    error.redisUnavailable = true;
+    return error;
+}
+
 export class RedisRespClient {
     constructor(options = {}) {
         this.host = options.host || '127.0.0.1';
@@ -80,7 +85,7 @@ export class RedisRespClient {
                 settled = true;
                 clearTimeout(timeout);
                 if (this.socket === socket) this.socket = null;
-                reject(error);
+                reject(redisUnavailable(error));
             };
             const timeout = setTimeout(() => {
                 const error = new Error('Redis connection timeout');
@@ -90,7 +95,7 @@ export class RedisRespClient {
             socket.setNoDelay(true);
             socket.on('data', chunk => this._onData(chunk));
             socket.on('error', error => {
-                this._failPending(error);
+                this._failPending(redisUnavailable(error));
                 rejectConnection(error);
             });
             socket.on('close', () => {
@@ -137,10 +142,21 @@ export class RedisRespClient {
     }
 
     async command(parts, options = {}) {
-        if (!options.skipConnect) await this.connect();
-        if (!this.socket || this.socket.destroyed) throw new Error('Redis socket is unavailable');
+        const started = Date.now();
+        const budget = Math.max(1, Number(options.timeoutMs ?? this.commandTimeoutMs) || this.commandTimeoutMs);
+        if (!options.skipConnect) {
+            let timer;
+            try {
+                await Promise.race([this.connect(), new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(redisUnavailable(new Error('Redis connection budget exhausted'))), budget);
+                })]);
+            } finally { clearTimeout(timer); }
+        }
+        if (!this.socket || this.socket.destroyed) throw redisUnavailable(new Error('Redis socket is unavailable'));
+        const remaining = budget - (Date.now() - started);
+        if (remaining <= 0) throw redisUnavailable(new Error('Redis command budget exhausted'));
         return new Promise((resolve, reject) => {
-            const timeoutMs = Math.max(1, Number(options.timeoutMs ?? this.commandTimeoutMs) || this.commandTimeoutMs);
+            const timeoutMs = remaining;
             let timer = null;
             let settled = false;
             const pending = {
@@ -159,7 +175,7 @@ export class RedisRespClient {
             };
             this.pending.push(pending);
             timer = setTimeout(() => {
-                const error = new Error(`Redis command timeout after ${timeoutMs}ms`);
+                const error = redisUnavailable(new Error(`Redis command timeout after ${timeoutMs}ms`));
                 this._failPending(error);
                 this.socket?.destroy(error);
             }, timeoutMs);
@@ -167,7 +183,7 @@ export class RedisRespClient {
                 if (!error) return;
                 const index = this.pending.indexOf(pending);
                 if (index >= 0) this.pending.splice(index, 1);
-                pending.reject(error);
+                pending.reject(redisUnavailable(error));
             });
         });
     }
@@ -177,14 +193,17 @@ export class RedisRespClient {
         return Promise.all(commands.map(parts => this.command(parts, options)));
     }
 
-    async evalScript(name, script, keys = [], args = []) {
+    async evalScript(name, script, keys = [], args = [], options = {}) {
+        const started = Date.now();
         const hash = this.scriptHashes.get(name) || createHash('sha1').update(script).digest('hex');
         this.scriptHashes.set(name, hash);
         try {
-            return await this.command(['EVALSHA', hash, keys.length, ...keys, ...args]);
+            return await this.command(['EVALSHA', hash, keys.length, ...keys, ...args], options);
         } catch (error) {
             if (!/NOSCRIPT/i.test(error.message)) throw error;
-            return this.command(['EVAL', script, keys.length, ...keys, ...args]);
+            const remaining = (options.timeoutMs ?? this.commandTimeoutMs) - (Date.now() - started);
+            if (remaining <= 0) throw redisUnavailable(new Error('Redis script budget exhausted'));
+            return this.command(['EVAL', script, keys.length, ...keys, ...args], { ...options, timeoutMs: remaining });
         }
     }
 

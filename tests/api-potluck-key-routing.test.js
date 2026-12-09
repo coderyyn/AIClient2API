@@ -538,7 +538,7 @@ describe('API Potluck key credential routing', () => {
         ]));
     });
 
-    test('updates edge admission through the new management endpoint', async () => {
+    test.each([120000, 900000])('updates edge admission and caps queue timeout %s', async timeout => {
         const { keyManager, apiRoutes } = await loadPotluckModules();
         const token = writeAdminToken();
         const created = await keyManager.createKey('Edge admission API', 1000);
@@ -551,7 +551,7 @@ describe('API Potluck key credential routing', () => {
                 edgeAdmissionMode: 'enforce',
                 edgeAdmissionConcurrencyLimit: 10,
                 edgeAdmissionQueueLimit: 20,
-                edgeAdmissionQueueTimeoutMs: 120000,
+                edgeAdmissionQueueTimeoutMs: timeout,
                 edgeAuthRpmLimit: 120
             },
             token
@@ -564,7 +564,7 @@ describe('API Potluck key credential routing', () => {
                 edgeAdmissionMode: 'enforce',
                 edgeAdmissionConcurrencyLimit: 10,
                 edgeAdmissionQueueLimit: 20,
-                edgeAdmissionQueueTimeoutMs: 120000,
+                edgeAdmissionQueueTimeoutMs: Math.min(300000, timeout),
                 edgeAuthRpmLimit: 120
             }
         });

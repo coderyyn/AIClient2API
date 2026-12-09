@@ -237,9 +237,9 @@ function normalizeEdgeAdmissionConfig(keyData = {}) {
     const edgeAdmissionQueueLimit = Math.max(0, toNumber(
         resolveEdgeAdmissionValue(keyData, 'edgeAdmissionQueueLimit', 'queueLimit', 0)
     ));
-    const edgeAdmissionQueueTimeoutMs = Math.max(1, toNumber(
+    const edgeAdmissionQueueTimeoutMs = Math.min(300000, Math.max(1, toNumber(
         resolveEdgeAdmissionValue(keyData, 'edgeAdmissionQueueTimeoutMs', 'queueTimeoutMs', 300000)
-    ) || 300000);
+    ) || 300000));
     return {
         edgeAdmissionMode,
         edgeAdmissionConcurrencyLimit,
@@ -2363,12 +2363,13 @@ export async function updateKeyEdgeAdmission(keyId, options = {}) {
     const edgeAdmissionMode = normalizeEdgeAdmissionMode(options.edgeAdmissionMode);
     const edgeAdmissionConcurrencyLimit = Number(options.edgeAdmissionConcurrencyLimit);
     const edgeAdmissionQueueLimit = Number(options.edgeAdmissionQueueLimit);
-    const edgeAdmissionQueueTimeoutMs = Number(options.edgeAdmissionQueueTimeoutMs);
+    const queueTimeoutInput = Number(options.edgeAdmissionQueueTimeoutMs);
+    const edgeAdmissionQueueTimeoutMs = Math.min(300000, queueTimeoutInput);
     const edgeAuthRpmLimit = normalizeEdgeAuthRpmLimit(options.edgeAuthRpmLimit);
     if (!['disabled', 'enforce'].includes(options.edgeAdmissionMode) ||
         !Number.isInteger(edgeAdmissionConcurrencyLimit) || edgeAdmissionConcurrencyLimit < 0 ||
         !Number.isInteger(edgeAdmissionQueueLimit) || edgeAdmissionQueueLimit < 0 ||
-        !Number.isInteger(edgeAdmissionQueueTimeoutMs) || edgeAdmissionQueueTimeoutMs < 1 ||
+        !Number.isInteger(queueTimeoutInput) || edgeAdmissionQueueTimeoutMs < 1 ||
         !isValidEdgeAuthRpmLimit(options.edgeAuthRpmLimit) ||
         (edgeAdmissionMode === 'enforce' && edgeAdmissionConcurrencyLimit === 0)) {
         throw createInvalidKeyRoutingError('Edge Admission 配置无效');

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globa
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import requestContext from '../src/utils/context.js';
+import { PotluckKeyConcurrencyLimiter } from '../src/plugins/api-potluck/key-concurrency-limiter.js';
 
 jest.mock('../src/utils/logger.js', () => ({
     __esModule: true,
@@ -266,5 +268,24 @@ describe('provider RPM routing boundaries', () => {
             expect(result.uuid).not.toBe('codex-a');
         });
         expect(select.mock.calls[0][2].excludeProviderUuids).toContain('codex-a');
+    });
+});
+
+
+describe('verified Edge leases and the application key limiter', () => {
+    test.each([
+        ['openai-codex-oauth', false], ['openai-codex-oauth', true],
+        ['gemini-antigravity', false], ['gemini-antigravity', true]
+    ])('%s bypasses application key concurrency only when verified=%s', async (type, verified) => {
+        const config = createConfig({ keyData: { concurrencyLimit: 1, concurrencyMode: 'enforce' } });
+        config.MODEL_PROVIDER = type;
+        if (type === 'gemini-antigravity') config.providerPools = { [type]: [{ uuid: 'gemini-test', isHealthy: true }] };
+        const pool = await initialize(config);
+        const acquire = jest.spyOn(PotluckKeyConcurrencyLimiter.prototype, 'acquire').mockResolvedValue({ release: jest.fn().mockResolvedValue(true) });
+        jest.spyOn(pool, 'acquireSlotWithFallback').mockRejectedValue(new Error('fixture selection stopped'));
+        await requestContext.run({ edgeAdmissionLease: { leaseId: 'untrusted-header', ...(verified ? { verified: true } : {}) } }, async () => {
+            await expect(getApiServiceWithFallback(config, type === 'gemini-antigravity' ? 'gemini-2.5-flash' : MODEL, { acquireSlot: true })).rejects.toThrow('fixture selection stopped');
+        });
+        expect(acquire).toHaveBeenCalledTimes(verified ? 0 : 1);
     });
 });

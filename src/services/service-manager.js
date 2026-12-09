@@ -341,7 +341,7 @@ function createProviderCooldownError(recoveryTime, route = {}, configRevision = 
 async function acquireCodexKeyConcurrencyLease(config, keyRouting, selectionDiagnostics, useAcquire) {
     const keyId = config.potluckKeyData?.id || null;
     if (!useAcquire || !keyId) return false;
-    if (requestContext.get('potluckKeyConcurrencyLease') || requestContext.get('edgeAdmissionLease')) return false;
+    if (requestContext.get('potluckKeyConcurrencyLease') || requestContext.get('edgeAdmissionLease')?.verified === true) return false;
     const keyData = config.potluckKeyData || {};
     const routingMode = keyRouting?.routingMode || 'pool';
     if (routingMode !== 'pool' && !(Number(keyData.concurrencyLimit) > 0)) return false;
@@ -581,7 +581,7 @@ function recordProviderFilterStages(startedAt) {
 }
 
 async function acquirePotluckKeyConcurrencyLeaseIfNeeded(config, providerType, options, selectionDiagnostics) {
-    if (options.acquireSlot !== true || !config?.potluckKeyData?.id || requestContext.get('edgeAdmissionLease')) return false;
+    if (options.acquireSlot !== true || !config?.potluckKeyData?.id || requestContext.get('edgeAdmissionLease')?.verified === true) return false;
     if (!isGeminiProviderType(providerType)) return false;
     if (config?.potluckKeyData?.routingMode !== 'pool') return false;
     if (requestContext.get('potluckKeyConcurrencyLease')) return true;

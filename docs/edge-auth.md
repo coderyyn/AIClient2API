@@ -11,23 +11,172 @@ quota, proxy, and model-routing code runs.
 - Disabled, revoked, expired, unknown, malformed, and missing keys are rejected.
 - IP RPM is measured in Redis, but enforcement is disabled by default.
 - Redis failure uses a bounded local fail-open guard (`120/minute` by default).
-- Existing Node provider/key concurrency controls remain authoritative.
+- Provider concurrency remains separate. A verified active Edge lease replaces the application key concurrency limiter; unverified headers never bypass it.
 
 ## Edge admission leases
 
-The edge service now acquires a Redis admission lease during `/authorize` and
-returns it as `X-Edge-Lease-ID` plus `X-Edge-Lease-Mode`. NGINX has no callback
-after the proxied request finishes, so the lease is bounded by
-`EDGE_AUTH_LEASE_TTL_MS` (120s by default) and the API worker releases it when
-the request completes. Waiting requests are queued and promoted in Redis.
+`GET /authorize` never waits for capacity. Its total Redis budget is
+`EDGE_AUTH_AUTHORIZE_BUDGET_MS` (400ms by default), below the existing NGINX
+500ms auth subrequest timeout. Every Redis operation receives the smaller of
+the remaining budget and `EDGE_AUTH_REDIS_TIMEOUT_MS` (250ms). The edge Redis
+client connection timeout is 300ms and is also covered by the call budget.
+Redis transport errors or exhausted budget use the bounded local fail-open
+guard; capacity exhaustion is 429 and unknown internal failures are 503.
+If an acquisition times out, its result is uncertain: no compensating Redis
+write is attempted. Unclaimed-grace reaping on subsequent acquire/await calls
+and lease hash TTL/sorted-set expiry scores bound that possible extra reservation. This may temporarily reduce available capacity.
+An entirely unreachable edge-auth service remains NGINX 503 (fail-closed).
 
-The API worker only trusts these headers when `EDGE_ADMISSION_ENABLED=true`;
-with `EDGE_ADMISSION_REQUIRED=true` a request that carries no valid lease is
-rejected instead of falling back to in-process limits.
+The authorization response carries server-generated `X-Edge-Request-ID`,
+`X-Edge-Key-Hash`, `X-Edge-Lease-ID` and `X-Edge-Lease-Mode`:
+
+- `enforce`: Redis has reserved an active slot. The API verifies
+  `/status?keyHash=...&leaseId=...&requestId=...` and claims it atomically.
+- `queued`: Redis has reserved a waiting slot. The API calls
+  `POST /await {keyHash, leaseId, requestId}` before dispatching any business
+  handler, even when `EDGE_ADMISSION_REQUIRED=false` (track-only).
+- `fail-open`: an instance-local lease with the same verification, renewal and
+  release lifecycle. It does not represent a Redis slot.
+- `disabled`: no Edge concurrency lease; application limits apply. This includes
+  non-protected requests, which still undergo normal key-state and RPM checks.
+
+The edge authorizer and API share route normalization and protection rules.
+Edge-auth checks `X-Edge-Original-URI` (without query parameters) and optionally
+`X-Edge-Original-Method`. The repository NGINX location template now forwards
+`X-Edge-Original-Method $request_method`; this is an optional enhancement. Older
+NGINX snippets use path-only protection, so e.g. GET on a generation path can
+receive a lease that expires unclaimed. This change does not modify production.
+
+Every active or waiting authorization is initially in the per-key `unclaimed`
+sorted set. `EDGE_ADMISSION_CLAIM_GRACE_MS` defaults to 5000ms. Each `/await` tick
+heartbeats its waiting lease; promotion restarts the claim grace. An active
+`/await` response or a `/status` validation with matching keyHash **and requestId**
+atomically removes the entry, claiming the lease. Status reads without requestId
+never claim. Acquire and promote-and-check atomically reap entries strictly past
+this deadline: remove all active/waiting/global-waiting membership, delete the
+lease and its matching request mapping, and refund reserved RPM at most once.
+Reaping is driven by those calls, not a background timer; TTL remains a fallback.
+`unclaimedReaped` counts successful reaps. A waiting client must reach `/await`
+and keep polling within the claim grace, independently of its queue deadline.
+
+Operational assumption: the application must claim within the grace. If an
+application worker stalls longer than `EDGE_ADMISSION_CLAIM_GRACE_MS` (event-loop
+block, long GC, host pause) between authorization and claim, or between `/await`
+heartbeats, a legitimate request is reaped and then rejected with
+`lease_invalid`; an acquired lease validated after its grace is also reported
+invalid even if nothing reaped it yet. Raise the grace if such stalls are
+expected. In normal operation `unclaimedReaped` should stay near zero, so a
+sustained non-zero rate is an alert signal: either applications are stalling,
+an application without claim support is deployed (mixed-version rollout in the
+wrong order silently removes enforcement), or `EDGE_ADMISSION_ENABLED` is off.
+
+`/await` checks stored key/request ownership, atomically promotes eligible
+waiting leases using the **current** policy limit, and returns
+`{ok:true,status:"active",keyHash,requestId,leaseId,leaseTtlMs}`. Any edge-auth
+instance can advance the queue; there is no shared background promotion poller.
+`EDGE_ADMISSION_POLL_MS` defaults to 50ms with small jitter. Ordering is by
+queue deadline, not strict FIFO; new arrivals can acquire a newly empty slot.
+The deadline starts at authorization, is capped at 300000ms, and cannot be
+extended by waiting metadata's extra 30s grace TTL. This grace lets `/await`
+distinguish an expired queue deadline from a missing lease. Expired waits return
+429 `EDGE_ADMISSION_QUEUE_TIMEOUT` with `Retry-After: 1`, atomically remove the
+reservation and refund the original key RPM bucket at most once. Client
+cancellation also finalizes/refunds. Redis failure during `/await` returns 503
+`edge_admission_unavailable`, logs an event and attempts cleanup; it never
+changes into fail-open. TTL bounds cleanup when Redis remains unavailable.
+If the key policy disappears during waiting, `/await` finalizes/refunds the lease
+and returns 403 `policy_missing`, which the API also maps to 403. Disabled,
+revoked or expired policies similarly finalize/refund and return 403 with that
+state; absent policies never become unlimited concurrency.
+
+The API installs runtime/audit and finish/close cleanup before verification or
+waiting. It does not attach body readers during the wait. With the deployed
+`proxy_request_buffering off`, Node/socket buffers exert backpressure on large
+uploads; the full body is not buffered by the admission code. Body-size checks
+still run in the business handler after admission. This is covered by handler
+unit tests for no body reads before rejection; a full large-upload NGINX test
+is a separate deployment validation. When a large request body is left unread,
+Node may not emit close/aborted promptly after the client disconnects. Such a dead
+request can keep its queue position until promotion or queue timeout; if its
+`/await` continues polling, its waiting heartbeat also continues. After promotion,
+claim grace reaps the lease if no application claims it; if the application has
+already claimed it before detecting disconnect, response cleanup/renewal/lease
+TTL provide the normal lifecycle fallback. This does not guarantee immediate
+cancellation or immediate slot recovery for unread uploads.
+
+Only verified active leases (including valid fail-open leases) bypass the
+application key limiter. In track-only mode (`EDGE_ADMISSION_REQUIRED!=true`),
+failed **non-queued** lease verification does not reject the request: no verified
+lease enters request context, so the application limiter applies, and the original
+lease still gets cleanup. Queued leases always wait; timeout/unavailability and
+policy/identity rejections still reject the queued request in track-only mode. Protected routes include trailing slashes, provider
+prefixes and the dispatcher's embedded Gemini paths/suffixes. The API uses a
+305s `/await` timeout bound and binds it to client disconnect; short `/status`,
+`/release` and `/renew` calls have 2s timeouts and parse the returned `ok`.
+A disconnected wait is audited as 499 only when Node detects the disconnect. Rejected leases still have cleanup
+ownership, and rejection never dispatches business work.
+
+Active leases expire after `EDGE_AUTH_LEASE_TTL_MS` (120s by default), renew
+at most every 30s (sooner for shorter TTL), and release at response completion.
+Renew calls never overlap. Failed renewals beyond the lease TTL record
+`edge_lease_lost` and an `edgeLeaseLost` runtime stage count; the ongoing stream
+continues as an explicit degraded state. Release/cancel is atomic and
+idempotent, checks stored ownership, and deletes the request mapping only if
+it still points to that lease. Finalization retains an ownership tombstone for
+30s; repeat `/release` within that window returns `{ok:true,alreadyFinalized:true}`
+without increasing edge-auth or application release-failure metrics. After the
+tombstone expires, a missing lease is no longer distinguishable from an unknown
+lease. The application retries release up to three attempts with 100ms/300ms
+backoff and a 2s timeout on each call; only exhaustion records `edgeReleaseFailures`.
+Normal active completion never refunds RPM.
+Request mapping keys now include both key hash and server request ID; active
+and waiting sorted-set names are unchanged for compatibility. Old mappings
+expire naturally.
+
+Fail-open capacity is **per key, per edge-auth instance**. An explicitly set
+`EDGE_AUTH_FAIL_OPEN_MAX_IN_FLIGHT` overrides it; otherwise it uses positive
+`edgeAdmissionConcurrencyLimit`, then `concurrencyLimit`, then 1. Leases carry
+an expiry, renew locally, and expire in periodic cleanup. A lease releases its
+stored key's counter once only; `/status` returns stored identity. Multiple
+edge-auth instances do not share this local cap. Metrics expose total
+`failOpenInFlight`, `failOpenKeyCount`, queued/promoted/queueTimeout/cancelled,
+awaitUnavailable, unclaimedReaped, renewal leaseLost, releaseFailures, and cumulative/max wait
+milliseconds through `/status`.
+
+The API trusts Edge headers only when `EDGE_ADMISSION_ENABLED=true`;
+`EDGE_ADMISSION_REQUIRED=true` rejects missing leases for enforced keys.
+Enforcement therefore requires application `EDGE_ADMISSION_ENABLED=true` on all
+workers: when disabled the application does not claim leases, which are reaped
+after claim grace on subsequent acquire/await calls (or TTL expiration).
+The deployment must ensure external clients cannot bypass trusted NGINX or
+spoof its overwritten headers by connecting directly to the API/edge-auth
+internal endpoints. Verify network exposure during deployment.
+
+Production NGINX is unchanged by this application correction. Its `/v1/`
+600s read timeout is an **idle** timeout, not a total request deadline. For a
+non-streaming request, remaining queue wait plus time until first response
+byte must remain below 600s. Queue wait alone is bounded to 300s.
+
+## Queue protocol release and rollback
+
+Deploy **all application workers first**, then edge-auth from the same commit.
+A new application works with old edge-auth because the old service never
+emits `queued`. Legacy fail-open status responses omit request identity; the new
+application additionally verifies the key embedded in their generated lease ID
+before accepting that legacy format. An old application must not receive new
+queued leases. An older application that does not send requestId to `/status`
+will not claim new leases, so their grace reaping also removes enforcement.
+Keep the normal paired-release, policy-convergence and ingress checks.
+Before rollback, set affected keys' queue limits to 0, let existing waiting
+requests finish, then roll back edge-auth, and finally the application. Keep
+rollback images and verify the waiting count before each cutover. Preserve
+`EDGE_ADMISSION_ENABLED=true`; rolling back to an application without claim
+support while leaving new edge-auth active allows leases to be reaped after grace. These are
+release instructions, not actions performed by the source change.
 
 ## Go-live checklist
 
-1. Deploy the edge-auth image built from the same commit as the API image.
+1. Deploy every API worker first, then the edge-auth image from the same commit (see queue protocol release order above).
 2. Replace the deployed `edge-auth-api-directives.conf` with the contents of
    `docker/nginx-edge-auth-api-location.conf` followed by exactly one of
    `docker/nginx-edge-auth-api-observe.conf` (dry-run) or
@@ -144,3 +293,21 @@ host ports reachable from Docker; no production services are used.
 `docker/docker-compose.edge-auth.yml` is an override-style service definition.
 Run it together with the existing compose file after reviewing the image build
 and volume paths. It does not modify the active production container or NGINX.
+
+## Admission regression tests
+
+```powershell
+npx jest --runInBand tests/edge-admission.test.js tests/edge-auth-service.test.js tests/request-handler-edge-admission.test.js tests/mainland-edge-server.test.js tests/redis-resp-client.test.js
+```
+
+The Lua integration suite skips unless a dedicated local Redis port is explicit.
+It uses unique test namespaces and cleans only its own keys, never application
+Redis configuration. Example with a disposable container (remove it afterward):
+
+```powershell
+docker run --rm -d --name edge-admission-test -p 127.0.0.1:16379:6379 redis:7
+$env:EDGE_ADMISSION_TEST_REDIS_PORT = '16379'
+npx jest --runInBand tests/edge-admission-redis.integration.test.js
+docker stop edge-admission-test
+Remove-Item Env:EDGE_ADMISSION_TEST_REDIS_PORT
+```

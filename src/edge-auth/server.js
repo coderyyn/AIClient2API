@@ -12,7 +12,9 @@ function redisFromUrl(value) {
         port: Number(url.port || (url.protocol === 'rediss:' ? 6380 : 6379)),
         password: url.password ? decodeURIComponent(url.password) : null,
         database: Number(url.pathname.replace(/^\//, '') || 0),
-        tls: url.protocol === 'rediss:'
+        tls: url.protocol === 'rediss:',
+        connectTimeoutMs: 300,
+        commandTimeoutMs: Number(process.env.EDGE_AUTH_REDIS_TIMEOUT_MS || 250)
     });
 }
 
@@ -37,7 +39,8 @@ export function createEdgeAuthServer(options = {}) {
         ipRpm: Number(process.env.EDGE_AUTH_DEFAULT_IP_RPM || 100000),
         ipEnforce: process.env.EDGE_AUTH_IP_ENFORCE === 'true',
         failOpenLocalRpm: Number(process.env.EDGE_AUTH_FAIL_OPEN_LOCAL_RPM || 120),
-        failOpenMaxInFlight: Number(process.env.EDGE_AUTH_FAIL_OPEN_MAX_IN_FLIGHT || 1),
+        failOpenMaxInFlight: process.env.EDGE_AUTH_FAIL_OPEN_MAX_IN_FLIGHT == null ? undefined : Number(process.env.EDGE_AUTH_FAIL_OPEN_MAX_IN_FLIGHT),
+        authorizeBudgetMs: Number(process.env.EDGE_AUTH_AUTHORIZE_BUDGET_MS || 400),
         redisTimeoutMs: Number(process.env.EDGE_AUTH_REDIS_TIMEOUT_MS || 250),
         leaseTtlMs: Number(process.env.EDGE_AUTH_LEASE_TTL_MS || 120000),
         onFailOpen: event => console.error(JSON.stringify({ event: 'edge_auth_redis_fail_open', ...event, keyHash: event.keyHash }))
@@ -94,14 +97,39 @@ export function createEdgeAuthServer(options = {}) {
                 const result = req.url === '/release'
                     ? await service.release({ keyHash, leaseId, requestId: body.requestId })
                     : await service.renew({ keyHash, leaseId });
-                return json(res, 200, { ok: Boolean(result) });
+                return json(res, 200, typeof result === 'object' && result !== null ? result : { ok: result === true });
             } catch (error) {
                 return json(res, 503, { error: 'edge_admission_unavailable' });
             }
         }
+        if (req.method === 'POST' && req.url === '/await') {
+            const controller = new AbortController();
+            const onAbort = () => { if (!res.writableEnded) controller.abort(); };
+            req.once('aborted', onAbort);
+            res.once('close', onAbort);
+            try {
+                const body = await readJson(req);
+                if (!body.keyHash || !body.leaseId || !body.requestId) return json(res, 403, { ok: false, error: 'lease_invalid' });
+                const result = await service.awaitLease(body, { signal: controller.signal });
+                if (!controller.signal.aborted) return json(res, 200, result);
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    if (error.status === 429) res.setHeader('Retry-After', '1');
+                    return json(res, error.status || 503, { ok: false, error: error.code || 'edge_admission_unavailable' });
+                }
+            } finally {
+                req.off('aborted', onAbort);
+                res.off('close', onAbort);
+            }
+            return;
+        }
         if (req.method === 'GET' && req.url.startsWith('/status')) {
-            const parsed = new URL(req.url, 'http://edge-auth.invalid');
-            return json(res, 200, await service.status(parsed.searchParams.get('keyHash'), parsed.searchParams.get('leaseId')));
+            try {
+                const parsed = new URL(req.url, 'http://edge-auth.invalid');
+                return json(res, 200, await service.status(parsed.searchParams.get('keyHash'), parsed.searchParams.get('leaseId'), parsed.searchParams.get('requestId')));
+            } catch {
+                return json(res, 503, { ok: false, error: 'edge_admission_unavailable' });
+            }
         }
         if (req.method !== 'GET' || req.url !== '/authorize') return json(res, 404, { error: 'not_found' });
         const clientKey=extractApiKey(req.headers,req.headers['x-edge-original-uri'] || '');
@@ -118,7 +146,7 @@ export function createEdgeAuthServer(options = {}) {
             const result = await service.authorize({
                 headers: req.headers,
                 clientIp: req.headers['x-edge-client-ip'] || req.socket.remoteAddress || 'unknown',
-                requestId: req.headers['x-request-id'] || req.headers['x-edge-request-id'] || null,
+                // Client request IDs are diagnostic metadata only; service generates identity.
                 signal: abortController.signal
             });
             if (result.allowed) {
@@ -126,7 +154,7 @@ export function createEdgeAuthServer(options = {}) {
                     'x-edge-key-hash': result.keyHash || '',
                     'x-edge-lease-id': result.leaseId || '',
                     'x-edge-lease-mode': result.leaseMode || (result.failOpen ? 'fail-open' : 'disabled'),
-                    'x-edge-request-id': result.requestId || req.headers['x-request-id'] || ''
+                    'x-edge-request-id': result.requestId || ''
                 });
                 return res.end();
             }
@@ -153,6 +181,7 @@ export function createEdgeAuthServer(options = {}) {
         reloadPolicies,
         async close() {
             if (policyPollTimer) clearInterval(policyPollTimer);
+            service.close?.();
             await new Promise(resolve => server.close(resolve));
             await redis?.close?.();
         },

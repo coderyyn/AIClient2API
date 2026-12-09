@@ -69,4 +69,19 @@ describe('RedisRespClient', () => {
         await expect(client.command(['SILENT'])).rejects.toThrow(/Redis command timeout/i);
         await client.close();
     });
+    test('evalScript propagates a per-call timeout across NOSCRIPT fallback', async () => {
+        const client = new RedisRespClient({ port, commandTimeoutMs: 5000 });
+        const command = jest.spyOn(client, 'command').mockRejectedValueOnce(new Error('NOSCRIPT missing')).mockResolvedValue('ok');
+        await expect(client.evalScript('budget', 'return 1', [], [], { timeoutMs: 30 })).resolves.toBe('ok');
+        expect(command.mock.calls[0][1]).toEqual({ timeoutMs: 30 });
+        expect(command.mock.calls[1][1].timeoutMs).toBeLessThanOrEqual(30);
+        expect(command.mock.calls[1][1].timeoutMs).toBeGreaterThan(0);
+    });
+
+    test('per-call budget includes connection time and marks transport failures', async () => {
+        const client = new RedisRespClient({ port });
+        jest.spyOn(client, 'connect').mockImplementation(() => new Promise(() => {}));
+        await expect(client.command(['PING'], { timeoutMs: 20 })).rejects.toMatchObject({ redisUnavailable: true });
+    });
+
 });

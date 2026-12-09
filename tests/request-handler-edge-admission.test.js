@@ -2,7 +2,11 @@ import { registerAuditCapture } from '../src/plugins/request-audit/capture-runti
 jest.mock('../src/plugins/request-audit/capture-runtime.js', () => ({ registerAuditCapture: jest.fn(() => null) }));
 jest.mock('../src/ui-modules/auth.js', () => ({ checkAuth: jest.fn(async () => false) }));
 import { EventEmitter } from 'events';
-import { createRequestHandler } from '../src/handlers/request-handler.js';
+import { runtimeMetrics } from '../src/runtime/runtime-metrics.js';
+import requestContext from '../src/utils/context.js';
+import logger from '../src/utils/logger.js';
+import { getRequestBody } from '../src/utils/common.js';
+import { createRequestHandler, isEdgeAdmissionProtectedRequest, releaseEdgeAdmissionLease } from '../src/handlers/request-handler.js';
 import { handleAPIRequests } from '../src/services/api-manager.js';
 import { hashKeyId } from '../src/edge-auth/edge-auth-service.js';
 import { getKeyEdgeAdmissionMode } from '../src/plugins/api-potluck/key-manager.js';
@@ -22,10 +26,11 @@ jest.mock('../src/services/service-manager.js', () => ({ getApiService: jest.fn(
 jest.mock('../src/providers/adapter.js', () => ({ getRegisteredProviders: () => ['openai-codex-oauth'], isRegisteredProvider: type => type === 'openai-codex-oauth' }));
 jest.mock('../src/utils/grok-assets-proxy.js', () => ({ handleGrokAssetsProxy: jest.fn() }));
 jest.mock('../src/core/config-manager.js', () => ({ PROMPT_LOG_FILENAME: null }));
+const mockAuditHook = jest.fn();
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager: () => ({
     isPluginStaticPath: () => false, getPluginByStaticPath: () => null,
     executeRoutes: async () => false, executeAuth: async () => ({ authorized: true }),
-    executeMiddleware: async () => ({ handled: false }), executeHook: async () => {}
+    executeMiddleware: async () => ({ handled: false }), executeHook: (...args) => mockAuditHook(...args)
 }) }));
 jest.mock('../src/plugins/api-potluck/key-manager.js', () => ({
     ...jest.requireActual('../src/plugins/api-potluck/key-manager.js'),
@@ -42,10 +47,11 @@ class Response extends EventEmitter {
     end(chunk) { if (chunk) this.body += chunk; this.writableEnded = this.writableFinished = true; this.emit('finish'); }
 }
 
-async function send(edgeHeaders) {
+async function send(edgeHeaders, url = '/v1/responses', onSetup = () => {}) {
     const req = new EventEmitter();
-    Object.assign(req, { method: 'POST', url: '/v1/responses', headers: { host: 'localhost', 'x-api-key': KEY, ...edgeHeaders }, socket: { remoteAddress: '127.0.0.1' } });
+    Object.assign(req, { method: 'POST', url, headers: { host: 'localhost', 'x-api-key': KEY, ...edgeHeaders }, socket: { remoteAddress: '127.0.0.1' } });
     const res = new Response();
+    onSetup(req, res);
     await createRequestHandler({ MODEL_PROVIDER: 'openai-codex-oauth', UI_ENABLED: false }, null)(req, res);
     await new Promise(resolve => setImmediate(resolve));
     return res;
@@ -59,7 +65,10 @@ describe('Edge Admission lease handling in the API', () => {
     beforeEach(() => {
         process.env.EDGE_ADMISSION_ENABLED = 'true';
         process.env.EDGE_AUTH_INTERNAL_URL = 'http://edge-auth.test:18081';
-        global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ status: 'active' }) }));
+        global.fetch = jest.fn(async url => ({ ok: true, status: 200, json: async () => new URL(url).pathname === '/status'
+            ? { status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseId: 'lease-1' } : { ok: true } }));
+        mockAuditHook.mockClear();
+        getRequestBody.mockClear();
         handleAPIRequests.mockReset().mockImplementation(async (_method, _path, _req, res) => { res.end('{}'); return true; });
         getKeyEdgeAdmissionMode.mockReset().mockReturnValue('disabled');
     });
@@ -69,9 +78,10 @@ describe('Edge Admission lease handling in the API', () => {
         process.env.EDGE_ADMISSION_REQUIRED = 'false';
         const res = await send(leaseHeaders);
         expect(res.statusCode).toBe(200);
+        expect(new URL(global.fetch.mock.calls[0][0]).searchParams.get('requestId')).toBe('req-1');
         expect(handleAPIRequests).toHaveBeenCalledTimes(1);
-        expect(fetchedPaths()).toEqual(['/release']);
-        expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({ keyHash: leaseHeaders['x-edge-key-hash'], leaseId: 'lease-1', requestId: 'req-1' });
+        expect(fetchedPaths()).toEqual(['/status', '/release']);
+        expect(JSON.parse(global.fetch.mock.calls[1][1].body)).toEqual({ keyHash: leaseHeaders['x-edge-key-hash'], leaseId: 'lease-1', requestId: 'req-1' });
     });
 
     test('ignores lease headers that do not belong to the key when not required', async () => {
@@ -124,4 +134,212 @@ describe('Edge Admission lease handling in the API', () => {
         expect(res.statusCode).toBe(200);
         expect(fetchedPaths()).toEqual(['/status', '/release']);
     });
+    test.each([
+        '/v1/responses/', '/openai-codex-oauth/v1/responses/',
+        '/v1/messages/', '/v1/images/edits/',
+        '/gemini-antigravity/v1beta/models/foo:generateContent',
+        '/embedded/prefix/v1beta/models/foo:streamGenerateContent/suffix'
+    ])('protects the dispatcher path %s', path => {
+        expect(isEdgeAdmissionProtectedRequest('POST', path)).toBe(true);
+        expect(isEdgeAdmissionProtectedRequest('GET', path)).toBe(false);
+    });
+
+    test.each(['true', 'false'])('queued leases await even when required=%s', async required => {
+        process.env.EDGE_ADMISSION_REQUIRED = required;
+        global.fetch.mockImplementation(async url => ({ ok: true, status: 200, json: async () => new URL(url).pathname === '/await'
+            ? { ok: true, status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseId: 'lease-1' } : { ok: true } }));
+        handleAPIRequests.mockImplementation(async (_method, _path, _req, res) => {
+            expect(requestContext.get('edgeAdmissionLease')).toMatchObject({ verified: true, mode: 'enforce' });
+            res.end('{}'); return true;
+        });
+        const res = await send({ ...leaseHeaders, 'x-edge-lease-mode': 'queued' });
+        expect(res.statusCode).toBe(200);
+        expect(fetchedPaths()).toEqual(['/await', '/release']);
+        expect(getRequestBody).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [429, 'EDGE_ADMISSION_QUEUE_TIMEOUT', 429, 'EDGE_ADMISSION_QUEUE_TIMEOUT'],
+        [503, 'edge_admission_unavailable', 503, 'EDGE_LEASE_UNAVAILABLE'],
+        [403, 'lease_invalid', 403, 'EDGE_LEASE_INVALID'],
+        [403, 'policy_missing', 403, 'policy_missing']
+    ])('await rejection %s never calls business or reads the body and still releases', async (status, error, expected, code) => {
+        global.fetch.mockImplementation(async url => ({ ok: new URL(url).pathname === '/release', status, json: async () => ({ error, ok: true }) }));
+        const res = await send({ ...leaseHeaders, 'x-edge-lease-mode': 'queued' });
+        expect(res.statusCode).toBe(expected);
+        expect(JSON.parse(res.body).error.code).toBe(code);
+        expect(handleAPIRequests).not.toHaveBeenCalled();
+        expect(getRequestBody).not.toHaveBeenCalled();
+        expect(fetchedPaths()).toEqual(['/await', '/release']);
+        expect(mockAuditHook).toHaveBeenCalledWith('onRequestCompleted', expect.objectContaining({ outcome: 'admission_rejected', errorClass: code }));
+    });
+
+    test('invalid active lease headers never enter the limiter bypass context', async () => {
+        handleAPIRequests.mockImplementation(async (_m, _p, _req, res) => {
+            expect(requestContext.get('edgeAdmissionLease')).toBeNull();
+            res.end('{}'); return true;
+        });
+        process.env.EDGE_ADMISSION_REQUIRED = 'false';
+        global.fetch.mockImplementation(async url => ({ ok: true, status: 200, json: async () => new URL(url).pathname === '/release'
+            ? { ok: true } : { status: 'active', keyHash: 'another', requestId: 'req-1' } }));
+        const res = await send(leaseHeaders);
+        expect(res.statusCode).toBe(200);
+        expect(handleAPIRequests).toHaveBeenCalledTimes(1);
+        expect(fetchedPaths()).toEqual(['/status', '/release']);
+    });
+
+    test('client close aborts await, audits 499 and releases without entering business', async () => {
+        let close;
+        global.fetch.mockImplementation(async (url, options) => {
+            if (new URL(url).pathname === '/await') {
+                setImmediate(close);
+                return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        });
+        const res = await send({ ...leaseHeaders, 'x-edge-lease-mode': 'queued' }, '/v1/responses', (_req, res) => { close = () => res.emit('close'); });
+        expect(res.statusCode).toBe(499);
+        expect(handleAPIRequests).not.toHaveBeenCalled();
+        expect(fetchedPaths()).toEqual(['/await', '/release']);
+        expect(mockAuditHook).toHaveBeenCalledWith('onRequestCompleted', expect.objectContaining({ response: expect.objectContaining({ httpStatus: 499, clientAborted: true }) }));
+    });
+
+    test('promotion that completes as the client closes still releases its lease', async () => {
+        let close;
+        global.fetch.mockImplementation(async url => {
+            if (new URL(url).pathname === '/await') close();
+            return { ok: true, json: async () => ({ ok: true, status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseId: 'lease-1' }) };
+        });
+        const res = await send({ ...leaseHeaders, 'x-edge-lease-mode': 'queued' }, '/v1/responses', (_req, res) => { close = () => res.emit('close'); });
+        expect(res.statusCode).toBe(499);
+        expect(handleAPIRequests).not.toHaveBeenCalled();
+        expect(fetchedPaths()).toEqual(['/await', '/release']);
+    });
+
+    test('renew requests do not overlap', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        let finish;
+        let resolveRenew;
+        handleAPIRequests.mockImplementation(async (_m, _p, _req, res) => {
+            await new Promise(resolve => { finish = () => { res.end('{}'); resolve(); }; }); return true;
+        });
+        global.fetch.mockImplementation(async url => {
+            const path = new URL(url).pathname;
+            if (path === '/renew') return new Promise(resolve => { resolveRenew = resolve; });
+            return { ok: true, json: async () => path === '/status' ? { status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseTtlMs: 300 } : { ok: true } };
+        });
+        try {
+            const pending = send(leaseHeaders);
+            await jest.advanceTimersByTimeAsync(550);
+            expect(fetchedPaths().filter(path => path === '/renew')).toHaveLength(1);
+            resolveRenew({ ok: true, json: async () => ({ ok: true }) });
+            finish();
+            await pending;
+        } finally { jest.useRealTimers(); }
+    });
+
+    test('renew ok=false beyond TTL logs lease loss and lets the existing response finish', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        let finish;
+        handleAPIRequests.mockImplementation(async (_m, _p, _req, res) => {
+            await new Promise(resolve => { finish = () => { res.end('{}'); resolve(); }; }); return true;
+        });
+        global.fetch.mockImplementation(async url => ({ ok: true, json: async () => new URL(url).pathname === '/status'
+            ? { status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseTtlMs: 300 } : { ok: new URL(url).pathname === '/release' } }));
+        logger.warn.mockClear();
+        try {
+            const pending = send(leaseHeaders);
+            await jest.advanceTimersByTimeAsync(450);
+            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('edge_lease_lost'));
+            finish();
+            expect((await pending).statusCode).toBe(200);
+        } finally { jest.useRealTimers(); }
+    });
+
+    test('accepts a legacy fail-open status only when its generated lease ID also binds the key', async () => {
+        process.env.EDGE_ADMISSION_REQUIRED = 'true';
+        global.fetch.mockImplementation(async url => ({ ok: true, json: async () => new URL(url).pathname === '/status'
+            ? { status: 'active', failOpen: true, keyHash: hashKeyId(KEY) } : { ok: true } }));
+        const legacy = { ...leaseHeaders, 'x-edge-lease-mode': 'fail-open', 'x-edge-lease-id': `fail-open:${hashKeyId(KEY)}:legacy` };
+        expect((await send(legacy)).statusCode).toBe(200);
+        handleAPIRequests.mockClear();
+        expect((await send({ ...legacy, 'x-edge-lease-id': 'fail-open:other-key:legacy' })).statusCode).toBe(403);
+        expect(handleAPIRequests).not.toHaveBeenCalled();
+    });
+
+    test.each(['false', 'true'])('non-queued status unavailable with required=%s retains cleanup and appropriate admission', async required => {
+        process.env.EDGE_ADMISSION_REQUIRED = required;
+        global.fetch.mockImplementation(async url => {
+            if (new URL(url).pathname === '/status') throw new Error('offline');
+            return { ok: true, json: async () => ({ ok: true, alreadyFinalized: true }) };
+        });
+        handleAPIRequests.mockImplementation(async (_m, _p, _req, res) => {
+            expect(requestContext.get('edgeAdmissionLease')).toBeNull();
+            res.end('{}'); return true;
+        });
+        const res = await send(leaseHeaders);
+        expect(res.statusCode).toBe(required === 'true' ? 503 : 200);
+        expect(handleAPIRequests).toHaveBeenCalledTimes(required === 'true' ? 0 : 1);
+        expect(fetchedPaths()).toEqual(['/status', '/release']);
+    });
+
+    test('already finalized cleanup is successful and does not record release failures', async () => {
+        const stage = jest.spyOn(runtimeMetrics, 'recordStage');
+        global.fetch.mockImplementation(async url => ({ ok: true, json: async () => new URL(url).pathname === '/status'
+            ? { status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1' } : { ok: true, alreadyFinalized: true } }));
+        try {
+            await send(leaseHeaders);
+            expect(fetchedPaths()).toEqual(['/status', '/release']);
+            expect(stage.mock.calls.filter(([name]) => name === 'edgeReleaseFailures')).toHaveLength(0);
+        } finally { stage.mockRestore(); }
+    });
+
+    test('release retries transient failures with backoff, and every attempt has an abort timeout', async () => {
+        jest.useFakeTimers();
+        global.fetch.mockImplementationOnce(async (_url, options) => new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true });
+        })).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ok: true, json: async () => ({ ok: true, alreadyFinalized: true }) });
+        const lease = { keyHash: hashKeyId(KEY), leaseId: 'lease-1', requestId: 'req-1' };
+        try {
+            const pending = releaseEdgeAdmissionLease(lease);
+            await jest.advanceTimersByTimeAsync(1999);
+            expect(global.fetch).toHaveBeenCalledTimes(1);
+            await jest.advanceTimersByTimeAsync(101);
+            expect(global.fetch).toHaveBeenCalledTimes(2);
+            await jest.advanceTimersByTimeAsync(300);
+            await expect(pending).resolves.toBe(true);
+            expect(global.fetch).toHaveBeenCalledTimes(3);
+            expect(new Set(global.fetch.mock.calls.map(([, options]) => options.signal)).size).toBe(3);
+        } finally { jest.useRealTimers(); }
+    });
+
+    test('release records a single failure only after all three attempts fail', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        const stage = jest.spyOn(runtimeMetrics, 'recordStage');
+        global.fetch.mockImplementation(async url => ({ ok: true, json: async () => new URL(url).pathname === '/status'
+            ? { status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1' } : { ok: false } }));
+        try {
+            await send(leaseHeaders);
+            expect(stage.mock.calls.filter(([name]) => name === 'edgeReleaseFailures')).toHaveLength(0);
+            await jest.advanceTimersByTimeAsync(400);
+            expect(fetchedPaths()).toEqual(['/status', '/release', '/release', '/release']);
+            expect(stage.mock.calls.filter(([name]) => name === 'edgeReleaseFailures')).toHaveLength(1);
+            await jest.advanceTimersByTimeAsync(5000);
+            expect(fetchedPaths()).toHaveLength(4);
+        } finally { stage.mockRestore(); jest.useRealTimers(); }
+    });
+
+    test.each(['enforce', 'queued'])('normalizes a supported sha256 prefix before %s validation/claim', async mode => {
+        process.env.EDGE_ADMISSION_REQUIRED = 'true';
+        global.fetch.mockImplementation(async (url, options) => {
+            const path = new URL(url).pathname;
+            if (path === '/status') expect(new URL(url).searchParams.get('keyHash')).toBe(hashKeyId(KEY));
+            if (path === '/await' || path === '/release') expect(JSON.parse(options.body).keyHash).toBe(hashKeyId(KEY));
+            return { ok: true, json: async () => ({ ok: true, status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseId: 'lease-1' }) };
+        });
+        const res = await send({ ...leaseHeaders, 'x-edge-key-hash': `sha256:${hashKeyId(KEY)}`, 'x-edge-lease-mode': mode });
+        expect(res.statusCode).toBe(200);
+        expect(handleAPIRequests).toHaveBeenCalledTimes(1);
+    });
+
 });
