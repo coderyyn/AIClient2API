@@ -488,7 +488,7 @@ const RECOVER_WORKER_LEASES_SCRIPT = `
 -- existing guard/window when workers restart or concurrency leases recover.
 local rpm_time = redis.call('TIME')
 local rpm_now = tonumber(rpm_time[1]) * 1000 + math.floor(tonumber(rpm_time[2]) / 1000)
-redis.call('SET', KEYS[1] .. ':provider-rpm:epoch', rpm_now + 60000, 'NX')
+redis.call('SET', KEYS[2] .. ':epoch', rpm_now + 60000, 'NX')
 local worker_key = KEYS[1] .. ':recovery:workers'
 local boot_key = KEYS[1] .. ':recovery:boot'
 local boot_id = redis.call('GET', boot_key)
@@ -738,7 +738,7 @@ function parseRedisInfo(value = '') {
 }
 
 export class RedisLeaseCoordinator {
-    constructor({ redis, epoch = 'default', workerId = `worker-${process.pid}`, leaseTtlMs = 120000, affinityTtlMs = 24 * 60 * 60 * 1000, expectedWorkers = 1 } = {}) {
+    constructor({ redis, epoch = 'default', providerRpmNamespace = process.env.PROVIDER_RPM_NAMESPACE || 'aiclient2api:provider-rpm-shared', workerId = `worker-${process.pid}`, leaseTtlMs = 120000, affinityTtlMs = 24 * 60 * 60 * 1000, expectedWorkers = 1 } = {}) {
         if (!redis?.evalScript) throw new TypeError('Redis executor with evalScript() is required');
         this.redis = redis;
         this.epoch = epoch;
@@ -750,6 +750,11 @@ export class RedisLeaseCoordinator {
         this.leaseTtlMs = leaseTtlMs;
         this.affinityTtlMs = affinityTtlMs;
         this.namespace = `aiclient2api:${epoch}`;
+        // RPM survives deployments; leases and queues remain epoch-scoped.
+        if (typeof providerRpmNamespace !== 'string' || !providerRpmNamespace.trim()) {
+            throw new TypeError('Provider RPM namespace must be a non-empty string');
+        }
+        this.providerRpmNamespace = providerRpmNamespace.trim();
         this.renewIntervalMs = Math.min(20000, Math.max(1000, Math.floor(this.leaseTtlMs / 3)));
         this.renewTimers = new Map();
         this.activeLeases = new Map();
@@ -793,7 +798,7 @@ export class RedisLeaseCoordinator {
 
     async _eval(name, script, args) {
         try {
-            return await this.redis.evalScript(name, script, [this.namespace], args);
+            return await this.redis.evalScript(name, script, [this.namespace, this.providerRpmNamespace], args);
         } catch (error) {
             throw new CoordinationUnavailableError('Redis runtime coordination is unavailable', error);
         }

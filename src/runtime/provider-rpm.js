@@ -28,7 +28,7 @@ export function createProviderRpmError(state) {
 export const PROVIDER_RPM_SCRIPT = `
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
-local root = KEYS[1] .. ':provider-rpm:'
+local root = KEYS[2] .. ':'
 local epoch = root .. 'epoch'
 local ready = tonumber(redis.call('GET', epoch))
 if not ready then

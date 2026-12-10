@@ -9,10 +9,10 @@ suite('GPT mixed routing with shared Redis', () => {
     beforeEach(async () => {
         const epoch = 'mixed-test-' + randomUUID();
         clients = Array.from({ length: 4 }, () => new RedisRespClient({ port: Number(process.env.RPM_TEST_REDIS_PORT) }));
-        workers = clients.map((redis, i) => new RedisLeaseCoordinator({ redis, epoch, workerId: 'worker-' + i }));
+        workers = clients.map((redis, i) => new RedisLeaseCoordinator({ redis, epoch, providerRpmNamespace: `aiclient2api:${epoch}:rpm-shared`, workerId: 'worker-' + i }));
         namespace = workers[0].namespace;
         await Promise.all(workers.map(w => w.synchronize()));
-        await clients[0].command(['SET', namespace + ':provider-rpm:epoch', '0']);
+        await clients[0].command(['SET', workers[0].providerRpmNamespace + ':epoch', '0']);
     });
     afterEach(async () => {
         for (const w of workers) for (const timer of w.renewTimers.values()) clearInterval(timer);

@@ -16,7 +16,7 @@ suite('Codex weighted queue with real Redis', () => {
     let clients, workers, namespace;
     beforeEach(async () => {
         clients = [0,1].map(() => new RedisRespClient({port:Number(process.env.RPM_TEST_REDIS_PORT)}));
-        workers = clients.map((redis,i) => new RedisLeaseCoordinator({redis, epoch:`weight-${testEpoch}`, workerId:`worker-${i}`}));
+        workers = clients.map((redis,i) => new RedisLeaseCoordinator({redis, epoch:`weight-${testEpoch}`, providerRpmNamespace:`aiclient2api:weight-${testEpoch}:rpm-shared`, workerId:`worker-${i}`}));
         namespace = workers[0].namespace;
         await Promise.all(workers.map(w => w.synchronize()));
     });
@@ -335,7 +335,7 @@ suite('Codex weighted queue with real Redis', () => {
 
     test('RPM-full candidates queue and honor retryAfter while claims keep polling',async()=>{
         const candidate=codex('rpm-fixture',{rpmLimit:1});
-        await clients[0].command(['SET',`${namespace}:provider-rpm:epoch`,'0']);
+        await clients[0].command(['SET',`${workers[0].providerRpmNamespace}:epoch`,'0']);
         await providerRpmState(workers[0],candidate.providerType,candidate.uuid,1,true);
         const pumps=[],original=workers[0]._weightedQueueCall.bind(workers[0]);
         workers[0]._weightedQueueCall=async(operation,payload)=>{
@@ -351,7 +351,7 @@ suite('Codex weighted queue with real Redis', () => {
         expect((await workers[0].providerQueueSnapshot()).total).toBe(1);
         expect(pumps.some(p=>p.skip&&p.attempts===0)).toBe(true);
         const hash=createHash('sha256').update(`${candidate.providerType}:${candidate.uuid}`).digest('hex');
-        await clients[0].command(['DEL',`${namespace}:provider-rpm:${hash}:window`,`${namespace}:provider-rpm:${hash}:last-send`]);
+        await clients[0].command(['DEL',`${workers[0].providerRpmNamespace}:${hash}:window`,`${workers[0].providerRpmNamespace}:${hash}:last-send`]);
         workers[0].providerQueue.wake();
         const lease=await pending;expect(lease.uuid).toBe(candidate.uuid);
         await workers[0].release(lease.leaseId);

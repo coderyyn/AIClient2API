@@ -395,9 +395,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_busy_traffic_prevents_stop_and_keeps_prepared_release(self):
         self.ready()
-        self.active_in_flight = 5
+        self.active_in_flight = 21
         self.r.spec['drainTimeoutSeconds'] = 0
-        with self.assertRaisesRegex(RuntimeError, 'inFlight=5'):
+        with self.assertRaisesRegex(RuntimeError, 'inFlight=21'):
             self.r.run('cutover', True, True, True)
         self.assertEqual(self.r.state['phase'], 'prepared')
         self.assertTrue(self.docker.objects['old']['State']['Running'])
@@ -425,9 +425,9 @@ class ReleaseTests(unittest.TestCase):
             self.r.wait_for_drain(timeout=4, max_forced_in_flight=3,
                                   clock=lambda: now[0], wait=wait)
 
-    def test_default_policy_allows_one_to_four_without_waiting_for_deadline(self):
+    def test_default_policy_allows_one_to_twenty_without_waiting_for_deadline(self):
         self.ready()
-        for count in range(1, 5):
+        for count in range(1, 21):
             with self.subTest(inFlight=count):
                 self.active_in_flight = count
                 now = [0]
@@ -437,9 +437,9 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(result['inFlight'], count)
                 self.assertEqual(now[0], 4)
 
-    def test_default_policy_rejects_five_and_strict_mode_rejects_one(self):
+    def test_default_policy_rejects_twenty_one_and_strict_mode_rejects_one(self):
         self.ready()
-        for count, limit in [(5, 4), (1, 0)]:
+        for count, limit in [(21, 20), (1, 0)]:
             with self.subTest(inFlight=count, limit=limit):
                 self.active_in_flight = count
                 now = [0]
@@ -539,22 +539,22 @@ class ReleaseTests(unittest.TestCase):
 
 
 class QuickReleasePolicyTests(unittest.TestCase):
-    def test_cli_defaults_to_four_and_preserves_explicit_zero(self):
+    def test_cli_defaults_to_twenty_and_preserves_explicit_zero(self):
         module_spec = importlib.util.spec_from_file_location('quick_release_policy', OPS / 'quick-release.py')
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
-        for extra, expected in [([], 4), (['--max-forced-in-flight', '0'], 0)]:
+        for extra, expected in [([], 20), (['--max-forced-in-flight', '0'], 0)]:
             with self.subTest(limit=expected):
                 with patch.object(module, 'Release'), patch.object(module, 'advance', return_value={}) as advance:
                     with patch.object(sys, 'argv', ['quick-release.py', '--spec', 'synthetic.json', '--state-dir', 'synthetic', *extra]), patch('builtins.print'):
                         module.main()
                 self.assertEqual(advance.call_args.kwargs['max_forced_in_flight'], expected)
 
-    def test_cli_rejects_five_as_a_forced_limit(self):
+    def test_cli_rejects_twenty_one_as_a_forced_limit(self):
         module_spec = importlib.util.spec_from_file_location('quick_release_reject_policy', OPS / 'quick-release.py')
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
-        with patch.object(sys, 'argv', ['quick-release.py', '--spec', 'synthetic.json', '--state-dir', 'synthetic', '--max-forced-in-flight', '5']):
+        with patch.object(sys, 'argv', ['quick-release.py', '--spec', 'synthetic.json', '--state-dir', 'synthetic', '--max-forced-in-flight', '21']):
             with patch('sys.stderr'), self.assertRaises(SystemExit) as failure:
                 module.main()
         self.assertEqual(failure.exception.code, 2)

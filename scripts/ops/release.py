@@ -195,11 +195,11 @@ class Release:
                 raise RuntimeError('container health or worker topology did not converge before deadline')
             time.sleep(2)
 
-    def wait_for_drain(self, timeout=20, stable_samples=3, max_forced_in_flight=4,
+    def wait_for_drain(self, timeout=20, stable_samples=3, max_forced_in_flight=20,
                        clock=None, wait=None):
         """Only call after new API traffic has been stopped at the edge."""
-        require(isinstance(max_forced_in_flight, int) and 0 <= max_forced_in_flight <= 4,
-                'forced in-flight limit must be 0..4')
+        require(isinstance(max_forced_in_flight, int) and 0 <= max_forced_in_flight <= 20,
+                'forced in-flight limit must be 0..20')
         clock = clock or time.monotonic
         wait = wait or time.sleep
         deadline = clock() + timeout
@@ -315,7 +315,7 @@ class Release:
         self.save(phase='prepared')
 
     def cutover(self, writes_paused=False, ingress_paused=False, drain_timeout=None,
-                max_forced_in_flight=4):
+                max_forced_in_flight=20):
         require(self.state['phase'] == 'prepared', 'cutover requires prepared state')
         require(writes_paused, 'pause management/OAuth writes before --writes-paused')
         require(ingress_paused, 'pause new public API requests before --ingress-paused')
@@ -327,8 +327,8 @@ class Release:
         compatible(self.inspect(self.state['oldId']), self.owned(self.state['finalId'], 'final'), self.spec.get('expectedEnvChanges'))
         timeout = self.spec.get('drainTimeoutSeconds', 20) if drain_timeout is None else drain_timeout
         require(isinstance(timeout, int) and 0 <= timeout <= 180, 'drain timeout must be 0..180 seconds')
-        require(isinstance(max_forced_in_flight, int) and 0 <= max_forced_in_flight <= 4,
-                'forced in-flight limit must be 0..4')
+        require(isinstance(max_forced_in_flight, int) and 0 <= max_forced_in_flight <= 20,
+                'forced in-flight limit must be 0..20')
         drain = self.wait_for_drain(timeout=timeout, max_forced_in_flight=max_forced_in_flight)
         self.save(phase='cutover', drainDecision=drain,
                   forcedCutover=drain['forced'],
@@ -463,7 +463,7 @@ class Release:
             write_json(directory / 'state.json', record)
 
     def run(self, phase, apply=False, writes_paused=False, ingress_paused=False, lock=True,
-            drain_timeout=None, max_forced_in_flight=4):
+            drain_timeout=None, max_forced_in_flight=20):
         self.identity()
         self.image()
         if not apply:
@@ -523,7 +523,7 @@ def main():
     parser.add_argument('--writes-paused', action='store_true')
     parser.add_argument('--ingress-paused', action='store_true')
     parser.add_argument('--drain-timeout', type=int)
-    parser.add_argument('--max-forced-in-flight', type=int, choices=range(0, 5), default=4)
+    parser.add_argument('--max-forced-in-flight', type=int, choices=range(0, 21), default=20)
     args = parser.parse_args()
     release = Release(args.spec, args.state_dir)
     print(json.dumps(release.run(args.phase, args.apply, args.writes_paused, args.ingress_paused,

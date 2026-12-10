@@ -32,3 +32,27 @@ test('Redis failure remains a local 503 and never grants a permit', async () => 
     await expect(providerRpmState(coordinator, 'openai-codex-oauth', 'a', 180, true))
         .rejects.toMatchObject({ status: 503, origin: 'local_provider_rpm', skipErrorCount: true });
 });
+
+
+test('RPM defaults are deployment-independent and environment/explicit namespaces are honored', async () => {
+    const { RedisLeaseCoordinator } = await import('../src/runtime/redis-lease-coordinator.js');
+    const previous = process.env.PROVIDER_RPM_NAMESPACE;
+    const redis = { evalScript: jest.fn() };
+    try {
+        delete process.env.PROVIDER_RPM_NAMESPACE;
+        const first = new RedisLeaseCoordinator({ redis, epoch: 'release-a' });
+        const next = new RedisLeaseCoordinator({ redis, epoch: 'release-b' });
+        expect(first.providerRpmNamespace).toBe('aiclient2api:provider-rpm-shared');
+        expect(next.providerRpmNamespace).toBe(first.providerRpmNamespace);
+        expect(next.namespace).not.toBe(first.namespace);
+        process.env.PROVIDER_RPM_NAMESPACE = 'isolated-installation:rpm';
+        expect(new RedisLeaseCoordinator({ redis }).providerRpmNamespace).toBe('isolated-installation:rpm');
+        const explicit = new RedisLeaseCoordinator({ redis, providerRpmNamespace: 'explicit:rpm' });
+        await explicit._eval('fixture', '', []);
+        expect(redis.evalScript).toHaveBeenLastCalledWith('fixture', '', ['aiclient2api:default', 'explicit:rpm'], []);
+        expect(() => new RedisLeaseCoordinator({ redis, providerRpmNamespace: ' ' })).toThrow('non-empty');
+    } finally {
+        if (previous === undefined) delete process.env.PROVIDER_RPM_NAMESPACE;
+        else process.env.PROVIDER_RPM_NAMESPACE = previous;
+    }
+});

@@ -76,6 +76,27 @@ class MainlandReleaseTests(unittest.TestCase):
                 self.assertEqual(r.confirm_gate()['verifiedStatus'], 503)
             r.save.assert_called_once_with(maintenanceVerified=True)
 
+    def test_drain_allows_twenty_but_waits_on_twenty_one_or_persistence(self):
+        for flight, backlog, spooled, allowed in [(20, 0, 0, True), (21, 0, 0, False),
+                                                  (20, 1, 0, False), (20, 0, 1, False)]:
+            with self.subTest(inFlight=flight, backlog=backlog, spooled=spooled):
+                r = object.__new__(release.Release)
+                r.state = {'phase': 'maintenance', 'maintenanceVerified': True}
+                r.save = Mock()
+                metrics = {'backlog': backlog, 'spooled': spooled}
+                with patch.object(release, 'http_json', return_value={'metrics': {'inFlight': flight}}), \
+                        patch.object(release, 'runtime_check', return_value=metrics), \
+                        patch.object(release.time, 'monotonic', side_effect=[0, 0, 2, 4, 180]), \
+                        patch.object(release.time, 'sleep'), patch('builtins.print'):
+                    if allowed:
+                        self.assertEqual(r.drain(), {'drained': True, 'interruptedUpperBound': 20})
+                        r.save.assert_called_once_with(phase='drained', drain={'inFlight': 20, **metrics})
+                        self.assertEqual(release.time.sleep.call_count, 2)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'drain timed out'):
+                            r.drain()
+                        r.save.assert_not_called()
+
     def test_unverified_gate_cannot_stop_old_writer(self):
         r = object.__new__(release.Release)
         r.state = {'phase': 'drained'}

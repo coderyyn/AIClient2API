@@ -314,7 +314,7 @@ class Release:
             flight = value['metrics']['inFlight']
             stable = stable + 1 if metrics['backlog'] == metrics['spooled'] == 0 else 0
             print(json.dumps({'inFlight': flight, 'stable': stable, **metrics}), flush=True)
-            if stable >= 3 and flight <= 4:
+            if stable >= 3 and flight <= 20:
                 self.save(phase='drained', drain={'inFlight': flight, **metrics})
                 return {'drained': True, 'interruptedUpperBound': flight}
             time.sleep(2)

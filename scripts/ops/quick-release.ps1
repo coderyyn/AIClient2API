@@ -4,7 +4,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9_.:/-]+$')][string]$Image,
     [ValidateSet('Prepare','Deploy')][string]$Mode = 'Prepare',
     [ValidateRange(0,180)][int]$MaxDrainSeconds = 20,
-    [ValidateRange(0,4)][int]$MaxForcedInFlight = 4,
+    [ValidateRange(0,20)][int]$MaxForcedInFlight = 20,
     [switch]$Apply,
     [switch]$Maintenance
 )

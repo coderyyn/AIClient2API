@@ -10,7 +10,7 @@
 2. `preview`：在私有配置树中运行 `nginx -t`，不安装配置、不复制 TLS 私钥。
 3. `create --role edge-auth`、`create --role aiclient2api`：预创建停止的容器，核对实际资源、挂载、环境和身份。
 4. `arm`：开启维护入口并验证 503，暂停管理/OAuth 写入。
-5. `drain`：180 秒内连续三次持久化及磁盘缓冲为零，在途请求不超过 4；不满足则 `cancel`，不得停旧写入者。记录 1–4 请求可能被中断的上界。
+5. `drain`：180 秒内连续三次持久化及磁盘缓冲为零，在途请求不超过 20；不满足则 `cancel`，不得停旧写入者。21 个及以上继续等待。记录 1–20 请求可能被中断的上界。
 6. `stop --role aiclient2api`，然后 `stop --role edge-auth`：确认旧写入者已停止且没有 OOM。
 7. `configure`：仅写批准字段，安装新版 Nginx 拒绝审计链路；入口仍处于维护。
 8. 分别 `rename-old`、`rename-new` 两个 role。先 `start --role edge-auth`，再 `start --role aiclient2api`。

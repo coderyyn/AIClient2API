@@ -25,12 +25,33 @@ seconds of inactivity. Small recovery metadata keys persist independently of
 concurrency leases; do not delete these keys during ordinary lease recovery.
 Changing limits preserves the current window, including when lowering a limit.
 
+RPM keys use a stable namespace independent of `RUNTIME_DEPLOYMENT_EPOCH`.
+`PROVIDER_RPM_NAMESPACE` specifies the complete Redis key prefix; its default is
+`aiclient2api:provider-rpm-shared`, derived from the fixed `aiclient2api` runtime
+prefix. The keys are:
+
+- `<namespace>:epoch`: recovery deadline (Unix milliseconds).
+- `<namespace>:<sha256(providerType:UUID)>:window`: rolling send attempts.
+- `<namespace>:<sha256(providerType:UUID)>:last-send`: recovery metadata.
+
+All standalone, selection and weighted-queue Lua checks use this same namespace.
+Concurrency leases, queues and other runtime state retain their deployment epoch.
+Blue/green or candidate processes with the same namespace therefore count their
+combined sends against the same account RPM limit. Keep the namespace identical
+across releases; use a distinct value for independent installations sharing Redis.
+
 Runtime synchronization initializes an independent 60-second recovery guard on
-the first startup of a Redis namespace. Existing guards are not reset by worker
-restarts. Missing namespace data or loss of a recent window triggers a full
-60-second guard. A guard refusal is local 429; unavailable Redis is local 503,
-never per-worker fallback or unlimited admission. A standalone process without
-Redis can run with the limit disabled; enabling it fails closed.
+the first startup of this stable namespace. Existing guards/windows are not reset
+by worker restarts, deployment epoch changes or concurrency lease recovery.
+Missing namespace data or loss of a recent window while last-send metadata remains
+triggers a full 60-second guard. A guard refusal is local 429; unavailable Redis is
+local 503, never per-worker fallback or unlimited admission. A standalone process
+without Redis can run with the limit disabled; enabling it fails closed.
+
+The first upgrade from deployment-scoped RPM keys starts with an empty stable
+namespace and incurs one 60-second protection period. No old counters are copied.
+Subsequent normal releases preserve the window and do not restart protection.
+Changing `PROVIDER_RPM_NAMESPACE` or losing Redis data incurs protection again.
 
 ## Routing and observability
 
@@ -62,7 +83,7 @@ API validation/status, configuration synchronization and health-check skipping.
 
 For the real Redis tests set `RPM_TEST_REDIS_PORT` to an **isolated local test
 Redis**. The suite uses unique `rpm-test-*` namespaces and deletes only those
-namespaces. Never point it at production. Example PowerShell:
+namespaces, including their explicit isolated RPM prefix. Never point it at production. Example PowerShell:
 
 ```powershell
 $env:RPM_TEST_REDIS_PORT = '16389'

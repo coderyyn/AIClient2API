@@ -10,9 +10,9 @@ suite('provider RPM against isolated real Redis', () => {
     beforeEach(async () => {
         const epoch = `rpm-test-${randomUUID()}`;
         clients = Array.from({ length: 4 }, () => new RedisRespClient({ port: Number(process.env.RPM_TEST_REDIS_PORT) }));
-        coordinators = clients.map((redis, index) => new RedisLeaseCoordinator({ redis, epoch, workerId: `test-${index}` }));
+        coordinators = clients.map((redis, index) => new RedisLeaseCoordinator({ redis, epoch, providerRpmNamespace: `aiclient2api:${epoch}:rpm-shared`, workerId: `test-${index}` }));
         namespace = coordinators[0].namespace;
-        root = `${namespace}:provider-rpm:`;
+        root = `${coordinators[0].providerRpmNamespace}:`;
         hash = createHash('sha256').update(`${type}:a`).digest('hex');
         windowKey = `${root}${hash}:window`;
         await clients[0].command(['SET', `${root}epoch`, '0']);
@@ -24,6 +24,34 @@ suite('provider RPM against isolated real Redis', () => {
         await Promise.all(clients.map(client => client.close()));
     });
     const state = (limit = 10, consume = true, worker = 0, uuid = 'a') => providerRpmState(coordinators[worker], type, uuid, limit, consume);
+
+    test('deployment epochs share RPM startup guard and counts but keep leases isolated', async () => {
+        const first = coordinators[0];
+        const next = new RedisLeaseCoordinator({ redis: clients[1],
+            epoch: `${first.epoch}:next`, providerRpmNamespace: first.providerRpmNamespace });
+        coordinators.push(next);
+        expect(next.namespace).not.toBe(first.namespace);
+        await clients[0].command(['DEL', `${root}epoch`]);
+        await first.synchronize();
+        const initial = await state(2, false);
+        expect(initial).toMatchObject({ allowed: false, recovering: true, used: 0 });
+        expect(initial.retryAfterMs).toBeGreaterThan(59000);
+        // Advance only the recovery deadline; do not wait a minute in the test.
+        await clients[0].command(['SET', `${root}epoch`, '0']);
+        expect(await state(2)).toMatchObject({ allowed: true, used: 1 });
+        await next.synchronize();
+        expect(await providerRpmState(next, type, 'a', 2, true))
+            .toMatchObject({ allowed: true, recovering: false, used: 2 });
+        expect(await state(2, false)).toMatchObject({ allowed: false, recovering: false, used: 2 });
+        expect(await clients[0].command(['GET', `${root}epoch`])).toBe('0');
+        const candidate = [{ providerType: type, uuid: 'b', rpmLimit: 1, concurrencyLimit: 1 }];
+        const a = await first.acquire(candidate);
+        const b = await next.acquire(candidate);
+        expect(a.uuid).toBe('b');
+        expect(b.uuid).toBe('b');
+        await first.release(a.leaseId);
+        await next.release(b.leaseId);
+    });
 
     test('four workers and 300 concurrent attempts cannot exceed 180; peeks do not consume', async () => {
         await Promise.all(Array.from({ length: 20 }, () => state(180, false)));
@@ -41,7 +69,7 @@ suite('provider RPM against isolated real Redis', () => {
     });
     test('new worker preserves counts; loss of recent window data enforces recovery window', async () => {
         await state(1);
-        const restarted = new RedisLeaseCoordinator({ redis: clients[1], epoch: namespace.slice('aiclient2api:'.length) });
+        const restarted = new RedisLeaseCoordinator({ redis: clients[1], epoch: namespace.slice('aiclient2api:'.length), providerRpmNamespace: coordinators[0].providerRpmNamespace });
         expect(await providerRpmState(restarted, type, 'a', 1, false)).toMatchObject({ allowed: false, used: 1 });
         await clients[0].command(['DEL', windowKey]);
         const result = await state(1);
