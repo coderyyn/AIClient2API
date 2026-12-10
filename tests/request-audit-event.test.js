@@ -543,6 +543,8 @@ describe('request audit event', () => {
       assignmentMissing: false,
       affinitySource: 'session_id',
       hotShardApplied: true,
+      providerQueueWaitMs: 0,
+      providerQueueOutcome: null,
       keyQueueWaitMs: 0,
       keyQueueOutcome: null,
       keyCapacityExhausted: false

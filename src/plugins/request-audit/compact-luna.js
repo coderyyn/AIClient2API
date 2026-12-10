@@ -33,8 +33,12 @@ export function compactAuditRecord(event, local429, luna) {
             attemptId, sequence, startedAt, providerType, providerUuidHash, plannedModel,
             outboundModel, upstreamResponseModel, status, httpStatus
         }));
+        // Keep only the queue diagnostics; the rest of routing stays out of the summary.
+        const queue = Object.fromEntries(['providerQueueWaitMs', 'providerQueueOutcome', 'keyQueueWaitMs', 'keyQueueOutcome']
+            .filter(key => event.routing?.[key] != null).map(key => [key, event.routing[key]]));
         return { schemaVersion, detailLevel: 'luna-summary', eventId, requestId, timestamp, beijingDate,
-            beijingHour, request, potluckKey, account, usage, cost, status, capture, response, attempts };
+            beijingHour, request, potluckKey, account, usage, cost, status, capture, response, attempts,
+            ...(Object.keys(queue).length ? { routing: queue } : {}) };
     }
     return local429 ? compactLocalRejection(event) : event;
 }
