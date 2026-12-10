@@ -422,12 +422,12 @@ export class CaptureSessionStore {
         };
     }
 
-    detailByRequestId(requestId) {
+    detailByRequestId(requestId, metadataOnly = false) {
         const row = this.one(
-            'SELECT sessionId FROM raw_capture_record WHERE requestId=? ORDER BY startedAt DESC,rowid DESC LIMIT 1',
+            'SELECT sessionId,savedBytes,expiresAt FROM raw_capture_record WHERE requestId=? ORDER BY startedAt DESC,rowid DESC LIMIT 1',
             requestId,
         );
-        return row ? this.detail(row.sessionId, requestId) : null;
+        return row ? metadataOnly ? { available: row.savedBytes > 0 && row.expiresAt > this.clock() } : this.detail(row.sessionId, requestId) : null;
     }
 
     detail(sessionId, requestId) {

@@ -191,6 +191,9 @@ export class GptRequestStore {
         bind('provider', filters.provider, 'provider = @provider');
         bind('model', filters.model, '(requested_model = @model OR planned_model = @model OR outbound_model = @model OR upstream_response_model = @model)');
         bind('outcome', filters.outcome, 'outcome = @outcome');
+        bind('httpStatus', filters.httpStatus, 'http_status = @httpStatus');
+        bind('errorClass', filters.errorClass, "json_extract(payload_json, '$.status.errorClass') = @errorClass");
+        bind('queueOutcome', filters.queueOutcome, "(json_extract(payload_json, '$.routing.providerQueueOutcome') = @queueOutcome OR json_extract(payload_json, '$.routing.keyQueueOutcome') = @queueOutcome)");
         bind('requestId', filters.requestId, 'request_id = @requestId');
         bind('clientIp', filters.clientIp, "json_extract(payload_json, '$.network.clientIp') = @clientIp");
         bind('path', filters.path, "json_extract(payload_json, '$.request.path') = @path");

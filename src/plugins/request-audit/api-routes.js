@@ -302,6 +302,9 @@ function parseQuery(requestUrl) {
         model: requestUrl.searchParams.get('model') || undefined,
         provider: requestUrl.searchParams.get('provider') || undefined,
         outcome: requestUrl.searchParams.get('outcome') || undefined,
+        httpStatus: requestUrl.searchParams.get('httpStatus') || undefined,
+        errorClass: requestUrl.searchParams.get('errorClass') || undefined,
+        queueOutcome: requestUrl.searchParams.get('queueOutcome') || undefined,
         credential: requestUrl.searchParams.get('credential') || undefined,
         modelMismatch: requestUrl.searchParams.get('modelMismatch') || undefined,
         cursor: requestUrl.searchParams.get('cursor') || undefined,
@@ -415,8 +418,9 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
         const events = aggregated ? [] : sqliteAvailable
             ? gptRequestStore.queryAll(summaryFilters)
             : await store.query({ ...summaryFilters, limit: 2000 });
-        const ids = aggregated ? gptRequestStore.queryRequestIds(summaryFilters) : requestIds(events.filter(event => captureStatus(event).status !== 'failed'));
-        const diagnostics = await materialized.readDiagnostics({ requestIds: ids });
+        const includeDiagnostics = requestUrl.searchParams.get('includeDiagnostics') === 'true';
+        const ids = !includeDiagnostics ? [] : aggregated ? gptRequestStore.queryRequestIds(summaryFilters) : requestIds(events.filter(event => captureStatus(event).status !== 'failed'));
+        const diagnostics = includeDiagnostics ? await materialized.readDiagnostics({ requestIds: ids }) : {};
         const freshness = await materialized.readFreshness();
         const captureFailures = gptRequestStore?.queryCaptureFailures?.(summaryFilters)
             || { count: events.filter(event => captureStatus(event).status === 'failed').length, requests: [] };
@@ -442,7 +446,7 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
     if (path === '/api/request-audit/requests') {
         if (gptRequestStore) {
             const result = gptRequestStore.query(filters);
-            const captureFailures = gptRequestStore.queryCaptureFailures?.(filters) || { count: 0, requests: [] };
+            const captureFailures = !filters.cursor ? gptRequestStore.queryCaptureFailures?.(filters) : undefined;
             const diagnostics = await materialized.readDiagnostics({ requestIds: requestIds(result.requests) });
             sendJson(res, 200, {
                 success: true,

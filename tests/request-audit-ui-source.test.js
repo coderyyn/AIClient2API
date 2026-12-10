@@ -3,6 +3,15 @@ import { readFileSync } from 'fs';
 describe('request audit workspace source', () => {
   const html = readFileSync('static/request-audit.html', 'utf8');
 
+  test('date input conversion preserves empty and invalid data without display labels', () => {
+    const source = html.slice(html.indexOf('    const localDatetimeToIso ='), html.indexOf('    const setDefaultTimeRange ='));
+    const convert = new Function(`${source}; return localDatetimeToIso;`)();
+    expect(convert('')).toBe('');
+    expect(convert(null)).toBe('');
+    expect(convert('invalid-date')).toBe('invalid-date');
+    expect(convert('2026-09-23T08:00:02Z')).toBe('2026-09-23T08:00:02.000Z');
+  });
+
   test('uses the Potluck design system and compact admin workspace layout', () => {
     expect(html).toContain('href="app/base.css"');
     expect(html).toContain('class="audit-navbar"');
@@ -28,6 +37,8 @@ describe('request audit workspace source', () => {
     expect(html).toContain('上游调用时间线');
     expect(html).toContain('失败详情');
     expect(html).toContain('上游失败 ${escapeHtml(upstreamStatus)}');
+    expect(html).toContain('缓存命中诊断');
+    expect(html).not.toContain('旧记录没有 attempt 明细');
     expect(html).toContain('上游错误原文');
     expect(html).toContain('attempt.errorMessage');
     // [turn-state-disabled 2026-09-23] expect(html).toContain('Turn-State');
@@ -52,6 +63,12 @@ describe('request audit workspace source', () => {
     expect(html).toContain('response.status === 401');
     expect(html).toContain('/login.html?returnUrl=');
     expect(html).toContain('loadKeyOptions();');
+    expect(html).toContain('/api/potluck/key-options');
+    expect(html).toContain('syncFilterUrl(params)');
+    expect(html).toContain('data-lazy-body');
+    expect(html).toContain('65536');
+    expect(html).toContain('node.inert = true');
+    expect(html).toContain("setAttribute('aria-pressed', String(theme === 'dark'))");
     expect(html).toContain("event.key === 'Escape'");
     expect(html).toContain("event.key === 'Tab'");
     expect(html).toContain('@media (max-width: 860px)');
@@ -76,5 +93,94 @@ describe('request audit workspace source', () => {
     expect(html).toContain('clientFirstOutputMs');
     expect(html).toContain('costDisplay');
     expect(html).toContain('modelEvidence');
+  });
+});
+
+
+describe('request audit executable rendering regressions', () => {
+  const html = readFileSync('static/request-audit.html', 'utf8');
+  const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+  const outcomeSource = html.slice(html.indexOf('    function outcomePill('), html.indexOf('    function modelEvidence('));
+  const outcomePill = new Function('escapeHtml', `${outcomeSource}; return outcomePill;`)(escapeHtml);
+
+  test.each([
+    [429, '429·边缘准入'],
+    [403, '403·准入租约缺失或无效'],
+    [503, '503·准入协调服务不可用'],
+    [null, '未记录·边缘准入拒绝']
+  ])('renders actual admission HTTP status %s', (httpStatus, label) => {
+    const rendered = outcomePill({status:{outcome:'admission_rejected', httpStatus}});
+    expect(rendered).toContain(`>${label}</span>`);
+    if (httpStatus !== 429) expect(rendered).not.toContain('429');
+  });
+
+  test('missing duration and other basic metrics are unrecorded while zero is preserved', () => {
+    const helpers = html.slice(html.indexOf('    const fmt ='), html.indexOf('    const pad2 ='));
+    const {formatDuration, fmt, fmtTokensM, fmtPct, fmtUsd, costDisplay} = new Function(`${helpers}; return {formatDuration, fmt, fmtTokensM, fmtPct, fmtUsd, costDisplay};`)();
+    for (const value of [null, undefined, '', NaN, -1]) expect(formatDuration(value)).toBe('未记录');
+    expect(formatDuration(0)).toBe('0ms');
+    for (const formatter of [fmt, fmtTokensM, fmtPct, fmtUsd]) expect(formatter(undefined)).toBe('未记录');
+    expect(costDisplay(undefined).main).toBe('未记录');
+  });
+
+  test('offers only bounded shortcuts and today, preserving manual time fields', () => {
+    expect([...html.slice(html.indexOf('id="timeHelp"'), html.indexOf('id="advancedFilters"')).matchAll(/data-range-minutes="(\d+)"/g)].map(m => Number(m[1]))).toEqual([20,60,360,1440]);
+    expect(html).toContain('data-range-today="true"');
+    expect(html).toContain('id="since"');
+    expect(html).toContain('id="until"');
+  });
+
+  // Execute the actual lazy-render functions with text-node append semantics.
+  function renderBody(value) {
+    const chunks = [];
+    const button = {hidden:false};
+    const node = {querySelector: selector => selector === 'pre' ? {append: text => chunks.push(text)} : button};
+    const document = {querySelector: () => node, createTextNode: text => text};
+    const source = html.slice(html.indexOf('    const lazyBodies ='), html.indexOf("    cap('detailDrawerContent').addEventListener('toggle'"));
+    const api = new Function('document', `${source}; return {capBody, loadBody};`)(document);
+    const markup = api.capBody(value);
+    expect(markup).toContain('按字符分段');
+    expect(markup).not.toContain('64KB');
+    expect(chunks).toEqual([]);
+    for (let i = 0; !button.hidden && i < 20; i++) api.loadBody('1');
+    expect(button.hidden).toBe(true);
+    for (const chunk of chunks) {
+      expect(Array.from(chunk).length).toBeLessThanOrEqual(65536);
+      expect(chunk.isWellFormed()).toBe(true);
+    }
+    return chunks;
+  }
+
+  test('expanded JSON retains two-space indentation', () => {
+    const value = {array:[{text:'中😀'},true],empty:{}};
+    expect(renderBody(value).join('')).toBe(JSON.stringify(value,null,2));
+  });
+
+  test('Chinese text spans character chunks without data loss', () => {
+    const value = {text:'中'.repeat(140000)};
+    const chunks = renderBody(value);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(JSON.parse(chunks.join(''))).toEqual(value);
+  });
+
+  test('emoji at JSON token and rendered chunk boundaries preserve surrogate pairs', () => {
+    const value = {text:'a'.repeat(16383) + '😀' + 'a'.repeat(49141) + '😀' + '尾'.repeat(70000)};
+    expect(JSON.parse(renderBody(value).join(''))).toEqual(value);
+    const raw = 'a'.repeat(65535) + '😀' + '尾';
+    const chunks = renderBody(raw);
+    expect(chunks[0]).toBe('a'.repeat(65535) + '😀');
+    expect(chunks.join('')).toBe(raw);
+  });
+
+  test('backslash escapes across token and rendered boundaries reassemble exactly', () => {
+    for (const padding of [16383, 65522]) {
+      const value = {text:'a'.repeat(padding) + String.fromCharCode(92) + 'n' + String.fromCharCode(0) + '中'.repeat(70000)};
+      const chunks = renderBody(value);
+      expect(JSON.parse(chunks.join(''))).toEqual(value);
+      if (padding === 65522) {
+        expect(chunks[0].endsWith(String.fromCharCode(92))).toBe(true);
+        expect(chunks[1].startsWith(String.fromCharCode(92))).toBe(true);
+      }
+    }
   });
 });

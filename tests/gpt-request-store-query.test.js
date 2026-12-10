@@ -47,6 +47,16 @@ describe('GPT request SQLite query filters', () => {
     });
   });
 
+  test('binds HTTP and JSON diagnostic filters without changing schema', () => {
+    const store = new GptRequestStore();
+    const {clauses, params} = store.buildFilter({httpStatus:429,errorClass:'LIMIT',queueOutcome:'timeout'});
+    expect(clauses.join(' ')).toContain('http_status = @httpStatus');
+    expect(clauses.join(' ')).toContain("$.status.errorClass");
+    expect(clauses.join(' ')).toContain("$.routing.providerQueueOutcome");
+    expect(clauses.join(' ')).toContain("$.routing.keyQueueOutcome");
+    expect(params).toEqual({httpStatus:429,errorClass:'LIMIT',queueOutcome:'timeout'});
+  });
+
   test('paginated query keeps the 100 default and 500 maximum', () => {
     const calls = [];
     const store = new GptRequestStore();

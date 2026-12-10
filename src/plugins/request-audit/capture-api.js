@@ -138,9 +138,10 @@ export async function handleCaptureSessionRoute(method, path, req, res) {
             const params = new URL(req.url, 'http://localhost').searchParams;
             const requestId = params.get('requestId');
             if (!requestId) throw invalid('缺少请求 ID');
-            const row = await controller.findRequest(requestId, params.get('timestamp'));
+            const metadataOnly = params.get('metadataOnly') === 'true';
+            const row = await controller.findRequest(requestId, params.get('timestamp'), metadataOnly);
             if (!row) throw invalid('未找到该请求的采集原文', 404);
-            send(200, presentDetail(row));
+            send(200, metadataOnly ? { available: row.available === true } : presentDetail(row));
         } else if (path === prefix && (method === 'POST' || method === 'GET')) {
             const session =
                 method === 'POST'

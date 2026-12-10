@@ -6,6 +6,7 @@
 import {
     createKey,
     listKeys,
+    listKeyOptions,
     getKey,
     deleteKey,
     updateKeyLimit,
@@ -897,6 +898,11 @@ export async function handlePotluckApiRoutes(method, path, req, res) {
                 message: `已重置 ${result.updated}/${result.total} 个 Key 的 Token 统计`,
                 data: result
             });
+            return true;
+        }
+
+        if (method === 'GET' && path === '/api/potluck/key-options') {
+            sendJson(res, 200, { success: true, data: { keys: listKeyOptions() } });
             return true;
         }
 

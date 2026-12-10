@@ -4,6 +4,7 @@ import path from 'path';
 import readline from 'readline';
 import { finished, pipeline } from 'stream/promises';
 import { constants as zlibConstants, createGunzip, createGzip } from 'zlib';
+const newestFirst = (a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')) || String(b.requestId || '').localeCompare(String(a.requestId || ''));
 
 function toDate(value) {
     const date = value instanceof Date ? value : new Date(value);
@@ -157,12 +158,22 @@ export class RequestAuditStore {
         const since = toDate(filters.since);
         const until = toDate(filters.until);
         const files = await this.listFiles({ since, until });
+        // Detail queries preserve newest-event semantics (including capture failures).
+        // Files within a UTC day can overlap after rotation, so inspect the entire
+        // matching day before skipping older days; first physical match is unsafe.
+        const singleRequest = Boolean(filters.requestId) && Number(filters.limit) === 1;
+        if (singleRequest) files.sort((a, b) => (auditFileTimeRange(b)?.end ?? Infinity) - (auditFileTimeRange(a)?.end ?? Infinity));
         const rows = [];
         const seenEventIds = new Set();
         const limit = Math.min(Math.max(Number(filters.limit) || 2000, 0), 2000);
         let scannedBytes = 0;
+        let scannedFiles = 0;
+        let newestTimestamp = -Infinity;
 
         for (const filePath of files) {
+            const range = auditFileTimeRange(filePath);
+            if (singleRequest && rows.length && range && range.end <= newestTimestamp) break;
+            scannedFiles += 1;
             try {
                 scannedBytes += Number((await fsp.stat(filePath)).size || 0);
                 for await (const event of this.readEvents(filePath)) {
@@ -170,16 +181,20 @@ export class RequestAuditStore {
                     if (event?.eventId && seenEventIds.has(event.eventId)) continue;
                     if (event?.eventId) seenEventIds.add(event.eventId);
                     rows.push(event);
-                    if (limit && rows.length >= limit) break;
+                    if (singleRequest) newestTimestamp = Math.max(newestTimestamp, toDate(event.timestamp)?.getTime() ?? -Infinity);
+                    // Keep a bounded newest-first result across all matching files.
+                    if (limit && rows.length > limit * 2) {
+                        rows.sort(newestFirst);
+                        rows.length = limit;
+                    }
                 }
             } catch (_error) {
                 continue;
             }
-            if (limit && rows.length >= limit) break;
         }
-        this.lastQueryStats = { scannedFiles: files.length, scannedBytes };
+        this.lastQueryStats = { scannedFiles, scannedBytes };
 
-        rows.sort((a, b) => String(a.timestamp || '').localeCompare(String(b.timestamp || '')));
+        rows.sort(newestFirst);
         return limit ? rows.slice(0, limit) : rows;
     }
 
@@ -321,9 +336,14 @@ export class RequestAuditStore {
         if (filters.requestId && event?.requestId !== filters.requestId) return false;
         if (filters.clientIp && event?.network?.clientIp !== filters.clientIp) return false;
         if (filters.path && event?.request?.path !== filters.path) return false;
-        if (filters.model && event?.request?.model !== filters.model) return false;
+        if (filters.model && !['model','requestedModel','plannedModel','outboundModel','upstreamResponseModel'].some(field => event?.request?.[field] === filters.model)) return false;
         if (filters.provider && event?.request?.toProvider !== filters.provider) return false;
         if (filters.outcome && event?.status?.outcome !== filters.outcome) return false;
+        if (filters.credential && event?.account?.providerUuidHash !== filters.credential) return false;
+        if (['true', '1', true].includes(filters.modelMismatch) && !event?.request?.modelMismatch) return false;
+        if (filters.httpStatus && Number(event?.status?.httpStatus) !== Number(filters.httpStatus)) return false;
+        if (filters.errorClass && event?.status?.errorClass !== filters.errorClass) return false;
+        if (filters.queueOutcome && ![event?.routing?.providerQueueOutcome, event?.routing?.keyQueueOutcome].includes(filters.queueOutcome)) return false;
         return true;
     }
 

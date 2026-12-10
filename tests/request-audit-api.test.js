@@ -8,7 +8,7 @@ describe('request audit api aggregation', () => {
     const queryRequestIds = jest.fn(() => ['only']);
     setGptRequestStore({ querySummary, queryAll, queryRequestIds });
     try {
-      const payload = await callRoute('/api/request-audit/summary?keyHash=test&limit=20&cursor=ignored', {
+      const payload = await callRoute('/api/request-audit/summary?keyHash=test&limit=20&cursor=ignored&includeDiagnostics=true', {
         _requestAuditSkipAuth: true,
         _requestAuditStore: {},
         _requestAuditAnalysisStore: { readDiagnostics, readFreshness: async () => ({ status: 'fresh' }) }
@@ -22,6 +22,43 @@ describe('request audit api aggregation', () => {
       expect(payload.data.diagnosticsSummary).toEqual({ fixture: 1 });
       expect(payload.data.meta.complete).toBe(true);
     } finally { setGptRequestStore(null); }
+  });
+
+  test('summary skips request IDs and diagnostics unless explicitly requested', async () => {
+    const queryRequestIds = jest.fn(() => { throw new Error('unexpected ID scan'); });
+    const readDiagnostics = jest.fn(() => { throw new Error('unexpected diagnostics'); });
+    setGptRequestStore({ querySummary: () => buildAuditSummary([]), queryRequestIds });
+    try {
+      const payload = await callRoute('/api/request-audit/summary', {
+        _requestAuditSkipAuth: true, _requestAuditStore: {},
+        _requestAuditAnalysisStore: { readDiagnostics, readFreshness: async () => ({status:'missing'}) }
+      });
+      expect(queryRequestIds).not.toHaveBeenCalled(); expect(readDiagnostics).not.toHaveBeenCalled();
+      expect(payload.data.diagnosticsSummary).toEqual({});
+    } finally { setGptRequestStore(null); }
+  });
+
+  test('cursor pages skip capture failure scan and pass the additional filters', async () => {
+    const query = jest.fn(() => ({requests:[],nextCursor:null})), queryCaptureFailures = jest.fn();
+    setGptRequestStore({ query, queryCaptureFailures });
+    try {
+      await callRoute('/api/request-audit/requests?cursor=page2&httpStatus=429&errorClass=LIMIT&queueOutcome=timeout', {
+        _requestAuditSkipAuth:true, _requestAuditStore:{},
+        _requestAuditAnalysisStore:{readDiagnostics:async()=>({})}
+      });
+      expect(queryCaptureFailures).not.toHaveBeenCalled();
+      expect(query).toHaveBeenCalledWith(expect.objectContaining({httpStatus:'429',errorClass:'LIMIT',queueOutcome:'timeout'}));
+    } finally { setGptRequestStore(null); }
+  });
+
+  test('single request uses JSONL fallback without time bounds', async () => {
+    const query = jest.fn(async () => [{requestId:'legacy',detailLevel:'compact'}]);
+    const payload = await callRoute('/api/request-audit/requests/legacy?since=2099-01-01', {
+      _requestAuditSkipAuth:true, _requestAuditStore:{query},
+      _requestAuditAnalysisStore:{readDiagnostics:async()=>({})}
+    });
+    expect(query).toHaveBeenCalledWith({requestId:'legacy',limit:1});
+    expect(payload.data.request.requestId).toBe('legacy');
   });
 
   test('summarizes usage models accounts and context sections', () => {
@@ -133,7 +170,7 @@ describe('request audit api aggregation', () => {
   });
 
   test('summary includes analysis freshness and diagnostic counts', async () => {
-    const payload = await callRoute('/api/request-audit/summary', {
+    const payload = await callRoute('/api/request-audit/summary?includeDiagnostics=true', {
       _requestAuditSkipAuth: true,
       _requestAuditStore: {
         query: jest.fn(async () => [{ requestId: 'req-1', usage: { promptTokens: 1000, cachedTokens: 10 } }])

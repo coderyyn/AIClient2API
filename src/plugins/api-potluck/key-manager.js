@@ -2130,6 +2130,15 @@ async function createKeyUnlocked(name, dailyLimit, options) {
 /**
  * 获取所有 Key 列表
  */
+// Dropdown metadata only: no usage enrichment, rate snapshots, or ledger reads.
+export function listKeyOptions() {
+    ensureLoaded();
+    return Object.entries(keyStore.keys).map(([keyId, data]) => ({
+        keyRef: hashSecret(keyId), name: data.name || '未命名 Key', enabled: data.enabled !== false,
+        maskedKey: `${keyId.substring(0, 12)}...${keyId.substring(keyId.length - 4)}`
+    }));
+}
+
 export async function listKeys(options = {}) {
     ensureLoaded();
     const keys = [];

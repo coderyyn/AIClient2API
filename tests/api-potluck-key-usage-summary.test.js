@@ -35,6 +35,19 @@ afterEach(async () => {
 });
 
 describe('api potluck key usage summary', () => {
+    test('dropdown options expose only safe metadata without usage enrichment', async () => {
+        const { createKey, listKeyOptions } = await loadKeyManager();
+        const key = await createKey('Dropdown Synthetic',100);
+        const reads = jest.spyOn(fs, 'readFileSync');
+        reads.mockClear();
+        try {
+            const options = listKeyOptions();
+            expect(options).toEqual([{keyRef:expect.stringMatching(/^sha256:[a-f0-9]{16}$/),name:'Dropdown Synthetic',enabled:true,maskedKey:`${key.id.substring(0,12)}...${key.id.slice(-4)}`}]);
+            expect(JSON.stringify(options)).not.toContain(key.id);
+            expect(reads.mock.calls.some(([file])=> /ledger|usage-cache|model-usage/.test(String(file)))).toBe(false);
+        } finally { reads.mockRestore(); }
+    });
+
     test('optionally exposes an account daily and hourly timeline for quota-period estimation', async () => {
         jest.setSystemTime(new Date('2026-06-22T04:30:00.000Z'));
         const { createKey, incrementUsage, getAccountUsageSummary } = await loadKeyManager();

@@ -5,6 +5,46 @@ import zlib from 'zlib';
 import { RequestAuditStore } from '../src/plugins/request-audit/audit-store.js';
 
 describe('request audit store', () => {
+  test('fallback limits newest records after filtering credential, model mismatch and diagnostics', async () => {
+    const dir = fs.mkdtempSync(path.join(process.cwd(), '.audit-fallback-'));
+    try {
+      const store = new RequestAuditStore({dir});
+      for (let i=0;i<8;i++) await store.append({eventId:`e-${i}`,requestId:`r-${i}`,timestamp:`2026-12-01T00:00:0${i}.000Z`,
+        account:{providerUuidHash:i%2?'credential-a':'credential-b'},request:{model:'gpt-synthetic',outboundModel:'gpt-route',modelMismatch:true},
+        status:{outcome:'http_error',httpStatus:429,errorClass:'LIMIT'},routing:{keyQueueOutcome:'timeout'}});
+      const rows = await store.query({limit:2,credential:'credential-a',model:'gpt-route',modelMismatch:'true',httpStatus:429,errorClass:'LIMIT',queueOutcome:'timeout'});
+      expect(rows.map(row=>row.requestId)).toEqual(['r-7','r-5']);
+      expect(await store.query({modelMismatch:'true',credential:'absent'})).toEqual([]);
+    } finally { fs.rmSync(dir,{recursive:true}); }
+  });
+
+  test('single-request detail keeps newest duplicate across rotated files and skips older days', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'request-audit-detail-'));
+    try {
+      const store = new RequestAuditStore({dir});
+      const events = [
+        ['audit-2026-12-01.jsonl', [{requestId:'same',timestamp:'2026-12-01T01:00:00.000Z'}]],
+        ['audit-2026-12-02.jsonl', [
+          {requestId:'same',timestamp:'2026-12-02T01:00:00.000Z'},
+          {requestId:'same',timestamp:'2026-12-02T02:00:00.000Z'}]],
+        ['audit-2026-12-02.jsonl.20261202T030000000Z', [
+          {requestId:'same',timestamp:'2026-12-02T03:00:00.000Z',status:{outcome:'audit_capture_failed'}}]]
+      ];
+      for (const [name,rows] of events) fs.writeFileSync(path.join(dir,name),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+      const opened = [];
+      const readEvents = store.readEvents.bind(store);
+      store.readEvents = async function* (file) { opened.push(path.basename(file)); yield* readEvents(file); };
+      const rows = await store.query({requestId:'same',limit:1});
+      expect(rows[0].timestamp).toBe('2026-12-02T03:00:00.000Z');
+      expect(rows[0].status.outcome).toBe('audit_capture_failed');
+      expect(opened).toHaveLength(2);
+      expect(opened).not.toContain('audit-2026-12-01.jsonl');
+      expect(store.getLastQueryStats().scannedFiles).toBe(2);
+      expect(await store.query({requestId:'same'})).toHaveLength(4);
+      expect(await store.query({requestId:'absent',limit:1})).toEqual([]);
+    } finally { fs.rmSync(dir,{recursive:true}); }
+  });
+
   test('does not append a duplicate durable runtime event id', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'request-audit-event-id-'));
     const store = new RequestAuditStore({ dir });
@@ -163,7 +203,7 @@ describe('request audit store', () => {
     const store = new RequestAuditStore({ dir });
     const rows = await store.query({ since: '2026-07-02T00:00:00.000Z', until: '2026-07-03T00:00:00.000Z' });
 
-    expect(rows.map(row => row.eventId)).toEqual(['gzip', 'archive', 'shared']);
+    expect(rows.map(row => row.eventId)).toEqual(['shared', 'archive', 'gzip']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -276,6 +316,6 @@ describe('request audit store', () => {
       'audit-2026-08-23.jsonl',
       'audit-2026-08-24.jsonl'
     ]);
-    expect(rows.map(row => row.requestId)).toEqual(['first', 'second']);
+    expect(rows.map(row => row.requestId)).toEqual(['second', 'first']);
   });
 });

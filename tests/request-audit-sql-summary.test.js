@@ -20,6 +20,17 @@ describe('real SQLite audit aggregation and cursor pagination', () => {
   beforeEach(async () => { store = await new GptRequestStore({ dbPath: ':memory:' }).init(); });
   afterEach(() => store.close());
 
+  test('HTTP, errorClass and either queue layer filters preserve detail and summary parity', () => {
+    const rows = Array.from({length:8}, (_,i) => ({...event(i,100), status:{outcome:'http_error',httpStatus:i%2?429:400,errorClass:i%2?'LIMIT':'OTHER'}, routing:i<4?{keyQueueOutcome:'timeout'}:{providerQueueOutcome:'granted'}}));
+    store.appendBatch(rows);
+    for (const filters of [{httpStatus:'429'}, {errorClass:'LIMIT'}, {queueOutcome:'timeout'}, {httpStatus:429,errorClass:'LIMIT',queueOutcome:'granted'}]) {
+      const selected = store.queryAll(filters);
+      expect(selected.length).toBeGreaterThan(0);
+      expect(store.querySummary(filters).summary.requestCount).toBe(selected.length);
+      expect(store.query(filters).requests.map(r=>r.requestId)).toEqual(selected.slice().reverse().map(r=>r.requestId));
+    }
+  });
+
   test('SQL matches full-event summary across filters, costs, groups and exact percentiles', () => {
     const durations = [null, undefined, '', ' ', false, -1, 'bad', 0, 1, 999, '1000', 2500];
     store.appendBatch(Array.from({ length: 120 }, (_, i) => event(i, durations[i % durations.length])));

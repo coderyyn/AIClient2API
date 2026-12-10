@@ -91,6 +91,11 @@ test('a persisted session resumes after a worker restart and only serves the sel
         expect(list.requests.map((row) => row.requestId)).toEqual(['included']);
         expect(JSON.stringify(list)).not.toContain('example');
         expect((await request(endpoint + '/included')).json.data.clientOutput.error).toBe('example');
+        const read = jest.spyOn(capture.store,'readMember');
+        read.mockClear();
+        expect(await controller.findRequest('included',null,true)).toEqual({available:true});
+        expect(read).not.toHaveBeenCalled();
+        read.mockRestore();
         expect((await controller.findRequest('included')).httpStatus).toBe(400);
         const timestamp = new Date().toISOString();
         await oldStore.capture({requestId:'legacy',timestamp,originalRequestBody:{model:'test'}});

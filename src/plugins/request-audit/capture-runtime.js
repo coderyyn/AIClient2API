@@ -44,8 +44,11 @@ export function registerAuditCapture(config, event) {
 export function captureController(onStart, legacy) {
     return {
         status: () => openStore().status(),
-        async findRequest(requestId, timestamp) {
-            return openStore().detailByRequestId(requestId) ?? (await legacy?.(requestId, timestamp));
+        async findRequest(requestId, timestamp, metadataOnly = false) {
+            const row = openStore().detailByRequestId(requestId, metadataOnly);
+            if (row) return row;
+            const old = await legacy?.(requestId, timestamp);
+            return old && metadataOnly ? { available: !old.expired } : old;
         },
         list: (id, opts) => openStore().list(id, opts),
         detail: (id, requestId) => openStore().detail(id, requestId),

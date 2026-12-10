@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <style>
     :root {
-      color-scheme: light;
+
       --bg: #f4efe6;
       --bg-ink: #ebe1d1;
       --surface: #fffaf1;
@@ -49,7 +49,7 @@
       background:
         radial-gradient(circle at 12% 10%, rgba(15, 118, 110, .18), transparent 28rem),
         radial-gradient(circle at 88% 12%, rgba(196, 122, 17, .16), transparent 24rem),
-        linear-gradient(135deg, var(--bg) 0%, #f8f3ea 52%, var(--bg-ink) 100%);
+        linear-gradient(135deg, var(--bg), var(--bg-ink));
     }
 
     main {
@@ -298,7 +298,7 @@
       border: 1px solid var(--line);
       border-radius: var(--radius-md);
       background: rgba(217, 244, 238, .5);
-      color: #23423e;
+      color: var(--text-primary);
       line-height: 1.65;
     }
 
@@ -487,8 +487,8 @@
     }
 
     .pill.good { background: var(--primary-soft); color: var(--primary-strong); }
-    .pill.warn { background: #fff0c2; color: #7c4a03; }
-    .pill.bad { background: #f9d4cf; color: #8a2017; }
+    .pill.warn { background: var(--warning-15); color: var(--warning-color); }
+    .pill.bad { background: var(--danger-30); color: var(--danger-color); }
 
     .expand-btn {
       min-height: 34px;
@@ -622,6 +622,26 @@
       .metrics { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: 1fr; }
     }
+    /* Keep legacy detail selectors; map their colors to the active theme. */
+    :root { --bg: var(--bg-secondary); --bg-ink: var(--bg-tertiary); --surface: var(--bg-primary); --surface-strong: var(--bg-primary); --surface-muted: var(--bg-secondary); --text: var(--text-primary); --muted: var(--text-secondary); --line: var(--border-color); --line-strong: var(--border-color); --primary-strong: var(--primary-color); --primary-soft: var(--primary-10); --primary: var(--primary-color); }
+    [data-theme="dark"] { color-scheme: dark; }
+    [data-theme="light"] { color-scheme: light; }
+    .inline-actions { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; white-space: normal; }
+    .inline-actions .inline-filter { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+    .inline-filter { padding: 2px 4px; font-size: 11px; color: var(--primary-color); background: transparent; border: 1px solid var(--border-color); border-radius: 4px; cursor: pointer; }
+    .inline-filter { min-height: 0; box-shadow: none; }
+    .audit-value-filter { display: flex; align-items: center; gap: 4px; min-width: 0; }
+    .audit-value-filter > .audit-truncate { flex: 0 1 auto; }
+    .inline-filter-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 22px; width: 22px; height: 22px; min-height: 0; padding: 3px; border: 0; box-shadow: none; line-height: 1; }
+    .inline-filter-icon svg { width: 14px; height: 14px; pointer-events: none; }
+    .identity-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    @media (max-width: 860px) {
+      .mobile-request-card .inline-filter-icon { position: relative; }
+      .mobile-request-card .inline-filter-icon::after { content: ''; position: absolute; inset: -5px; }
+    }
+    .lazy-body pre { max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .mobile-stats-toggle { display: none; }
+    @media (max-width: 860px) { .stats-grid:not([data-expanded]) .stat-card:nth-child(n+4) { display: none; } .mobile-stats-toggle { display: inline-block; } }
     /* Potluck-aligned workspace */
     body { background: var(--bg-secondary); color: var(--text-primary); }
     main { width: 100%; margin: 0; padding: 0; }
@@ -662,7 +682,7 @@
     .card-head h2, .request-header h2 { margin: 0; font-size: 17px; }
     .request-card { overflow: hidden; }
     .request-header { padding: 18px 20px; border-bottom: 1px solid var(--border-color); }
-    .capture-failures { padding: 12px 20px; border-bottom: 1px solid var(--border-color); background: #fff4e8; color: #7c3c0b; font-size: 12px; line-height: 1.6; }
+    .capture-failures { padding: 12px 20px; border-bottom: 1px solid var(--border-color); background: var(--warning-15); color: var(--warning-color); font-size: 12px; line-height: 1.6; }
     .capture-failures[hidden] { display: none; }
     .request-table-wrap { overflow-x: auto; }
     .request-table { width: 100%; min-width: 1120px; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -697,6 +717,7 @@
     .audit-feedback { padding: 8px 16px; display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--text-secondary); }
     .audit-feedback.error { color: var(--danger-color); }
     .audit-feedback[hidden] { display: none; }
+    .stats-grid[hidden] { display: none; }
     .stats-grid[aria-busy="true"] { opacity: .55; }
     .row-open-btn { width: 100%; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
     .mobile-request-list { display: none; }
@@ -847,7 +868,7 @@
         <section class="filter-card" aria-label="请求筛选">
           <div class="primary-filters">
         <label>Potluck Key（可选）
-          <select id="keySelect">
+          <input id="keySearch" list="keyChoices" placeholder="搜索 Key 名称、掩码或 Hash" autocomplete="off"><datalist id="keyChoices"></datalist><select id="keySelect" hidden>
             <option value="">加载 key 列表中...</option>
           </select>
         </label>
@@ -855,15 +876,16 @@
           <input id="modelFilter" autocomplete="off" spellcheck="false" placeholder="全部模型">
         </label>
         <label>状态
-          <select id="outcome"><option value="">全部状态</option><option value="success">成功</option><option value="upstream_error">上游失败</option><option value="stream_error">流处理失败</option><option value="http_error">HTTP 错误</option><option value="semantic_failure">语义失败</option><option value="client_aborted">客户端取消</option></select>
+          <select id="outcome"><option value="">全部状态</option><option value="admission_rejected">边缘准入拒绝</option><option value="success">成功</option><option value="upstream_error">上游失败</option><option value="stream_error">流处理失败</option><option value="http_error">HTTP 错误</option><option value="semantic_failure">语义失败</option><option value="client_aborted">客户端取消</option></select>
         </label>
         <div class="time-presets" id="timeHelp" aria-label="时间范围快捷选择">
           <button class="preset-btn active" type="button" data-range-minutes="20">20 分钟</button>
           <button class="preset-btn" type="button" data-range-minutes="60">最近 1 小时</button>
-          <button class="preset-btn" type="button" data-range-today="true">今天</button>
+          <button class="preset-btn" type="button" data-range-minutes="360">最近 6 小时</button><button class="preset-btn" type="button" data-range-minutes="1440">最近 24 小时</button><button class="preset-btn" type="button" data-range-today="true">今天</button>
         </div>
         <button id="load" class="btn btn-primary" type="button"><i class="fas fa-filter"></i> 应用筛选</button>
           </div>
+          <button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button> <span id="timezoneLabel" class="muted mini"></span> <a href="/">返回管理台</a>
           <details id="advancedFilters" class="advanced-filter-panel">
             <summary>高级筛选</summary>
             <div class="advanced-grid">
@@ -871,8 +893,12 @@
                 <input id="keyInput" autocomplete="off" spellcheck="false" placeholder="仅在浏览器本地计算 hash">
                 <span id="keyHelp" class="field-help">查询 API 不接收完整 Key。</span>
               </label>
-              <label>开始时间<input id="since" type="datetime-local" autocomplete="off"></label>
-              <label>结束时间<input id="until" type="datetime-local" autocomplete="off"></label>
+              <label>开始时间<input id="since" step="1" type="datetime-local" autocomplete="off"></label>
+              <label>结束时间<input id="until" step="1" type="datetime-local" autocomplete="off"></label>
+              <label>Request ID<input id="requestId" autocomplete="off" placeholder="精确查询，不受时间窗限制"></label>
+              <label>HTTP 状态<input id="httpStatus" type="number" min="100" max="599" placeholder="如 429"></label>
+              <label>Error Class<input id="errorClass" autocomplete="off"></label>
+              <label>排队结果<select id="queueOutcome"><option value="">全部</option><option>direct</option><option>granted</option><option>timeout</option><option>cancelled</option><option>queue_full</option><option>coordination_lost</option></select></label>
               <label>客户端 IP<input id="clientIp" autocomplete="off" spellcheck="false" placeholder="119.123.77.234"></label>
               <label>原始 Path<input id="requestPath" autocomplete="off" spellcheck="false" placeholder="/openai-codex-oauth/v1/responses"></label>
               <label>凭据 Hash<input id="credential" autocomplete="off" spellcheck="false" placeholder="sha256:..."></label>
@@ -884,13 +910,14 @@
         </section>
 
         <div id="summaryFeedback" class="audit-feedback" role="status" hidden><span id="summaryMessage"></span><button id="retrySummary" class="btn btn-secondary" type="button" hidden>重试汇总</button></div>
+        <button class="btn btn-secondary mobile-stats-toggle" type="button" id="moreStats" aria-expanded="false">更多指标</button>
         <section class="stats-grid" aria-label="完整时间窗汇总">
-          <div class="stat-card"><div class="label">请求数</div><div class="value" id="requestCount">0</div><small id="successRate">成功率 —</small></div>
+          <div class="stat-card"><div class="label">请求数</div><div class="value" id="requestCount">0</div><small id="successRate">成功率 未记录</small></div>
           <div class="stat-card"><div class="label">输入 Tokens</div><div class="value" id="promptTokens">0.00M</div><small>完整筛选窗口</small></div>
           <div class="stat-card"><div class="label">缓存 Tokens</div><div class="value" id="cachedTokens">0.00M</div><small id="cacheHitRatio">缓存率 0.00%</small></div>
           <div class="stat-card"><div class="label">输出 Tokens</div><div class="value" id="completionTokens">0.00M</div><small id="totalTokens">总计 0.00M</small></div>
-          <div class="stat-card"><div class="label">总成本</div><div class="value" id="totalCost">—</div><small>USD · 完整窗口</small></div>
-          <div class="stat-card"><div class="label">平均延迟</div><div class="value" id="averageLatency">—</div><small id="p95Latency">P95 —</small></div>
+          <div class="stat-card"><div class="label">总成本</div><div class="value" id="totalCost">未记录</div><small>USD · 完整窗口</small></div>
+          <div class="stat-card"><div class="label">平均延迟</div><div class="value" id="averageLatency">未记录</div><small id="p95Latency">P95 未记录</small></div>
         </section>
 
         <section class="request-card" aria-label="逐请求明细">
@@ -954,7 +981,6 @@
   </main>
 
   <script>
-    const SECTION_ORDER = ['instructions', 'tools', 'conversation', 'attachments', 'metadata', 'cached_input', 'output', 'reasoning'];
     const SECTION_LABELS = {
       instructions: '系统 / 开发者指令',
       tools: '工具定义',
@@ -983,25 +1009,26 @@
     let potluckKeys = [];
     let rawCaptureState = null;
 
-    const fmt = value => Number(value || 0).toLocaleString('zh-CN');
-    const fmtTokensM = value => `${(Number(value || 0) / 1_000_000).toFixed(2)}M`;
+    const fmt = value => value == null ? '未记录' : Number(value).toLocaleString('zh-CN');
+    const fmtTokensM = value => value == null ? '未记录' : `${(Number(value) / 1_000_000).toFixed(2)}M`;
     const formatDuration = value => {
-      if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return '—';
+      if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return '未记录';
       const number = Number(value);
       const seconds = number / 1000;
-      if (!Number.isFinite(number) || number < 0) return '—';
+      if (!Number.isFinite(number) || number < 0) return '未记录';
       return number < 1000 ? `${Math.round(number)}ms` : `${seconds.toFixed(seconds < 100 ? 1 : 0)}s`;
     };
-    const fmtPct = value => `${(Number(value || 0) * 100).toFixed(2)}%`;
+    const fmtPct = value => value == null ? '未记录' : `${(Number(value) * 100).toFixed(2)}%`;
     const fmtUsd = value => {
+      if (value == null) return '未记录';
       const number = Number(value);
-      if (!Number.isFinite(number) || number < 0) return '—';
+      if (!Number.isFinite(number) || number < 0) return '未记录';
       if (number > 0 && number < 0.0001) return '<$0.0001';
       return `$${number.toFixed(4)}`;
     };
     const costDisplay = cost => {
       if (!cost || cost.pricingSource === 'missing' || Number(cost.missingPriceTokens || 0) > 0) {
-        return { main: '—', sub: '缺少价格', missing: true };
+        return { main: '未记录', sub: '缺少价格', missing: true };
       }
       return {
         main: fmtUsd(cost.usd),
@@ -1009,10 +1036,9 @@
         missing: false
       };
     };
-    const clamp01 = value => Math.max(0, Math.min(1, Number(value || 0)));
     const pad2 = value => String(value).padStart(2, '0');
     const shortTime = value => {
-      if (!value) return '';
+      if (!value) return '未记录';
       const date = new Date(value);
       if (Number.isNaN(date.getTime())) return value;
       return date.toLocaleString('zh-CN', { hour12: false });
@@ -1024,7 +1050,7 @@
     };
     const toDatetimeLocalValue = date => {
       const d = new Date(date);
-      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     };
     const localDatetimeToIso = value => {
       if (!value) return '';
@@ -1044,18 +1070,10 @@
       document.getElementById('since').value = toDatetimeLocalValue(since);
       document.getElementById('until').value = toDatetimeLocalValue(now);
     };
-    const keyRelatedNames = key => {
-      const names = Array.isArray(key.audit?.relatedNames) ? key.audit.relatedNames.filter(Boolean) : [];
-      if (names.length === 0) return '关联：暂无';
-      const shown = names.slice(0, 2).join('、');
-      return names.length > 2 ? `关联：${shown} 等 ${names.length} 个` : `关联：${shown}`;
-    };
     const keyOptionLabel = key => {
       const name = key.name || '未命名 key';
       const masked = key.maskedKey || key.id || '';
-      const usage = fmt(key.todayUsage || 0);
-      const cache = fmtPct(key.todayCacheHitRatio || 0);
-      return `${name} · ${masked} · ${keyRelatedNames(key)} · 今日 ${usage} 次 · 缓存 ${cache}`;
+      return `${name} · ${masked}`;
     };
 
     async function hashPotluckKeyLocally(value) {
@@ -1072,6 +1090,7 @@
     }
 
     async function buildParams() {
+      if (!document.getElementById('keySearch').reportValidity()) throw new Error('请从搜索结果中选择一个 Key');
       const params = new URLSearchParams();
       const selectedKeyHash = document.getElementById('keySelect').value.trim();
       const manualKey = document.getElementById('keyInput').value.trim();
@@ -1095,13 +1114,17 @@
       if (model) params.set('model', model);
       if (provider) params.set('provider', provider);
       if (outcome) params.set('outcome', outcome);
+      for (const id of ['requestId', 'httpStatus', 'errorClass', 'queueOutcome']) {
+        const value = document.getElementById(id).value.trim();
+        if (value) params.set(id, value);
+      }
       params.set('limit', document.getElementById('limit').value || '50');
       return params;
     }
 
     function renderKeySelect(keys = []) {
       const select = document.getElementById('keySelect');
-      const current = select.value;
+      const current = select.value || document.getElementById('keyInput').value.match(/^sha256:[a-f0-9]{16}$/i)?.[0] || '';
       select.innerHTML = '';
 
       const manual = document.createElement('option');
@@ -1119,8 +1142,11 @@
       }
 
       if (current) {
-        select.value = [...select.options].some(option => option.value === current) ? current : '';
+        if (![...select.options].some(option => option.value === current)) select.add(new Option(current, current));
+        select.value = current;
       }
+      document.getElementById('keyChoices').replaceChildren(...keys.map(key => new Option(keyOptionLabel(key), key.keyRef)));
+      document.getElementById('keySearch').value = select.value;
       renderCaptureKeys();
       if (rawCaptureState) renderCaptureSession(rawCaptureState);
     }
@@ -1136,9 +1162,9 @@
     let captureVersion = 0, detailVersion = 0, captureDetailOpen = false, startingCapture = false;
     const captureKeyHash = key => key.keyRef || key.audit?.keyHash;
     const keyName = key => [key.name || '未命名 Key', key.maskedKey].filter(Boolean).join(' · ');
-    const capReason = reason => captureReasons[reason] || String(reason || '—');
+    const capReason = reason => captureReasons[reason] || String(reason || '未记录');
     function capBytes(bytes) {
-      if (bytes == null) return '—';
+      if (bytes == null) return '未记录';
       const size = Number(bytes);
       for (const [unit, scale] of [['GiB', 2 ** 30], ['MiB', 2 ** 20], ['KiB', 1024]]) {
         if (size >= scale) return `${Number((size / scale).toFixed(2))} ${unit}`;
@@ -1203,7 +1229,7 @@
       const container = cap('captureRows');
       const activeId = container.contains(document.activeElement) && document.activeElement.dataset.captureId;
       container.innerHTML = rows.length ? `<div class="cap-row cap-row-heading" aria-hidden="true"><span>时间</span><span>模型</span><span>HTTP</span><span>采集结果</span><span>大小</span><span></span></div>`+
-        rows.map(r=>`<button class="cap-row" data-capture-id="${escapeHtml(r.requestId)}"><time>${escapeHtml(shortTime(r.createdAt))}</time><span>${escapeHtml(r.model || '—')}</span><span class="cap-http">${escapeHtml(r.statusCode ?? '—')}</span><span class="pill ${r.state === 'complete' ? 'good' : r.state === 'failed' ? 'bad' : 'warn'}">${escapeHtml(captureStates[r.state] || r.state || '未知')}</span><span>${capBytes(r.storedBytes)}</span><small>查看 ›</small></button>`).join('') : '<p class="muted">当前条件没有匹配请求</p>';
+        rows.map(r=>`<button class="cap-row" data-capture-id="${escapeHtml(r.requestId)}"><time>${escapeHtml(shortTime(r.createdAt))}</time><span>${escapeHtml(r.model || '未记录')}</span><span class="cap-http">${escapeHtml(r.statusCode ?? '未记录')}</span><span class="pill ${r.state === 'complete' ? 'good' : r.state === 'failed' ? 'bad' : 'warn'}">${escapeHtml(captureStates[r.state] || r.state || '未知')}</span><span>${capBytes(r.storedBytes)}</span><small>查看 ›</small></button>`).join('') : '<p class="muted">当前条件没有匹配请求</p>';
       if (activeId) Array.from(container.querySelectorAll('button')).find(b=>b.dataset.captureId===activeId)?.focus({preventScroll:true});
       cap('capturePageInfo').textContent = total ? `${fmt(captureOffset + 1)}–${fmt(captureOffset + rows.length)} / ${fmt(total)} 笔` : '0 笔';
       cap('capturePrev').disabled = captureOffset === 0;
@@ -1266,11 +1292,70 @@
 
 
 
-    const bodyText = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    function capBody(value, emptyLabel = '未采集') {
-      return value == null ? `<p class="muted">${emptyLabel}</p>` : `<pre>${escapeHtml(bodyText(value))}</pre>`;
+    const lazyBodies = new Map();
+    let lazyBodyId = 0;
+    // Count Unicode code points, keeping surrogate pairs together at both chunk boundaries.
+    function characterChunk(value, limit) {
+      let end = 0, characters = 0;
+      while (end < value.length && characters < limit) {
+        const code = value.codePointAt(end);
+        end += code > 0xffff ? 2 : 1;
+        characters++;
+      }
+      return { text: value.slice(0, end), rest: value.slice(end), characters };
     }
+    // Stream JSON tokens only after expansion. Large strings are escaped in small pieces.
+    function* jsonPieces(value, depth = 0) {
+      if (typeof value === 'string') {
+        yield '"';
+        let rest = value;
+        while (rest) {
+          const chunk = characterChunk(rest, 16384);
+          yield JSON.stringify(chunk.text).slice(1, -1);
+          rest = chunk.rest;
+        }
+        yield '"';
+      } else if (value && typeof value === 'object') {
+        const array = Array.isArray(value); yield array ? '[' : '{'; let first = true;
+        for (const key of Object.keys(value)) {
+          if (!first) yield ','; first = false;
+          yield '\n' + '  '.repeat(depth + 1);
+          if (!array) { yield* jsonPieces(key); yield ': '; }
+          yield* jsonPieces(value[key], depth + 1);
+        }
+        if (!first) yield '\n' + '  '.repeat(depth);
+        yield array ? ']' : '}';
+      } else yield JSON.stringify(value) ?? 'null';
+    }
+    function capBody(value, emptyLabel = '未采集') {
+      if (value == null) return `<p class="muted">${emptyLabel}</p>`;
+      const id = String(++lazyBodyId);
+      lazyBodies.set(id, { value, iterator: null, rest: '' });
+      return `<details class="lazy-body" data-lazy-body="${id}"><summary>展开原文（按字符分段，每段最多 65536 字符）</summary><pre></pre><button type="button" data-load-body="${id}">加载更多</button></details>`;
+    }
+    function loadBody(id) {
+      const state = lazyBodies.get(id), node = document.querySelector(`[data-lazy-body="${id}"]`);
+      if (!state || !node) return;
+      state.iterator ??= typeof state.value === 'string' ? (function* () { yield state.value; })() : jsonPieces(state.value);
+      let text = '', characters = 0, done = false;
+      while (characters < 65536) {
+        if (!state.rest) { const next = state.iterator.next(); if (next.done) { done = true; break; } state.rest = next.value; }
+        const chunk = characterChunk(state.rest, 65536 - characters);
+        text += chunk.text; state.rest = chunk.rest; characters += chunk.characters;
+      }
+      node.querySelector('pre').append(document.createTextNode(text));
+      node.querySelector('button').hidden = done;
+    }
+    cap('detailDrawerContent').addEventListener('toggle', event => {
+      const node = event.target;
+      if (node.matches('[data-lazy-body]') && node.open && !node.querySelector('pre').hasChildNodes()) loadBody(node.dataset.lazyBody);
+    }, true);
+    cap('detailDrawerContent').addEventListener('click', event => {
+      const button = event.target.closest('[data-load-body]');
+      if (button) loadBody(button.dataset.loadBody);
+    });
     function captureDetailHtml(d) {
+      lazyBodies.clear();
       const comparison = d.urlComparison || {};
       const labels = {same:'一致',equal:'一致',match:'一致',different:'不同',mismatch:'不同'};
       const urls = d.statusCode === 400 || comparison.clientUrl || comparison.upstreamUrl;
@@ -1284,7 +1369,7 @@
         ${parts.length ? `<h3>保存范围</h3>${parts.map(p=>`<p>${escapeHtml(p.direction)} · ${capBytes(p.storedBytes)} / ${capBytes(p.originalBytes)} · ${escapeHtml(capReason(p.reason))}</p>`).join('')}` : ''}
         <nav class="cap-mobile-tabs" aria-label="输入与输出">${['input','output'].map(t=>`<button class="cap-filter" data-body-tab="${t}" aria-pressed="${(t==='output')===(d.statusCode===400)}">${t==='input'?'输入':'输出'}</button>`).join('')}</nav>
         <div class="cap-pair"><section class="cap-input"><h3>客户端输入</h3>${capBody(d.clientInput,empty)}</section><section class="cap-output"><h3>客户端收到的响应</h3>${capBody(d.clientOutput,empty)}</section></div>
-        <h3>上游尝试</h3>${(d.attempts || []).map((a,i)=>`<details ${i===0?'open':''}><summary>第 ${i+1} 次尝试 · HTTP ${escapeHtml(a.statusCode ?? '未知')}</summary><div class="cap-pair"><section><h4>上游请求</h4>${capBody(a.input,empty)}</section><section><h4>上游响应</h4>${capBody(a.output,empty)}</section></div></details>`).join('') || '<p class="muted">无已记录的上游尝试</p>'}
+        <h3>上游尝试</h3>${(d.attempts || []).map((a,i)=>`<details><summary>第 ${i+1} 次尝试 · HTTP ${escapeHtml(a.statusCode ?? '未知')}</summary><div class="cap-pair"><section><h4>上游请求</h4>${capBody(a.input,empty)}</section><section><h4>上游响应</h4>${capBody(a.output,empty)}</section></div></details>`).join('') || '<p class="muted">无已记录的上游尝试</p>'}
         </article>`;
     }
     async function openCaptureDetail(button) {
@@ -1352,7 +1437,7 @@
     async function loadKeyOptions() {
       const select = document.getElementById('keySelect');
       try {
-        const result = await fetchJson('/api/potluck/keys', { auth: true });
+        const result = await fetchJson('/api/potluck/key-options', { auth: true });
         potluckKeys = result.data?.keys || [];
         renderKeySelect(potluckKeys);
         if (select.options.length <= 1) {
@@ -1384,10 +1469,10 @@
       document.getElementById('totalTokens').textContent = `总计 ${fmtTokensM(summary.totalTokens)}`;
       const windowCost = data.cost || {};
       const hasWindowCost = Number(windowCost.pricedRequestCount || 0) + Number(windowCost.estimatedRequestCount || 0) > 0;
-      document.getElementById('totalCost').textContent = hasWindowCost ? fmtUsd(windowCost.usd) : '—';
+      document.getElementById('totalCost').textContent = hasWindowCost ? fmtUsd(windowCost.usd) : '未记录';
       document.getElementById('cacheHitRatio').textContent = `缓存率 ${fmtPct(summary.cacheHitRatio)}`;
       const outcomes = data.outcomeCounts || {};
-      const successRate = Number(summary.requestCount || 0) > 0 ? Number(outcomes.success || 0) / Number(summary.requestCount) : 0;
+      const successRate = summary.requestCount == null || data.outcomeCounts == null ? null : Number(summary.requestCount || 0) > 0 ? Number(outcomes.success || 0) / Number(summary.requestCount) : 0;
       document.getElementById('successRate').textContent = `成功率 ${fmtPct(successRate)}`;
       document.getElementById('averageLatency').textContent = formatDuration(data.timing?.average);
       document.getElementById('p95Latency').textContent = `P95 ${formatDuration(data.timing?.p95)}`;
@@ -1413,38 +1498,29 @@
       node.innerHTML = `<span class="pill ${statusClass}">${escapeHtml(freshness.status)}</span> 生成于 ${escapeHtml(shortTime(freshness.generatedAt))}，延迟约 ${fmt(freshness.staleSeconds)} 秒。`;
     }
 
-    function normalizeRequestSections(event) {
-      const usage = event.usage || {};
-      const promptTokens = Number(usage.promptTokens || 0);
-      const totalBasis = Math.max(Number(usage.totalTokens || 0), promptTokens, 1);
-      const result = Object.fromEntries(SECTION_ORDER.map(id => [id, { tokens: 0, percentOfTotalContext: 0 }]));
-
-      for (const section of event.contextBreakdown?.sections || []) {
-        const id = section.id || 'metadata';
-        if (!result[id]) continue;
-        const tokens = Number(section.calibratedTokens ?? section.tokens ?? 0);
-        result[id].tokens += tokens;
-      }
-      result.output.tokens = Number(usage.completionTokens || 0);
-      result.reasoning.tokens = Number(usage.reasoningTokens || 0);
-      for (const id of SECTION_ORDER) {
-        result[id].percentOfTotalContext = Number(result[id].tokens || 0) / totalBasis;
-      }
-      return result;
-    }
-
     function outcomePill(event = {}) {
       const status = event.status || {};
       const failure = event.failure || {};
       const outcome = status.outcome || 'unknown';
       const httpStatus = status.httpStatus ?? '';
+      const code = status.errorClass || failure.code;
+      if (outcome === 'admission_rejected' || code === 'EDGE_ADMISSION_REJECTED') {
+        const label = Number(httpStatus) === 429 ? '429·边缘准入'
+          : Number(httpStatus) === 403 ? '403·准入租约缺失或无效'
+          : Number(httpStatus) === 503 ? '503·准入协调服务不可用'
+          : `${httpStatus || '未记录'}·边缘准入拒绝`;
+        return `<span class="pill warn">${escapeHtml(label)}</span>`;
+      }
+      if (Number(httpStatus) === 429 && code === 'PROVIDER_CONCURRENCY_EXHAUSTED') return '<span class="pill warn">429·号池并发</span>';
+      if (Number(httpStatus) === 429 && status.cooldownApplied === true) return '<span class="pill warn">429·账号冷却</span>';
+      if (Number(failure.upstreamHttpStatus) === 429) return '<span class="pill warn">上游 429</span>';
       if (outcome === 'success' && Number(httpStatus) < 400) return '<span class="pill good">成功</span>';
       if (outcome === 'upstream_error') {
-        const upstreamStatus = failure.upstreamHttpStatus ?? '-';
-        return `<span class="pill bad" title="外层 HTTP ${escapeHtml(httpStatus || '-')}">上游失败 ${escapeHtml(upstreamStatus)}</span>`;
+        const upstreamStatus = failure.upstreamHttpStatus ?? '未记录';
+        return `<span class="pill bad" title="外层 HTTP ${escapeHtml(httpStatus || '未记录')}">上游失败 ${escapeHtml(upstreamStatus)}</span>`;
       }
-      if (outcome === 'stream_error') return `<span class="pill bad">流处理失败</span>`;
-      if (Number(httpStatus) === 429 || status.cooldownApplied) return '<span class="pill warn">429 / cooldown</span>';
+      if (Number(httpStatus) === 429) return '<span class="pill warn">429·限流</span>';
+      if (outcome === 'stream_error') return '<span class="pill bad">流处理失败</span>';
       return `<span class="pill bad">${escapeHtml(outcome)} ${escapeHtml(httpStatus)}</span>`;
     }
 
@@ -1486,93 +1562,28 @@
     }
 
     function detailHtml(event) {
-      const usage = event.usage || {};
-      const cost = costDisplay(event.cost);
-      const sections = normalizeRequestSections(event);
+      const field = (label, value) => `<div class="detail-box"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? '未记录')}</strong></div>`;
+      const usage = event.usage || {}, routing = event.routing || {}, failure = event.failure || {};
+      const reduced = ['compact', 'local-rejection', 'luna-summary', 'luna-exception-summary'].includes(event.detailLevel);
+      const attempts = (event.attempts || []).map(attempt => `<div class="reason-item"><strong>#${escapeHtml(attempt.sequence)} ${escapeHtml(attempt.status || '未记录')}</strong><br><span>${escapeHtml(attempt.providerType || '未记录')} · ${escapeHtml(attempt.outboundModel || '未记录')} → ${escapeHtml(attempt.upstreamResponseModel || '未记录')} · HTTP ${escapeHtml(attempt.httpStatus ?? '未记录')} · ${formatDuration(attempt.durationMs)}</span>${attempt.errorCode || attempt.errorType || attempt.errorMessage ? `<p>${escapeHtml(attempt.errorCode || attempt.errorType || '')} · ${escapeHtml(attempt.errorMessage || '')}</p>` : ''}</div>`).join('');
+      const diagnosis = [
+        field('Error Class', event.status?.errorClass), field('失败 Code / Type', [failure.code, failure.type].filter(Boolean).join(' / ') || null),
+        field('失败详情 · 上游错误原文', failure.message), field('异常摘要原因', event.exceptionReason),
+        ...['provider','key'].map(kind => field(`${kind === 'key' ? 'Key' : '号池'}排队`, routing[kind+'QueueOutcome'] == null && routing[kind+'QueueWaitMs'] == null ? null : `${routing[kind+'QueueOutcome'] ?? '未记录'} · ${formatDuration(routing[kind+'QueueWaitMs'])}`)),
+        field('Provider RPM 拒绝', event.providerRpmRejections == null ? null : JSON.stringify(event.providerRpmRejections)),
+        field('Provider 策略拒绝', event.providerPolicyRejections == null ? null : JSON.stringify(event.providerPolicyRejections))
+      ].join('');
       const reasons = event.diagnosis?.reasons || [];
-      const models = modelEvidence(event);
-      const attempts = (event.attempts || []).map(attempt => `
-        <div class="reason-item">
-          <strong>#${escapeHtml(attempt.sequence)} ${escapeHtml(attempt.status || 'unknown')}</strong><br>
-          <span class="muted">${escapeHtml(attempt.providerType || '-')} · ${escapeHtml(attempt.outboundModel || '-')} → ${escapeHtml(attempt.upstreamResponseModel || '未知')} · HTTP ${escapeHtml(attempt.httpStatus ?? '-')} · ${formatDuration(attempt.durationMs)}</span>
-          ${attempt.errorCode || attempt.errorType || attempt.errorMessage ? `<br><span class="muted">${escapeHtml(attempt.errorCode || attempt.errorType || 'error')}${attempt.errorMessage ? ` · ${escapeHtml(attempt.errorMessage)}` : ''}${attempt.errorTruncated ? ' · 已截断' : ''}</span>` : ''}
-        </div>`).join('');
-      const failure = event.failure || null;
-      const failureHtml = failure ? `
-            <section class="detail-section">
-              <div>
-                <h3>失败详情</h3>
-                <div class="detail-grid">
-                  <div class="detail-box"><span>错误来源</span><strong>${escapeHtml(failure.source || '-')}</strong></div>
-                  <div class="detail-box"><span>上游 / 下游 HTTP</span><strong>${escapeHtml(failure.upstreamHttpStatus ?? '-')} / ${escapeHtml(event.response?.httpStatus ?? event.status?.httpStatus ?? '-')}</strong></div>
-                  <div class="detail-box"><span>Code / Type</span><strong>${escapeHtml(failure.code || '-')} / ${escapeHtml(failure.type || '-')}</strong></div>
-                  <div class="detail-box"><span>上游 Request ID</span><strong>${escapeHtml(failure.requestId || '-')}</strong></div>
-                  <div class="detail-box model-chain-box"><span>上游错误原文${failure.truncated ? '（已截断）' : ''}</span><strong>${escapeHtml(failure.message || '-')}</strong></div>
-                </div>
-              </div>
-            </section>` : '';
-      const rows = SECTION_ORDER.map(id => {
-        const item = sections[id] || { tokens: 0, percentOfTotalContext: 0 };
-        return `
-          <div class="context-row">
-            <span class="dot ${id}"></span>
-            <span>${SECTION_LABELS[id]}<div class="barline"><span class="${id}-fill" style="width:${clamp01(item.percentOfTotalContext) * 100}%"></span></div></span>
-            <strong>${fmt(item.tokens)}</strong>
-            <span class="pct muted">${fmtPct(item.percentOfTotalContext)}</span>
-          </div>`;
-      }).join('');
-
-      return `
-          <div class="detail-panel">
-            <section class="detail-section">
-                <div>
-                  <h3>单次请求 token 分类</h3>
-                  <div class="context-rows">${rows}</div>
-                </div>
-            </section>
-            ${failureHtml}
-            <section class="detail-section">
-                <div>
-                  <h3>可能原因</h3>
-                  <div class="reason-list">
-                    ${reasons.length ? reasons.map(reason => `<div class="reason-item"><strong>${escapeHtml(DIAGNOSTIC_LABELS[reason.code] || reason.code)}</strong><br><span class="muted">code=${escapeHtml(reason.code)} · severity=${escapeHtml(reason.severity || '-')}</span></div>`).join('') : '<div class="reason-item muted">暂无离线诊断；等待 analyzer 生成或调整时间窗后重试。</div>'}
-                  </div>
-                </div>
-            </section>
-            <section class="detail-section">
-                <div>
-                  <h3>上游调用时间线</h3>
-                  <div class="reason-list">${attempts || '<div class="reason-item muted">旧记录没有 attempt 明细。</div>'}</div>
-                </div>
-            </section>
-            <section class="detail-section">
-            <h3>路由、计费与安全元数据</h3>
-            <div class="detail-grid">
-              <div class="detail-box"><span>来源协议</span><strong>${escapeHtml(event.request?.fromProvider || '-')}</strong></div>
-              <div class="detail-box"><span>上游渠道</span><strong>${escapeHtml(event.request?.toProvider || '-')}</strong></div>
-              ${models.detail}
-              <div class="detail-box"><span>计费模型</span><strong>${escapeHtml(event.request?.billingModel || '未知')}</strong></div>
-              <div class="detail-box"><span>总成本</span><strong>${escapeHtml(cost.main)}</strong><small class="muted">${escapeHtml(cost.sub)}</small></div>
-              <div class="detail-box"><span>成本拆分</span><strong>${cost.missing ? '—' : `实际 ${escapeHtml(fmtUsd(event.cost?.actualUsd))} / 估算 ${escapeHtml(fmtUsd(event.cost?.estimatedUsd))}`}</strong></div>
-              <div class="detail-box"><span>价格版本</span><strong>${escapeHtml(event.cost?.pricingVersion || '-')}</strong><small class="muted">${escapeHtml(event.cost?.pricingSource || '-')} · ×${escapeHtml(event.cost?.priceMultiplier ?? 1)}</small></div>
-              ${/* [turn-state-disabled 2026-09-23] <div class="detail-box"><span>Turn-State</span><strong>${escapeHtml(event.turnState?.source || 'none')} / 请求 ${fmt(event.turnState?.requestLength)} B / 响应 ${fmt(event.turnState?.responseLength)} B / ${escapeHtml(event.turnState?.cacheOutcome || '未缓存')}</strong></div> */ ''}
-              <div class="detail-box"><span>Reasoning 参数</span><strong>${escapeHtml(event.parameters?.requestedReasoningEffort || '-')} → ${escapeHtml(event.parameters?.effectiveReasoningEffort || '-')}</strong></div>
-              <div class="detail-box"><span>Service tier</span><strong>${escapeHtml(event.parameters?.requestedServiceTier || '-')} → ${escapeHtml(event.parameters?.effectiveServiceTier || '-')}</strong></div>
-              <div class="detail-box"><span>Reasoning</span><strong>${fmt(usage.reasoningTokens)}</strong></div>
-              <div class="detail-box"><span>是否流式</span><strong>${event.request?.stream ? '是' : '否'}</strong></div>
-              <div class="detail-box"><span>标准化 Path</span><strong>${escapeHtml(event.request?.normalizedPath || '-')}</strong></div>
-              <div class="detail-box"><span>Peer IP</span><strong>${escapeHtml(event.network?.peerIp || '-')}</strong></div>
-              <div class="detail-box"><span>IP 来源</span><strong>${escapeHtml(event.network?.clientIpSource || '-')}</strong></div>
-              <div class="detail-box"><span>响应字节</span><strong>${fmt(event.response?.bytes)}</strong></div>
-              <div class="detail-box"><span>图片结果</span><strong>${event.response?.hasImageResult === true ? '有' : event.response?.hasImageResult === false ? '无' : '不适用'}</strong></div>
-              <div class="detail-box"><span>下游 HTTP 状态</span><strong>${escapeHtml(event.response?.httpStatus ?? event.status?.httpStatus ?? '-')}</strong></div>
-              <div class="detail-box"><span>请求耗时</span><strong>${formatDuration(event.response?.durationMs)}</strong></div>
-              <div class="detail-box"><span>首个下游输出</span><strong>${formatDuration(event.runtime?.stages?.clientFirstOutputMs)}</strong></div>
-              <div class="detail-box"><span>Worker</span><strong>${escapeHtml(event.runtime?.workerId || '-')}</strong></div>
-              <div class="detail-box"><span>背压耗时</span><strong>${formatDuration(event.runtime?.backpressureMs)}</strong></div>
-            </div>
-            </section>
-          </div>`;
+      const sections = event.contextBreakdown?.sections;
+      const rows = sections?.length ? sections.map(section => `<div class="context-row"><span>${escapeHtml(SECTION_LABELS[section.id] || section.id)}</span><strong>${fmt(section.calibratedTokens ?? section.tokens)}</strong></div>`).join('') : '<p class="muted">Token 分类未记录</p>';
+      return `<div class="detail-panel">
+        <section class="detail-section"><h3>身份归属</h3><div class="detail-grid">${field('Potluck Key', event.potluckKey?.name)}${field('Key Hash',event.potluckKey?.hash)}${field('账号',event.account?.accountEmail || event.account?.providerNameDisplay)}${field('凭据 Hash',event.account?.providerUuidHash)}${field('Provider',event.request?.toProvider)}${field('归属状态',event.account?.attribution)}${modelEvidence(event).detail}</div><div class="identity-filters">${['key', 'account', 'model'].map(kind => identityFilter(event, kind, false)).join('')}</div></section>
+        <section class="detail-section"><h3>失败 / 限流 / 排队诊断</h3>${outcomePill(event)}<div class="detail-grid">${diagnosis}</div></section>
+        <section class="detail-section"><h3>上游调用时间线</h3><div class="reason-list">${attempts || `<p class="muted">${reduced ? '此精简格式未保留上游尝试明细' : '未记录上游尝试明细'}</p>`}</div></section>
+        <details class="detail-section"><summary>Token 与计费</summary><div class="detail-grid">${['promptTokens','cachedTokens','completionTokens','reasoningTokens','totalTokens'].map(key=>field(key,usage[key] == null ? null : fmt(usage[key]))).join('')}${field('缓存命中率',usage.cacheHitRatio == null ? null : fmtPct(usage.cacheHitRatio))}${field('成本', event.cost?.usd == null ? null : costDisplay(event.cost).main)}</div>${rows}</details>
+        <details class="detail-section"><summary>缓存命中诊断</summary>${reasons.map(reason=>`<p>${escapeHtml(DIAGNOSTIC_LABELS[reason.code] || reason.code)}</p>`).join('') || '<p class="muted">未记录离线诊断</p>'}</details>
+        <details class="detail-section"><summary>路由、计费与安全元数据</summary><div class="detail-grid">${field('Path',event.request?.path)}${field('客户端 IP',event.network?.clientIp)}${field('Worker',event.runtime?.workerId)}${field('HTTP',event.status?.httpStatus)}${field('耗时',formatDuration(event.response?.durationMs))}${field('首个下游输出',formatDuration(event.runtime?.stages?.clientFirstOutputMs))}${field('计费模型',event.request?.billingModel)}${field('价格版本',event.cost?.pricingVersion)}${field('Reasoning 参数',event.parameters?.effectiveReasoningEffort)}${field('Service tier',event.parameters?.effectiveServiceTier)}${field('响应字节',event.response?.bytes)}${field('是否流式',event.request?.stream == null ? null : event.request.stream ? '是' : '否')}${field('Peer IP',event.network?.peerIp)}${field('背压耗时',event.runtime?.backpressureMs == null ? null : formatDuration(event.runtime.backpressureMs))}${field('成本实际 / 估算',event.cost ? `${event.cost.actualUsd ?? '未记录'} / ${event.cost.estimatedUsd ?? '未记录'}` : null)}</div></details>
+      </div>`;
     }
 
     let lastDrawerTrigger = null;
@@ -1584,6 +1595,7 @@
           node.classList.remove('open');
           node.setAttribute('aria-hidden', 'true');
         });
+        document.querySelectorAll('main > .workspace, #captureWorkspace, .audit-navbar').forEach(node => node.inert = true);
         drawer.classList.add('open');
         drawer.setAttribute('aria-hidden', 'false');
         backdrop.classList.add('open');
@@ -1595,15 +1607,19 @@
         if (!document.querySelector('.drawer.open')) {
           backdrop.classList.remove('open');
           document.body.classList.remove('drawer-open');
+          document.querySelectorAll('main > .workspace, #captureWorkspace, .audit-navbar').forEach(node => node.inert = false);
           lastDrawerTrigger?.focus?.();
         }
       }
     }
 
     function openRequestDetail(event, trigger) {
+      detailVersion++;
+      lazyBodies.clear();
       cap('detailDrawerTitle').textContent = '请求详情';
       const detailNote = ({
         compact: ' · 本地限流，已保留精简明细',
+        'local-rejection': ' · 本地拒绝，已保留精简明细',
         'luna-summary': ' · Luna 请求摘要',
         'luna-exception-summary': ' · Luna 异常摘要，已计入该小时异常总数'
       })[event.detailLevel] || '';
@@ -1614,7 +1630,11 @@
         captureButton.type = 'button';
         captureButton.className = 'btn btn-secondary';
         captureButton.textContent = '查看采集原文';
-        document.getElementById('detailDrawerContent').appendChild(captureButton);
+        const probeVersion = detailVersion;
+        const probe = new URLSearchParams({requestId: event.requestId, timestamp: event.timestamp, metadataOnly: 'true'});
+        fetchJson('/api/request-audit/captured-request?' + probe, {cache:'no-store'}).then(result => {
+          if (probeVersion === detailVersion && result.data?.available) document.getElementById('detailDrawerContent').appendChild(captureButton);
+        }).catch(() => {});
         captureButton.addEventListener('click', async () => {
           const version = ++detailVersion;
           const params = new URLSearchParams({requestId:event.requestId, timestamp:event.timestamp});
@@ -1639,28 +1659,41 @@
 
     function listTime(value) {
       const date = new Date(value);
-      if (!value || !Number.isFinite(date.getTime())) return '—';
+      if (!value || !Number.isFinite(date.getTime())) return '未记录';
       return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+    }
+
+    function identityFilter(event, kind, icon = true) {
+      const [field, value, label] = {
+        key: ['keyInput', event.potluckKey?.hash, '只看此 Key'],
+        account: ['credential', event.account?.providerUuidHash, '只看此账号'],
+        model: ['modelFilter', event.request?.model || event.request?.requestedModel, '只看此模型']
+      }[kind];
+      if (!value) return '';
+      return `<button type="button" class="${icon ? 'inline-filter inline-filter-icon' : 'btn btn-secondary'}" data-filter="${field}" data-value="${escapeHtml(value)}" aria-label="${label}" title="${label}">${icon ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12L9 8.5V13l-2-1V8.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>' : label}</button>`;
     }
 
     function listModel(event) {
       const request = event.request || {};
       const requested = request.requestedModel || request.model;
       const outbound = request.outboundModel || request.actualModel;
-      const main = requested && outbound && requested !== outbound ? `${requested} → ${outbound}` : outbound || (requested ? `请求 ${requested}` : '—');
+      const main = requested && outbound && requested !== outbound ? `${requested} → ${outbound}` : outbound || (requested ? `请求 ${requested}` : '未记录');
       const known = [requested, request.plannedModel, outbound, request.upstreamResponseModel].filter(Boolean);
       const differs = request.modelMismatch || new Set(known).size > 1;
-      const note = [differs ? '路由差异' : '', !request.upstreamResponseModel ? '上游未报告' : ''].filter(Boolean).join(' · ');
-      return `<div class="audit-cell audit-model"><span class="audit-truncate" title="${escapeHtml(main)}">${escapeHtml(main)}</span>${note ? `<small class="audit-truncate" title="${escapeHtml(note)}">${escapeHtml(note)}</small>` : ''}</div>`;
+      const note = differs ? '路由差异' : '';
+      return `<div class="audit-cell audit-model"><div class="audit-value-filter"><span class="audit-truncate" title="${escapeHtml(main)}">${escapeHtml(main)}</span>${identityFilter(event, 'model')}</div>${note ? `<small class="audit-truncate" title="${escapeHtml(note)}">${escapeHtml(note)}</small>` : ''}</div>`;
     }
 
     function listTiming(event) {
-      return `<div class="audit-timing"><span>总 ${formatDuration(event.response?.durationMs)}</span><span class="muted" title="从请求开始至首个下游输出，非首 Token">/ 首出 ${formatDuration(event.runtime?.stages?.clientFirstOutputMs)}</span></div>`;
+      const routing = event.routing || {};
+      const waits = ['provider', 'key'].filter(kind => routing[kind + 'QueueOutcome'] || routing[kind + 'QueueWaitMs'] != null).map(kind => `${kind === 'key' ? 'Key' : '号池'}排队 ${formatDuration(routing[kind + 'QueueWaitMs'])}${routing[kind + 'QueueOutcome'] === 'timeout' ? ' · 超时' : ''}`).join(' / ');
+      return `<div class="audit-timing"><span>总 ${formatDuration(event.response?.durationMs)}</span><span class="muted" title="从请求开始至首个下游输出，非首 Token">/ 首出 ${formatDuration(event.runtime?.stages?.clientFirstOutputMs)}</span>${waits ? `<small>${escapeHtml(waits)}</small>` : ''}</div>`;
     }
 
     function listStatus(event) {
-      const error = event.status?.outcome !== 'success' ? event.failure?.errorType || event.failure?.errorCode || '' : '';
-      return `<div class="audit-cell">${outcomePill(event)}${error ? `<small class="audit-truncate" title="${escapeHtml(error)}">${escapeHtml(error)}</small>` : ''}</div>`;
+      const retries = Math.max(Number(event.status?.retryCount || 0), (event.attempts?.length || 0) - 1);
+      const error = event.status?.outcome !== 'success' ? event.failure?.type || event.failure?.code || event.status?.errorClass || '' : '';
+      return `<div class="audit-cell">${outcomePill(event)}${event.detailLevel ? `<small>${escapeHtml(event.detailLevel)}</small>` : ''}${retries > 0 ? `<small>重试 ${retries} 次</small>` : ''}${error ? `<small class="audit-truncate" title="${escapeHtml(error)}">${escapeHtml(error)}</small>` : ''}</div>`;
     }
 
     function renderRequests(requests) {
@@ -1671,7 +1704,7 @@
       mobile.innerHTML = '';
 
       if (!requests || requests.length === 0) {
-        const empty = '<div class="empty"><div><i class="fas fa-inbox fa-2x"></i><h3>当前筛选没有请求</h3><p>request-audit 已启用；可扩大时间范围或清除高级筛选。</p></div></div>';
+        const empty = '<div class="empty"><div><button type="button" data-reset>重置筛选</button><button type="button" data-expand>扩大到 24 小时</button><i class="fas fa-inbox fa-2x"></i><h3>当前筛选没有请求</h3><p>request-audit 已启用；可扩大时间范围或清除高级筛选。</p></div></div>';
         body.innerHTML = `<tr><td colspan="9">${empty}</td></tr>`;
         mobile.innerHTML = empty;
         return;
@@ -1689,17 +1722,21 @@
           : accountName
             ? (attribution === 'selected-not-sent' ? `${accountName}（未发出）` : accountName)
             : attribution === 'selected-not-sent' ? '已选凭据（账号不可解析）' : '未知账号';
-        const provider = event.request?.toProvider || '—';
+        const provider = event.request?.toProvider || '未记录';
         const key = event.potluckKey?.name || event.potluckKey?.prefix
           || (event.request?.fromProvider === 'gpt-diagnostics' ? '质量检测' : '未命名');
-        const providerHtml = `<div class="audit-cell"><span class="audit-truncate" title="${escapeHtml(account)}">${escapeHtml(account)}</span><small class="audit-truncate" title="${escapeHtml(provider)}">${escapeHtml(provider)}</small></div>`;
+        const providerHtml = `<div class="audit-cell"><div class="audit-value-filter"><span class="audit-truncate" title="${escapeHtml(account)}">${escapeHtml(account)}</span>${identityFilter(event, 'account')}</div><small class="audit-truncate" title="${escapeHtml(provider)}">${escapeHtml(provider)}</small></div>`;
+        const mobileView = matchMedia('(max-width: 860px)').matches;
+        const actions = event.requestId ? `<button type="button" class="inline-filter" data-copy="${escapeHtml(event.requestId)}">${escapeHtml(event.requestId.slice(0, 12))} · 复制</button>` : '';
+        const keyHtml = `<div class="audit-value-filter"><span class="audit-truncate" title="${escapeHtml(key)}">${escapeHtml(key)}</span>${identityFilter(event, 'key')}</div>`;
+        if (!mobileView) {
         const tr = document.createElement('tr');
         tr.tabIndex = 0;
         tr.dataset.index = String(index);
         tr.setAttribute('aria-label', `打开请求 ${event.requestId || index + 1} 详情`);
         tr.innerHTML = `
-          <td class="time-col" title="${escapeHtml(shortTime(event.timestamp))}">${escapeHtml(listTime(event.timestamp))}</td>
-          <td><span class="audit-truncate" title="${escapeHtml(key)}">${escapeHtml(key)}</span></td>
+          <td class="time-col" title="${escapeHtml(shortTime(event.timestamp))}">${escapeHtml(listTime(event.timestamp))}<div class="inline-actions">${actions}</div></td>
+          <td>${keyHtml}</td>
           <td>${providerHtml}</td>
           <td>${models}</td>
           <td class="input-col"><div class="audit-cell"><span>${fmt(usage.promptTokens)}</span><small>缓存 ${fmt(usage.cachedTokens)} · ${fmtPct(usage.cacheHitRatio)}</small></div></td>
@@ -1709,21 +1746,24 @@
           <td>${listStatus(event)}</td>
         `;
         const open = () => openRequestDetail(event, tr);
-        tr.addEventListener('click', open);
+        tr.addEventListener('click', e => { if (!e.target.closest('button')) open(); });
         tr.addEventListener('keydown', keyboardEvent => {
-          if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') { keyboardEvent.preventDefault(); open(); }
+          if (keyboardEvent.target === keyboardEvent.currentTarget && (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ')) { keyboardEvent.preventDefault(); open(); }
         });
         body.appendChild(tr);
+        } else {
         const card = document.createElement('article');
         card.className = 'mobile-request-card';
         card.tabIndex = 0;
         card.setAttribute('aria-label', `打开请求 ${event.requestId || index + 1} 详情`);
-        card.innerHTML = `<div class="mobile-card-head"><span class="audit-truncate">${escapeHtml(key)}</span>${listStatus(event)}</div><div class="mobile-card-row">${providerHtml}<span title="${escapeHtml(shortTime(event.timestamp))}">${escapeHtml(listTime(event.timestamp))}</span></div><div class="mobile-card-row">${models}</div><div class="mobile-card-row"><span>输入（含缓存） ${fmt(usage.promptTokens)} / 输出 ${fmt(usage.completionTokens)}</span><span>${escapeHtml(cost.main)} ${escapeHtml(costNote)}</span></div><div class="mobile-card-row"><span>缓存 ${fmt(usage.cachedTokens)} · ${fmtPct(usage.cacheHitRatio)}</span></div><div class="mobile-card-row">${listTiming(event)}</div>`;
-        card.addEventListener('click', () => openRequestDetail(event, card));
+        card.innerHTML = `<div class="mobile-card-head">${keyHtml}${listStatus(event)}</div><div class="mobile-card-row">${providerHtml}<span title="${escapeHtml(shortTime(event.timestamp))}">${escapeHtml(listTime(event.timestamp))}</span></div><div class="mobile-card-row">${models}</div><div class="mobile-card-row"><span>输入（含缓存） ${fmt(usage.promptTokens)} / 输出 ${fmt(usage.completionTokens)}</span><span>${escapeHtml(cost.main)} ${escapeHtml(costNote)}</span></div><div class="mobile-card-row"><span>缓存 ${fmt(usage.cachedTokens)} · ${fmtPct(usage.cacheHitRatio)}</span></div><div class="mobile-card-row">${listTiming(event)}</div>`;
+        card.addEventListener('click', e => { if (!e.target.closest('button')) openRequestDetail(event, card); });
         card.addEventListener('keydown', keyboardEvent => {
-          if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') { keyboardEvent.preventDefault(); openRequestDetail(event, card); }
+          if (keyboardEvent.target === keyboardEvent.currentTarget && (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ')) { keyboardEvent.preventDefault(); openRequestDetail(event, card); }
         });
+        card.insertAdjacentHTML('beforeend', `<div class="inline-actions">${actions}</div>`);
         mobile.appendChild(card);
+        }
       });
     }
 
@@ -1757,7 +1797,7 @@
       document.querySelector('main > .workspace').hidden = capture;
       document.getElementById('captureWorkspace').hidden = !capture;
       document.getElementById('openTools').setAttribute('aria-pressed', String(capture));
-      if (!capture) closeCaptureDrawer();
+      closeCaptureDrawer();
       const hash = capture ? '#capture' : '#audit';
       if (location.hash !== hash) history.replaceState(null, '', hash);
       if (capture && localStorage.getItem('authToken')) refreshCapturePage();
@@ -1807,12 +1847,15 @@
       queryFeedback('list', `正在加载第 ${target + 1} 页…`);
       updatePager();
       try {
-        const response = await fetchJson(`/api/request-audit/requests?${params}`, { signal: listController.signal });
+        const single = params.get('requestId');
+        const response = await fetchJson(single ? `/api/request-audit/requests/${encodeURIComponent(single)}` : `/api/request-audit/requests?${params}`, { signal: listController.signal });
         if (version !== listVersion || query !== queryVersion) return;
         const data = response.data || {};
+        if (single) { data.requests = data.request ? [data.request] : []; data.pagination = { supported: false }; }
         window.__auditRequests = data.requests || [];
         renderRequests(window.__auditRequests);
-        renderCaptureFailures(data.captureFailures);
+        if (data.captureFailures) renderCaptureFailures(data.captureFailures);
+        else if (target === 0) renderCaptureFailures();
         pageIndex = target;
         pageReady = true;
         paginationSupported = data.pagination?.supported ?? Object.hasOwn(data, 'nextCursor');
@@ -1841,6 +1884,8 @@
       summaryController?.abort();
       summaryController = new AbortController();
       const params = new URLSearchParams(queryParams);
+      if (params.has('requestId')) { document.querySelector('.stats-grid').setAttribute('aria-busy', 'false'); queryFeedback('summary', '按 Request ID 精确查询；汇总不适用。'); document.querySelector('.stats-grid').hidden = true; return; }
+      document.querySelector('.stats-grid').hidden = false;
       params.delete('limit');
       document.querySelector('.stats-grid').setAttribute('aria-busy', 'true');
       queryFeedback('summary', '正在计算当前窗口汇总；旧数值仅供参考…');
@@ -1873,16 +1918,17 @@
         const params = await buildParams();
         if (version !== queryVersion) return;
         const now = new Date().toISOString();
-        if (preset || !params.get('until') || params.get('until') > now) params.set('until', now);
+        if (preset || !params.get('until')) params.set('until', now);
         if (preset?.dataset.rangeMinutes) params.set('since', new Date(Date.parse(now) - Number(preset.dataset.rangeMinutes) * 60000).toISOString());
-        if (params.get('since') && params.get('since') >= params.get('until')) throw new Error('开始时间必须早于结束时间');
+        if (!params.has('requestId') && params.get('since') && params.get('since') >= params.get('until')) throw new Error('开始时间必须早于结束时间');
         queryParams = params;
+        syncFilterUrl(params);
         pageIndex = 0;
         pageCursors = [null];
         nextCursor = null;
         const selected = document.getElementById('keySelect');
         const keyText = selected.value ? selected.options[selected.selectedIndex]?.textContent?.split(' · ')[0] : params.has('keyHash') ? '指定 Key' : '全部 Key';
-        document.getElementById('windowLabel').textContent = `${shortTime(params.get('since')) || '不限开始时间'} 至 ${shortTime(params.get('until'))} · ${keyText}`;
+        document.getElementById('windowLabel').textContent = `${params.get('since') ? shortTime(params.get('since')) : '不限开始时间'} 至 ${shortTime(params.get('until'))} · ${keyText}`;
         await Promise.allSettled([loadPage(0), loadSummary()]);
       } catch (error) {
         if (version !== queryVersion) return;
@@ -1900,6 +1946,7 @@
     document.getElementById('openTools').addEventListener('click', event => showView('capture', event.currentTarget));
     function closeCaptureDrawer() {
       detailVersion++;
+      lazyBodies.clear();
       const drawer = document.querySelector('.drawer.open');
       if (drawer) setDrawer(drawer, false);
       if (captureDetailOpen) document.getElementById('detailDrawerContent').replaceChildren();
@@ -1921,6 +1968,7 @@
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
       }
     });
+    document.getElementById('moreStats').addEventListener('click', event => { const grid = document.querySelector('.stats-grid'); const expanded = grid.toggleAttribute('data-expanded'); event.currentTarget.setAttribute('aria-expanded', String(expanded)); });
     document.getElementById('load').addEventListener('click', () => loadAudit());
     document.getElementById('previousPage').addEventListener('click', () => loadPage(pageIndex - 1));
     document.getElementById('nextPage').addEventListener('click', () => loadPage(pageIndex + 1));
@@ -1952,30 +2000,66 @@
         setStatus('已选择全部 Key；也可在高级筛选中手动输入完整 Key。');
       }
     });
-    for (const id of ['keySelect', 'keyInput', 'modelFilter', 'outcome', 'since', 'until', 'clientIp', 'requestPath', 'credential', 'providerFilter', 'modelMismatch']) {
-      document.getElementById(id).addEventListener('change', () => loadAudit());
+    for (const input of document.querySelectorAll('.filter-card input')) input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); if (input.id === 'keySearch') input.dispatchEvent(new Event('change')); loadAudit(); }
+    });
+    for (const id of ['keySelect', 'outcome', 'modelMismatch', 'queueOutcome']) document.getElementById(id).addEventListener('change', loadAudit);
+    document.getElementById('keySearch').addEventListener('change', event => {
+      const value = event.target.value;
+      const key = potluckKeys.find(key => key.keyRef === value || key.name === value);
+      if (!value || key) { document.getElementById('keySelect').value = key?.keyRef || ''; document.getElementById('keyInput').value = ''; event.target.setCustomValidity(''); } else event.target.setCustomValidity('请从搜索结果中选择一个 Key');
+    });
+    matchMedia('(max-width: 860px)').addEventListener('change', () => { if (window.__auditRequests) renderRequests(window.__auditRequests); });
+    async function handleAuditAction(event) {
+      const action = event.target.closest('[data-copy], [data-filter], [data-reset], [data-expand]');
+      if (!action) return;
+      event.stopPropagation();
+      if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
+      if (action.hasAttribute('data-reset')) return resetFilters();
+      if (action.hasAttribute('data-expand')) { document.querySelector('[data-range-minutes="1440"]').click(); return; }
+      if (action.dataset.filter === 'keyInput') { document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); }
+      document.getElementById(action.dataset.filter).value = action.dataset.value;
+      if (action.closest('#detailDrawer')) setDrawer(document.getElementById('detailDrawer'), false);
+      loadAudit();
+    }
+    document.querySelector('.request-card').addEventListener('click', handleAuditAction);
+    document.getElementById('detailDrawer').addEventListener('click', handleAuditAction);
+    function resetFilters() {
+      for (const id of Object.keys(filterFields)) document.getElementById(filterFields[id]).value = '';
+      document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); document.getElementById('limit').value = '50';
+      document.querySelector('[data-range-minutes="20"]').click();
+    }
+    document.getElementById('resetFilters').addEventListener('click', resetFilters);
+    const filterFields = { since:'since', until:'until', keyHash:'keyInput', requestId:'requestId', model:'modelFilter', outcome:'outcome', httpStatus:'httpStatus', errorClass:'errorClass', queueOutcome:'queueOutcome', credential:'credential', provider:'providerFilter', clientIp:'clientIp', path:'requestPath', modelMismatch:'modelMismatch', limit:'limit' };
+    function syncFilterUrl(params) {
+      const clean = new URLSearchParams();
+      for (const name of Object.keys(filterFields)) if (params.has(name)) clean.set(name, params.get(name));
+      history.replaceState(null, '', `${location.pathname}?${clean}${location.hash}`);
     }
     function applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
       localStorage.setItem('theme', theme);
+      document.getElementById('themeToggle').setAttribute('aria-pressed', String(theme === 'dark'));
       document.getElementById('themeToggle').innerHTML = `<i class="fas fa-${theme === 'dark' ? 'sun' : 'moon'}"></i>`;
     }
     document.getElementById('themeToggle').addEventListener('click', () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'));
-    applyTheme(localStorage.getItem('theme') || 'light');
+    applyTheme(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 
     setDefaultTimeRange(20);
     const initialFilters = new URLSearchParams(location.search);
-    for (const id of ['credential', 'provider']) {
-      const value = initialFilters.get(id);
-      const input = document.getElementById(id === 'provider' ? 'providerFilter' : id);
-      if (value && input) input.value = value;
+    if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
+    for (const [name, id] of Object.entries(filterFields)) {
+      const value = initialFilters.get(name);
+      if (!value) continue;
+      if (name === 'since' || name === 'until') {
+        if (Number.isFinite(Date.parse(value))) document.getElementById(id).value = toDatetimeLocalValue(new Date(value));
+      } else if (name !== 'keyHash' || /^sha256:[a-f0-9]{16}$/i.test(value)) document.getElementById(id).value = value;
     }
-    for (const id of ['since', 'until']) {
-      const value = initialFilters.get(id);
-      if (value && Number.isFinite(Date.parse(value))) {
-        document.getElementById(id).value = toDatetimeLocalValue(new Date(value));
-      }
+    // A URL with only an end time uses the default window relative to that end.
+    if (!initialFilters.get('since') && Number.isFinite(Date.parse(initialFilters.get('until')))) {
+      document.getElementById('since').value = toDatetimeLocalValue(new Date(Date.parse(initialFilters.get('until')) - 20 * 60000));
     }
+    document.getElementById('timezoneLabel').textContent = `时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
