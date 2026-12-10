@@ -269,3 +269,39 @@ npx jest tests/edge-auth-service.test.js tests/edge-admission tests/request-hand
 ```
 
 清理复查：临时 Redis 容器 codex-weight-fix-redis 已 docker rm -f -v 删除，docker ps -a 名称过滤无结果；本轮 8 个 fix-*.log 已按绝对工作区路径逐个删除并复查不存在；最终 git diff --check 通过。
+
+## 生产事故修复（2026-12-10）
+
+范围：仅当前 worktree，基线 HEAD `edae754`；未 commit/push、SSH、生产操作或写入凭据。生产已回滚，本节是本地修复和测试证据，不代表已重新发布。
+
+### 根因与修改
+
+- 根因：`ensureLoaded()` 在外层加载 try 内调用同步原子写；`atomicWriteFileSync()` 使用 `writeFileSync(fd, ...)`，security-hardening 仅按路径授权，数字 fd 被解释为 configs 外路径而拒绝。异常进一步进入加载 catch，把整份 Key 存储替换成空对象。
+- 正常持久化：`persistIfDirty()` 使用 `atomicWriteFile()`，先以 configs 下临时路径调用 `fs.promises.open()`，再调用返回的 `FileHandle.writeFile()/sync()/close()`，最后路径 rename；没有调用被拦截的 `fs.writeFileSync(number)`。新增真实安全钩子测试同时执行 `updateKeyName()`，覆盖该异步落盘路径并断言 `persistencePending=false`。
+- `src/utils/file-lock.js:123`：同步原子写改成 `writeFileSync(tempPath, data, {encoding, mode, flag:'wx'})`，再以路径 `openSync(tempPath,'r+')`、fsync、close、rename；保留同目录原子替换、0600 和独占临时文件，未放宽任何安全钩子。关闭 fd 时也正确处理 fd=0。
+- `src/plugins/api-potluck/key-manager.js:1672`：在独立 try 中迁移副本；configs 下按路径写 `.pre-scheduling-<hash>.bak` 并核验备份内容；原子落盘成功后才替换待加载对象。迁移、备份或写盘失败只记录 error，继续 normalize 原始对象，下次进程启动再次尝试；不会把迁移副本留在内存。
+- `src/plugins/api-potluck/key-manager.js:1692`：先将已持久化数据赋给控制 Worker 的 keyStore，再发布配置同步；同步发布异常也单独记录 error，不再清空 Key 存储。
+- 仍只有 control / 单进程迁移写盘，execution 不迁移、不写文件，通过 `applyKeyStoreSyncEvent()` 更新已有内存。新增真实用例先将 execution 加载为旧配置，再验证迁移事件可更新 weight、并发和排队时间且不改变落盘内容。
+- 检查 `scheduling-policy.js` 与 `api-routes.js`：两者均无 `writeFile/openSync/atomicWrite/rename` 文件写调用；管理路由沿用 key-manager 的已有异步持久化入口，没有另一个新增 fd/越界写入口。
+
+### 一致性窗口与行为
+
+选择同等安全的同步路径方案，没有采用 30s deferred dirty 方案：迁移副本 → 备份核验 → 临时路径写入/fsync/rename → keyStore 赋值 → 同步事件，全部在一个同步调用中完成。控制 Worker 的请求事件不能在其间插入，因此没有新增的 30s/60s 调度等待窗口；对控制 Worker 可观察的内存/文件窗口是 0 个事件循环轮次。写盘失败则内存、文件都保留原配置，短期沿用旧并发/排队值，下一次启动重试。
+
+执行 Worker 原配置到新配置的间隔是现有 IPC 传输/应用时间；新启动 execution 若在 rename 后加载文件，会直接得到新值，已加载旧值的 execution 则由事件更新。edge-auth 的现有策略 watcher 默认 `EDGE_AUTH_POLICY_POLL_MS=1000`，健康事件循环下最多一个 1000ms 轮询周期加文件读取/策略应用耗时内切换；其间沿用旧策略。重启后的初次策略加载会直接读取新文件。
+
+不能把上述 1000ms 称为故障条件下的硬上界：文件系统挂起、进程暂停、IPC 不通或发布器异常时，没有可证明的有限最长时长。此次修复没有新增异步一致性延迟或放宽发布门禁；正式切流前必须确认 potluck Key 配置 epoch/revision 与所有 execution 收敛（`pendingWorkerCount=0`），并确认 edge-auth 已加载新策略。仅在该门禁满足、且接受健康运行时短暂沿用旧策略的条件下可切流；本次没有执行生产验证，不能把 IPC/edge 收敛写成生产已通过。
+
+### 真实 RED / GREEN 与回归
+
+新增 `tests/potluck-scheduling-security-hardening.test.js:10`，参数化测试名：`%s keeps the key store usable and respects durable configuration ordering`，模式为 success、write-failure（注入 rename 写盘失败）、backup-failure（备份目标为目录）、execution、publish-failure。每例独立 Node 子进程、真实导入 `security-hardening.js` 安装生产钩子，再从真实插件函数调用 `listKeys()` 触发 ensureLoaded，没有 mock 安全判定或 key-manager；为隔离 cwd 夹具，在启用钩子前预加载模块与原生 SQLite binding，ensureLoaded、同步/异步写入及配置应用均发生在钩子启用后。success 同时校验备份原文、文件迁移字段、事件记录、execution 应用和 edge-auth 策略读取。
+
+| 命令 | suites | tests passed / failed / skipped | 结果 |
+| --- | --- | --- | --- |
+| 修复前 `npx jest tests/potluck-scheduling-security-hardening.test.js --runInBand --silent` | 1 failed | 1 / 4 / 0 | RED；实际出现 `plugin_security_denied`、`fs.writeFileSync` target=`3`、`Failed to load key store`，Key 数量 0 而非 1；execution 场景通过 |
+| 修复后 `npx jest tests/potluck-scheduling-security-hardening.test.js tests/api-potluck-key-routing.test.js tests/potluck-scheduling-policy.test.js tests/file-lock-timeout-cleanup.test.js --runInBand --silent` | 4 passed | 39 / 0 / 0 | GREEN；最终含 execution sync、edge policy 和异步 FileHandle 写入断言，2.438s |
+| `npx jest tests/provider-pool- tests/antigravity- tests/runtime- --runInBand --testPathIgnorePatterns tests/runtime-usage-event-store.test.js --silent` | 65 passed / 1 skipped | 545 / 0 / 2 | 7.831s；runtime-openai-quota-redis 因未设置 QUOTA_TEST_REDIS_PORT 跳过两例；runtime-usage-event-store 按任务要求排除 |
+| `npx jest potluck edge-auth --runInBand --silent` | 24 passed | 256 / 0 / 0 | 25.477s；此前受 SQLite binding 影响的 persistence/usage 等套件现全部通过 |
+| `git diff --check` | - | - | 通过 |
+
+测试夹具均使用合成 Key；`.scheduling-hardening-*` 临时目录已由各测试 finally 清理，工作区 configs 下复查无残留。未启动长期进程，未使用远程服务或生产配置。

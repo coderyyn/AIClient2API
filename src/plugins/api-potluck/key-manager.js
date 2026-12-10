@@ -1669,18 +1669,34 @@ function ensureLoaded() {
     try {
         if (existsSync(KEYS_STORE_FILE)) {
             const content = readFileSync(KEYS_STORE_FILE, 'utf8');
-            const parsedStore = JSON.parse(content);
+            let parsedStore = JSON.parse(content);
+            let schedulingMigrationCommitted = false;
             if (process.env.RUNTIME_WORKER_ROLE !== 'execution') {
-                const changes = migrateSchedulingKeys(parsedStore);
-                if (changes.length) {
-                    const digest=crypto.createHash('sha256').update(content).digest('hex').slice(0,12);
-                    const backup=`${KEYS_STORE_FILE}.pre-scheduling-${digest}.bak`;
-                    if(!existsSync(backup)) writeFileSync(backup,content,{encoding:'utf8',mode:0o600,flag:'wx'});
-                    atomicWriteFileSync(KEYS_STORE_FILE,JSON.stringify(parsedStore),{encoding:'utf8',mode:0o600});
-                    publishKeyConfigSync('scheduling-weight-migration',mutationVersion,keyConfigRecordsFromKeys(normalizeStore(parsedStore).keys));
+                try {
+                    // Never mutate the loaded source until backup and atomic commit succeed.
+                    const migratedStore = JSON.parse(content);
+                    const changes = migrateSchedulingKeys(migratedStore);
+                    if (changes.length) {
+                        const digest = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
+                        const backup = `${KEYS_STORE_FILE}.pre-scheduling-${digest}.bak`;
+                        if (!existsSync(backup)) writeFileSync(backup, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+                        if (readFileSync(backup, 'utf8') !== content) throw new Error('Scheduling migration backup verification failed');
+                        atomicWriteFileSync(KEYS_STORE_FILE, JSON.stringify(migratedStore), { encoding: 'utf8', mode: 0o600 });
+                        parsedStore = migratedStore;
+                        schedulingMigrationCommitted = true;
+                    }
+                } catch (error) {
+                    logger.error('[API Potluck] Scheduling migration failed; loading original keys and retrying next startup:', error.message);
                 }
             }
             keyStore = normalizeStore(parsedStore);
+            if (schedulingMigrationCommitted) {
+                try {
+                    publishKeyConfigSync('scheduling-weight-migration', mutationVersion, keyConfigRecordsFromKeys(keyStore.keys));
+                } catch (error) {
+                    logger.error('[API Potluck] Scheduling migration config sync failed; durable keys remain loaded:', error.message);
+                }
+            }
             let usageStoreUnavailable = false;
             const safeLoadUsageHistory = (apiKey) => {
                 try {

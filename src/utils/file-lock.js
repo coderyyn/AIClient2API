@@ -120,15 +120,17 @@ export function atomicWriteFileSync(filePath, data, options = 'utf-8') {
     const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).substring(2, 7)}.tmp`;
     let fd;
     try {
-        fd = openSync(tempPath, 'w', mode);
-        writeFileSync(fd, data, encoding);
+        // Plugin security hooks authorize paths, not numeric descriptors. Keep
+        // exclusive creation and durability without passing an fd to writeFileSync.
+        writeFileSync(tempPath, data, { encoding, mode, flag: 'wx' });
+        fd = openSync(tempPath, 'r+');
         fsyncSync(fd);
         closeSync(fd);
         fd = null;
         renameSync(tempPath, filePath);
     } catch (error) {
         logger.error(`[FileLock] Atomic write failed for ${filePath}:`, error.message);
-        if (fd) {
+        if (fd !== undefined && fd !== null) {
             try { closeSync(fd); } catch (e) {}
         }
         try { unlinkSync(tempPath); } catch (e) {}
