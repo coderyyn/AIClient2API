@@ -4,6 +4,11 @@ const MAX_LOG_STRING_CHARS = 1000;
 const BASE64_LIKE_MIN_CHARS = 200;
 const EXPLICIT_BASE64_KEYS = new Set(['b64_json', 'base64']);
 
+// Potluck accepts either a hash or a secret in this legacy path segment.
+export function sanitizeRequestPathForLog(requestPath) {
+    return String(requestPath).split('?')[0].replace(/(\/api\/potluck\/keys\/)[^/]+/g, '$1[redacted]');
+}
+
 function hashPreview(bufferOrString) {
     return crypto.createHash('sha256').update(bufferOrString).digest('hex').slice(0, 16);
 }

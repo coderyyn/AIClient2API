@@ -28,6 +28,7 @@ jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: {
 } }));
 const mockHooks = jest.fn(async () => {});
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager: () => ({
+    isPublicRoute: (method, path) => method === 'GET' && path === '/api/potluckuser/usage',
     isPluginStaticPath: () => false, executeRoutes: async () => false,
     executeAuth: async () => ({ handled: false, authorized: true }),
     executeMiddleware: async () => ({ handled: false }), executeHook: mockHooks

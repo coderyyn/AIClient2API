@@ -32,6 +32,7 @@ jest.mock('../src/utils/grok-assets-proxy.js', () => ({ handleGrokAssetsProxy: j
 jest.mock('../src/core/config-manager.js', () => ({ PROMPT_LOG_FILENAME: null }));
 const mockAuditHook = jest.fn();
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager: () => ({
+    isPublicRoute: (method, path) => method === 'GET' && path === '/api/potluckuser/usage',
     isPluginStaticPath: () => false, getPluginByStaticPath: () => null,
     executeRoutes: async () => false, executeAuth: async () => ({ authorized: true }),
     executeMiddleware: async () => ({ handled: false }), executeHook: (...args) => mockAuditHook(...args)

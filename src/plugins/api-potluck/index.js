@@ -8,6 +8,7 @@
  * 4. 管理 API 接口
  */
 
+import { hashSecret } from '../request-audit/audit-event.js';
 import {
     createKey,
     listKeys,
@@ -263,6 +264,7 @@ const apiPotluckPlugin = {
         {
             method: '*',
             path: '/api/potluckuser',
+            public: true,
             handler: handlePotluckUserApiRoutes
         },
         {
@@ -409,7 +411,7 @@ const apiPotluckPlugin = {
         }
 
         // 认证成功，返回数据供后续使用
-        logger.info(`[API Potluck Plugin] Authorized with key: ${apiKey.substring(0, 12)}...`);
+        logger.info(`[API Potluck Plugin] Authorized with key hash: ${hashSecret(apiKey)}`);
         res.setHeader?.('X-Potluck-Quota-Mode', quota.mode || 'local-only');
         return {
             handled: false,

@@ -39,11 +39,12 @@ import requestContext, { accumulateRoutingWait, computeSelectionStages } from '.
 import { getProviderLeaseScope, setProviderLeaseKey, rollbackProviderLeases } from '../runtime/provider-lease-scope.js';
 import { PotluckKeyConcurrencyLimiter } from '../plugins/api-potluck/key-concurrency-limiter.js';
 import { buildGeminiSelectionDiagnostic } from '../utils/gemini-diagnostics.js';
+import { hashSecret } from '../plugins/request-audit/audit-event.js';
 
 // 瀛樺偍 ProviderPoolManager 瀹炰緥
 let providerPoolManager = null;
 const potluckKeyConcurrencyLimiter = new PotluckKeyConcurrencyLimiter({
-    onEvent: event => logger.info(`[Potluck Key Concurrency] ${event.event} key=${event.keyId} active=${event.active ?? 0} waiting=${event.waiting ?? 0}`)
+    onEvent: event => logger.info(`[Potluck Key Concurrency] ${event.event} keyHash=${hashSecret(event.keyId)} active=${event.active ?? 0} waiting=${event.waiting ?? 0}`)
 });
 
 function isCodexModelFallbackEligibleError(error) {

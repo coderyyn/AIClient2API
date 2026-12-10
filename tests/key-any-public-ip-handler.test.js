@@ -50,6 +50,7 @@ describe('per-key any-public-IP exemption in the application layer', () => {
             { version: '2026-10', source: 'synthetic', sourceSha256: '0'.repeat(64) }
         )));
         plugin = {
+            isPublicRoute: (method, path) => method === 'GET' && path === '/api/potluckuser/usage',
             isPluginStaticPath: () => false, getPluginByStaticPath: () => null,
             executeRoutes: jest.fn(async () => false), executeAuth: jest.fn(async () => ({ authorized: true })),
             executeMiddleware: async () => ({ handled: false }), executeHook: jest.fn(async () => {})

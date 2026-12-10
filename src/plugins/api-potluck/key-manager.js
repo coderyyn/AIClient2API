@@ -2123,7 +2123,7 @@ async function createKeyUnlocked(name, dailyLimit, options) {
     const result = await buildManagementMutationResult(targetVersion, keyData);
     publishPersistedKeyConfig(result, 'key-created', targetVersion);
 
-    logger.info(`[API Potluck] Created key: ${apiKey.substring(0, 12)}...`);
+    logger.info(`[API Potluck] Created key hash: ${hashSecret(apiKey)}`);
     return result;
 }
 
@@ -2218,7 +2218,7 @@ export async function deleteKey(keyId) {
         keyId
     });
     publishPersistedKeyConfig(result, 'key-deleted', targetVersion);
-    logger.info(`[API Potluck] Deleted key: ${keyId.substring(0, 12)}...`);
+    logger.info(`[API Potluck] Deleted key hash: ${hashSecret(keyId)}`);
     return result;
 }
 
@@ -2287,7 +2287,7 @@ export async function resetKeyTokenStats(keyId) {
     const targetVersion = markDirty();
     publishMonthlyUsd(keyId);
     const result = await buildManagementMutationResult(targetVersion, keyData);
-    logger.info(`[API Potluck] Reset token stats for key: ${keyId.substring(0, 12)}...`);
+    logger.info(`[API Potluck] Reset token stats for key hash: ${hashSecret(keyId)}`);
     return result;
 }
 

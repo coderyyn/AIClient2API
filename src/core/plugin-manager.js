@@ -15,9 +15,11 @@ import { existsSync } from 'fs';
 import path from 'path';
 import { performance } from 'node:perf_hooks';
 import requestContext from '../utils/context.js';
+import { checkAuth } from '../ui-modules/auth.js';
 import {
     auditSecurityEvent,
     isInsidePath,
+    isSafePluginRequestPath,
     scanPluginDirectory,
     validatePluginExport,
     validatePluginId
@@ -35,6 +37,26 @@ const USER_PLUGINS_DIR = path.join(process.cwd(), 'src', 'plugins-user');
 const DEFAULT_DISABLED_PLUGINS = ['api-potluck', 'ai-monitor', 'model-usage-stats', 'ip-node-proxy'];
 const PLUGIN_OPERATION_TIMEOUT_MS = 10000;
 const PLUGIN_MAX_ERROR_COUNT = 3;
+
+function routeMatches(route, method, requestPath) {
+    if (route.method !== '*' && route.method.toUpperCase() !== method) return false;
+    if (route.path instanceof RegExp) {
+        route.path.lastIndex = 0;
+        return route.path.test(requestPath);
+    }
+    return typeof route.path === 'string' && (requestPath === route.path || requestPath.startsWith(route.path + '/'));
+}
+
+function isPublicPluginRoute(plugin, route) {
+    return route.public === true && !!plugin._baseDir && isInsidePath(BUILTIN_PLUGINS_DIR, plugin._baseDir);
+}
+
+async function requirePluginManagementAuth(req, res) {
+    if (await checkAuth(req)) return true;
+    res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: false, error: { message: 'Unauthorized', code: 'UNAUTHORIZED' } }));
+    return false;
+}
 
 function normalizePluginFailure(pluginName, reason) {
     const message = reason instanceof Error
@@ -495,22 +517,24 @@ class PluginManager {
      * @param {Object} [config] - 当前请求配置
      * @returns {Promise<boolean>} - 是否已处理
      */
+    isPublicRoute(method, path) {
+        if (!isSafePluginRequestPath(path)) return false;
+        return this.getEnabledPlugins().some(plugin => Array.isArray(plugin.routes) &&
+            plugin.routes.some(route => routeMatches(route, method, path) && isPublicPluginRoute(plugin, route)));
+    }
+
     async executeRoutes(method, path, req, res, config) {
+        if (!isSafePluginRequestPath(req?.url || path) || !isSafePluginRequestPath(path)) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ success: false, error: { code: 'INVALID_PLUGIN_PATH' } }));
+            return true;
+        }
         for (const plugin of this.getEnabledPlugins()) {
             if (!Array.isArray(plugin.routes)) continue;
             
             for (const route of plugin.routes) {
-                const methodMatch = route.method === '*' || route.method.toUpperCase() === method;
-                if (!methodMatch) continue;
-                
-                let pathMatch = false;
-                if (route.path instanceof RegExp) {
-                    pathMatch = route.path.test(path);
-                } else if (typeof route.path === 'string') {
-                    pathMatch = path === route.path || path.startsWith(route.path + '/');
-                }
-                
-                if (pathMatch) {
+                if (routeMatches(route, method, path)) {
+                    if (!isPublicPluginRoute(plugin, route) && !await requirePluginManagementAuth(req, res)) return true;
                     try {
                         const handled = await this.executePluginOperation(
                             plugin,
@@ -543,17 +567,8 @@ class PluginManager {
             if (plugin._enabled || !Array.isArray(plugin.routes)) continue;
 
             for (const route of plugin.routes) {
-                const methodMatch = route.method === '*' || route.method.toUpperCase() === method;
-                if (!methodMatch) continue;
-
-                let pathMatch = false;
-                if (route.path instanceof RegExp) {
-                    pathMatch = route.path.test(path);
-                } else if (typeof route.path === 'string') {
-                    pathMatch = path === route.path || path.startsWith(route.path + '/');
-                }
-
-                if (pathMatch) {
+                if (routeMatches(route, method, path)) {
+                    if (!await requirePluginManagementAuth(req, res)) return true;
                     res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
                     res.end(JSON.stringify({
                         success: false,

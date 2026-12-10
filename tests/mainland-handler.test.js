@@ -44,7 +44,7 @@ describe('mainland rejection before provider and quota dispatch',()=>{
         const data=compileRanges([['114.114.114.0','114.114.114.255','CN'],['240e::','240e::ffff','CN']],{version:'2026-10',source:'synthetic',sourceSha256:'0'.repeat(64)});
         fs.writeFileSync(file,JSON.stringify(data));
         getClientIp.mockReturnValue({clientIp:'114.114.114.114',peerIp:'172.21.0.1',clientIpSource:'trusted-x-real-ip'});
-        plugin={isPluginStaticPath:()=>false,getPluginByStaticPath:()=>null,executeRoutes:jest.fn(async()=>false),executeAuth:jest.fn(async()=>({authorized:true})),executeMiddleware:async()=>({handled:false}),executeHook:jest.fn(async()=>{})};
+        plugin={isPublicRoute: (method, path) => method === 'GET' && path === '/api/potluckuser/usage',isPluginStaticPath:()=>false,getPluginByStaticPath:()=>null,executeRoutes:jest.fn(async()=>false),executeAuth:jest.fn(async()=>({authorized:true})),executeMiddleware:async()=>({handled:false}),executeHook:jest.fn(async()=>{})};
         getPluginManager.mockReturnValue(plugin);
         handleAPIRequests.mockImplementation(async(_m,_p,_q,res)=>{res.writeHead(200);res.end();return true;});
     });

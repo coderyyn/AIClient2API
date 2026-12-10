@@ -1,3 +1,4 @@
+import { sanitizeRequestPathForLog } from '../../utils/log-sanitizer.js';
 /**
  * API 大锅饭 - 管理 API 路由
  * 提供 Key 管理的 RESTful API
@@ -810,7 +811,7 @@ export async function handlePotluckApiRoutes(method, path, req, res) {
     if (!path.startsWith('/api/potluck')) {
         return false;
     }
-    logger.info('[API Potluck] Handling request:', method, path);
+    logger.info('[API Potluck] Handling request:', method, sanitizeRequestPathForLog(path));
     
     // 验证管理员权限
     const isAuthed = await checkAdminAuth(req);
@@ -1338,7 +1339,7 @@ export async function handlePotluckUserApiRoutes(method, path, req, res) {
     if (!path.startsWith('/api/potluckuser')) {
         return false;
     }
-    logger.info('[API Potluck User] Handling request:', method, path);
+    logger.info('[API Potluck User] Handling request:', method, sanitizeRequestPathForLog(path));
 
     try {
         // 从请求中提取 API Key

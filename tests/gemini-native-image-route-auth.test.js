@@ -63,6 +63,7 @@ jest.mock('../src/core/config-manager.js', () => ({
 }));
 
 const mockPluginManager = {
+    isPublicRoute: (method, path) => method === 'GET' && path === '/api/potluckuser/usage',
     isPluginStaticPath: jest.fn(() => false),
     getPluginByStaticPath: jest.fn(() => null),
     executeRoutes: jest.fn(async () => false),

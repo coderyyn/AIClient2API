@@ -1,3 +1,4 @@
+import { sanitizeRequestPathForLog } from '../utils/log-sanitizer.js';
 import { isEdgeAdmissionProtectedRequest } from '../utils/edge-admission-path.js';
 export { isEdgeAdmissionProtectedRequest } from '../utils/edge-admission-path.js';
 import { registerAuditCapture } from '../plugins/request-audit/capture-runtime.js';
@@ -7,6 +8,7 @@ import { requiresManagementAuthentication, isOnlinePluginInstallPath, onlinePlug
 import { checkAuth } from '../ui-modules/auth.js';
 import deepmerge from '../vendor/deepmerge/index.js';
 import logger from '../utils/logger.js';
+import { isSafePluginRequestPath } from '../core/plugin-security.js';
 import requestContext, { accumulateRoutingWait } from '../utils/context.js';
 import { handleError, getClientIp, getRequestBody } from '../utils/common.js';
 import { handleUIApiRequests, serveStaticFiles } from '../services/ui-manager.js';
@@ -338,6 +340,11 @@ export function createRequestHandler(config, providerPoolManager) {
                     requestUrl.pathname = path;
                 }
                 const method = req.method;
+                if (!isSafePluginRequestPath(req.url)) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: { code: 'INVALID_PLUGIN_PATH' } }));
+                    return;
+                }
                 // Must run before OPTIONS, static files, and plugin dispatch.
                 if (isOnlinePluginInstallPath(path) && !onlinePluginInstallationEnabled()) {
                     rejectOnlinePluginInstall(res); return;
@@ -453,6 +460,11 @@ export function createRequestHandler(config, providerPoolManager) {
                     // Serve static files for UI (除了登录页面需要认证)
                     // 检查是否是插件静态文件
                     const pluginManager = getPluginManager();
+                    if (isUIApiPath(path) && !pluginManager.isPublicRoute(method, path) && !await checkAuth(req)) {
+                        res.writeHead(401, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'Administrator login required' } }));
+                        return;
+                    }
                     const isPluginStatic = pluginManager.isPluginStaticPath(path);
                     
                     // 如果 UI 已禁用，拦截所有 UI 相关的静态资源请求
@@ -495,7 +507,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     if (uiHandled) return;
 
                     // logger.info(`\n${new Date().toLocaleString()}`);
-                    logger.debug(`[Server] Received request: ${req.method} http://${req.headers.host}${req.url}`);
+                    logger.debug(`[Server] Received request: ${method} ${sanitizeRequestPathForLog(path)}`);
 
                     // Health check endpoint
                     if (method === 'GET' && path === '/health') {

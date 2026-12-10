@@ -28,7 +28,11 @@ const RESERVED_ROUTE_PREFIXES = [
     '/api/update',
     '/api/oauth',
     '/api/access',
-    '/api/upload'
+    '/api/upload',
+    '/api/health',
+    '/api/help',
+    '/api/example',
+    '/api/grok/assets'
 ];
 
 export function auditSecurityEvent(event) {
@@ -155,9 +159,31 @@ function validateStaticPath(staticPath, pluginName) {
     }
 }
 
-function validateRoute(route, pluginName) {
+export function isSafePluginRequestPath(requestPath) {
+    if (typeof requestPath !== 'string') return false;
+    let decoded = requestPath.split('?')[0];
+    try {
+        for (let i = 0; i < 3; i++) {
+            const next = decodeURIComponent(decoded);
+            if (next === decoded) break;
+            decoded = next;
+        }
+    } catch {
+        return false;
+    }
+    return !/[\\\0]/.test(decoded) && !/%(?:2e|2f|5c|25)/i.test(decoded) &&
+        !decoded.split('/').some(segment => segment === '.' || segment === '..');
+}
+
+function validateRoute(route, pluginName, isUserPlugin) {
     if (!route || typeof route !== 'object') {
         throw new Error(`[Security Hardening] Plugin "${pluginName}" has invalid route`);
+    }
+    if (typeof route.method !== 'string' || !/^(?:\*|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i.test(route.method)) {
+        throw new Error(`[Security Hardening] Plugin "${pluginName}" route has invalid method`);
+    }
+    if (route.public !== undefined && typeof route.public !== 'boolean') {
+        throw new Error(`[Security Hardening] Plugin "${pluginName}" route.public must be a boolean`);
     }
     if (typeof route.handler !== 'function') {
         throw new Error(`[Security Hardening] Plugin "${pluginName}" route handler must be a function`);
@@ -165,8 +191,13 @@ function validateRoute(route, pluginName) {
     if (typeof route.path !== 'string') {
         throw new Error(`[Security Hardening] Plugin "${pluginName}" route path must be a string`);
     }
-    if (!route.path.startsWith('/api/') || route.path === '/api') {
+    if (!route.path.startsWith('/api/') || !/^\/api\/[A-Za-z0-9_/-]+$/.test(route.path) ||
+        route.path.slice(1).split('/').some(segment => !segment) || route.path.endsWith('/')) {
         throw new Error(`[Security Hardening] Plugin "${pluginName}" route must stay under a specific /api/* path`);
+    }
+    const reviewedAlias = !isUserPlugin && pluginName === 'api-potluck' && route.path === '/api/potluckuser';
+    if (route.public === true && !reviewedAlias && route.path !== `/api/${pluginName}` && !route.path.startsWith(`/api/${pluginName}/`)) {
+        throw new Error(`[Security Hardening] Public routes must use the plugin's own /api/${pluginName} namespace`);
     }
     if (RESERVED_ROUTE_PREFIXES.some(prefix => route.path === prefix || route.path.startsWith(prefix + '/'))) {
         throw new Error(`[Security Hardening] Plugin "${pluginName}" route conflicts with reserved API path: ${route.path}`);
@@ -194,7 +225,7 @@ export function validatePluginExport(plugin, directoryName, isUserPlugin = false
             throw new Error(`[Security Hardening] Plugin "${plugin.name}" routes must be an array`);
         }
         for (const route of plugin.routes) {
-            validateRoute(route, plugin.name);
+            validateRoute(route, plugin.name, isUserPlugin);
         }
     }
 }

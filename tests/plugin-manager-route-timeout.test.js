@@ -1,5 +1,8 @@
 import { PluginManager } from '../src/core/plugin-manager.js';
 
+// Preserve timeout assertions while exercising the now-private route as admin.
+jest.mock('../src/ui-modules/auth.js', () => ({ checkAuth: jest.fn(async () => true) }));
+
 function responseMock() {
     return {
         headersSent: false,
