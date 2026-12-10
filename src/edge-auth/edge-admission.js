@@ -165,6 +165,14 @@ local promotedAt=tonumber(redis.call('HGET',KEYS[1],'promotedAt') or created)
 return cjson.encode({status=status, keyHash=keyHash, requestId=requestId,waitedMs=math.max(0,promotedAt-created)})
 `;
 
+// Count expiry scores with the same clock that acquire/await/renew use. This
+// observation must not reap, claim, extend or promote any lease.
+const SUMMARY_SCRIPT = `
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+return {redis.call('ZCOUNT', KEYS[1], '(' .. now, '+inf'), redis.call('ZCOUNT', KEYS[2], '(' .. now, '+inf')}
+`;
+
 const RENEW_SCRIPT = `
 local time=redis.call('TIME');ARGV[1]=tostring(tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000))
 if redis.call('HGET', KEYS[1], 'keyHash') ~= ARGV[4] or redis.call('HGET', KEYS[1], 'status') ~= 'active' then return 0 end
@@ -302,10 +310,8 @@ export class EdgeAdmissionCoordinator {
             return { redis: true, leaseId, ...result, leaseTtlMs: this.leaseTtlMs };
         }
         const keys = this._keys(keyHash, '');
-        const [active, waiting] = await Promise.all([
-            this.redis.command(['ZCOUNT', keys.active, Date.now() + 1, '+inf'], { timeoutMs: this.redisTimeoutMs }),
-            this.redis.command(['ZCOUNT', keys.waiting, Date.now() + 1, '+inf'], { timeoutMs: this.redisTimeoutMs })
-        ]);
+        const [active, waiting] = await this._eval('edge-admission-summary-v1', SUMMARY_SCRIPT,
+            [keys.active, keys.waiting], []);
         return { redis: true, active: Number(active || 0), waiting: Number(waiting || 0) };
     }
 }

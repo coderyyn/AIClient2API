@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { jest } from '@jest/globals';
 import { EdgeAdmissionCoordinator } from '../src/edge-auth/edge-admission.js';
 import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
 
@@ -21,6 +22,43 @@ describeRedis('Edge Admission Lua with real Redis', () => {
         if (keys.length) await clients[0].command(['DEL', ...keys]);
         await Promise.all(clients.map(client => client.close()));
     });
+    test.each([-60000, 60000])('summary uses Redis expiry with a local clock offset of %i ms', async offsetMs => {
+        const [one] = coordinators;
+        const active = await one.tryAcquire('clock', policy, 'active');
+        const waiting = await one.tryAcquire('clock', policy, 'waiting');
+        const activeKey = `${namespace}:clock:active`;
+        const waitingKey = `${namespace}:clock:waiting`;
+        const membership = async () => Promise.all([activeKey, waitingKey].map(key => clients[0].command(['ZRANGE', key, 0, -1, 'WITHSCORES'])));
+        const readSummary = async () => {
+            const [seconds, micros] = await clients[0].command(['TIME']);
+            const redisNow = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+            const clock = jest.spyOn(Date, 'now').mockReturnValue(redisNow + offsetMs);
+            try { return await one.status('clock'); } finally { clock.mockRestore(); }
+        };
+
+        const initialMembership = await membership();
+        await expect(readSummary()).resolves.toEqual({ redis: true, active: 1, waiting: 1 });
+        expect(await membership()).toEqual(initialMembership);
+        expect(await clients[0].command(['ZSCORE', `${namespace}:clock:unclaimed`, active.leaseId])).not.toBeNull();
+
+        // Host timers can advance at a different rate from the Redis VM clock.
+        const expiryAt = Math.max(...initialMembership.map(entries => Number(entries[1])));
+        let redisNow = 0;
+        for (let attempt = 0; attempt < 200; attempt++) {
+            const [seconds, micros] = await clients[0].command(['TIME']);
+            redisNow = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+            if (redisNow > expiryAt) break;
+            await delay(25);
+        }
+        expect(redisNow).toBeGreaterThan(expiryAt);
+        expect(await clients[0].command(['EXISTS', `${namespace}:lease:${active.leaseId}`])).toBe(0);
+        await expect(active.release()).resolves.toBe(false);
+        // Waiting metadata retains its grace TTL, but its queue deadline is past.
+        expect(await clients[0].command(['EXISTS', `${namespace}:lease:${waiting.leaseId}`])).toBe(1);
+        await expect(readSummary()).resolves.toEqual({ redis: true, active: 0, waiting: 0 });
+        expect(await membership()).toEqual(initialMembership);
+    });
+
     test('direct admission reports zero wait; promoted waitedMs is stable across await and status',async()=>{
         const [one,two]=coordinators;
         const first=await one.tryAcquire('budget',policy,'first');
@@ -221,13 +259,18 @@ describeRedis('Edge Admission Lua with real Redis', () => {
         const live = await one.tryAcquire('key', policy, 'live');
         const oldDeadline = Number(await clients[0].command(['ZSCORE', `${namespace}:key:unclaimed`, ghost.leaseId]));
         await delay(30);
-        const beforePromotion = Date.now();
+        // Compare against Redis TIME: deadlines are written with the Redis clock, not the host clock.
+        const redisTimeMs = async () => {
+            const [seconds, micros] = await clients[0].command(['TIME']);
+            return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+        };
+        const beforePromotion = await redisTimeMs();
         await two.awaitLease('key', live.leaseId, 'live', { ...policy, edgeAdmissionConcurrencyLimit: 3 });
         const freshDeadline = Number(await clients[0].command(['ZSCORE', `${namespace}:key:unclaimed`, ghost.leaseId]));
         expect(freshDeadline).toBeGreaterThan(oldDeadline);
         expect(freshDeadline).toBeGreaterThanOrEqual(beforePromotion + 120);
         expect(await clients[0].command(['HGET', `${namespace}:lease:${ghost.leaseId}`, 'status'])).toBe('active');
-        await delay(160);
+        while (await redisTimeMs() <= freshDeadline) await delay(20);
         await one.tryAcquire('key', { ...policy, edgeAdmissionConcurrencyLimit: 3 }, 'next');
         expect(await clients[0].command(['EXISTS', `${namespace}:lease:${ghost.leaseId}`])).toBe(0);
         expect(one.metrics.unclaimedReaped).toBe(1);
