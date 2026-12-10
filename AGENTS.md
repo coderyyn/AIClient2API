@@ -4,7 +4,8 @@
 
 - Custom/private work lives on `yyn/customized-branch`.
 - Upstream strategy is soft hard-fork (decided 2026-07-06): do NOT spend effort keeping `origin/main` mergeable. Review the upstream log roughly quarterly and only cherry-pick protocol/security fixes that matter to the production deployment (Codex + Antigravity Gemini models). Re-evaluate a one-time merge only if upstream ships a needed major feature (new provider support, Codex protocol change).
-- Last upstream review baseline: `origin/main` `d91f950` (2026-10-27). Deliberately skipped then: Gemini 4 Argon (requires the CLI User-Agent, which carries the 2026-10-20 account-ban risk), the static free-tier model whitelist (contradicted by live account catalogs; local gating uses each account's fetched `availableModels`), and the live per-account model-availability UI.
+- Last upstream review baseline: `origin/main` `342f1ebc` (2026-12-10). Selected partial ports: Key log sanitization and log-download errors (`b9cf9a30`, `6f48fde0`), plugin route authentication/path boundaries (`f0ad3891`), Gemini stream termination/SSE tails (`1309f051`, relevant `344bbe8e`), and UTF-8 auth body decoding (`59f3a7f2`). Preserve local security-hardening, public Potluck routes, thoughtSignature empty blocks and provider scheduling customizations.
+- Explicitly excluded: system prompt override/append (`47248747`); new Gemini CLI User-Agent model additions (account risk); static free-tier whitelist and per-account model UI; full trusted-plugin/model-spec/quota refactors; optional Codex recovery/reasoning/retry changes. TOS persistence, quota parsing and dynamic catalog changes require a separate plan.
 - Treat request body limit from upstream `main` as baseline. Keep local-only features here: log stats/sanitization, image interface enhancements, provider weight, usage/cache observability, and future private customizations.
 
 ## Safety

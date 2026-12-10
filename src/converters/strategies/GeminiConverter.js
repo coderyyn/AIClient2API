@@ -28,6 +28,12 @@ import {
     streamStateManager
 } from '../../providers/openai/openai-responses-core.mjs';
 
+const GEMINI_ABORT_FINISH_REASONS = new Set([
+    'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', 'MALFORMED_RESPONSE',
+    'TOO_MANY_TOOL_CALLS', 'MISSING_THOUGHT_SIGNATURE', 'OTHER'
+]);
+const isGeminiAbortFinishReason = reason => GEMINI_ABORT_FINISH_REASONS.has(reason);
+
 /**
  * 修复 Gemini 返回的工具参数名称问题
  * Gemini 有时会使用不同的参数名称，需要映射到 Claude Code 期望的格式
@@ -472,14 +478,15 @@ export class GeminiConverter extends BaseConverter {
                 'MAX_TOKENS': 'length',
                 'SAFETY': 'content_filter',
                 'RECITATION': 'content_filter',
-                'OTHER': 'stop',
+                'OTHER': 'other',
                 'BLOCKLIST': 'content_filter',
                 'PROHIBITED_CONTENT': 'content_filter',
                 'SPII': 'content_filter',
-                'MALFORMED_FUNCTION_CALL': 'stop',
                 'MODEL_ARMOR': 'content_filter',
             };
-            finishReason = finishReasonMap[candidate.finishReason] || 'stop';
+            finishReason = isGeminiAbortFinishReason(candidate.finishReason)
+                ? candidate.finishReason.toLowerCase()
+                : finishReasonMap[candidate.finishReason] || 'stop';
             // 工具调用数据块本身必须保持 finish_reason=null；只在原生终止块上报告 tool_calls。
             if (finishReason === 'stop' && streamState.sawToolCall) {
                 finishReason = 'tool_calls';
@@ -747,7 +754,7 @@ export class GeminiConverter extends BaseConverter {
                     stopReason = 'other';
                     break;
                 default:
-                    stopReason = 'end_turn';
+                    stopReason = isGeminiAbortFinishReason(finishReason) ? finishReason.toLowerCase() : 'end_turn';
             }
         }
 
@@ -1646,7 +1653,19 @@ export class GeminiConverter extends BaseConverter {
                         },
                         total_tokens: geminiChunk.usageMetadata?.totalTokenCount || 0
                     });
-                    events.push(completedEvent);
+                    if (isGeminiAbortFinishReason(candidate.finishReason)) {
+                        events.push({
+                            type: 'response.failed',
+                            sequence_number: completedEvent.sequence_number,
+                            response: {
+                                ...completedEvent.response,
+                                status: 'failed',
+                                error: { code: candidate.finishReason, message: candidate.finishMessage || `Upstream ended with ${candidate.finishReason}` }
+                            }
+                        });
+                    } else {
+                        events.push(completedEvent);
+                    }
                     
                     // 如果有 usage 信息，更新最后一个事件
                     if (geminiChunk.usageMetadata && events.length > 0) {

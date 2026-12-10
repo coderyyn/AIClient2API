@@ -96,11 +96,12 @@ function throwIfGeminiResponseFailed(response, provider) {
     if (!failure) return;
     const error = new Error(`[${provider}] Upstream returned ${failure.code}.`);
     error.code = failure.code;
-    error.status = 502;
+    error.status = failure.status || 502;
     error.origin = 'upstream_response';
     error.skipErrorCount = true;
-    error.shouldSwitchCredential = true;
-    error.isGeminiMalformedFunctionCall = true;
+    error.shouldSwitchCredential = failure.retryable !== false;
+    error.skipRetry = failure.retryable === false;
+    error.isGeminiMalformedFunctionCall = failure.retryable !== false;
     throw error;
 }
 
@@ -2374,7 +2375,6 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 antigravityResponseModel = extractAntigravityResponseModel(nativeChunk)
                     || antigravityResponseModel;
             }
-            await ensureStreamResponseHeaders();
             
             // Extract text for logging purposes
             const chunkText = extractResponseText(nativeChunk, toProvider);
@@ -2482,6 +2482,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     // fullResponseJson += chunk.type+"\n";
                     if (!clientDisconnected.value && !res.writableEnded) {
                         try {
+                            await ensureStreamResponseHeaders();
                             markClientFirstOutput();
                             await writeWithBackpressure(res, `event: ${chunk.type}\n`);
                             anyDataSent = true;
@@ -2498,6 +2499,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 // fullResponseJson += JSON.stringify(chunk)+"\n\n";
                 if (!clientDisconnected.value && !res.writableEnded) {
                     try {
+                        await ensureStreamResponseHeaders();
                         markClientFirstOutput();
                         await writeWithBackpressure(res, `data: ${JSON.stringify(chunk)}\n\n`);
                         anyDataSent = true;

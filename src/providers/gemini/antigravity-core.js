@@ -903,19 +903,50 @@ function toGeminiApiResponse(envelope) {
     return compliantResponse;
 }
 
+function hasTerminalFinishReason(candidate) {
+    const reason = candidate?.finishReason;
+    return typeof reason === 'string' && Boolean(reason.trim()) && reason !== 'FINISH_REASON_UNSPECIFIED';
+}
+
 /** Validate Antigravity's native stream before the shared layer performs protocol conversion. */
 async function* normalizeAntigravityContentStream(stream) {
     let sawCandidate = false;
+    let terminalResponse;
+    let usageMetadata;
     let completed = false;
     let errorContext = '';
     let contextTruncated = false;
-    for await (const chunk of stream) {
+    let readError;
+    // Catch only iterator read failures, never errors from response normalization.
+    async function* readFrames() {
+        try {
+            yield* stream;
+        } catch (error) {
+            readError = error;
+        }
+    }
+    for await (const chunk of readFrames()) {
         const response = toGeminiApiResponse(chunk);
         if (!response) continue;
+        if (response.usageMetadata) usageMetadata = { ...usageMetadata, ...response.usageMetadata };
         if (Array.isArray(response.candidates) && response.candidates.length > 0) {
             sawCandidate = true;
-            completed ||= response.candidates.some(candidate =>
-                typeof candidate?.finishReason === 'string' && candidate.finishReason.trim().length > 0);
+            response.candidates = response.candidates.map(candidate => {
+                if (!candidate || hasTerminalFinishReason(candidate)) return candidate;
+                const { finishReason, ...pending } = candidate;
+                return pending;
+            });
+            if (terminalResponse) {
+                yield terminalResponse;
+                terminalResponse = undefined;
+            }
+            if (response.candidates.some(hasTerminalFinishReason)) {
+                completed = true;
+                // Preserve the local service contract: terminal content and its
+                // finishReason remain in one frame, enriched by any usage tail.
+                terminalResponse = response;
+                continue;
+            }
         }
         const text = getAntigravityStreamErrorText(response);
         if (text) {
@@ -923,18 +954,39 @@ async function* normalizeAntigravityContentStream(stream) {
             contextTruncated ||= context.length > ANTIGRAVITY_STREAM_ERROR_CONTEXT_CHARS;
             errorContext = context.slice(-ANTIGRAVITY_STREAM_ERROR_CONTEXT_CHARS);
         }
-        yield response;
+        // Metadata alone is not a completed generation. Keep it only once a
+        // candidate has appeared, so usage-only/empty streams fail explicitly.
+        if (sawCandidate && !terminalResponse) yield response;
     }
-    // Reached only on natural upstream EOF, not on iterator.return() / client cancellation.
-    if (sawCandidate && !completed) {
+    if (readError) {
+        // Explicit protocol/upstream errors remain failures. Setup errors before
+        // any candidate retain their original authentication / HTTP semantics.
+        if (readError.responseFailureCode || (!completed && !sawCandidate && !isRetryableNetworkError(readError))) throw readError;
+        if (completed) {
+            const code = typeof readError.code === 'string' && /^[A-Z0-9_]+$/.test(readError.code) ? readError.code : 'UNKNOWN';
+            logger.warn(`[Antigravity Stream] Upstream tail read failed (${code}); preserving the received finishReason and usage.`);
+        }
+    }
+    // Reached on upstream EOF or a failed transport tail, never on client cancellation.
+    if (terminalResponse) {
+        yield usageMetadata ? { ...terminalResponse, usageMetadata } : terminalResponse;
+        return;
+    }
+    if (!sawCandidate || !completed) {
         const text = errorContext.trim();
         const context = text
             ? `Upstream response (may be partial): ${contextTruncated ? '…' : ''}${text}\n`
             : 'No upstream explanation was provided. ';
-        throw createAntigravityResponseError(
+        const error = createAntigravityResponseError(
             `${context}Stream diagnostic: upstream ended without a completion reason (finishReason); the response is incomplete.`,
             'INCOMPLETE_UPSTREAM_STREAM'
         );
+        if (readError) error.cause = readError;
+        error.shouldSwitchCredential = true;
+        // Reuse the local bounded response-failure retry budget, not generic
+        // credential quarantine or the larger cross-provider retry allowance.
+        error.isGeminiMalformedFunctionCall = true;
+        throw error;
     }
 }
 
@@ -2221,6 +2273,8 @@ export class AntigravityApiService {
             ?? ANTIGRAVITY_STREAM_IDLE_TIMEOUT_MS;
         let idleTimer = null;
         let idleTimedOut = false;
+        let tailTimer;
+        let tailExpired = false;
 
         const clearIdleTimer = () => {
             if (idleTimer) {
@@ -2230,7 +2284,7 @@ export class AntigravityApiService {
         };
         const armIdleTimer = () => {
             clearIdleTimer();
-            if (!(idleTimeoutMs > 0)) return;
+            if (tailTimer || !(idleTimeoutMs > 0)) return;
             idleTimer = setTimeout(() => {
                 idleTimedOut = true;
                 logger.error(`[Antigravity Stream] No data received for ${idleTimeoutMs}ms, aborting stream.`);
@@ -2239,14 +2293,29 @@ export class AntigravityApiService {
             }, idleTimeoutMs);
         };
 
+        // 必须按底层字节到达重置 idle timer，而不是等待 readline 产出完整行。
+        // 否则持续传输但迟迟没有换行的大型 SSE/base64 帧会被误判为空闲。
+        const canObserveRawData = typeof stream?.on === 'function';
+        const onStreamData = () => armIdleTimer();
+        if (canObserveRawData) stream.on('data', onStreamData);
+
         const sseFields = /^(data|event|id|retry):/i;
         let buffer = [];
+        const parseFrame = (data) => {
+            try {
+                const parsed = JSON.parse(data);
+                if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') return parsed;
+            } catch (_) {
+                // Do not log raw frames: they may contain prompts, output, or opaque signatures.
+            }
+            throw createAntigravityResponseError('Invalid upstream SSE JSON frame.', 'INVALID_UPSTREAM_SSE');
+        };
         // 诊断用：统计实际读到的行，以及未能匹配任何分支而被丢弃的行。
         // 上游返回 HTTP 200 但内容不是标准 SSE（纯 JSON 错误体、HTML 错误页、空 body 等）时，
         // 原实现会静默丢弃且不产出任何 chunk，排查时完全看不到上游到底回了什么。
         let lineCount = 0;
         let yieldCount = 0;
-        const droppedLines = [];
+        let droppedLineCount = 0;
         // 上游偶尔不按 SSE 返回，而是直接吐一个 pretty-printed 的 JSON 数组
         // （`[{"response":{...}},{...}]`，逐行折行、无 `data: ` 前缀）。
         // 这里保留全量原始文本，SSE 分支一无所获时回退按 JSON 解析。
@@ -2261,36 +2330,42 @@ export class AntigravityApiService {
             }
             rawLines.push(line);
         };
-        const canObserveRawData = typeof stream?.on === 'function';
-        const onStreamData = () => armIdleTimer();
-        if (canObserveRawData) stream.on('data', onStreamData);
         try {
             armIdleTimer();
-            for await (let line of rl) {
+            for await (const line of rl) {
+                if (tailExpired) break;
                 // 非 Node stream 无法监听原始 data 事件时，退回按行续期。
                 if (!canObserveRawData) armIdleTimer();
                 lineCount++;
                 const trimmedLine = line.trim();
                 // 只在尚未产出任何 chunk 时留存原始文本：正常 SSE 流不会为此占用内存
                 if (yieldCount === 0 && trimmedLine) collectRaw(trimmedLine);
-                if (trimmedLine.startsWith('data: ')) {
-                    // 过滤 usageMetadata（仅在最终块中保留）
-                    const processedLine = filterSSEUsageMetadata(trimmedLine);
-                    buffer.push(processedLine.slice(6));
+                if (trimmedLine.startsWith('data:')) {
+                    buffer.push(trimmedLine.slice(5).replace(/^ /, ''));
                 } else if (trimmedLine === '' && buffer.length > 0) {
-                    try {
-                        yield JSON.parse(buffer.join('\n'));
-                        yieldCount++;
-                    } catch (e) {
-                        logger.error('[Antigravity Stream] Failed to parse JSON chunk:', buffer.join('\n'), 'Error:', e.message);
-                    }
+                    const data = buffer.join('\n').trim();
                     buffer = [];
+                    if (data === '[DONE]') return;
+                    if (data) {
+                        const frame = parseFrame(data);
+                        const candidates = (frame.response || frame).candidates;
+                        if (!tailTimer && Array.isArray(candidates) && candidates.some(hasTerminalFinishReason)) {
+                            // Tail metadata may arrive late, but heartbeats must not extend this deadline.
+                            clearIdleTimer();
+                            tailTimer = setTimeout(() => {
+                                tailExpired = true;
+                                rl.close();
+                                stream.destroy?.();
+                            }, 1000);
+                        }
+                        yield frame;
+                        yieldCount++;
+                    }
                 } else if (trimmedLine && !trimmedLine.startsWith(':') && !sseFields.test(trimmedLine) && buffer.length > 0) {
                     // 处理不带 SSE 字段前缀且不是注释的后续行（可能是由于换行符导致的分割）
                     buffer.push(trimmedLine);
                 } else if (trimmedLine) {
-                    // 非空但无法归类的行：记录下来用于诊断（限长避免日志爆炸）
-                    if (droppedLines.length < 20) droppedLines.push(trimmedLine.slice(0, 500));
+                    droppedLineCount++;
                 }
             }
         } catch (error) {
@@ -2304,11 +2379,13 @@ export class AntigravityApiService {
             throw error;
         } finally {
             clearIdleTimer();
+            clearTimeout(tailTimer);
             if (canObserveRawData) {
                 if (typeof stream.off === 'function') stream.off('data', onStreamData);
                 else if (typeof stream.removeListener === 'function') stream.removeListener('data', onStreamData);
             }
             rl.close();
+            if (!stream.readableEnded) stream.destroy?.();
         }
 
         // 流已正常结束但看门狗已触发（极少数竞态）：同样按超时处理，不把截断的流当成正常结束
@@ -2318,13 +2395,12 @@ export class AntigravityApiService {
             throw idleError;
         }
 
-        if (buffer.length > 0) {
-            try {
-                yield JSON.parse(buffer.join('\n'));
-                yieldCount++;
-            } catch (e) {
-                logger.error('[Antigravity Stream] Failed to parse final JSON chunk:', buffer.join('\n'), 'Error:', e.message);
-            }
+        if (tailExpired) return;
+        const tail = buffer.join('\n').trim();
+        if (tail === '[DONE]') return;
+        if (tail) {
+            yield parseFrame(tail);
+            yieldCount++;
         }
 
         // 一个 chunk 都没产出：上游可能压根没走 SSE，而是直接返回了一个 JSON 数组/对象。
@@ -2355,9 +2431,8 @@ export class AntigravityApiService {
 
         if (yieldCount === 0) {
             logger.error(
-                `[Antigravity Stream] Upstream produced no usable chunk (HTTP 200). lines=${lineCount}, unrecognized=${droppedLines.length}.`
+                `[Antigravity Stream] Upstream produced no usable chunk (HTTP 200). lines=${lineCount}, unrecognized=${droppedLineCount}.`
                 + (rawTooLarge ? ' Raw body too large to buffer.' : '')
-                + (droppedLines.length ? ` Raw: ${JSON.stringify(droppedLines)}` : ' Body was empty.')
             );
         }
     }

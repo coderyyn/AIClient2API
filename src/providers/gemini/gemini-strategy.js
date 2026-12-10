@@ -3,6 +3,14 @@ import logger from '../../utils/logger.js';
 import { ProviderStrategy } from '../../utils/provider-strategy.js';
 import { applySystemPromptReplacements } from '../../converters/utils.js';
 
+const GEMINI_RETRYABLE_FINISH_REASONS = new Set([
+    'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', 'MALFORMED_RESPONSE',
+    'TOO_MANY_TOOL_CALLS', 'MISSING_THOUGHT_SIGNATURE'
+]);
+const GEMINI_FILTER_FINISH_REASONS = new Set([
+    'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MODEL_ARMOR'
+]);
+
 /**
  * Gemini provider strategy implementation.
  */
@@ -31,9 +39,17 @@ class GeminiStrategy extends ProviderStrategy {
         // Some Gemini transports wrap the protocol response in a `response` field.
         const candidates = response?.candidates || response?.response?.candidates;
         if (!Array.isArray(candidates)) return null;
-        return candidates.some(candidate => candidate?.finishReason === 'MALFORMED_FUNCTION_CALL')
-            ? { code: 'MALFORMED_FUNCTION_CALL' }
-            : null;
+        for (const candidate of candidates) {
+            const reason = candidate?.finishReason;
+            // CLI transports can retain this non-terminal marker on intermediate frames.
+            if (!reason || (typeof reason === 'string' && (!reason.trim() || reason.trim() === 'FINISH_REASON_UNSPECIFIED'))) continue;
+            if (GEMINI_RETRYABLE_FINISH_REASONS.has(reason)) return { code: reason };
+            if (GEMINI_FILTER_FINISH_REASONS.has(reason)) return { code: reason, retryable: false, status: 400 };
+            if (reason && !['STOP', 'MAX_TOKENS', 'TOOL_CALLS'].includes(reason)) {
+                return { code: reason, retryable: false, status: 502 };
+            }
+        }
+        return null;
     }
 
     extractPromptText(requestBody) {

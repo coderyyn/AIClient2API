@@ -89,20 +89,27 @@ function parseRequestBody(req, maxBytes = 10 * 1024) {
             return reject(Object.assign(new Error('Request body too large'), { code: 'BODY_TOO_LARGE' }));
         }
 
-        let body = '';
+        const chunks = [];
         let received = 0;
+        let settled = false;
 
         req.on('data', chunk => {
-            received += chunk.length;
+            if (settled) return;
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            received += bytes.length;
             if (received > maxBytes) {
-                // 超限：立即销毁连接，不再累积数据
-                req.destroy();
+                settled = true;
+                // Drain the body so the login handler can still return HTTP 413.
+                req.resume();
                 return reject(Object.assign(new Error('Request body too large'), { code: 'BODY_TOO_LARGE' }));
             }
-            body += chunk.toString();
+            chunks.push(bytes);
         });
 
         req.on('end', () => {
+            if (settled) return;
+            settled = true;
+            const body = Buffer.concat(chunks).toString('utf8');
             try {
                 resolve(body.trim() ? JSON.parse(body) : {});
             } catch (error) {
@@ -110,7 +117,11 @@ function parseRequestBody(req, maxBytes = 10 * 1024) {
             }
         });
 
-        req.on('error', reject);
+        req.on('error', error => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        });
     });
 }
 
