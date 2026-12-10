@@ -7,7 +7,7 @@ import { requiresManagementAuthentication, isOnlinePluginInstallPath, onlinePlug
 import { checkAuth } from '../ui-modules/auth.js';
 import deepmerge from '../vendor/deepmerge/index.js';
 import logger from '../utils/logger.js';
-import requestContext from '../utils/context.js';
+import requestContext, { accumulateRoutingWait } from '../utils/context.js';
 import { handleError, getClientIp, getRequestBody } from '../utils/common.js';
 import { handleUIApiRequests, serveStaticFiles } from '../services/ui-manager.js';
 import { isUIPath, isUIApiPath } from '../utils/ui-utils.js';
@@ -164,7 +164,7 @@ async function validateEdgeAdmissionLease(lease, signal) {
         if (status.ok === false || (queued && status.ok !== true) || status.status !== 'active' || status.keyHash !== keyHash || storedRequestId !== lease.requestId
             || (status.leaseId && status.leaseId !== lease.leaseId)) return edgeLeaseError(403, 'EDGE_LEASE_INVALID');
         return { ...lease, keyHash: status.keyHash, requestId: storedRequestId, leaseId: status.leaseId || lease.leaseId,
-            mode: status.failOpen ? 'fail-open' : 'enforce', verified: true, leaseTtlMs: Number(status.leaseTtlMs) || 120000 };
+            mode: status.failOpen ? 'fail-open' : 'enforce', verified: true, waitedMs: Math.max(0,Number(status.waitedMs)||0), leaseTtlMs: Number(status.leaseTtlMs) || 120000 };
     } catch {
         return edgeLeaseError();
     }
@@ -236,12 +236,23 @@ export function createRequestHandler(config, providerPoolManager) {
         const requestStore = { requestId, runtimeRequest, requestAudit: { requestId, ...network, originalPath }, edgeAdmissionLease: null };
         getProviderLeaseScope(requestStore);
         const releaseProviderResources = reason => closeProviderLeaseScope(requestStore, reason);
+        const keyLeaseSignal = getProviderLeaseScope(requestStore).abortController.signal;
+        keyLeaseSignal.addEventListener('abort', () => {
+            if (keyLeaseSignal.reason?.code !== 'COORDINATION_UNAVAILABLE' || res.writableEnded) return;
+            requestStore.requestAudit.terminal = { outcome: 'failed', errorClass: 'COORDINATION_UNAVAILABLE' };
+            releaseProviderResources('key_lease_lost').catch(() => {});
+            if (!res.headersSent) {
+                res.writeHead(503, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({error:{code:'COORDINATION_UNAVAILABLE',message:'Key admission lease lost'}}));
+            } else res.destroy?.();
+        }, {once:true});
         // Unit/in-process adapters may provide a minimal response object without
         // EventEmitter methods. Real Node responses still get lifecycle metrics;
         // lightweight test doubles continue through the normal handler path.
         const abortAdmission = () => {
             if (res.writableFinished) return;
             admissionAbort.abort();
+            releaseProviderResources('request_aborted').catch(()=>{});
             res.statusCode = 499;
             requestStore.requestAudit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
             releaseEdgeLeaseOnce();
@@ -304,6 +315,8 @@ export function createRequestHandler(config, providerPoolManager) {
                         requestAttempts: (auditContext.attempts || []).filter(attempt => attempt.imageEditSent !== false),
                         retryCount: auditContext.retryCount,
                         providerRpmRejections: auditContext.providerRpmRejections || [],
+                        providerQueueWaitMs: auditContext.providerQueueWaitMs || 0,
+                        providerQueueOutcome: auditContext.providerQueueOutcome || null,
                         providerPolicyRejections: auditContext.providerPolicyRejections || [],
                         ...(terminal.outcome ? { outcome: terminal.outcome } : {}),
                         ...(terminal.failure ? { failure: terminal.failure } : {}),
@@ -390,6 +403,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     if (validatedEdgeLease?.verified) {
                         requestStore.edgeAdmissionLease = validatedEdgeLease;
+                        accumulateRoutingWait('keyQueueWaitMs', validatedEdgeLease.waitedMs);
                         let renewing = false;
                         let lastRenewedAt = Date.now();
                         let lost = false;
@@ -400,9 +414,22 @@ export function createRequestHandler(config, providerPoolManager) {
                                 const ok = await renewEdgeAdmissionLease(validatedEdgeLease);
                                 if (edgeLeaseReleased) return;
                                 if (ok) lastRenewedAt = Date.now();
-                                else if (!lost && Date.now() - lastRenewedAt >= validatedEdgeLease.leaseTtlMs) {
+                                else {
+                                    logger.warn(JSON.stringify({event:'edge_lease_renew_failed',requestId,leaseId:validatedEdgeLease.leaseId}));
+                                }
+                                const scope=getProviderLeaseScope(requestStore);
+                                let confirmedLost=Date.now()-lastRenewedAt>=validatedEdgeLease.leaseTtlMs;
+                                if(!ok && scope.providerQueueWaiting>0 && !confirmedLost) {
+                                    try {
+                                        const {response,body}=await edgeAdmissionCall(`/status?keyHash=${encodeURIComponent(validatedEdgeLease.keyHash)}&leaseId=${encodeURIComponent(validatedEdgeLease.leaseId)}&requestId=${encodeURIComponent(validatedEdgeLease.requestId)}`);
+                                        confirmedLost=response.ok && body.status==='invalid';
+                                    } catch { /* transient status errors retain TTL grace */ }
+                                }
+                                if (confirmedLost && scope.providerQueueWaiting>0 && !lost) {
                                     lost = true;
                                     runtimeRequest.recordStage('edgeLeaseLost', 1);
+                                    const error=Object.assign(new Error('Key admission lease lost'),{status:503,code:'COORDINATION_UNAVAILABLE'});
+                                    getProviderLeaseScope(requestStore).abortController.abort(error);
                                     logger.warn(JSON.stringify({ event: 'edge_lease_lost', requestId, leaseId: validatedEdgeLease.leaseId }));
                                 }
                             } finally { renewing = false; }

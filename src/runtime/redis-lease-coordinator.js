@@ -1,7 +1,10 @@
+import { ProviderWeightedQueue } from './provider-weighted-queue.js';
+import { weightedQueueScript } from './provider-weighted-queue-lua.js';
+import { PROVIDER_RPM_SCRIPT } from './provider-rpm.js';
 import requestContext from '../utils/context.js';
 import { createHash, randomUUID } from 'crypto';
 import { providerRpmState, createProviderRpmError } from './provider-rpm.js';
-import { providerLeaseOwner } from './provider-lease-scope.js';
+import { providerLeaseOwner, getProviderLeaseScope } from './provider-lease-scope.js';
 
 export class CoordinationUnavailableError extends Error {
     constructor(message = 'Runtime coordination is unavailable', cause = null) {
@@ -51,6 +54,7 @@ local mixed_scope = ARGV[14] or ''
 local mixed_key = KEYS[1] .. ':mixed-rr:' .. mixed_scope
 local mixed_time = redis.call('TIME')
 local mixed_now = tonumber(mixed_time[1]) * 1000 + math.floor(tonumber(mixed_time[2]) / 1000)
+ARGV[6]=tostring(mixed_now)
 local best_rank = nil
 local best_turn = nil
 local best = nil
@@ -61,8 +65,21 @@ local affinity_candidate = nil
 local affinity_active = nil
 local probe_blocked = false
 local cooling_count = 0
+local rpm_blocked_count = 0
+local rpm_retry = nil
 local nearest_cooldown_ttl = nil
 for _, candidate in ipairs(candidates) do
+  local queued = candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
+    and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0
+  local rpm_blocked = false
+  if candidate.providerType == 'openai-codex-oauth' and tonumber(candidate.rpmLimit or 0) > 0 then
+    local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit),'peek',''}))
+    rpm_blocked = not state.allowed
+    if rpm_blocked then
+      rpm_blocked_count = rpm_blocked_count + 1
+      if not rpm_retry or state.retryAfterMs < rpm_retry then rpm_retry=state.retryAfterMs end
+    end
+  end
   local cooling = candidate.cooldownHash and candidate.cooldownHash ~= ''
     and redis.call('EXISTS', KEYS[1] .. ':model-cooldown:' .. candidate.cooldownHash) == 1
   if cooling then
@@ -80,11 +97,11 @@ for _, candidate in ipairs(candidates) do
   redis.call('ZREMRANGEBYSCORE', active_key, '-inf', now_ms)
   local active = tonumber(redis.call('ZCARD', active_key) or '0')
   local limit = tonumber(candidate.concurrencyLimit or 0)
-  if not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
+  if not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
     affinity_active = active
   end
-  if not cooling and not probe_busy and (limit <= 0 or active < limit) then
+  if not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
     local priority = tonumber(candidate.priority or 0)
     local preferred = candidate.preferred == true
     if mixed_scope ~= '' then
@@ -122,13 +139,16 @@ if routed_provider_key ~= '' then
       and redis.call('EXISTS', KEYS[1] .. ':model-cooldown:' .. candidate.cooldownHash) == 1
     local routed_probe_busy = candidate.probeHash and candidate.probeHash ~= ''
       and redis.call('EXISTS', KEYS[1] .. ':model-probe:' .. candidate.probeHash) == 1
-    if candidate.key == routed_provider_key and not routed_cooling and not routed_probe_busy then
+    if candidate.key == routed_provider_key and not routed_cooling and not routed_probe_busy
+      and not (candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch' and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0) then
       local routed_active_key = KEYS[1] .. ':active:' .. candidate.key
       local routed_now_ms = tonumber(ARGV[6])
       redis.call('ZREMRANGEBYSCORE', routed_active_key, '-inf', routed_now_ms)
       local routed_active = tonumber(redis.call('ZCARD', routed_active_key) or '0')
       local routed_limit = tonumber(candidate.concurrencyLimit or 0)
-      if routed_limit <= 0 or routed_active < routed_limit then
+      local routed_rpm_allowed = true
+      if candidate.providerType == 'openai-codex-oauth' and tonumber(candidate.rpmLimit or 0) > 0 then routed_rpm_allowed = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit),'peek',''})).allowed end
+      if routed_rpm_allowed and (routed_limit <= 0 or routed_active < routed_limit) then
         best = candidate
       end
       break
@@ -136,6 +156,7 @@ if routed_provider_key ~= '' then
   end
 end
 if best == nil then
+  if rpm_blocked_count == #candidates and rpm_blocked_count > 0 then return cjson.encode({rpmBlocked=true,retryAfterMs=rpm_retry}) end
   if cooling_count == #candidates and cooling_count > 0 then
     return cjson.encode({ cooldownBlocked = true, retryAfterMs = nearest_cooldown_ttl or 1000 })
   end
@@ -191,6 +212,7 @@ return 1
 
 // Read-only: do not prune expired members or renew TTLs while diagnosing occupancy.
 const LIST_PROVIDER_LEASES_SCRIPT = `
+local time=redis.call('TIME');ARGV[1]=tostring(tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000))
 local cursor = '0'
 local leases = {}
 local accounts = {}
@@ -690,6 +712,7 @@ function normalizeCandidate(candidate, priority) {
         uuid,
         key: `${providerType}:${uuid}`,
         rpmLimit: candidate.rpmLimit ?? 0,
+        rpmHash: hashAffinityKey(`${providerType}:${uuid}`),
         concurrencyLimit: Number.isFinite(concurrencyLimit) && concurrencyLimit > 0 ? concurrencyLimit : 0,
         preferred: candidate.preferred === true,
         probeRequired: candidate.probeRequired === true,
@@ -836,7 +859,7 @@ export class RedisLeaseCoordinator {
         const probeOwner = `${this.workerId}:${leaseId}`;
         const owner = providerLeaseOwner(requestedModel);
         for (const key of ['requestId', 'keyRef', 'model']) owner[key] ||= '';
-        const result = await this._eval('acquire-provider-lease', ACQUIRE_SCRIPT, [
+        const result = await this._eval('acquire-provider-lease', `local function rpm_status(ARGV) ${PROVIDER_RPM_SCRIPT.replace("redis.call('TIME')", 'redis.call("TIME")')} end\n${ACQUIRE_SCRIPT}`, [
             this.epoch,
             leaseId,
             String(this.leaseTtlMs),
@@ -855,6 +878,7 @@ export class RedisLeaseCoordinator {
         ]);
         if (!result) return null;
         const lease = typeof result === 'string' ? JSON.parse(result) : result;
+        if (lease.rpmBlocked) throw createProviderRpmError({retryAfterMs:lease.retryAfterMs});
         if (lease.capacityExhausted) {
             throw Object.assign(new Error('All eligible providers are at concurrency capacity'), {
                 status: 429, statusCode: 429, code: 'PROVIDER_CONCURRENCY_EXHAUSTED',
@@ -901,6 +925,57 @@ export class RedisLeaseCoordinator {
             } : {})
         });
         return lease;
+    }
+
+    async _ensureWeightedReady() {
+        await this._checkRedisMemoryPressure();
+        if (!this.bootId || !this.ready || this.recovering) await this.synchronize();
+        if (!this.ready || this.recovering) throw new CoordinationUnavailableError('Runtime coordination is recovering');
+    }
+
+    _providerAcquireArgs(candidates, options = {}, leaseId = randomUUID()) {
+        const normalized = candidates.map(normalizeCandidate);
+        if (options.requestedModel) for (const candidate of normalized) {
+            candidate.cooldownHash = hashAffinityKey(`${candidate.providerType}:${candidate.uuid}:${options.requestedModel}`);
+            if(candidate.probeRequired) candidate.probeHash=candidate.cooldownHash;
+        }
+        const owner=providerLeaseOwner(options.requestedModel);
+        for(const field of ['requestId','keyRef','model']) owner[field] ||= '';
+        return [this.epoch,leaseId,String(this.leaseTtlMs),this.workerId,JSON.stringify(normalized),String(Date.now()),this.bootId,
+            hashAffinityKey(options.affinityKey),String(this.affinityTtlMs),options.routedProviderKey || '',`${this.workerId}:${leaseId}`,
+            '30000',JSON.stringify(owner),options.mixedScope?hashAffinityKey(options.mixedScope):'',hashAffinityKey(options.legacyAffinityKey),''];
+    }
+
+    _adoptProviderLease(lease, args = []) {
+        if(this.activeLeases.has(lease.leaseId)) return lease;
+        const owner=args[12]?JSON.parse(args[12]):{};
+        const normalized=args[4]?JSON.parse(args[4]):[];
+        const candidate=normalized.find(c=>c.uuid===lease.uuid&&c.providerType===lease.providerType);
+        this.activeLeases.set(lease.leaseId,{...owner,leaseId:lease.leaseId,epoch:this.epoch,providerKey:`${lease.providerType}:${lease.uuid}`,
+            ...(lease.probe?{probeHash:candidate?.probeHash,probeOwner:args[10]}:{})});
+        const timer=setInterval(()=>this.renew(lease.leaseId).catch(()=>{}),this.renewIntervalMs);timer.unref?.();
+        this.renewTimers.set(lease.leaseId,timer);
+        return lease;
+    }
+
+    async _weightedQueueCall(operation,payload={}) {
+        const result=await this._eval('provider-weighted-queue-v1',weightedQueueScript(ACQUIRE_SCRIPT,RELEASE_SCRIPT,PROVIDER_RPM_SCRIPT),
+            [operation,JSON.stringify({bootId:this.bootId,...payload,clientNow:Date.now(),workerId:this.workerId})]);
+        const parsed=typeof result==='string'?JSON.parse(result):result;
+        if(parsed.coordinationRestarted){this.ready=false;this.recovering=true;throw new CoordinationUnavailableError('Runtime coordination restarted');}
+        return parsed;
+    }
+
+    acquireWeighted(candidates,leaseOptions={},options={}) {
+        this.providerQueue ||= new ProviderWeightedQueue(this);
+        return this.providerQueue.acquire(candidates,leaseOptions,options);
+    }
+
+    async providerQueueSnapshot() {
+        await this._ensureWeightedReady();
+        const snapshot=await this._weightedQueueCall('snapshot');
+        if(!Array.isArray(snapshot.keys)) snapshot.keys=[];
+        return {...snapshot,limit:Math.max(1,Number(process.env.PROVIDER_POOL_QUEUE_MAX_WAITERS)||1000)};
     }
 
     _potluckMonthlyUsdKey(keyId, monthKey) {
@@ -1235,7 +1310,9 @@ export class RedisLeaseCoordinator {
         if (timer) clearInterval(timer);
         this.renewTimers.delete(leaseId);
         this.activeLeases.delete(leaseId);
-        return Number(await this._eval('release-provider-lease', RELEASE_SCRIPT, [leaseId])) === 1;
+        const released=Number(await this._eval('release-provider-lease', RELEASE_SCRIPT, [leaseId])) === 1;
+        this.providerQueue?.wake();
+        return released;
     }
 
     async getRuntimeSnapshot(scope) {
@@ -1310,7 +1387,7 @@ export class RedisLeaseCoordinator {
         ])) === 1;
     }
 
-    async acquirePotluckKeyLease(keyId, { maxConcurrency = 0, ttlMs = this.leaseTtlMs } = {}) {
+    async acquirePotluckKeyLease(keyId, { maxConcurrency = 0, ttlMs = this.leaseTtlMs, leaseScope = null } = {}) {
         const normalizedKey = String(keyId || '').trim();
         const limit = Math.max(0, Number(maxConcurrency) || 0);
         if (!normalizedKey || limit <= 0) return { acquired: true, leaseId: null, localOnly: true };
@@ -1325,7 +1402,9 @@ export class RedisLeaseCoordinator {
         const state = typeof result === 'string' ? JSON.parse(result) : result;
         if (state?.acquired !== true) return { acquired: false, active: Number(state?.active || 0) };
         const lease = { leaseId, keyHash: hashAffinityKey(normalizedKey), ttlMs: Math.max(1000, Number(ttlMs) || this.leaseTtlMs) };
-        const timer = setInterval(() => this.renewPotluckKeyLease(lease).catch(() => {}), Math.min(20000, Math.max(1000, Math.floor(lease.ttlMs / 3))));
+        const keyScope = leaseScope || getProviderLeaseScope();
+        const lost = () => keyScope.abortController.abort(new CoordinationUnavailableError('Key concurrency lease lost'));
+        const timer = setInterval(() => this.renewPotluckKeyLease(lease).then(ok=>{if(!ok) lost();}).catch(lost), Math.min(20000, Math.max(1000, Math.floor(lease.ttlMs / 3))));
         timer.unref?.();
         lease.timer = timer;
         this.activePotluckKeyLeases.set(leaseId, lease);
@@ -1443,7 +1522,7 @@ export class RedisLeaseCoordinator {
         ])) === 1;
     }
 
-    async acquirePotluckKeyLeaseFromQueue(keyId, reservation, { maxConcurrency = 0, ttlMs = this.leaseTtlMs } = {}) {
+    async acquirePotluckKeyLeaseFromQueue(keyId, reservation, { maxConcurrency = 0, ttlMs = this.leaseTtlMs, leaseScope = null } = {}) {
         const normalizedKey = String(keyId || '').trim();
         const reservationId = reservation?.reservationId;
         const limit = Math.max(0, Number(maxConcurrency) || 0);
@@ -1456,7 +1535,9 @@ export class RedisLeaseCoordinator {
         const state = typeof result === 'string' ? JSON.parse(result) : result;
         if (state?.acquired !== true) return { acquired: false, active: Number(state?.active || 0), reason: state?.reason };
         const lease = { leaseId, keyHash: hashAffinityKey(normalizedKey), ttlMs: effectiveTtl };
-        const timer = setInterval(() => this.renewPotluckKeyLease(lease).catch(() => {}), Math.min(20000, Math.max(1000, Math.floor(effectiveTtl / 3))));
+        const keyScope = leaseScope || getProviderLeaseScope();
+        const lost = () => keyScope.abortController.abort(new CoordinationUnavailableError('Key concurrency lease lost'));
+        const timer = setInterval(() => this.renewPotluckKeyLease(lease).then(ok=>{if(!ok) lost();}).catch(lost), Math.min(20000, Math.max(1000, Math.floor(effectiveTtl / 3))));
         timer.unref?.();
         lease.timer = timer;
         this.activePotluckKeyLeases.set(leaseId, lease);

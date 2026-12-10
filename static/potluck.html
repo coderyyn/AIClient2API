@@ -1923,33 +1923,31 @@
                 <div class="pool-concurrency-section" id="edgeAdmissionSection">
                     <div class="pool-concurrency-heading">
                         <div>
-                            <div class="pool-concurrency-title"><i class="fas fa-shield-halved" aria-hidden="true"></i> Edge Admission 入口限流</div>
-                            <div class="pool-concurrency-help">在 Nginx/edge-auth 入口完成 Key 并发和排队，避免超限请求先进入 Node。</div>
+                            <div class="pool-concurrency-title"><i class="fas fa-shield-halved" aria-hidden="true"></i> Key 并发与调度</div>
+                            <div class="pool-concurrency-help">并发上限跨渠道合计；Codex 号池等待期间占用 Key 名额。</div>
                         </div>
                         <span class="key-routing-summary is-pool">edge</span>
                     </div>
                     <div class="pool-concurrency-grid">
                         <div class="form-group">
-                            <label for="edgeAdmissionMode">Edge Admission 模式</label>
-                            <select id="edgeAdmissionMode" class="sort-select" style="width:100%" onchange="updateEdgeAdmissionFields()">
-                                <option value="disabled">关闭</option>
-                                <option value="enforce">Enforce 生效</option>
-                            </select>
+                            <label for="schedulingWeight" data-i18n="potluck.schedulingWeight">调度权重</label>
+                            <input id="schedulingWeight" class="sort-select" type="number" min="1" max="100" step="1" inputmode="numeric">
+                            <small class="pool-concurrency-field-help">1–100，默认 1；Codex 空位按等待中的 Key 权重分配</small>
                         </div>
                         <div class="form-group">
-                            <label for="edgeAdmissionConcurrencyLimit">Edge 入口并发上限</label>
+                            <label for="edgeAdmissionConcurrencyLimit">Key 并发上限</label>
                             <input id="edgeAdmissionConcurrencyLimit" class="sort-select" type="number" min="0" step="1" inputmode="numeric" placeholder="0 = 不限制">
-                            <small class="pool-concurrency-field-help">仅限制该 Key 进入 Node/provider 的活动请求数</small>
+                            <small class="pool-concurrency-field-help">0 = 不限制；包含在号池中等待的请求</small>
                         </div>
                         <div class="form-group">
-                            <label for="edgeAdmissionQueueLimit">Edge 入口排队上限</label>
+                            <label for="edgeAdmissionQueueLimit">Key 排队上限</label>
                             <input id="edgeAdmissionQueueLimit" class="sort-select" type="number" min="0" step="1" inputmode="numeric" placeholder="0 = 不排队">
-                            <small class="pool-concurrency-field-help">排队发生在 edge-auth，不进入 Node</small>
+                            <small class="pool-concurrency-field-help">只限制超过 Key 并发后的排队数，0 = 立即 429</small>
                         </div>
                         <div class="form-group">
-                            <label for="edgeAdmissionQueueTimeoutSeconds">Edge 最大排队等待</label>
+                            <label for="edgeAdmissionQueueTimeoutSeconds">总等待时间</label>
                             <div class="pool-concurrency-input-with-suffix">
-                                <input id="edgeAdmissionQueueTimeoutSeconds" class="sort-select" type="number" min="1" step="1" inputmode="numeric">
+                                <input id="edgeAdmissionQueueTimeoutSeconds" class="sort-select" type="number" min="1" max="300" step="1" inputmode="numeric">
                                 <span>秒</span>
                             </div>
                         </div>
@@ -3765,15 +3763,11 @@
         }
 
         function renderEdgeAdmissionSummary(key) {
-            const mode = key?.edgeAdmissionMode === 'enforce' ? 'Enforce' : '关闭';
-            const limit = Number(key?.edgeAdmissionConcurrencyLimit || 0);
-            const queue = Number(key?.edgeAdmissionQueueLimit || 0);
-            const rpm = Number(key?.edgeAuthRpmLimit || 0);
-            const suffix = mode === 'Enforce'
-                ? ` · ${limit > 0 ? limit : '不限'}${queue > 0 ? `/${queue}` : ''}${rpm > 0 ? ` · RPM ${rpm}` : ''}`
-                : (rpm > 0 ? ` · RPM ${rpm}` : '');
-            const title = `Edge Admission：${mode}；入口并发 ${limit > 0 ? limit : '不限'}；入口排队 ${queue > 0 ? queue : '不排队'}；RPM ${rpm > 0 ? rpm : '默认'}`;
-            return `<span class="key-routing-summary key-concurrency-summary${mode === 'Enforce' ? ' is-enforce' : ''}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">Edge · ${mode}${escapeHtml(suffix)}</span>`;
+            const limit=Number(key?.edgeAdmissionConcurrencyLimit||0);
+            const queue=Number(key?.edgeAdmissionQueueLimit||0);
+            const weight=Number(key?.schedulingWeight||1);
+            const title=`Key 并发 ${limit||'不限'}；Key 排队 ${queue}；调度权重 ${weight}`;
+            return `<span class="key-routing-summary key-concurrency-summary" title="${escapeHtml(title)}">并发 ${limit||'不限'} · 排队 ${queue} · 权重 ${weight}</span>`;
         }
 
         function renderKeys(keys) {
@@ -3829,7 +3823,7 @@
                     ? ''
                     : renderKeyDailyUsage(rangeSummary.daily || key.usageHistory, currentUsageRange);
                 const isLive = key.enabled && (Number(key.rpm || 0) > 0 || Number(key.qps || 0) > 0);
-                const edgeSummary = key?.edgeAdmissionMode === 'enforce' || Number(key?.edgeAuthRpmLimit || 0) > 0
+                const edgeSummary = true
                     ? renderEdgeAdmissionSummary(key)
                     : '';
                 const keyNameArg = escapeHtml(key.name).replace(/'/g, "\\'");
@@ -4375,13 +4369,8 @@
         }
 
         function updateEdgeAdmissionFields() {
-            const mode = document.getElementById('edgeAdmissionMode')?.value || 'disabled';
-            const note = document.getElementById('edgeAdmissionModeNote');
-            if (!note) return;
-            note.classList.toggle('is-enforce', mode === 'enforce');
-            note.textContent = mode === 'enforce'
-                ? '达到入口并发上限后在 edge-auth 排队；队列满或超时返回 429，Node 不会解析这些请求。'
-                : '入口限流关闭；该 Key 不建立 Edge Admission lease。';
+            const note=document.getElementById('edgeAdmissionModeNote');
+            if(note) note.textContent='总等待时间涵盖 Key 排队与 Codex 号池排队；队列满或超时返回 429。';
         }
 
         function readEdgeAdmissionForm() {
@@ -4393,16 +4382,19 @@
                 }
                 return value;
             };
-            const edgeAdmissionConcurrencyLimit = readInteger('edgeAdmissionConcurrencyLimit', 'Edge 入口并发上限');
+            const edgeAdmissionConcurrencyLimit = readInteger('edgeAdmissionConcurrencyLimit', 'Key 并发上限');
             if (edgeAdmissionConcurrencyLimit === null) return null;
-            const edgeAdmissionQueueLimit = readInteger('edgeAdmissionQueueLimit', 'Edge 入口排队上限');
+            const edgeAdmissionQueueLimit = readInteger('edgeAdmissionQueueLimit', 'Key 排队上限');
             if (edgeAdmissionQueueLimit === null) return null;
-            const queueTimeoutSeconds = readInteger('edgeAdmissionQueueTimeoutSeconds', 'Edge 最大排队等待', 1);
+            const queueTimeoutSeconds = readInteger('edgeAdmissionQueueTimeoutSeconds', '总等待时间', 1);
             if (queueTimeoutSeconds === null) return null;
+            const schedulingWeight=readInteger('schedulingWeight','调度权重',1);
+            if(schedulingWeight===null || schedulingWeight>100){showToast('调度权重须为 1–100','error');return null;}
+            if(queueTimeoutSeconds>300){showToast('总等待时间不能超过 300 秒','error');return null;}
             const edgeAuthRpmLimit = readInteger('edgeAuthRpmLimit', 'Edge RPM', 0);
             if (edgeAuthRpmLimit === null) return null;
             return {
-                edgeAdmissionMode: document.getElementById('edgeAdmissionMode')?.value === 'enforce' ? 'enforce' : 'disabled',
+                schedulingWeight,
                 edgeAdmissionConcurrencyLimit,
                 edgeAdmissionQueueLimit,
                 edgeAdmissionQueueTimeoutMs: queueTimeoutSeconds * 1000,
@@ -4420,10 +4412,10 @@
             document.getElementById('editRoutingKeyId').value = keyId;
             document.getElementById('routingMode').value = ['fixed', 'restricted'].includes(currentMode)
                 ? 'fixed' : 'pool';
-            document.getElementById('edgeAdmissionMode').value = currentKey?.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled';
+            document.getElementById('schedulingWeight').value = Number(currentKey?.schedulingWeight || 1);
             document.getElementById('edgeAdmissionConcurrencyLimit').value = Number(currentKey?.edgeAdmissionConcurrencyLimit || 0);
             document.getElementById('edgeAdmissionQueueLimit').value = Number(currentKey?.edgeAdmissionQueueLimit || 0);
-            document.getElementById('edgeAdmissionQueueTimeoutSeconds').value = Math.max(1, Math.round(Number(currentKey?.edgeAdmissionQueueTimeoutMs || 300000) / 1000));
+            document.getElementById('edgeAdmissionQueueTimeoutSeconds').value = Math.max(1, Math.round(Number(currentKey?.edgeAdmissionQueueTimeoutMs || 60000) / 1000));
             document.getElementById('edgeAuthRpmLimit').value = Number(currentKey?.edgeAuthRpmLimit || 0);
             try {
                 const result = await apiRequest(`${API_BASE}/credential-groups/options`);

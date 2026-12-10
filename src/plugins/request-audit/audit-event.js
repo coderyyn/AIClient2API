@@ -385,6 +385,8 @@ export function buildRequestAuditEvent(context = {}) {
             assignmentMissing: context._codexRouting?.assignmentMissing === true,
             affinitySource: context._codexRouting?.affinitySource || null,
             hotShardApplied: context._codexRouting?.hotShardApplied === true,
+            providerQueueWaitMs: toNumber(context.providerQueueWaitMs),
+            providerQueueOutcome: ['direct','granted','timeout','cancelled','queue_full','coordination_lost'].includes(context.providerQueueOutcome) ? context.providerQueueOutcome : null,
             keyQueueWaitMs: toNumber(context._codexRouting?.keyQueueWaitMs),
             keyQueueOutcome: context._codexRouting?.keyQueueOutcome || null,
             keyCapacityExhausted: context._codexRouting?.keyCapacityExhausted === true,

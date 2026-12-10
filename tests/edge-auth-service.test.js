@@ -187,12 +187,12 @@ describe('edge auth service', () => {
         expect(admission.release).toHaveBeenCalledTimes(2);
     });
 
-    test('does not acquire an Edge lease for disabled admission mode', async () => {
+    test('zero concurrency has no Edge lease regardless of obsolete mode', async () => {
         const redis = new FakeRedis();
         const admission = { tryAcquire: jest.fn() };
         const apiKey = 'maki_edge_disabled';
         const service = new EdgeAuthService({ redis, admission, ipEnforce: false });
-        await service.replacePolicies([activePolicy(apiKey, { edgeAdmissionMode: 'disabled' })]);
+        await service.replacePolicies([activePolicy(apiKey, { edgeAdmissionMode: 'enforce', edgeAdmissionConcurrencyLimit:0 })]);
         await service.authorize({ headers: { 'x-edge-original-uri': '/v1/responses', authorization: `Bearer ${apiKey}` } });
         expect(admission.tryAcquire).not.toHaveBeenCalled();
     });
@@ -429,18 +429,28 @@ describe('edge auth service', () => {
         } finally { service.close(); jest.useRealTimers(); }
     });
 
-    test('explicit fail-open cap overrides the key concurrency and fallback uses concurrencyLimit', async () => {
+    test('explicit fail-open cap never overrides unlimited canonical concurrency', async () => {
         const service = new EdgeAuthService({ failOpenMaxInFlight: 1 });
         await service.replacePolicies([activePolicy('maki_cap', { concurrencyLimit: 3, edgeAdmissionConcurrencyLimit: 0 })]);
         const request = { headers: { 'x-edge-original-uri': '/v1/responses', authorization: 'Bearer maki_cap' } };
         await expect(service.authorize(request)).resolves.toMatchObject({ allowed: true });
-        await expect(service.authorize(request)).resolves.toMatchObject({ reason: 'fail_open_concurrency_guard' });
+        await expect(service.authorize(request)).resolves.toMatchObject({ allowed: true, leaseMode: 'disabled' });
         service.close();
         const fallback = new EdgeAuthService();
         await fallback.replacePolicies([activePolicy('maki_cap', { concurrencyLimit: 3, edgeAdmissionConcurrencyLimit: 0 })]);
         for (let i = 0; i < 3; i++) await expect(fallback.authorize(request)).resolves.toMatchObject({ allowed: true });
-        await expect(fallback.authorize(request)).resolves.toMatchObject({ reason: 'fail_open_concurrency_guard' });
+        await expect(fallback.authorize(request)).resolves.toMatchObject({ allowed:true,leaseMode:'disabled' });
+        expect(fallback.getMetrics().failOpenInFlight).toBe(0);
         fallback.close();
+    });
+
+    test('positive canonical fail-open limit honors override',async()=>{
+        const service=new EdgeAuthService({failOpenMaxInFlight:1});
+        await service.replacePolicies([activePolicy('maki_positive',{edgeAdmissionConcurrencyLimit:3,concurrencyLimit:0})]);
+        const request={headers:{'x-edge-original-uri':'/v1/responses',authorization:'Bearer maki_positive'}};
+        await expect(service.authorize(request)).resolves.toMatchObject({allowed:true,leaseMode:'fail-open'});
+        await expect(service.authorize(request)).resolves.toMatchObject({allowed:false,reason:'fail_open_concurrency_guard'});
+        service.close();
     });
 
     test('internal HTTP endpoints preserve await errors, real ok flags and structured status failures', async () => {

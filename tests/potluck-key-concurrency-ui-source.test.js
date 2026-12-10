@@ -8,7 +8,8 @@ describe('Potluck Key concurrency UI source contract', () => {
         const html = read('static/potluck.html');
 
         expect(html).toContain('id="edgeAdmissionSection"');
-        expect(html).toContain('id="edgeAdmissionMode"');
+        expect(html).not.toContain('id="edgeAdmissionMode"');
+        expect(html).toContain('id="schedulingWeight"');
         expect(html).toContain('id="edgeAdmissionConcurrencyLimit"');
         expect(html).toContain('id="edgeAdmissionQueueLimit"');
         expect(html).toContain('id="edgeAdmissionQueueTimeoutSeconds"');
@@ -25,7 +26,7 @@ describe('Potluck Key concurrency UI source contract', () => {
         const html = read('static/potluck.html');
 
         expect(html).toContain('function renderEdgeAdmissionSummary(key)');
-        expect(html).toContain('Edge ·');
+        expect(html).toContain('权重 ${weight}');
         expect(html).toContain('edgeAdmissionQueueLimit');
         expect(html).not.toContain('key.activeConcurrency');
     });

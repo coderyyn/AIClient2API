@@ -34,6 +34,7 @@ function manager() {
         globalConfig: {}, providerStatus: { [primary]: [{}], [backup]: [{}] },
         fallbackChain: {}, modelFallbackMapping: {}, _log: jest.fn(),
         _isAntigravityElasticRoutingEligible: jest.fn(() => false),
+        _getHealthyProvidersForType: jest.fn(function(type) { return this.providerStatus[type] || []; }),
         acquireSlotFromMixedPool: jest.fn().mockResolvedValue(null),
         acquireSlot: jest.fn().mockResolvedValue(null)
     });

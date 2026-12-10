@@ -47,7 +47,7 @@ const potluckKeyConcurrencyLimiter = new PotluckKeyConcurrencyLimiter({
 });
 
 function isCodexModelFallbackEligibleError(error) {
-    if (!error || error.origin === 'local_provider_rpm') return false;
+    if (!error || error.terminalProviderQueue || error.origin === 'local_provider_rpm') return false;
     if (error.code === 'POTLUCK_KEY_CONCURRENCY_LIMIT') return false;
     if (error.status === 401 || error.status === 403 || error.status >= 500 && error.status !== 503) return false;
     return error.status === 429
@@ -339,43 +339,7 @@ function createProviderCooldownError(recoveryTime, route = {}, configRevision = 
 // enforced. Auto keys are now limited too, but only when they actually declare
 // a positive limit, which keeps unconfigured keys on the previous path.
 async function acquireCodexKeyConcurrencyLease(config, keyRouting, selectionDiagnostics, useAcquire) {
-    const keyId = config.potluckKeyData?.id || null;
-    if (!useAcquire || !keyId) return false;
-    if (requestContext.get('potluckKeyConcurrencyLease') || requestContext.get('edgeAdmissionLease')?.verified === true) return false;
-    const keyData = config.potluckKeyData || {};
-    const routingMode = keyRouting?.routingMode || 'pool';
-    if (routingMode !== 'pool' && !(Number(keyData.concurrencyLimit) > 0)) return false;
-
-    const keyQueueStartedAt = Date.now();
-    try {
-        const lease = await potluckKeyConcurrencyLimiter.acquire(keyId, {
-            maxConcurrency: keyData.concurrencyLimit,
-            queueLimit: keyData.queueLimit,
-            queueTimeoutMs: keyData.queueTimeoutMs,
-            mode: keyData.concurrencyMode,
-            coordination: providerPoolManager?.coordination || null
-        });
-        requestContext.set('potluckKeyConcurrencyLease', lease);
-        requestContext.set('potluckKeyConcurrencyKeyId', keyId);
-        selectionDiagnostics.keyQueueOutcome = lease.shadow ? 'shadow' : 'admitted';
-        selectionDiagnostics.keyCapacityExhausted = lease.capacityExhausted === true;
-        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Date.now() - keyQueueStartedAt);
-        accumulateRoutingWait('keyQueueWaitMs', selectionDiagnostics.keyQueueWaitMs);
-        return true;
-    } catch (error) {
-        const reason = error?.details?.reason || 'key_capacity_exhausted';
-        selectionDiagnostics.keyQueueOutcome = reason;
-        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Date.now() - keyQueueStartedAt);
-        accumulateRoutingWait('keyQueueWaitMs', selectionDiagnostics.keyQueueWaitMs);
-        selectionDiagnostics.keyCapacityExhausted = true;
-        updateCodexRoutingDiagnostics(config, {
-            routingMode,
-            keyQueueWaitMs: selectionDiagnostics.keyQueueWaitMs,
-            keyQueueOutcome: reason,
-            keyCapacityExhausted: true
-        });
-        throw error;
-    }
+    return acquirePotluckKeyConcurrencyLeaseIfNeeded(config, config.MODEL_PROVIDER, {acquireSlot:useAcquire}, selectionDiagnostics);
 }
 
 async function selectCodexKeyRoutedProvider(config, providerType, requestedModel, options = {}, selectionDiagnostics = {}) {
@@ -455,6 +419,7 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
             });
             return { handled: true, selectedResult, availabilityError: null };
         } catch (error) {
+            if (error.terminalProviderQueue) throw error;
             if (error?.origin === 'local_provider_rpm') throw error;
             if (error?.code === 'FIXED_CREDENTIAL_UNAVAILABLE') throw error;
             if (error?.code === 'MODEL_RATE_LIMITED' || error?.code === 'PROVIDER_TEMPORARILY_UNAVAILABLE') {
@@ -481,7 +446,6 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
             assignmentMissing: false
         });
         if (route.errorCode) {
-            await releasePotluckKeyConcurrencyLease();
             const error = new Error('The restricted Codex credential pool is unavailable');
             error.code = route.errorCode;
             error.status = route.errorCode === 'PROVIDER_COOLDOWN' ? 429 : 503;
@@ -501,11 +465,9 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
         try {
             selectedResult = await selectFromPool(restrictedOptions);
         } catch (error) {
-            await releasePotluckKeyConcurrencyLease();
             throw error;
         }
         if (!selectedResult || !route.restrictedCredentialUuids.includes(selectedResult.config?.uuid)) {
-            await releasePotluckKeyConcurrencyLease();
             const error = new Error('No selected Codex credential is available');
             error.code = 'RESTRICTED_CREDENTIALS_UNAVAILABLE';
             error.status = 503;
@@ -532,10 +494,8 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
     try {
         selectedResult = await selectFromPool(poolOptions);
     } catch (error) {
-        await releasePotluckKeyConcurrencyLease();
         throw error;
     }
-    if (!selectedResult) await releasePotluckKeyConcurrencyLease();
     updateCodexRoutingDiagnostics(config, {
         routingMode: 'pool',
         selectedGroupId: null,
@@ -582,30 +542,33 @@ function recordProviderFilterStages(startedAt) {
 
 async function acquirePotluckKeyConcurrencyLeaseIfNeeded(config, providerType, options, selectionDiagnostics) {
     if (options.acquireSlot !== true || !config?.potluckKeyData?.id || requestContext.get('edgeAdmissionLease')?.verified === true) return false;
-    if (!isGeminiProviderType(providerType)) return false;
-    if (config?.potluckKeyData?.routingMode !== 'pool') return false;
-    if (requestContext.get('potluckKeyConcurrencyLease')) return true;
+    if (requestContext.get('potluckKeyConcurrencyLease')) return false;
     const keyData = config.potluckKeyData;
-    const startedAt = Date.now();
     try {
         const lease = await potluckKeyConcurrencyLimiter.acquire(keyData.id, {
             maxConcurrency: keyData.concurrencyLimit,
             queueLimit: keyData.queueLimit,
-            queueTimeoutMs: keyData.queueTimeoutMs,
-            mode: keyData.concurrencyMode,
+            deadlineAt: requestContext.get('providerQueueDeadlineAt'),
+            queueTimeoutMs: Math.max(1,(requestContext.get('providerQueueDeadlineAt') || Date.now()+(keyData.queueTimeoutMs||60000))-Date.now()),
+            signal: getProviderLeaseScope().abortController.signal,
+            leaseScope: getProviderLeaseScope(),
             coordination: providerPoolManager?.coordination || null
         });
+        if(getProviderLeaseScope().closed || getProviderLeaseScope().abortController.signal.aborted){
+            await lease.release();
+            throw Object.assign(new Error('Request key admission cancelled'),{status:503,code:'COORDINATION_UNAVAILABLE'});
+        }
         requestContext.set('potluckKeyConcurrencyLease', lease);
         requestContext.set('potluckKeyConcurrencyKeyId', keyData.id);
         selectionDiagnostics.keyQueueOutcome = lease.shadow ? 'shadow' : 'admitted';
         selectionDiagnostics.keyCapacityExhausted = lease.capacityExhausted === true;
-        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Date.now() - startedAt);
+        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Number(lease.waitedMs) || 0);
         accumulateRoutingWait('keyQueueWaitMs', selectionDiagnostics.keyQueueWaitMs);
         return true;
     } catch (error) {
         const reason = error?.details?.reason || 'key_capacity_exhausted';
         selectionDiagnostics.keyQueueOutcome = reason;
-        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Date.now() - startedAt);
+        selectionDiagnostics.keyQueueWaitMs = Math.max(0, Number(error.details?.waitedMs) || 0);
         accumulateRoutingWait('keyQueueWaitMs', selectionDiagnostics.keyQueueWaitMs);
         selectionDiagnostics.keyCapacityExhausted = true;
         throw error;
@@ -1391,7 +1354,11 @@ export async function getApiService(config, requestedModel = null, options = {})
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
     const previousKeyLease = store.potluckKeyConcurrencyLease;
+    store.providerQueueKey = config.potluckKeyData || {id:store.providerLeaseScope.keyRef};
+    const timeout=Math.min(300000,Math.max(1,Number(config.potluckKeyData?.queueTimeoutMs)||60000));
+    store.providerQueueDeadlineAt ??= Date.now()+timeout-Math.max(0,Number(store.edgeAdmissionLease?.waitedMs)||0);
     try {
+        await acquirePotluckKeyConcurrencyLeaseIfNeeded(config,config.MODEL_PROVIDER,options,initializeSelectionDiagnostics({}));
         return await getApiServiceInternal(config, requestedModel, options);
     } catch (error) {
         await rollbackProviderLeases(checkpoint, store);
@@ -1529,7 +1496,11 @@ export async function getApiServiceWithFallback(config, requestedModel = null, o
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
     const previousKeyLease = store.potluckKeyConcurrencyLease;
+    store.providerQueueKey = config.potluckKeyData || {id:store.providerLeaseScope.keyRef};
+    const timeout = Math.min(300000, Math.max(1, Number(config.potluckKeyData?.queueTimeoutMs) || 60000));
+    store.providerQueueDeadlineAt ??= Date.now() + timeout - Math.max(0, Number(store.edgeAdmissionLease?.waitedMs) || 0);
     try {
+        await acquirePotluckKeyConcurrencyLeaseIfNeeded(config, config.MODEL_PROVIDER, options, initializeSelectionDiagnostics({}));
         return await getApiServiceWithFallbackInternal(config, requestedModel, options);
     } catch (error) {
         await rollbackProviderLeases(checkpoint, store);

@@ -253,3 +253,62 @@ describe('provider pool Redis coordination', () => {
         expect(coordinationOptions.affinityKey).toContain('session:test');
     });
 });
+
+
+describe('Codex weighted queue routing entrypoints', () => {
+    test('native acquisition retains full Codex candidates and forwards request cancellation', async () => {
+        const coordinator = {
+            acquire: jest.fn(),
+            acquireWeighted: jest.fn(async candidates => ({leaseId:'weighted-fixture', ...candidates[0]})),
+            release: jest.fn(async () => true)
+        };
+        const manager = new ProviderPoolManager({
+            'openai-codex-oauth': [{uuid:'queue-fixture', isHealthy:true, lastKnownCodexPlan:'pro', concurrencyLimit:1, queueLimit:0}]
+        }, {coordination:coordinator, persistenceEnabled:false});
+        manager.providerStatus['openai-codex-oauth'][0].state.activeCount=1;
+        const controller=new AbortController();
+        await requestContext.run({},async()=>{
+            const selected=await manager.acquireSlot('openai-codex-oauth',null,{acquireSlot:true,signal:controller.signal});
+            expect(selected.uuid).toBe('queue-fixture');
+            expect(coordinator.acquireWeighted).toHaveBeenCalledWith(
+                [expect.objectContaining({uuid:'queue-fixture'})],{requestedModel:null},expect.objectContaining({signal:controller.signal}));
+            expect(coordinator.acquire).not.toHaveBeenCalled();
+            await manager.releaseSlot('openai-codex-oauth',selected.uuid);
+        });
+    });
+
+    test.each(['timeout','queue_full'])('luna %s cannot reach mixed, channel or model fallback',async outcome=>{
+        const manager = new ProviderPoolManager({
+            'openai-codex-oauth': [{uuid:'queue-fixture',isHealthy:true,lastKnownCodexPlan:'pro'}],
+            'openaiResponses-custom': [{uuid:'official-fixture',isHealthy:true}]
+        },{persistenceEnabled:false});
+        manager.fallbackChain={'openai-codex-oauth':['openaiResponses-custom']};
+        manager.modelFallbackMapping={'gpt-6-sol-luna':{targetProviderType:'openaiResponses-custom',targetModel:'gpt-6-sol'}};
+        const terminal=Object.assign(new Error(outcome),{status:429,code:'PROVIDER_CONCURRENCY_EXHAUSTED',terminalProviderQueue:true});
+        manager.acquireSlot=jest.fn().mockRejectedValue(terminal);
+        manager.acquireSlotFromMixedPool=jest.fn();
+        await expect(manager.acquireSlotWithFallback('openai-codex-oauth','gpt-6-sol-luna')).rejects.toBe(terminal);
+        expect(manager.acquireSlot).toHaveBeenCalledTimes(1);
+        expect(manager.acquireSlot.mock.calls[0][0]).toBe('openai-codex-oauth');
+        expect(manager.acquireSlotFromMixedPool).not.toHaveBeenCalled();
+    });
+});
+
+
+test('luna with no eligible Codex candidate retains the existing mixed fallback',async()=>{
+    const manager=Object.assign(Object.create(ProviderPoolManager.prototype),{
+        _getHealthyProvidersForType:jest.fn(async()=>[]),_isAntigravityElasticRoutingEligible:()=>false,
+        acquireSlotFromMixedPool:jest.fn(async()=>({actualProviderType:'openaiResponses-custom',config:{uuid:'official-fixture'}}))
+    });
+    await expect(manager.acquireSlotWithFallback('openai-codex-oauth','gpt-6-sol-luna')).resolves.toMatchObject({actualProviderType:'openaiResponses-custom'});
+    expect(manager.acquireSlotFromMixedPool).toHaveBeenCalledTimes(1);
+});
+
+test('mixed Antigravity candidates retain coordinated per-account queue acquisition',async()=>{
+    const manager=new ProviderPoolManager({'gemini-antigravity':[{uuid:'gem',isHealthy:true,concurrencyLimit:1,queueLimit:2}]},{persistenceEnabled:false,coordination:{acquire:jest.fn()}});
+    manager._getMixedProviderPoolConfig=()=>({name:'gem-mixed',candidateProviders:['gemini-antigravity']});
+    manager._getHealthyProvidersForType=async()=>manager.providerStatus['gemini-antigravity'];
+    const acquire=jest.spyOn(manager,'_acquireCoordinatedLease').mockResolvedValue(null);
+    await requestContext.run({},()=>manager.acquireSlotFromMixedPool('gemini-antigravity',null,{queueTimeout:17}));
+    expect(acquire).toHaveBeenCalledWith([expect.objectContaining({providerType:'gemini-antigravity',queueLimit:2})],{requestedModel:null},{queueTimeout:17});
+});

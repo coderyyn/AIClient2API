@@ -70,8 +70,8 @@ function normalizePolicy(policy = {}) {
         status: policy.status || (policy.enabled === false ? 'disabled' : 'active'),
         allowAnyPublicIp: policy.allowAnyPublicIp === true,
         rpmLimit: positiveNumber(policy.rpmLimit, 100000),
-        concurrencyLimit: positiveNumber(policy.concurrencyLimit, 1000),
-        edgeAdmissionMode: policy.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled',
+        concurrencyLimit: Math.max(0, Number(policy.concurrencyLimit ?? 0)),
+        edgeAdmissionMode: Number(policy.edgeAdmissionConcurrencyLimit ?? policy.concurrencyLimit ?? 0) > 0 ? 'enforce' : 'disabled',
         edgeAdmissionConcurrencyLimit: Math.max(0, Number(policy.edgeAdmissionConcurrencyLimit ?? policy.concurrencyLimit ?? 0)),
         edgeAdmissionQueueLimit: Math.max(0, Number(policy.edgeAdmissionQueueLimit ?? policy.queueLimit ?? 0)),
         edgeAdmissionQueueTimeoutMs: Math.min(300000, Math.max(1, Number(policy.edgeAdmissionQueueTimeoutMs ?? policy.queueTimeoutMs ?? 300000)))
@@ -88,7 +88,7 @@ export function policiesFromPotluckStore(store = {}) {
             status: record.enabled === false ? 'disabled' : 'active',
             allowAnyPublicIp: record.allowAnyPublicIp === true,
             rpmLimit: record.edgeAuthRpmLimit || record.rpmLimit,
-            concurrencyLimit: record.edgeAuthConcurrencyLimit || record.concurrencyLimit,
+            concurrencyLimit: record.edgeAdmissionConcurrencyLimit ?? record.concurrencyLimit ?? 0,
             edgeAdmissionMode: record.edgeAdmissionMode,
             edgeAdmissionConcurrencyLimit: record.edgeAdmissionConcurrencyLimit,
             edgeAdmissionQueueLimit: record.edgeAdmissionQueueLimit,
@@ -139,7 +139,7 @@ export class EdgeAuthService {
             const normalized = normalizePolicy({
                 ...policy,
                 rpmLimit: policy.rpmLimit || this.defaultKeyRpm,
-                concurrencyLimit: policy.concurrencyLimit || this.defaultKeyConcurrency
+                concurrencyLimit: policy.concurrencyLimit ?? 0
             });
             return [normalized.id, normalized];
         }).filter(([id]) => id));
@@ -216,7 +216,9 @@ export class EdgeAuthService {
         }
         if (!protectedRequest) return { allowed: true, statusCode: 204, failOpen: true, keyHash, requestId, leaseMode: 'disabled' };
         const inFlight = Number(this.failOpenInFlight.get(keyHash) || 0);
-        const limit = this.failOpenMaxInFlight ?? positiveNumber(localPolicy?.edgeAdmissionConcurrencyLimit, positiveNumber(localPolicy?.concurrencyLimit, 1));
+        const keyLimit = Math.max(0, Number(localPolicy?.edgeAdmissionConcurrencyLimit ?? localPolicy?.concurrencyLimit ?? 0));
+        if (keyLimit <= 0) return { allowed: true, statusCode: 204, failOpen: true, keyHash, requestId, leaseMode: 'disabled' };
+        const limit = this.failOpenMaxInFlight ?? keyLimit;
         if (inFlight >= limit) return { allowed: false, statusCode: 429, reason: 'fail_open_concurrency_guard', failOpen: true };
         this.failOpenInFlight.set(keyHash, inFlight + 1);
         const leaseId = `fail-open:${keyHash}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
@@ -284,7 +286,7 @@ export class EdgeAuthService {
             return { allowed: false, statusCode: 429, reason: 'key_rate_exceeded', keyHash, ipWouldReject };
         }
         let lease = null;
-        if (protectedRequest && policy.edgeAdmissionMode === 'enforce' && policy.edgeAdmissionConcurrencyLimit > 0) {
+        if (protectedRequest && policy.edgeAdmissionConcurrencyLimit > 0) {
             try {
                 // A timed-out acquisition may have committed. Do not compensate an uncertain result;
                 // Unclaimed grace reaping (on the next acquire/await) and TTL bound the extra reservation.
@@ -357,7 +359,7 @@ export class EdgeAuthService {
         this._cleanupFailOpen();
         const local = this.failOpenLeases.get(leaseId);
         if (local && (local.keyHash !== keyHash || (requestId && local.requestId !== requestId))) return { status: 'invalid' };
-        if (local) return { redis: false, status: 'active', failOpen: true, leaseId, keyHash: local.keyHash, requestId: local.requestId, leaseTtlMs: this.leaseTtlMs, metrics: this.getMetrics() };
+        if (local) return { redis: false, status: 'active', waitedMs: 0, failOpen: true, leaseId, keyHash: local.keyHash, requestId: local.requestId, leaseTtlMs: this.leaseTtlMs, metrics: this.getMetrics() };
         return { ...(await (this.admission?.status(keyHash, leaseId, requestId) || { redis: false })), metrics: this.getMetrics() };
     }
 

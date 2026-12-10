@@ -179,6 +179,8 @@ describe('Antigravity initialization lifecycle', () => {
 
     test('shares one initialization promise across concurrent callers', async () => {
         const service = createService();
+        // This fixture tests initialization, not background model discovery.
+        service.fetchAvailableModels = jest.fn(async () => []);
         let resolveDiscovery;
         const discoverProjectAndModels = jest.fn(() => new Promise(resolve => {
             resolveDiscovery = resolve;
@@ -221,6 +223,8 @@ describe('Antigravity initialization lifecycle', () => {
 
     test('allows one retry after cooldown and clears failure state on success', async () => {
         const service = createService();
+        // This fixture tests initialization, not background model discovery.
+        service.fetchAvailableModels = jest.fn(async () => []);
         service.loadCredentials = jest.fn(async () => {});
         service.discoverProjectAndModels = jest
             .fn()
@@ -239,6 +243,8 @@ describe('Antigravity initialization lifecycle', () => {
 
     test('stream, models, and usage entry points all use the same initialization gate', async () => {
         const service = createService();
+        // This fixture tests initialization, not background model discovery.
+        service.fetchAvailableModels = jest.fn(async () => []);
         service.loadCredentials = jest.fn(async () => {});
         service.discoverProjectAndModels = jest.fn(async () => 'configured-project');
         service.generateContent = jest.fn(async () => 'content');

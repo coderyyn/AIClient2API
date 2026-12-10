@@ -1,3 +1,5 @@
+import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
+import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
@@ -160,5 +162,107 @@ test('HTTP Responses entry serves 6.2 Sol via the official adapter when all eigh
         await new Promise(resolve => upstream.close(resolve));
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
+    }
+});
+
+
+test.each(['pool','fixed','restricted'])('Key concurrency is acquired before %s routing and held across channels',async routingMode=>{
+    config.potluckKeyData={id:'cross-channel-'+routingMode,routingMode:'pool',concurrencyLimit:1,queueLimit:0,queueTimeoutMs:60000};
+    const firstStore={};
+    try {
+        await requestContext.run(firstStore,async()=>{
+            prepareMixedRequest(config,model,{},'/v1/responses');
+            await getApiServiceWithFallback({...config},model,{acquireSlot:true});
+        });
+        const calls=manager.coordination.acquire.mock.calls.length;
+        await requestContext.run({},async()=>{
+            const second={...config,MODEL_PROVIDER:MIXED_KEY,potluckKeyData:{...config.potluckKeyData,routingMode}};
+            prepareMixedRequest(second,model,{},'/v1/responses');
+            await expect(getApiServiceWithFallback(second,model,{acquireSlot:true})).rejects.toMatchObject({status:429,code:'POTLUCK_KEY_CONCURRENCY_LIMIT'});
+        });
+        expect(manager.coordination.acquire).toHaveBeenCalledTimes(calls);
+    } finally {await closeProviderLeaseScope(firstStore);}
+});
+
+test.each([0,1])('expired budget permits immediate Key admission with limit %s',async limit=>{
+    config.potluckKeyData={id:'expired-key-'+limit,routingMode:'pool',concurrencyLimit:limit,queueLimit:0,queueTimeoutMs:20};
+    const store={providerQueueDeadlineAt:Date.now()-100};
+    await requestContext.run(store,async()=>{
+        const deadline=store.providerQueueDeadlineAt;
+        await getApiServiceWithFallback(config,model,{acquireSlot:true});
+        expect(store.providerQueueDeadlineAt).toBe(deadline);
+        await closeProviderLeaseScope(store);
+    });
+});
+
+test('luna provider timeout traverses service fallback without selecting official Key',async()=>{
+    config.providerFallbackChain={'openai-codex-oauth':['openaiResponses-custom']};
+    manager.coordination.acquireWeighted=jest.fn(async()=>{throw Object.assign(new Error('queue timeout'),{
+        status:429,statusCode:429,code:'PROVIDER_CONCURRENCY_EXHAUSTED',terminalProviderQueue:true,providerQueueOutcome:'timeout'
+    });});
+    const store={};
+    await requestContext.run(store,async()=>{
+        const luna='gpt-6-luna';
+        prepareMixedRequest(config,luna,{},'/v1/responses');
+        await expect(getApiServiceWithFallback(config,luna,{acquireSlot:true})).rejects.toMatchObject({status:429,code:'PROVIDER_CONCURRENCY_EXHAUSTED'});
+        expect(manager.coordination.acquireWeighted).toHaveBeenCalled();
+        expect(getServiceAdapter).not.toHaveBeenCalled();
+        expect(manager.coordination.acquire).not.toHaveBeenCalled();
+        await closeProviderLeaseScope(store);
+    });
+});
+
+test('real HTTP requests share one Key limit across Codex and official channels',async()=>{
+    const key={id:'http-cross-channel-fixture',routingMode:'pool',concurrencyLimit:1,queueLimit:0};
+    const stores=[];
+    const server=http.createServer((req,res)=>requestContext.run({},async()=>{
+        const store=requestContext.getStore();stores.push(store);
+        const current={...config,potluckKeyData:key,MODEL_PROVIDER:req.url==='/codex'?MIXED_CODEX:MIXED_KEY};
+        try {
+            prepareMixedRequest(current,model,{},'/v1/responses');
+            await getApiServiceWithFallback(current,model,{acquireSlot:true});
+            res.writeHead(200,{'Content-Type':'text/plain'});res.flushHeaders();
+        } catch(error) {res.writeHead(error.status||500);res.end(error.code);await closeProviderLeaseScope(store);}
+    }));
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try {
+        const root=`http://127.0.0.1:${server.address().port}`;
+        const first=await fetch(root+'/codex');expect(first.status).toBe(200);
+        const second=await fetch(root+'/official');expect(second.status).toBe(429);
+        expect(await second.text()).toBe('POTLUCK_KEY_CONCURRENCY_LIMIT');
+        await first.body.cancel();
+    } finally {
+        await Promise.all(stores.map(store=>closeProviderLeaseScope(store)));
+        server.closeAllConnections();await new Promise(resolve=>server.close(resolve));
+    }
+});
+
+(process.env.RPM_TEST_REDIS_PORT?test:test.skip)('real Redis luna queue timeout releases Key through complete service fallback',async()=>{
+    const redis=new RedisRespClient({port:Number(process.env.RPM_TEST_REDIS_PORT)});
+    const coordinator=new RedisLeaseCoordinator({redis,epoch:'service-timeout-'+Date.now(),workerId:'service-test'});
+    let hold;
+    const store={};
+    try {
+        await coordinator.synchronize();manager.coordination=coordinator;
+        manager.providerStatus[MIXED_CODEX][0].config.concurrencyLimit=1;
+        manager.providerStatus[MIXED_KEY][0].config.supportedModels=['gpt-6-luna'];
+        config.potluckKeyData={id:'real-timeout-key',routingMode:'pool',concurrencyLimit:1,queueTimeoutMs:100};
+        config.providerFallbackChain={[MIXED_CODEX]:[MIXED_KEY]};
+        hold=await coordinator.acquire([{providerType:MIXED_CODEX,uuid:'same-id',concurrencyLimit:1}]);
+        await requestContext.run(store,async()=>{
+            prepareMixedRequest(config,'gpt-6-luna',{},'/v1/responses');
+            await expect(getApiServiceWithFallback(config,'gpt-6-luna',{acquireSlot:true})).rejects.toMatchObject({status:429,code:'PROVIDER_CONCURRENCY_EXHAUSTED'});
+            expect(getServiceAdapter).not.toHaveBeenCalled();
+            expect(store.potluckKeyConcurrencyLease).toBeNull();
+            expect((await coordinator.providerQueueSnapshot()).total).toBe(0);
+            const lease=await coordinator.acquirePotluckKeyLease('real-timeout-key',{maxConcurrency:1});
+            expect(lease.acquired).toBe(true);await lease.release();
+        });
+    } finally {
+        await closeProviderLeaseScope(store);
+        if(hold)await coordinator.release(hold.leaseId);
+        coordinator.providerQueue?.close();for(const timer of coordinator.renewTimers.values())clearInterval(timer);
+        const keys=await redis.command(['KEYS',coordinator.namespace+':*']);if(keys.length)await redis.command(['DEL',...keys]);
+        await redis.close();
     }
 });

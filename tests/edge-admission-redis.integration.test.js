@@ -21,6 +21,17 @@ describeRedis('Edge Admission Lua with real Redis', () => {
         if (keys.length) await clients[0].command(['DEL', ...keys]);
         await Promise.all(clients.map(client => client.close()));
     });
+    test('direct admission reports zero wait; promoted waitedMs is stable across await and status',async()=>{
+        const [one,two]=coordinators;
+        const first=await one.tryAcquire('budget',policy,'first');
+        expect((await one.status('budget',first.leaseId,'first')).waitedMs).toBe(0);
+        const queued=await one.tryAcquire('budget',policy,'second');
+        await delay(70);await first.release();
+        const grant=await two.awaitLease('budget',queued.leaseId,'second',policy);
+        expect(grant.waitedMs).toBeGreaterThan(0);
+        expect((await one.status('budget',queued.leaseId,'second')).waitedMs).toBe(grant.waitedMs);
+        await two.release('budget',queued.leaseId,'second');
+    });
 
     test('concurrent admission shares active and queue counts across coordinators', async () => {
         const results = await Promise.allSettled(Array.from({ length: 20 }, (_, index) => coordinators[index % 3].tryAcquire('shared', {

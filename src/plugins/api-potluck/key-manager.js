@@ -1,3 +1,4 @@
+import { migrateSchedulingKeys, normalizeSchedulingWeight } from './scheduling-policy.js';
 import { withCredentialLifecycleLock, assertRoutingNotArchived } from '../../utils/provider-archive.js';
 /**
  * API 大锅饭 - Key 管理模块
@@ -200,10 +201,6 @@ function normalizeEdgeAuthRpmLimit(value) {
     return Number.isInteger(limit) && limit > 0 ? limit : null;
 }
 
-function normalizeEdgeAdmissionMode(value) {
-    return value === 'enforce' ? 'enforce' : 'disabled';
-}
-
 function resolveEdgeAdmissionValue(keyData = {}, canonicalField, legacyField, fallback = 0) {
     if (Object.prototype.hasOwnProperty.call(keyData, canonicalField)) return keyData[canonicalField];
     if (Object.prototype.hasOwnProperty.call(keyData, legacyField)) return keyData[legacyField];
@@ -228,9 +225,7 @@ function normalizeEdgeAdmissionConfig(keyData = {}) {
             }
         }
     }
-    const edgeAdmissionMode = normalizeEdgeAdmissionMode(
-        resolveEdgeAdmissionValue(keyData, 'edgeAdmissionMode', 'concurrencyMode', 'disabled')
-    );
+
     const edgeAdmissionConcurrencyLimit = Math.max(0, toNumber(
         resolveEdgeAdmissionValue(keyData, 'edgeAdmissionConcurrencyLimit', 'concurrencyLimit', 0)
     ));
@@ -238,9 +233,11 @@ function normalizeEdgeAdmissionConfig(keyData = {}) {
         resolveEdgeAdmissionValue(keyData, 'edgeAdmissionQueueLimit', 'queueLimit', 0)
     ));
     const edgeAdmissionQueueTimeoutMs = Math.min(300000, Math.max(1, toNumber(
-        resolveEdgeAdmissionValue(keyData, 'edgeAdmissionQueueTimeoutMs', 'queueTimeoutMs', 300000)
-    ) || 300000));
+        resolveEdgeAdmissionValue(keyData, 'edgeAdmissionQueueTimeoutMs', 'queueTimeoutMs', 60000)
+    ) || 60000));
+    const edgeAdmissionMode = edgeAdmissionConcurrencyLimit > 0 ? 'enforce' : 'disabled';
     return {
+        schedulingWeight: normalizeSchedulingWeight(keyData.schedulingWeight),
         edgeAdmissionMode,
         edgeAdmissionConcurrencyLimit,
         edgeAdmissionQueueLimit,
@@ -392,6 +389,7 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 enabled: record.enabled,
                 dailyLimit: record.dailyLimit,
                 monthlyUsdLimit: record.monthlyUsdLimit,
+                schedulingWeight: record.schedulingWeight,
                 edgeAdmissionMode: record.edgeAdmissionMode,
                 edgeAdmissionConcurrencyLimit: record.edgeAdmissionConcurrencyLimit,
                 edgeAdmissionQueueLimit: record.edgeAdmissionQueueLimit,
@@ -413,6 +411,7 @@ export function applyKeyStoreSyncEvent(event = {}) {
                 createdAt: new Date().toISOString(),
                 dailyLimit: record.dailyLimit,
                 monthlyUsdLimit: record.monthlyUsdLimit,
+                schedulingWeight: record.schedulingWeight,
                 edgeAdmissionMode: record.edgeAdmissionMode,
                 edgeAdmissionConcurrencyLimit: record.edgeAdmissionConcurrencyLimit,
                 edgeAdmissionQueueLimit: record.edgeAdmissionQueueLimit,
@@ -1671,6 +1670,16 @@ function ensureLoaded() {
         if (existsSync(KEYS_STORE_FILE)) {
             const content = readFileSync(KEYS_STORE_FILE, 'utf8');
             const parsedStore = JSON.parse(content);
+            if (process.env.RUNTIME_WORKER_ROLE !== 'execution') {
+                const changes = migrateSchedulingKeys(parsedStore);
+                if (changes.length) {
+                    const digest=crypto.createHash('sha256').update(content).digest('hex').slice(0,12);
+                    const backup=`${KEYS_STORE_FILE}.pre-scheduling-${digest}.bak`;
+                    if(!existsSync(backup)) writeFileSync(backup,content,{encoding:'utf8',mode:0o600,flag:'wx'});
+                    atomicWriteFileSync(KEYS_STORE_FILE,JSON.stringify(parsedStore),{encoding:'utf8',mode:0o600});
+                    publishKeyConfigSync('scheduling-weight-migration',mutationVersion,keyConfigRecordsFromKeys(normalizeStore(parsedStore).keys));
+                }
+            }
             keyStore = normalizeStore(parsedStore);
             let usageStoreUnavailable = false;
             const safeLoadUsageHistory = (apiKey) => {
@@ -2080,10 +2089,11 @@ async function createKeyUnlocked(name, dailyLimit, options) {
         edgeAdmissionMode: 'disabled',
         edgeAdmissionConcurrencyLimit: 0,
         edgeAdmissionQueueLimit: 0,
-        edgeAdmissionQueueTimeoutMs: 300000,
+        edgeAdmissionQueueTimeoutMs: 60000,
+        schedulingWeight: 1,
         concurrencyLimit: 0,
         queueLimit: 0,
-        queueTimeoutMs: 300000,
+        queueTimeoutMs: 60000,
         concurrencyMode: 'shadow',
         routingMode: defaultRouting.routingMode,
         fixedCredential: defaultRouting.fixedCredential,
@@ -2153,7 +2163,7 @@ export async function getKey(keyId, options = {}) {
  */
 export function getKeyEdgeAdmissionMode(keyId) {
     ensureLoaded();
-    return keyStore?.keys?.[keyId]?.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled';
+    return Number(keyStore?.keys?.[keyId]?.edgeAdmissionConcurrencyLimit) > 0 ? 'enforce' : 'disabled';
 }
 
 /**
@@ -2360,21 +2370,22 @@ export async function updateKeyEdgeAdmission(keyId, options = {}) {
     ensureLoaded();
     const keyData = keyStore.keys[keyId];
     if (!keyData) return null;
-    const edgeAdmissionMode = normalizeEdgeAdmissionMode(options.edgeAdmissionMode);
+    const edgeAdmissionMode = Number(options.edgeAdmissionConcurrencyLimit) > 0 ? 'enforce' : 'disabled';
+    const schedulingWeight = options.schedulingWeight === undefined ? normalizeSchedulingWeight(keyData.schedulingWeight) : Number(options.schedulingWeight);
     const edgeAdmissionConcurrencyLimit = Number(options.edgeAdmissionConcurrencyLimit);
     const edgeAdmissionQueueLimit = Number(options.edgeAdmissionQueueLimit);
     const queueTimeoutInput = Number(options.edgeAdmissionQueueTimeoutMs);
     const edgeAdmissionQueueTimeoutMs = Math.min(300000, queueTimeoutInput);
     const edgeAuthRpmLimit = normalizeEdgeAuthRpmLimit(options.edgeAuthRpmLimit);
-    if (!['disabled', 'enforce'].includes(options.edgeAdmissionMode) ||
+    if (!Number.isInteger(schedulingWeight) || schedulingWeight < 1 || schedulingWeight > 100 ||
         !Number.isInteger(edgeAdmissionConcurrencyLimit) || edgeAdmissionConcurrencyLimit < 0 ||
         !Number.isInteger(edgeAdmissionQueueLimit) || edgeAdmissionQueueLimit < 0 ||
         !Number.isInteger(queueTimeoutInput) || edgeAdmissionQueueTimeoutMs < 1 ||
-        !isValidEdgeAuthRpmLimit(options.edgeAuthRpmLimit) ||
-        (edgeAdmissionMode === 'enforce' && edgeAdmissionConcurrencyLimit === 0)) {
+        !isValidEdgeAuthRpmLimit(options.edgeAuthRpmLimit)) {
         throw createInvalidKeyRoutingError('Edge Admission 配置无效');
     }
     Object.assign(keyData, {
+        schedulingWeight,
         edgeAdmissionMode,
         edgeAdmissionConcurrencyLimit,
         edgeAdmissionQueueLimit,
@@ -2821,6 +2832,7 @@ export async function getStats(options = {}) {
                 maxRpm: Math.max(toNumber(key.maxRpm), rates.maxRpm),
                 routingMode: key.routingMode || 'pool',
                 manualLock: key.manualLock === true,
+                schedulingWeight: edgeAdmission.schedulingWeight,
                 edgeAdmissionMode: edgeAdmission.edgeAdmissionMode,
                 edgeAdmissionConcurrencyLimit: toNumber(edgeAdmission.edgeAdmissionConcurrencyLimit),
                 edgeAdmissionQueueLimit: toNumber(edgeAdmission.edgeAdmissionQueueLimit),
@@ -3080,6 +3092,7 @@ export async function validateKey(apiKey) {
         lastResetDate: updated.lastResetDate,
         enabled: updated.enabled,
         routingMode: updated.routingMode,
+        schedulingWeight: normalizeSchedulingWeight(updated.schedulingWeight),
         concurrencyLimit: updated.concurrencyLimit || 0,
         queueLimit: updated.queueLimit || 0,
         queueTimeoutMs: updated.queueTimeoutMs || 300000,

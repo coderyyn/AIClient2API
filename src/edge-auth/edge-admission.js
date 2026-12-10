@@ -45,6 +45,8 @@ end
 const ACQUIRE_SCRIPT = FINALIZE_BODY + `
 local now, ttl, limit, queueLimit = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 local leaseId, requestId, timeoutAt, keyHash = ARGV[5], ARGV[6], tonumber(ARGV[7]), ARGV[8]
+local time=redis.call('TIME'); local redis_now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
+timeoutAt=redis_now+(timeoutAt-now);now=redis_now
 local reaped = reap(KEYS[1], KEYS[2], KEYS[5], KEYS[6], ARGV[11], ARGV[14], keyHash, now)
 local function reply(value) value.unclaimedReaped = reaped; return cjson.encode(value) end
 local existing = redis.call('GET', KEYS[4])
@@ -69,7 +71,7 @@ if limit > 0 and active >= limit then
 else
   redis.call('ZADD', KEYS[1], now + ttl, leaseId)
 end
-redis.call('HSET', KEYS[3], 'keyHash', keyHash, 'requestId', requestId, 'status', status, 'createdAt', now,
+redis.call('HSET', KEYS[3], 'keyHash', keyHash, 'requestId', requestId, 'status', status, 'createdAt', now, 'promotedAt', status == 'active' and now or 0,
   'timeoutAt', timeoutAt, 'rpmBucketKey', ARGV[10], 'rpmRefunded', 0)
 redis.call('PEXPIRE', KEYS[3], expiry)
 redis.call('SET', KEYS[4], leaseId, 'PX', expiry)
@@ -94,6 +96,7 @@ return 1
 
 const AWAIT_SCRIPT = FINALIZE_BODY + `
 local now, ttl, limit, grace = tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7])
+local time=redis.call('TIME');now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
 local reaped = reap(KEYS[2], KEYS[3], KEYS[5], KEYS[7], KEYS[6], KEYS[4], ARGV[2], now)
 local function reply(value) value.unclaimedReaped = reaped; return cjson.encode(value) end
 local status = redis.call('HGET', KEYS[1], 'status')
@@ -138,12 +141,15 @@ if status == 'active' then
   redis.call('PEXPIRE', KEYS[1], ttl)
   redis.call('SET', KEYS[4] .. ARGV[3], ARGV[1], 'PX', ttl)
 end
-return reply({status=status, promoted=promoted})
+local created=tonumber(redis.call('HGET',KEYS[1],'createdAt') or now)
+local promotedAt=tonumber(redis.call('HGET',KEYS[1],'promotedAt') or created)
+return reply({status=status, promoted=promoted, waitedMs=math.max(0,promotedAt-created)})
 `;
 
 // Only a matching application validation claims an active lease. Observability
 // reads without requestId never extend or claim it.
 const STATUS_SCRIPT = `
+local time=redis.call('TIME');ARGV[4]=tostring(tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000))
 local status, keyHash, requestId = unpack(redis.call('HMGET', KEYS[1], 'status', 'keyHash', 'requestId'))
 if not status or keyHash ~= ARGV[2] or (ARGV[3] ~= '' and requestId ~= ARGV[3]) then
   return cjson.encode({status='invalid'})
@@ -154,10 +160,13 @@ if status == 'active' then
   if activeUntil <= tonumber(ARGV[4]) or claimUntil < tonumber(ARGV[4]) then return cjson.encode({status='invalid'}) end
   if ARGV[3] ~= '' then redis.call('ZREM', KEYS[3], ARGV[1]) end
 end
-return cjson.encode({status=status, keyHash=keyHash, requestId=requestId})
+local created=tonumber(redis.call('HGET',KEYS[1],'createdAt') or '0')
+local promotedAt=tonumber(redis.call('HGET',KEYS[1],'promotedAt') or created)
+return cjson.encode({status=status, keyHash=keyHash, requestId=requestId,waitedMs=math.max(0,promotedAt-created)})
 `;
 
 const RENEW_SCRIPT = `
+local time=redis.call('TIME');ARGV[1]=tostring(tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000))
 if redis.call('HGET', KEYS[1], 'keyHash') ~= ARGV[4] or redis.call('HGET', KEYS[1], 'status') ~= 'active' then return 0 end
 local score = redis.call('ZSCORE', KEYS[2], ARGV[3])
 if not score or tonumber(score) <= tonumber(ARGV[1]) then return 0 end
@@ -243,7 +252,7 @@ export class EdgeAdmissionCoordinator {
                 if (['policy_missing', 'disabled', 'revoked', 'expired'].includes(result.status)) throw admissionError(result.status, 403);
                 if (result.status === 'invalid') throw admissionError('lease_invalid', 403);
                 if (result.status === 'timeout') throw admissionError('EDGE_ADMISSION_QUEUE_TIMEOUT', 429);
-                if (result.status === 'active') return { ok: true, status: 'active', keyHash, requestId, leaseId, leaseTtlMs: this.leaseTtlMs };
+                if (result.status === 'active') return { ok: true, status: 'active', keyHash, requestId, leaseId, leaseTtlMs: this.leaseTtlMs, waitedMs: Number(result.waitedMs)||0 };
                 await sleep(this.pollMs + Math.floor(Math.random() * Math.max(1, this.pollMs / 5)), signal);
             }
         } catch (error) {

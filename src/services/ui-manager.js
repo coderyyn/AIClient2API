@@ -126,7 +126,7 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
                 providerUuid: query.get('providerUuid') || ''
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(snapshot));
+            res.end(JSON.stringify({...snapshot,providerQueues:providerPoolManager.coordination.providerQueueSnapshot ? [await providerPoolManager.coordination.providerQueueSnapshot()] : []}));
         } catch (error) {
             const status = error.status === 400 ? 400 : 503;
             res.writeHead(status, { 'Content-Type': 'application/json' });

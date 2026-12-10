@@ -30,12 +30,11 @@ describe('PotluckKeyConcurrencyLimiter', () => {
         await (await waiting).release();
     });
 
-    test('supports shadow mode without blocking while reporting the theoretical limit', async () => {
+    test('ignores obsolete shadow mode and enforces positive concurrency', async () => {
         const onEvent = jest.fn();
         const limiter = new PotluckKeyConcurrencyLimiter({ onEvent });
         const first = await limiter.acquire('batch', { maxConcurrency: 1, queueLimit: 0, mode: 'enforce' });
-        const shadow = await limiter.acquire('batch', { maxConcurrency: 1, queueLimit: 0, mode: 'shadow' });
-        expect(shadow.shadow).toBe(true);
+        await expect(limiter.acquire('batch', { maxConcurrency: 1, queueLimit: 0, mode: 'shadow' })).rejects.toMatchObject({status:429});
         expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ event: 'key_capacity_exhausted', keyId: 'batch' }));
         await first.release();
     });
@@ -192,4 +191,22 @@ test('createKeyConcurrencyError returns a stable 429 contract', () => {
         code: 'POTLUCK_KEY_CONCURRENCY_LIMIT',
         details: { keyId: 'batch', reason: 'key_queue_timeout' }
     });
+});
+
+
+test('reports only actual local queue intervals; direct leases report zero',async()=>{
+    let now=1000;
+    const limiter=new PotluckKeyConcurrencyLimiter({now:()=>now});
+    const first=await limiter.acquire('timing',{maxConcurrency:1,queueLimit:1});
+    expect(first.waitedMs).toBe(0);
+    const waiting=limiter.acquire('timing',{maxConcurrency:1,queueLimit:1});
+    now=1123;await first.release();
+    const second=await waiting;expect(second.waitedMs).toBe(123);await second.release();
+});
+
+test('concurrency 20 with queue zero rejects request 21 immediately',async()=>{
+    const limiter=new PotluckKeyConcurrencyLimiter();
+    const leases=await Promise.all(Array.from({length:20},()=>limiter.acquire('twenty',{maxConcurrency:20,queueLimit:0})));
+    await expect(limiter.acquire('twenty',{maxConcurrency:20,queueLimit:0})).rejects.toMatchObject({status:429,details:{reason:'key_capacity_exhausted',waitedMs:0}});
+    await Promise.all(leases.map(lease=>lease.release()));
 });

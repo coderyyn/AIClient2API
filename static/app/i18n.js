@@ -4,6 +4,7 @@ import { CODEX_OAUTH_CALLBACK_TRANSLATIONS } from './codex-oauth-callback-i18n.j
 const translations = {
     'zh-CN': {
         ...CODEX_OAUTH_CALLBACK_TRANSLATIONS['zh-CN'],
+        'potluck.schedulingWeight':'调度权重',
         // Header
         'header.title': 'AIClient2API 管理控制台',
         'header.description': 'AIClient2API 管理控制台 - 统一管理 AI 服务提供商',
@@ -1384,6 +1385,7 @@ const translations = {
     },
     'en-US': {
         ...CODEX_OAUTH_CALLBACK_TRANSLATIONS['en-US'],
+        'potluck.schedulingWeight':'Scheduling weight',
         // Header
         'header.title': 'AIClient2API Management Console',
         'header.description': 'AIClient2API Management Console - Unified management of AI service providers',

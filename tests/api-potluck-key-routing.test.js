@@ -561,7 +561,7 @@ describe('API Potluck key credential routing', () => {
         expect(response.body).toMatchObject({
             success: true,
             data: {
-                edgeAdmissionMode: 'enforce',
+                schedulingWeight:1,
                 edgeAdmissionConcurrencyLimit: 10,
                 edgeAdmissionQueueLimit: 20,
                 edgeAdmissionQueueTimeoutMs: Math.min(300000, timeout),
@@ -1017,4 +1017,54 @@ test('key routing writes reject archived credentials and expose only safe archiv
     }));
     await expect(keyManager.updateKeyRouting(created.id, routing)).rejects.toMatchObject({ code: 'CREDENTIAL_ARCHIVED' });
     await expect(keyManager.createKey('Invalid binding', 100, { defaultRouting: routing })).rejects.toMatchObject({ code: 'CREDENTIAL_ARCHIVED' });
+});
+
+
+test('control migrates M1/M2/M3 atomically before configuration sync, execution never migrates files',async()=>{
+    const previousRole=process.env.RUNTIME_WORKER_ROLE;
+    const fixture={keys:{maki_migration_fixture:{id:'maki_migration_fixture',name:'migration',enabled:false,
+        edgeAdmissionMode:'disabled',concurrencyMode:'enforce',edgeAdmissionConcurrencyLimit:3,concurrencyLimit:8,
+        edgeAdmissionQueueTimeoutMs:300000,queueTimeoutMs:10000}}};
+    try {
+        writeStore(fixture);
+        process.env.RUNTIME_WORKER_ROLE='execution';
+        let manager=await import('../src/plugins/api-potluck/key-manager.js');
+        await manager.listKeys();
+        expect(readStore()).toEqual(fixture);
+        expect(mockAtomicWriteFileSync).not.toHaveBeenCalled();
+        jest.resetModules();process.env.RUNTIME_WORKER_ROLE='control';
+        manager=await import('../src/plugins/api-potluck/key-manager.js');
+        const published=jest.fn(event=>{
+            expect(readStore().keys.maki_migration_fixture).toMatchObject({schedulingWeight:1,queueTimeoutMs:60000,concurrencyLimit:0});
+            expect(fs.readdirSync(path.join(tempDir,'configs')).some(name=>name.includes('.pre-scheduling-'))).toBe(true);
+        });
+        manager.setKeyStoreSyncPublisher(published,{epoch:'migration-control'});
+        await manager.listKeys();
+        expect(mockAtomicWriteFileSync).toHaveBeenCalledTimes(1);
+        expect(published).toHaveBeenCalledWith(expect.objectContaining({type:'potluck_key_config_sync',records:[expect.objectContaining({schedulingWeight:1,edgeAdmissionConcurrencyLimit:0,edgeAdmissionMode:'disabled'})]}));
+        const migrated=readStore();
+        // Baseline normalizeKeyData spreads unknown fields during an old-version rewrite.
+        migrated.keys.maki_migration_fixture={...migrated.keys.maki_migration_fixture,queueTimeoutMs:300000,edgeAdmissionQueueTimeoutMs:300000};
+        writeStore(migrated);jest.resetModules();
+        manager=await import('../src/plugins/api-potluck/key-manager.js');
+        await manager.listKeys();
+        expect(readStore().keys.maki_migration_fixture.queueTimeoutMs).toBe(300000);
+        expect(mockAtomicWriteFileSync).toHaveBeenCalledTimes(1);
+    } finally {if(previousRole===undefined)delete process.env.RUNTIME_WORKER_ROLE;else process.env.RUNTIME_WORKER_ROLE=previousRole;}
+});
+
+test('scheduling weight round trips through management mutation, list, overview and Redis config records',async()=>{
+    const {keyManager,apiRoutes}=await loadPotluckModules();
+    const publish=jest.fn();keyManager.setKeyStoreSyncPublisher(publish,{epoch:'weight-control'});
+    const created=await keyManager.createKey('weight-fixture',1000);
+    const token=writeAdminToken();
+    const response=await callPotluckRoute(apiRoutes.handlePotluckApiRoutes,'PUT',`/api/potluck/keys/${encodeURIComponent(created.id)}/edge-admission`,{
+        schedulingWeight:10,edgeAdmissionConcurrencyLimit:0,edgeAdmissionQueueLimit:0,edgeAdmissionQueueTimeoutMs:60000
+    },token);
+    expect(response.statusCode).toBe(200);expect(response.body.data.schedulingWeight).toBe(10);
+    const list=await callPotluckRoute(apiRoutes.handlePotluckApiRoutes,'GET','/api/potluck/keys',undefined,token);
+    expect(list.body.data.keys[0].schedulingWeight).toBe(10);
+    const overview=await callPotluckRoute(apiRoutes.handlePotluckApiRoutes,'GET','/api/potluck/overview',undefined,token);
+    expect(overview.body.data.keys[0].schedulingWeight).toBe(10);
+    expect(publish.mock.calls.at(-1)[0].records[0].schedulingWeight).toBe(10);
 });

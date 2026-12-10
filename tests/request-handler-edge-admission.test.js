@@ -1,3 +1,7 @@
+import http from 'node:http';
+import { PotluckKeyConcurrencyLimiter } from '../src/plugins/api-potluck/key-concurrency-limiter.js';
+import { registerProviderLease } from '../src/runtime/provider-lease-scope.js';
+import { getProviderLeaseScope } from '../src/runtime/provider-lease-scope.js';
 import { registerAuditCapture } from '../src/plugins/request-audit/capture-runtime.js';
 jest.mock('../src/plugins/request-audit/capture-runtime.js', () => ({ registerAuditCapture: jest.fn(() => null) }));
 jest.mock('../src/ui-modules/auth.js', () => ({ checkAuth: jest.fn(async () => false) }));
@@ -62,6 +66,13 @@ const fetchedPaths = () => global.fetch.mock.calls.map(([url]) => new URL(url).p
 
 describe('Edge Admission lease handling in the API', () => {
     const env = { ...process.env };
+    test.each([undefined,123])('edge mixed version waitedMs %s is normalized for provider budget',async waitedMs=>{
+        global.fetch=jest.fn(async url=>({ok:true,json:async()=>new URL(url).pathname==='/status'
+            ? {status:'active',keyHash:hashKeyId(KEY),requestId:'req-1',...(waitedMs===undefined?{}:{waitedMs})}:{ok:true}}));
+        let seen,recorded;
+        handleAPIRequests.mockImplementation(async(_m,_p,_req,res)=>{seen=requestContext.get('edgeAdmissionLease')?.waitedMs;recorded=requestContext.get('routingWaits')?.keyQueueWaitMs||0;res.end('{}');return true;});
+        await send(leaseHeaders);expect(seen).toBe(waitedMs||0);expect(recorded).toBe(waitedMs||0);
+    });
     beforeEach(() => {
         process.env.EDGE_ADMISSION_ENABLED = 'true';
         process.env.EDGE_AUTH_INTERNAL_URL = 'http://edge-auth.test:18081';
@@ -238,7 +249,7 @@ describe('Edge Admission lease handling in the API', () => {
         } finally { jest.useRealTimers(); }
     });
 
-    test('renew ok=false beyond TTL logs lease loss and lets the existing response finish', async () => {
+    test('renew ok=false warns and lets an in-flight response complete', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
         let finish;
         handleAPIRequests.mockImplementation(async (_m, _p, _req, res) => {
@@ -250,10 +261,44 @@ describe('Edge Admission lease handling in the API', () => {
         try {
             const pending = send(leaseHeaders);
             await jest.advanceTimersByTimeAsync(450);
-            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('edge_lease_lost'));
+            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('edge_lease_renew_failed'));
             finish();
             expect((await pending).statusCode).toBe(200);
         } finally { jest.useRealTimers(); }
+    });
+
+    test.each(['transient','invalid','ttl'])('edge renewal %s only cancels confirmed lost provider queue',async kind=>{
+        jest.useFakeTimers({doNotFake:['setImmediate','nextTick']});
+        let finish,scope;
+        handleAPIRequests.mockImplementation(async()=>{
+            scope=getProviderLeaseScope(requestContext.getStore());scope.providerQueueWaiting=1;
+            await new Promise(resolve=>{finish=resolve;});return true;
+        });
+        let checks=0;
+        global.fetch.mockImplementation(async url=>({ok:true,json:async()=>{
+            if(new URL(url).pathname==='/status') {
+                checks++;
+                return {status:checks>1&&kind==='invalid'?'invalid':'active',keyHash:hashKeyId(KEY),requestId:'req-1',leaseTtlMs:600};
+            }
+            return {ok:new URL(url).pathname==='/release'};
+        }}));
+        try {
+            const pending=send(leaseHeaders);
+            await jest.advanceTimersByTimeAsync(kind==='ttl'?650:250);
+            expect(scope.abortController.signal.aborted).toBe(kind!=='transient');
+            finish();await pending;
+        } finally {jest.useRealTimers();}
+    });
+
+    test('coordination loss after SSE headers never appends error JSON',async()=>{
+        handleAPIRequests.mockImplementation(async(_m,_p,_req,res)=>{
+            res.headersSent=true;
+            const destroy=jest.fn();res.destroy=destroy;
+            getProviderLeaseScope(requestContext.getStore()).abortController.abort(Object.assign(new Error('lost'),{code:'COORDINATION_UNAVAILABLE'}));
+            expect(destroy).toHaveBeenCalledTimes(1);
+            expect(res.body).toBe('');return true;
+        });
+        const res=await send({});expect(res.body).toBe('');
     });
 
     test('accepts a legacy fail-open status only when its generated lease ID also binds the key', async () => {
@@ -342,4 +387,69 @@ describe('Edge Admission lease handling in the API', () => {
         expect(handleAPIRequests).toHaveBeenCalledTimes(1);
     });
 
+});
+
+
+test('local Key lease loss also fails an active HTTP request with 503',async()=>{
+    process.env.EDGE_ADMISSION_ENABLED='false';
+    handleAPIRequests.mockImplementation(async(_method,_path,_req,_res)=>{
+        getProviderLeaseScope().abortController.abort(Object.assign(new Error('fixture lease lost'),{code:'COORDINATION_UNAVAILABLE',status:503}));
+        return true;
+    });
+    try {
+        const response=await send({});
+        expect(response.statusCode).toBe(503);
+        expect(JSON.parse(response.body)).toMatchObject({error:{code:'COORDINATION_UNAVAILABLE'}});
+    } finally {delete process.env.EDGE_ADMISSION_ENABLED;}
+});
+
+test('HTTP client disconnect releases both Key admission count and provider slots',async()=>{
+    const limiter=new PotluckKeyConcurrencyLimiter();
+    let slots=0, finish, ready;
+    const started=new Promise(resolve=>{ready=resolve;});
+    handleAPIRequests.mockImplementation(async()=>{
+        const store=requestContext.getStore();
+        store.potluckKeyConcurrencyLease=await limiter.acquire('http-disconnect',{maxConcurrency:1});
+        slots++;
+        await registerProviderLease(getProviderLeaseScope(store),{release:async()=>{slots--;return true;}},
+            {leaseId:'http-slot',providerType:'openai-codex-oauth',uuid:'http-provider'},'fixture',store);
+        ready();await new Promise(resolve=>{finish=resolve;});return true;
+    });
+    let response;
+    const pending=send({},'/v1/responses',(_req,res)=>{response=res;});
+    await started;
+    expect(limiter.states.get('http-disconnect').active).toBe(1);expect(slots).toBe(1);
+    response.emit('close');
+    await new Promise(resolve=>setImmediate(resolve));
+    expect(limiter.states.get('http-disconnect').active).toBe(0);expect(slots).toBe(0);
+    finish();await pending;
+});
+
+test('real HTTP socket disconnect returns Key and provider counts to zero',async()=>{
+    const limiter=new PotluckKeyConcurrencyLimiter();
+    let slots=0,finish,ready,closed;
+    const started=new Promise(resolve=>{ready=resolve;});
+    const disconnected=new Promise(resolve=>{closed=resolve;});
+    handleAPIRequests.mockImplementation(async(_m,_p,_req,res)=>{
+        const store=requestContext.getStore();
+        store.potluckKeyConcurrencyLease=await limiter.acquire('socket-disconnect',{maxConcurrency:1});
+        slots++;
+        await registerProviderLease(getProviderLeaseScope(store),{release:async()=>{slots--;closed();return true;}},
+            {leaseId:'socket-slot',providerType:'openai-codex-oauth',uuid:'socket-provider'},'fixture',store);
+        res.writeHead(200,{'content-type':'text/event-stream'});res.flushHeaders();ready();
+        await new Promise(resolve=>{finish=resolve;});return true;
+    });
+    const server=http.createServer(createRequestHandler({MODEL_PROVIDER:'openai-codex-oauth',UI_ENABLED:false},null));
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try {
+        const response=await new Promise((resolve,reject)=>{
+            const req=http.request({host:'127.0.0.1',port:server.address().port,path:'/v1/responses',method:'POST',headers:{'x-api-key':KEY}},resolve);
+            req.on('error',reject);req.end();
+        });
+        await started;expect(slots).toBe(1);expect(limiter.states.get('socket-disconnect').active).toBe(1);
+        response.destroy();await disconnected;await new Promise(resolve=>setImmediate(resolve));
+        expect(slots).toBe(0);expect(limiter.states.get('socket-disconnect').active).toBe(0);
+    } finally {
+        finish?.();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));
+    }
 });

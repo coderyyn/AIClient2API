@@ -96,8 +96,8 @@ const LIST_KEY_FIELDS = [
     'todayReasoningTokens', 'todayTotalTokens', 'todayCachedTokens', 'totalUsage', 'totalPromptTokens',
     'totalCompletionTokens', 'totalReasoningTokens', 'totalTokens', 'totalCachedTokens', 'lastResetDate',
     'lastUsedAt', 'qps', 'tps', 'rpm', 'maxQps', 'maxTps', 'maxRpm', 'routingMode',
-    'manualLock', 'allowAnyPublicIp', 'edgeAdmissionMode', 'edgeAdmissionConcurrencyLimit', 'edgeAdmissionQueueLimit',
-    'edgeAdmissionQueueTimeoutMs', 'edgeAuthRpmLimit', 'maskedKey',
+    'manualLock', 'allowAnyPublicIp', 'edgeAdmissionConcurrencyLimit', 'edgeAdmissionQueueLimit',
+    'edgeAdmissionQueueTimeoutMs', 'schedulingWeight', 'edgeAuthRpmLimit', 'maskedKey',
     'weeklyUsage', 'weeklyPromptTokens', 'weeklyCompletionTokens', 'weeklyReasoningTokens',
     'weeklyTotalTokens', 'weeklyCachedTokens', 'todayCacheHitRatio', 'weeklyCacheHitRatio',
     'totalCacheHitRatio', 'cost', 'displayUsageSource', 'displayUsageDate',
@@ -354,6 +354,7 @@ function sanitizeKeyManagementData(keyData = {}) {
     result.credentialRefs = compactRestrictedCredentialRefs(result.restrictedCredentialUuids);
     delete result.restrictedCredentialUuids;
     delete result.concurrencyMode;
+    delete result.edgeAdmissionMode;
     delete result.concurrencyLimit;
     delete result.queueLimit;
     delete result.queueTimeoutMs;
@@ -402,7 +403,7 @@ function compactKeyManagementMutationData(keyData = {}) {
         credentialRefs: compactRestrictedCredentialRefs(keyData.restrictedCredentialUuids),
         manualLock: keyData.manualLock === true,
         allowAnyPublicIp: keyData.allowAnyPublicIp === true,
-        edgeAdmissionMode: keyData.edgeAdmissionMode === 'enforce' ? 'enforce' : 'disabled',
+        schedulingWeight: Number(keyData.schedulingWeight)||1,
         edgeAdmissionConcurrencyLimit: Number(keyData.edgeAdmissionConcurrencyLimit ?? keyData.concurrencyLimit ?? 0),
         edgeAdmissionQueueLimit: Number(keyData.edgeAdmissionQueueLimit ?? keyData.queueLimit ?? 0),
         edgeAdmissionQueueTimeoutMs: Number(keyData.edgeAdmissionQueueTimeoutMs ?? keyData.queueTimeoutMs ?? 300000),

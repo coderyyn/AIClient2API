@@ -10,7 +10,7 @@ export function createKeyConcurrencyError(keyId, reason, extra = {}) {
     error.status = 429;
     error.statusCode = 429;
     error.code = 'POTLUCK_KEY_CONCURRENCY_LIMIT';
-    error.details = { keyId: String(keyId), reason, ...extra };
+    error.details = { keyId: String(keyId), reason, waitedMs: 0, ...extra };
     return error;
 }
 
@@ -36,13 +36,12 @@ export class PotluckKeyConcurrencyLimiter {
         const maxConcurrency = Math.max(0, Number(options.maxConcurrency) || 0);
         const queueLimit = Math.max(0, Number(options.queueLimit) || 0);
         const queueTimeoutMs = Math.max(1, Number(options.queueTimeoutMs) || 300_000);
-        const mode = options.mode === 'shadow' ? 'shadow' : 'enforce';
         const signal = options.signal;
         if (signal?.aborted) throw createKeyConcurrencyError(id, 'key_queue_cancelled');
         if (maxConcurrency <= 0) return this._lease(id, false);
 
-        if (mode === 'enforce' && typeof options.coordination?.acquirePotluckKeyLease === 'function') {
-            return this._acquireDistributed(id, { maxConcurrency, queueLimit, queueTimeoutMs, signal, coordination: options.coordination });
+        if (typeof options.coordination?.acquirePotluckKeyLease === 'function') {
+            return this._acquireDistributed(id, { maxConcurrency, queueLimit, queueTimeoutMs, deadlineAt: options.deadlineAt, signal, leaseScope: options.leaseScope, coordination: options.coordination });
         }
 
         const state = this._state(id);
@@ -51,8 +50,8 @@ export class PotluckKeyConcurrencyLimiter {
             return this._lease(id, true);
         }
 
+        if (options.deadlineAt <= this.now()) throw createKeyConcurrencyError(id, 'key_queue_timeout');
         this._emit('key_capacity_exhausted', id, { active: state.active, maxConcurrency, waiting: state.waiting });
-        if (mode === 'shadow') return { keyId: id, shadow: true, capacityExhausted: true, release: async () => {} };
         if (state.waiting >= queueLimit) {
             this._emit('key_429', id, { reason: 'key_capacity_exhausted', active: state.active, waiting: state.waiting });
             throw createKeyConcurrencyError(id, 'key_capacity_exhausted', { active: state.active, maxConcurrency, waiting: state.waiting });
@@ -60,7 +59,7 @@ export class PotluckKeyConcurrencyLimiter {
 
         state.waiting++;
         return new Promise((resolve, reject) => {
-            const waiter = { settled: false, timer: null, resolve, reject, signal, onAbort: null };
+            const waiter = { createdAt: this.now(), settled: false, timer: null, resolve, reject, signal, onAbort: null };
             waiter.onAbort = () => {
                 if (waiter.settled) return;
                 waiter.settled = true;
@@ -69,7 +68,7 @@ export class PotluckKeyConcurrencyLimiter {
                 if (index >= 0) state.queue.splice(index, 1);
                 clearTimeout(waiter.timer);
                 this._emit('key_429', id, { reason: 'key_queue_cancelled', waiting: state.waiting });
-                reject(createKeyConcurrencyError(id, 'key_queue_cancelled'));
+                reject(createKeyConcurrencyError(id, 'key_queue_cancelled', {waitedMs:Math.max(0,this.now()-waiter.createdAt)}));
             };
             signal?.addEventListener?.('abort', waiter.onAbort, { once: true });
             waiter.timer = setTimeout(() => {
@@ -80,25 +79,29 @@ export class PotluckKeyConcurrencyLimiter {
                 if (index >= 0) state.queue.splice(index, 1);
                 signal?.removeEventListener?.('abort', waiter.onAbort);
                 this._emit('key_429', id, { reason: 'key_queue_timeout', waiting: state.waiting });
-                reject(createKeyConcurrencyError(id, 'key_queue_timeout', { queueTimeoutMs }));
+                reject(createKeyConcurrencyError(id, 'key_queue_timeout', { queueTimeoutMs,waitedMs:Math.max(0,this.now()-waiter.createdAt) }));
             }, queueTimeoutMs);
             state.queue.push(waiter);
         });
     }
 
-    async _acquireDistributed(keyId, { maxConcurrency, queueLimit, queueTimeoutMs, signal, coordination }) {
+    async _acquireDistributed(keyId, { maxConcurrency, queueLimit, queueTimeoutMs, deadlineAt, signal, leaseScope, coordination }) {
         const state = this._state(keyId);
         let reservation = null;
         const attempt = async () => {
-            const leaseOptions = { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000) };
+            const leaseOptions = { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000), leaseScope };
             if (reservation && typeof coordination.acquirePotluckKeyLeaseFromQueue === 'function') {
                 return coordination.acquirePotluckKeyLeaseFromQueue(keyId, reservation, leaseOptions);
             }
             return coordination.acquirePotluckKeyLease(keyId, leaseOptions);
         };
         const immediate = await attempt();
-        if (immediate?.acquired) return { keyId, shadow: false, release: immediate.release };
+        if (immediate?.acquired) {
+            if(signal?.aborted){await immediate.release();throw createKeyConcurrencyError(keyId,'key_queue_cancelled');}
+            return { keyId, shadow:false, waitedMs:0, release:immediate.release };
+        }
 
+        if (deadlineAt <= this.now()) throw createKeyConcurrencyError(keyId, 'key_queue_timeout');
         this._emit('key_capacity_exhausted', keyId, {
             active: Number(immediate?.active || 0),
             maxConcurrency,
@@ -130,9 +133,9 @@ export class PotluckKeyConcurrencyLimiter {
 
         state.waiting++;
         return new Promise((resolve, reject) => {
-            const waiter = { settled: false, timer: null, resolve, reject, signal, onAbort: null, reservation };
+            const waiter = { createdAt: this.now(), settled: false, timer: null, resolve, reject, signal, onAbort: null, reservation, leaseScope };
             waiter.finish = (error, lease) => {
-                if (waiter.settled) return;
+                if (waiter.settled) { if(lease) Promise.resolve(lease.release()).catch(()=>{}); return; }
                 waiter.settled = true;
                 state.waiting = Math.max(0, state.waiting - 1);
                 const index = state.queue.indexOf(waiter);
@@ -142,7 +145,9 @@ export class PotluckKeyConcurrencyLimiter {
                 if (reservation && typeof coordination.releasePotluckKeyQueueReservation === 'function') {
                     coordination.releasePotluckKeyQueueReservation(reservation).catch(() => {});
                 }
-                if (error) reject(error); else resolve({ keyId, shadow: false, release: lease.release });
+                const waitedMs = Math.max(0, this.now() - waiter.createdAt);
+                if (error) {error.details = {...error.details,waitedMs};reject(error);}
+                else resolve({ keyId, shadow: false, waitedMs, release: lease.release });
             };
             waiter.onAbort = () => waiter.finish(createKeyConcurrencyError(keyId, 'key_queue_cancelled'));
             signal?.addEventListener?.('abort', waiter.onAbort, { once: true });
@@ -185,11 +190,11 @@ export class PotluckKeyConcurrencyLimiter {
                     ? await coordination.acquirePotluckKeyLeaseFromQueue(
                         keyId,
                         waiter.reservation,
-                        { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000) }
+                        { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000), leaseScope: waiter.leaseScope }
                     )
                     : await coordination.acquirePotluckKeyLease(
                         keyId,
-                        { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000) }
+                        { maxConcurrency, ttlMs: Math.max(queueTimeoutMs, 120_000), leaseScope: waiter.leaseScope }
                     );
                 if (lease?.acquired) {
                     waiter.finish(null, lease);
@@ -207,11 +212,12 @@ export class PotluckKeyConcurrencyLimiter {
         poll();
     }
 
-    _lease(keyId, counted) {
+    _lease(keyId, counted, waitedMs = 0) {
         let released = false;
         return {
             keyId,
             shadow: false,
+            waitedMs,
             release: async () => {
                 if (released || !counted) return false;
                 released = true;
@@ -224,7 +230,7 @@ export class PotluckKeyConcurrencyLimiter {
                     waiter.signal?.removeEventListener?.('abort', waiter.onAbort);
                     state.waiting = Math.max(0, state.waiting - 1);
                     state.active++;
-                    waiter.resolve(this._lease(keyId, true));
+                    waiter.resolve(this._lease(keyId, true, Math.max(0,this.now()-waiter.createdAt)));
                 }
                 return true;
             }

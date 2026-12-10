@@ -2585,6 +2585,9 @@ export class ProviderPoolManager {
      * @param {object} options 
      */
     async _acquireCoordinatedLease(candidates, leaseOptions, options) {
+        if (candidates.length && candidates.every(candidate=>candidate.providerType==='openai-codex-oauth') && typeof this.coordination.acquireWeighted==='function') {
+            return this.coordination.acquireWeighted(candidates, leaseOptions, options);
+        }
         if (!candidates.some(candidate => isAntigravityProviderType(candidate.providerType) && candidate.queueLimit > 0)) {
             return this.coordination.acquire(candidates, leaseOptions);
         }
@@ -2968,7 +2971,7 @@ export class ProviderPoolManager {
             );
         }
 
-        if (options.acquireSlot === true) {
+        if (options.acquireSlot === true && !(this.coordination && providerType === 'openai-codex-oauth')) {
             const beforeConcurrencyFilter = availableAndHealthyProviders.length;
             availableAndHealthyProviders = availableAndHealthyProviders.filter(provider => this._hasAcquireCapacity(provider, options));
             if (selectionDiagnostics) {
@@ -4580,6 +4583,16 @@ export class ProviderPoolManager {
             this._log('error', `Invalid providerType: ${providerType}`);
             return null;
         }
+        if (providerType === 'openai-codex-oauth' && isLunaModel(requestedModel)) {
+            let codexCandidates;
+            try {
+                codexCandidates = await this._getHealthyProvidersForType(providerType, requestedModel, options);
+            } catch (error) {
+                if (Number(error.status || error.statusCode) !== 429 || !error.filterReasons) throw error;
+                codexCandidates = [];
+            }
+            if (codexCandidates.length > 0) options = { ...options, disableProviderFallback: true };
+        }
 
         if (this._isAntigravityElasticRoutingEligible(providerType, requestedModel)) {
             return this._acquireAntigravityElasticSlot(providerType, requestedModel, options);
@@ -4623,6 +4636,7 @@ export class ProviderPoolManager {
             try {
                 selectedConfig = await this.acquireSlot(providerType, requestedModel, options);
             } catch (error) {
+                if (error.terminalProviderQueue) throw error;
                 rememberRateError(error);
                 throw error;
             }
@@ -4682,6 +4696,7 @@ export class ProviderPoolManager {
                     };
                 }
             } catch (err) {
+                if (err.terminalProviderQueue) throw err;
                 rememberRateError(err);
                 if (modelFallbackTarget) {
                     modelFallbackReason = err.message;
@@ -4704,6 +4719,7 @@ export class ProviderPoolManager {
                     };
                 }
             } catch (error) {
+                if (error.terminalProviderQueue) throw error;
                 rememberRateError(error);
             }
         }
@@ -4727,6 +4743,7 @@ export class ProviderPoolManager {
                             };
                         }
                     } catch (err) {
+                        if (err.terminalProviderQueue) throw err;
                         rememberRateError(err);
                         // 如果目标类型繁忙，尝试它的 fallback chain
                         const targetFallbackTypes = this.fallbackChain[targetProviderType] || [];
@@ -4749,6 +4766,7 @@ export class ProviderPoolManager {
                                     };
                                 }
                              } catch (e) {
+                                 if (e.terminalProviderQueue) throw e;
                                  rememberRateError(e);
                                  continue;
                              }
@@ -4877,6 +4895,7 @@ export class ProviderPoolManager {
             try {
                 selectedConfig = await this.selectProvider(currentType, requestedModel, options);
             } catch (error) {
+                if (error.terminalProviderQueue) throw error;
                 if (modelFallbackTarget && (error.status === 429 || error.code === 429)) {
                     modelFallbackReason = error.message;
                     break;

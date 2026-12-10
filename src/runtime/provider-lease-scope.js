@@ -4,7 +4,7 @@ import logger from '../utils/logger.js';
 
 export function getProviderLeaseScope(store = requestContext.getStore()) {
     return store.providerLeaseScope ||= {
-        closed: false, leases: new Map(), byProvider: new Map(), pending: new Set(), keyRef: null
+        closed: false, leases: new Map(), byProvider: new Map(), pending: new Set(), keyRef: null, abortController: new AbortController()
     };
 }
 
@@ -81,6 +81,7 @@ export async function rollbackProviderLeases(checkpoint, store = requestContext.
 export async function closeProviderLeaseScope(store, reason = 'handler_return') {
     const scope = getProviderLeaseScope(store);
     scope.closed = true;
+    scope.abortController.abort();
     for (const record of [...scope.leases.values()]) releaseRecord(scope, record, reason);
     const keyLease = store.potluckKeyConcurrencyLease;
     store.potluckKeyConcurrencyLease = null;
