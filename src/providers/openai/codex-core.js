@@ -386,6 +386,12 @@ async function sendCodexImageEdit(config, options, attempt) {
     }
 }
 
+// 原生图像接口的上游错误 code（如 moderation_blocked）透传给客户端；忽略 axios 自身的 ERR_* code。
+function applyNativeImageUpstreamCode(error, diagnostic) {
+    const code = diagnostic?.code;
+    if (code && code !== error.code && /^[a-z0-9_.-]{1,64}$/i.test(code)) error.responseFailureCode = code;
+}
+
 function requestAttemptErrorFields(error, diagnostic) {
     return {
         httpStatus: Number(diagnostic?.status || error?.response?.status || 0) || null,
@@ -1214,6 +1220,13 @@ export class CodexApiService {
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
             outcome = { status: 'error', httpStatus: error.response?.status, errorCode: error.code };
+            if (error.response?.status) {
+                error.origin = error.origin || 'upstream_codex';
+                const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+                outcome = { status: 'error', ...requestAttemptErrorFields(error, diagnostic) };
+                applyNativeImageUpstreamCode(error, diagnostic);
+                await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image-stream' });
+            }
             throw error;
         } finally { finishRequestAttempt(attempt, outcome); }
     }
@@ -1242,7 +1255,20 @@ export class CodexApiService {
         } catch (error) {
             error.shouldSwitchCredential = false;
             error.skipRetry = true;
-            finishRequestAttempt(attempt, { status: imageEdit?.signal.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status });
+            if (imageEdit?.signal.aborted || !error.response?.status) {
+                finishRequestAttempt(attempt, { status: imageEdit?.signal.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status });
+                throw error;
+            }
+            // 上游 HTTP 错误：标记来源并读取脱敏后的上游错误，避免对外兜底成“2API 内部”。
+            error.origin = error.origin || 'upstream_codex';
+            const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+            finishRequestAttempt(attempt, {
+                status: 'error',
+                ...requestAttemptErrorFields(error, diagnostic),
+                ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
+            });
+            applyNativeImageUpstreamCode(error, diagnostic);
+            await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image' });
             throw error;
         }
     }

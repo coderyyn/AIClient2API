@@ -64,3 +64,25 @@ test('Chat image model conversion reaches native Codex endpoint and returns an i
         expect(response.usage.output_tokens).toBe(3);
     } finally { service.stopCacheCleanup(); }
 });
+
+test('native image upstream 400 is attributed to upstream with its error code', async () => {
+    const { createErrorResponse } = await import('../src/utils/common.js');
+    const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth' });
+    service.isInitialized = true;
+    service.accessToken = 'synthetic';
+    service.accountId = 'synthetic';
+    const upstreamError = Object.assign(new Error('Request failed with status code 400'), {
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 400, headers: {}, data: { error: { message: 'synthetic rejection', type: 'image_generation_user_error', code: 'moderation_blocked' } } }
+    });
+    axios.request.mockRejectedValue(upstreamError);
+    try {
+        const error = await service.generateContent('gpt-image-2.6', { model: 'gpt-image-2.6', input: 'synthetic prompt' }).catch(e => e);
+        expect(error.origin).toBe('upstream_codex');
+        const body = createErrorResponse(error, 'openai');
+        expect(body.error.message).not.toContain('2API 内部');
+        expect(body.error.message).toContain('synthetic rejection');
+        expect(body.error.code).toBe('moderation_blocked');
+        expect(body.error.type).toBe('invalid_request_error');
+    } finally { service.stopCacheCleanup(); }
+});

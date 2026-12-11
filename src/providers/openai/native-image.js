@@ -90,7 +90,7 @@ export async function* streamNativeImages(client, config, model) {
             for (const line of lines) {
                 const event = parse(line.trim());
                 if (!event) continue;
-                if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502 });
+                if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502, origin: 'upstream_codex' });
                 if (event.type?.endsWith('.partial_image')) {
                     yield { type: 'response.image_generation_call.partial_image', partial_image_b64: event.b64_json || event.partial_image_b64, partial_image_index: event.partial_image_index, output_index: event.output_index || 0 };
                 } else if (event.type?.endsWith('.completed')) {

@@ -13,7 +13,8 @@ import {
     MODEL_PROTOCOL_PREFIX,
     extractCodexCacheAffinityScope,
     resolveImageProviderRoutingStrategy,
-    createErrorResponse
+    createErrorResponse,
+    getSafeUpstreamErrorDiagnostic
 } from '../utils/common.js';
 import { isImage26 } from '../providers/openai/native-image.js';
 import { isTransientProviderJitterError } from '../utils/provider-error-classification.js';
@@ -1146,7 +1147,8 @@ function recordImageEditFailure(error, audit) {
         failure: {
             source: upstreamStatus || error.imageEditDispatched ? 'upstream' : 'internal',
             upstreamHttpStatus: upstreamStatus ?? null,
-            code: upstreamStatus === 520 ? 'upstream_http_520' : null,
+            code: upstreamStatus === 520 ? 'upstream_http_520'
+                : (upstreamStatus ? getSafeUpstreamErrorDiagnostic(error)?.code ?? null : null),
             requestId: error.imageEditAttempt?.upstreamRequestId ?? null
         }
     };
@@ -1456,7 +1458,11 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             writeImageRequestError(res, error);
             return;
         }
-        if (error.imageEditDispatched) logger.error('[Image Edits] Upstream call failed', error.imageEditUpstreamStatus ?? null);
+        if (error.imageEditDispatched) {
+            const diagnostic = getSafeUpstreamErrorDiagnostic(error);
+            logger.error('[Image Edits] Upstream call failed', error.imageEditUpstreamStatus ?? null,
+                JSON.stringify({ code: diagnostic?.code ?? null, type: diagnostic?.type ?? null, param: diagnostic?.param ?? null }));
+        }
         else logImageRequestError('Image Edits', error);
         if (!res.writableEnded && writeImageProcessingError(res, error)) {
             recordImageEditFailure(error, editState.audit);
