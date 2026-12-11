@@ -97,6 +97,30 @@ beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiclient2api-key-routing-'));
 });
 
+test.each([
+    ['gemini-antigravity', 'pool', 60000],
+    ['openai-codex-oauth', 'pool', undefined],
+    ['openai-codex-oauth', 'restricted', 60000],
+    ['openai-codex-oauth', 'fixed', 60000]
+])('retry after 60 seconds retains prior selection behavior for %s/%s timeout=%s', async (type, routingMode, queueTimeoutMs) => {
+    const model = type === providerType ? MODEL : 'gemini-2.5-flash';
+    const config = createConfig({ sessionId: null, keyData: { routingMode, queueTimeoutMs,
+        fixedCredential: { providerType, uuid: 'codex-b' }, restrictedCredentialUuids: ['codex-a', 'codex-b'] } });
+    config.MODEL_PROVIDER = type;
+    config.providerPools = { [type]: [provider('codex-a', { supportedModels: [model] }), provider('codex-b', { supportedModels: [model] })] };
+    const manager = await initialize(config);
+    const now = Date.now();
+    const store = {};
+    await requestContext.run(store, async () => {
+        await getApiServiceWithFallback(config, model, { acquireSlot: true });
+        jest.spyOn(Date, 'now').mockReturnValue(now + 61000);
+        await expect(getApiServiceWithFallback(config, model, { acquireSlot: true, excludeProviderUuids: ['codex-a'] })).resolves.toBeDefined();
+    });
+    // Scope cleanup is deliberately local to this test; no shared timer changes.
+    const { closeProviderLeaseScope } = await import('../src/runtime/provider-lease-scope.js');
+    await closeProviderLeaseScope(store);
+});
+
 afterEach(() => {
     jest.restoreAllMocks();
     const manager = getProviderPoolManager();
@@ -248,7 +272,7 @@ describe('Codex key routing without credential groups', () => {
 describe('provider RPM routing boundaries', () => {
     test.each([
         { routingMode: 'fixed', fixedCredential: { providerType, uuid: 'codex-a' } },
-        { routingMode: 'restricted', restrictedCredentialUuids: ['codex-a', 'codex-b'] }
+        { routingMode: 'restricted', fixedCredential: { providerType, uuid: 'codex-b' }, restrictedCredentialUuids: ['codex-a', 'codex-b'] }
     ])('preserves local RPM error for $routingMode without expanding authorized candidates', async keyData => {
         const { createProviderRpmError } = await import('../src/runtime/provider-rpm.js');
         const config = createConfig({ keyData });

@@ -1380,8 +1380,12 @@ async function _resolveEffectiveRouting(config, requestedModel, options = {}) {
  * @param {boolean} [options.skipUsageCount] - Optional. If true, skip incrementing usage count.
  * @returns {Promise<Object>} The API service adapter
  */
-function beginProviderSelection(store, options) {
-    if (options.acquireSlot !== true) return options;
+function beginProviderSelection(store, options, config) {
+    const codexPool = isCodexProviderType(config.MODEL_PROVIDER)
+        || (config.GPT_MIXED_ROUTING_ENABLED === true && store.gptMixedState?.selection
+            && isCodexProviderType(store.gptRequestPolicy?.entryProvider));
+    if (options.acquireSlot !== true || !(Number(config.potluckKeyData?.queueTimeoutMs) > 0)
+        || !codexPool || resolveKeyRoutingAssignment(config.potluckKeyData).routingMode !== 'pool') return options;
     // A request gets one initial direct-admission opportunity. Recursive model
     // fallback and credential retries keep the original deadline and cannot
     // reuse this exception, including mixed routing before the Codex helper.
@@ -1402,7 +1406,7 @@ export async function getApiService(config, requestedModel = null, options = {})
     store.providerQueueKey = config.potluckKeyData || {id:store.providerLeaseScope.keyRef};
     const timeout=Math.min(300000,Math.max(1,Number(config.potluckKeyData?.queueTimeoutMs)||60000));
     store.providerQueueDeadlineAt ??= Date.now()+timeout-Math.max(0,Number(store.edgeAdmissionLease?.waitedMs)||0);
-    options = beginProviderSelection(store, options);
+    options = beginProviderSelection(store, options, config);
     try {
         await acquirePotluckKeyConcurrencyLeaseIfNeeded(config,config.MODEL_PROVIDER,options,initializeSelectionDiagnostics({}));
         return await getApiServiceInternal(config, requestedModel, options);
@@ -1548,7 +1552,7 @@ export async function getApiServiceWithFallback(config, requestedModel = null, o
     store.providerQueueKey = config.potluckKeyData || {id:store.providerLeaseScope.keyRef};
     const timeout = Math.min(300000, Math.max(1, Number(config.potluckKeyData?.queueTimeoutMs) || 60000));
     store.providerQueueDeadlineAt ??= Date.now() + timeout - Math.max(0, Number(store.edgeAdmissionLease?.waitedMs) || 0);
-    options = beginProviderSelection(store, options);
+    options = beginProviderSelection(store, options, config);
     try {
         await acquirePotluckKeyConcurrencyLeaseIfNeeded(config, config.MODEL_PROVIDER, options, initializeSelectionDiagnostics({}));
         return await getApiServiceWithFallbackInternal(config, requestedModel, options);

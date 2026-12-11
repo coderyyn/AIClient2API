@@ -18,6 +18,7 @@ if (!redisPort) throw new Error('RPM_TEST_REDIS_PORT must point to disposable lo
 const evidenceDir = process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-proxy-verification-'));
 await fs.mkdir(evidenceDir, { recursive: true });
 const epoch = `socket-verification-${randomUUID()}`;
+const networkSecret = randomUUID();
 const redis = new RedisRespClient({ port: redisPort });
 const coordinator = new RedisLeaseCoordinator({ redis, epoch, providerRpmNamespace: `aiclient2api:${epoch}:rpm`, workerId: 'observer' });
 const messages = []; const proxyErrors = []; const upstreamCalls = []; const results = [];
@@ -37,11 +38,12 @@ const next = (child, type) => new Promise((resolve, reject) => {
 });
 const listen = async server => { servers.push(server); server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server.address().port; };
 let proxyPort;
-const audits = id => messages.filter(m => m.type === 'audit' && m.requestId === id);
-const attempts = id => messages.filter(m => m.type === 'attempt' && m.requestId === id);
+const audits = id => messages.filter(m => m.type === 'audit' && (m.fixtureLabel === id || m.requestId === id));
+const idFor = label => messages.find(m => m.fixtureLabel === label && m.requestId)?.requestId;
+const attempts = id => messages.filter(m => m.type === 'attempt' && (m.fixtureLabel === id || m.requestId === id));
 const request = (id, scenario = 'normal', extra = {}) => fetch(`http://127.0.0.1:${proxyPort}/v1/responses`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(id ? { 'x-request-id': id } : {}),
-        'x-fixture-scenario': scenario, 'x-fixture-key': id || 'generated-key', ...extra.headers },
+        'x-fixture-label': id || 'generated', 'x-fixture-scenario': scenario, 'x-fixture-key': id || 'generated-key', ...extra.headers },
     body: JSON.stringify({ model: 'gpt-6-sol', input: 'synthetic fixture', stream: false }), signal: extra.signal
 });
 async function configure(providers) {
@@ -70,14 +72,14 @@ try {
     const targets = [];
     for (let index = 1; index <= 2; index++) {
         const child = fork(fixture, [String(redisPort), epoch, `execution-${index}`, String(fakePort), evidenceDir],
-            { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }); children.push(child);
+            { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], env: { ...process.env, IS_WORKER_PROCESS: 'true', RUNTIME_WORKER_ROLE: 'execution', RUNTIME_NETWORK_SECRET: networkSecret } }); children.push(child);
         child.on('message', message => {
             messages.push(message);
             if (message.type === 'provider_state') for (const other of children) if (other !== child && other.connected) other.send(message);
         });
         const ready = await next(child, 'ready'); targets.push({ host: '127.0.0.1', port: ready.port });
     }
-    proxyPort = await listen(http.createServer(createRuntimeProxyHandler({ executionTargets: targets, controlTarget: targets[0],
+    proxyPort = await listen(http.createServer(createRuntimeProxyHandler({ executionTargets: targets, controlTarget: targets[0], networkSecret,
         onProxyError: (error, detail) => proxyErrors.push(detail) })));
     await passed('two-process smoke and generated ID propagation', async () => {
         await configure([{ uuid: 'smoke', concurrencyLimit: 2 }]);
@@ -89,17 +91,35 @@ try {
         for (const id of ids) { assert.equal(attempts(id).length, 1); assert.equal(audits(id)[0].attempts.length, 1); }
         return { ids, workers: 2 };
     });
+    await passed('repeated client IDs and forged internal headers never deduplicate independent requests', async () => {
+        const ids = [];
+        for (let batch = 0; batch < 2; batch++) {
+            const responses = await Promise.all(Array.from({ length: 4 }, (_, i) => request(`duplicate-${batch}-${i}`, 'normal', { headers: {
+                'x-request-id': 'repeated-client-secret', 'x-aiclient-network-request-id': '862b32d1-fdc4-42fb-86da-18c3d8189925',
+                'x-fixture-key': `duplicate-key-${i % 2}`
+            } })));
+            for (const response of responses) {
+                const id = response.headers.get('x-request-id'); ids.push(id);
+                assert.match(id, /^[0-9a-f-]{36}$/); assert.equal(response.status, 200); assert.equal((await response.json()).id, id);
+            }
+        }
+        assert.equal(new Set(ids).size, 8);
+        await until(() => ids.every(id => audits(id).length === 1), 'duplicate-client-id audits');
+        for (const id of ids) { assert.equal(attempts(id).length, 1); assert.equal(audits(id)[0].attempts.length, 1); }
+        assert.equal(new Set(ids.map(id => audits(id)[0].workerId)).size, 2);
+        return { ids, requests: 8, keys: 2, workers: 2 };
+    });
     await passed('client cancel and worker reset correlate proxy, real attempt and audit', async () => {
         const controller = new AbortController();
         const pending = request('cancel-active', 'cancel-active', { signal: controller.signal }).catch(e => e);
         await until(() => attempts('cancel-active').length === 1, 'active attempt'); controller.abort(); await pending;
-        await until(() => audits('cancel-active').length === 1 && proxyErrors.some(e => e.requestId === 'cancel-active'), 'cancel audit/log');
-        assert.equal(proxyErrors.find(e => e.requestId === 'cancel-active').outcome, 'client_aborted');
+        await until(() => audits('cancel-active').length === 1 && proxyErrors.some(e => e.requestId === idFor('cancel-active')), 'cancel audit/log');
+        assert.equal(proxyErrors.find(e => e.requestId === idFor('cancel-active')).outcome, 'client_aborted');
         assert.equal(audits('cancel-active')[0].response.clientAborted, true);
         assert.equal(audits('cancel-active')[0].attempts.length, 1);
         const response = await request('worker-reset', 'worker-reset'); assert.equal(response.status, 502); await response.text();
         await until(() => audits('worker-reset').length === 1, 'reset audit');
-        assert.equal(proxyErrors.find(e => e.requestId === 'worker-reset').outcome, 'worker_upstream_fault');
+        assert.equal(proxyErrors.find(e => e.requestId === idFor('worker-reset')).outcome, 'worker_upstream_fault');
         assert.equal(attempts('worker-reset').length, 1);
         return { proxyRecords: proxyErrors.slice(), cancelledAttempts: audits('cancel-active')[0].attempts.length };
     });
@@ -190,11 +210,11 @@ try {
             const response = await request(`storm-${i}`, 'persistent-429');
             assert.equal(response.status, 429); await response.text();
         }));
-        await until(() => messages.filter(m => m.type === 'audit' && m.requestId.startsWith('storm-')).length === 20, '429 pressure audits');
-        const trace = messages.filter(m => m.type === 'attempt' && m.requestId.startsWith('storm-'));
+        await until(() => messages.filter(m => m.type === 'audit' && m.fixtureLabel?.startsWith('storm-')).length === 20, '429 pressure audits');
+        const trace = messages.filter(m => m.type === 'attempt' && m.fixtureLabel?.startsWith('storm-'));
         for (let i = 0; i < 20; i++) assert.ok(attempts(`storm-${i}`).length <= 3);
         assert.ok(trace.length <= 60);
-        await sleep(200); assert.equal(messages.filter(m => m.type === 'attempt' && m.requestId.startsWith('storm-')).length, trace.length);
+        await sleep(200); assert.equal(messages.filter(m => m.type === 'attempt' && m.fixtureLabel?.startsWith('storm-')).length, trace.length);
         const after = await metrics();
         const redisCalls = after.reduce((n, m, i) => n + (m.metrics.redisCalls || 0) - (before[i].metrics.redisCalls || 0), 0);
         assert.ok(redisCalls < 1000, `unexpected queue polling: ${redisCalls}`);
@@ -211,10 +231,10 @@ try {
         } })();
         try {
             await Promise.all(Array.from({ length: 20 }, async (_, i) => {
-                const id = `stress-${i}`; const response = await request(id); assert.equal(response.status, 200); assert.equal((await response.json()).id, id);
+                const id = `stress-${i}`; const response = await request(id); assert.equal(response.status, 200); assert.equal((await response.json()).id, response.headers.get('x-request-id'));
             }));
         } finally { sampling = false; await sampler; }
-        await until(() => messages.filter(m => m.type === 'audit' && m.requestId.startsWith('stress-')).length === 20, 'stress audits');
+        await until(() => messages.filter(m => m.type === 'audit' && m.fixtureLabel?.startsWith('stress-')).length === 20, 'stress audits');
         for (let i = 0; i < 20; i++) { assert.equal(attempts(`stress-${i}`).length, 1); assert.equal(audits(`stress-${i}`).length, 1); }
         assert.equal((await coordinator.listProviderLeases()).total, 0); assert.equal((await coordinator.providerQueueSnapshot()).total, 0);
         return { requests: 20, maxLeases, metrics: await metrics() };

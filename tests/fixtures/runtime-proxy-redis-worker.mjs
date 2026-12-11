@@ -21,7 +21,7 @@ const redis = new RedisRespClient({ port: Number(redisPort) });
 const coordinator = new RedisLeaseCoordinator({ redis, epoch, workerId,
     providerRpmNamespace: `aiclient2api:${epoch}:rpm`, expectedWorkers: 1 });
 await coordinator.synchronize();
-const send = value => process.send?.({ ...value, workerId });
+const send = value => process.send?.({ ...value, workerId, fixtureLabel: requestContext.get('fixtureLabel') });
 
 class FakeAdapter {
     constructor(config) { this.uuid = config.uuid; }
@@ -52,6 +52,7 @@ class FakeAdapter {
 registerAdapter('openai-codex-oauth', FakeAdapter);
 pluginManager.register({ name: 'fixture-auth', type: 'auth', _enabled: true,
     async authenticate(req, res, url, config) {
+        requestContext.set('fixtureLabel', req.headers['x-fixture-label']);
         requestContext.set('fixtureScenario', req.headers['x-fixture-scenario'] || 'normal');
         requestContext.set('fixtureSocket', req.socket);
         const priorWaitMs = Number(req.headers['x-fixture-prior-wait-ms'] || 0);

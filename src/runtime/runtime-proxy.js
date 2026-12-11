@@ -6,7 +6,7 @@ import { ensureRequestId } from '../utils/request-id.js';
 export function createRuntimeProxyHandler({ controlTarget, executionTargets, onProxyError, onProxyEvent, getRuntimeStatus, isTargetReady, onTargetRequest, networkSecret, getNetworkConfig = readIngressNetworkConfig } = {}) {
     let executionIndex = 0;
     return (req, res) => {
-        const requestId = ensureRequestId(req);
+        const requestId = ensureRequestId(req, { acceptRuntimeProxy: false });
         res.setHeader('x-request-id', requestId);
         if (req.method === 'GET' && req.url.split('?')[0] === '/runtime/health' && getRuntimeStatus) {
             const status = getRuntimeStatus();
@@ -32,7 +32,10 @@ export function createRuntimeProxyHandler({ controlTarget, executionTargets, onP
         headers['x-request-id'] = requestId;
         headers['x-real-ip'] = network.clientIp;
         headers['x-forwarded-for'] = network.clientIp;
-        if (networkSecret) Object.assign(headers, signNetworkHeaders(networkSecret, req, network));
+        if (networkSecret) {
+            headers['x-aiclient-network-request-id'] = requestId;
+            Object.assign(headers, signNetworkHeaders(networkSecret, req, { ...network, requestId }));
+        }
         // All state belongs to this request closure, including callbacks that run
         // after its async handler context has ended. Never infer identity from ALS.
         const startedAt = Date.now();
@@ -75,7 +78,8 @@ export function createRuntimeProxyHandler({ controlTarget, executionTargets, onP
             note('upstream_error');
             reportError(error);
             if (res.destroyed) return;
-            if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+            if (res.headersSent) { res.destroy(); return; }
+            res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
             if (!res.writableEnded) res.end(JSON.stringify({ error: { code: 'RUNTIME_WORKER_UNAVAILABLE', message: 'Runtime worker unavailable' } }));
         });
         const cancel = source => {
