@@ -1,3 +1,4 @@
+import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { StringDecoder } from 'node:string_decoder';
 import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
 import { resolveClientNetwork } from './client-network.js';
@@ -2276,6 +2277,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     const maxRetries = retryContext?.maxRetries ?? 5;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG;
+    const streamCompletion = retryContext?.streamCompletion || { terminalSent: false };
+    // Shared by every recursive route, even when conversion creates a new body.
+    const usageAttemptSequence = retryContext?.usageAttemptSequence || { value: 0 };
+    retryContext = { ...retryContext, streamCompletion, usageAttemptSequence };
     const isRetry = currentRetry > 0;
     recordTemporaryRouteResult(retryContext, {
         actualProviderType: toProvider,
@@ -2316,6 +2321,17 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     // generateContentStream 初始化失败前 streamRequestId 仍为空，安全跳过清理。
     let needsConversion = false;
     let streamRequestId = null;
+    const streamUsageState = {};
+    const meteringAttempt = {
+        attemptId: crypto.randomUUID(), sequence: ++usageAttemptSequence.value, status: 'started'
+    };
+    const previousUsageState = requestBody[STREAM_USAGE_STATE];
+    if (streamUsageState) requestBody[STREAM_USAGE_STATE] = streamUsageState;
+    const usageAttemptContext = () => ({
+        ...meteringAttempt, providerUuid: pooluuid, providerName: customName,
+        accountIdentity, accountEmail, model: getUsageTrackingModel(model, requestBody, toProvider),
+        fromProvider, toProvider
+    });
 
     try {
         // fs.writeFile('request'+Date.now()+'.json', JSON.stringify(requestBody));
@@ -2336,6 +2352,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel;
         }
         genericAttempt = !isCodexProvider(toProvider) && !hasMixedNativeAttempts(toProvider) ? beginRequestAttempt(requestBody, {
+            attemptId: meteringAttempt.attemptId,
             providerType: toProvider,
             providerUuid: pooluuid || null,
             plannedModel: retryContext?.clientRequestedModel || model,
@@ -2361,13 +2378,22 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // 为每个请求生成唯一 ID，用于在单例 converter 中隔离并发流状态。
         streamRequestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-        for await (const nativeChunk of nativeStream) {
+        // Gemini may send repeated STOP frames followed by usage-only tails.
+        // Flush the Claude terminal pair only after the iterator really finishes.
+        const deferClaudeStop = getProtocolPrefix(toProvider) === MODEL_PROTOCOL_PREFIX.GEMINI
+            && getProtocolPrefix(fromProvider) === MODEL_PROTOCOL_PREFIX.CLAUDE;
+        async function* clientFrames() {
+            yield* nativeStream;
+            if (deferClaudeStop) yield null;
+        }
+        for await (const nativeChunk of clientFrames()) {
             // 检查客户端是否已断开连接
             if (clientDisconnected.value) {
                 logger.info('[Stream] Stopping iteration due to client disconnect');
                 break;
             }
-            throwIfGeminiResponseFailed(nativeChunk, toProvider);
+            if (streamUsageState) streamUsageState.usage = mergeUsage(streamUsageState.usage, extractUsage(nativeChunk));
+            if (nativeChunk) throwIfGeminiResponseFailed(nativeChunk, toProvider);
             if (includeAntigravityModelMetadata) {
                 antigravityRequestModel = normalizeResponseModelValue(requestBody?.model)
                     || antigravityRequestModel
@@ -2377,7 +2403,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
             
             // Extract text for logging purposes
-            const chunkText = extractResponseText(nativeChunk, toProvider);
+            const chunkText = nativeChunk ? extractResponseText(nativeChunk, toProvider) : null;
             if (chunkText && !Array.isArray(chunkText)) {
                 fullResponseText += chunkText;
             }
@@ -2403,6 +2429,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         accountIdentity,
                         accountEmail,
                         model: usageTrackingModel,
+                        usageAttempt: usageAttemptContext(),
                         requestId: hookRequestId
                     });
                 } catch (e) {}
@@ -2475,6 +2502,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     chunk?.candidates?.some(candidate => candidate?.finishReason)
                 ) {
                     hasMessageStop = true;
+                    streamCompletion.terminalSent = true;
                 }
 
                 if (addEvent) {
@@ -2521,7 +2549,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             finishRequestAttempt(genericAttempt, { status: 'empty', errorCode: 'empty_response' });
             throw createEmptyUpstreamResponseError(customName ? `${toProvider}/${customName}` : toProvider);
         }
-        finishRequestAttempt(genericAttempt, { status: 'success', httpStatus: 200 });
+        meteringAttempt.status = clientDisconnected.value ? 'client_aborted' : 'success';
+        finishRequestAttempt(genericAttempt, { status: meteringAttempt.status, httpStatus: 200 });
 
         // 流式请求成功完成，统计使用次数，错误次数重置为0
         if (providerPoolManager && pooluuid) {
@@ -2540,6 +2569,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         });
 
     }  catch (error) {
+        // Local admission failures did not make an upstream request. Keep their
+        // audit rejection details, but exclude them from billing selection.
+        meteringAttempt.status = ['local_provider_rpm', 'local_provider_policy'].includes(error.origin)
+            ? 'not_sent' : 'error';
         finishRequestAttempt(genericAttempt, {
             status: 'error',
             ...requestAttemptFailureFields(error)
@@ -2801,10 +2834,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         PROMPT_LOG_FILENAME,
                         providerPoolManager,
                         result.uuid,
-                        result.serviceConfig?.customName || customName,
+                        result.serviceConfig?.customName || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) ? null : customName),
                         newRetryContext,
-                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (hasMixedNativeAttempts(result.actualProviderType) ? null : accountIdentity),
-                        result.serviceConfig?.codexEmail || (hasMixedNativeAttempts(result.actualProviderType) ? null : accountEmail)
+                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) || hasMixedNativeAttempts(result.actualProviderType) ? null : accountIdentity),
+                        result.serviceConfig?.codexEmail || result.serviceConfig?.accountEmail || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) || hasMixedNativeAttempts(result.actualProviderType) ? null : accountEmail)
                     );
                 } else {
                     logGeminiRetryDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, nextEligibleCount: selectionDiagnostics.eligibleCandidateCount, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'exhausted' });
@@ -2908,6 +2941,27 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         }
         responseClosed = true;
     } finally {
+        // Meter independently of conversion, terminal validation and disconnects.
+        // Consumers merge within attemptId, then choose the successful/last
+        // attempt for billing and retain every attempt for account attribution.
+        // This also captures usage-only tails that were never yielded to the client.
+        if (streamUsageState) {
+            if (previousUsageState === undefined) delete requestBody[STREAM_USAGE_STATE];
+            else requestBody[STREAM_USAGE_STATE] = previousUsageState;
+            const requestId = getPluginHookRequestId(CONFIG);
+            const usage = mergeUsage(streamUsageState.usage, extractUsage({ usageMetadata: streamUsageState.usageMetadata }));
+            if (genericAttempt) genericAttempt.usage = usage;
+            if (requestId) {
+                try {
+                    await getPluginManager().executeHook('onStreamChunk', {
+                        requestId, nativeChunk: { usage }, usageAttempt: usageAttemptContext(),
+                        chunkToSend: null, fromProvider, toProvider, providerUuid: pooluuid,
+                        providerName: customName, accountIdentity, accountEmail,
+                        model: getUsageTrackingModel(model, requestBody, toProvider)
+                    });
+                } catch (e) {}
+            }
+        }
         // 单例转换器中的 Gemini → OpenAI 状态不能只依赖上游 finishReason 清理。
         // 客户端 close、上游 throw、无终止块 EOF 都会绕过转换器的正常终止分支。
         // 状态保存在“来源协议”的转换器内：Gemini → OpenAI 时必须释放 GeminiConverter，
@@ -2931,6 +2985,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // 只在非重试或重试失败时才发送结束标记
         // 如果是重试成功，递归调用会处理结束标记
         if (!responseClosed && !clientDisconnected.value && !isRetry) {
+            hasMessageStop ||= streamCompletion.terminalSent;
             // 根据客户端协议发送相应的流式结束标记
             const clientProtocol = getProtocolPrefix(fromProvider);
             if (!res.writableEnded) {

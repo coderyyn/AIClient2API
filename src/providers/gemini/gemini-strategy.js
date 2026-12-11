@@ -8,7 +8,8 @@ const GEMINI_RETRYABLE_FINISH_REASONS = new Set([
     'TOO_MANY_TOOL_CALLS', 'MISSING_THOUGHT_SIGNATURE'
 ]);
 const GEMINI_FILTER_FINISH_REASONS = new Set([
-    'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MODEL_ARMOR'
+    'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MODEL_ARMOR',
+    'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION'
 ]);
 
 /**
@@ -45,6 +46,9 @@ class GeminiStrategy extends ProviderStrategy {
             if (!reason || (typeof reason === 'string' && (!reason.trim() || reason.trim() === 'FINISH_REASON_UNSPECIFIED'))) continue;
             if (GEMINI_RETRYABLE_FINISH_REASONS.has(reason)) return { code: reason };
             if (GEMINI_FILTER_FINISH_REASONS.has(reason)) return { code: reason, retryable: false, status: 400 };
+            // Explicit NO_IMAGE is a generation outcome, not an account fault.
+            // Do not retry it across credentials or imply a safety rejection.
+            if (reason === 'NO_IMAGE') return { code: reason, retryable: false, status: 400 };
             if (reason && !['STOP', 'MAX_TOKENS', 'TOOL_CALLS'].includes(reason)) {
                 return { code: reason, retryable: false, status: 502 };
             }

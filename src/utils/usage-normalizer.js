@@ -1,3 +1,7 @@
+// Request-local metering survives client frame filtering and iterator cancellation.
+// A Symbol keeps this internal state out of serialized upstream request bodies.
+export const STREAM_USAGE_STATE = Symbol('streamUsageState');
+
 function toNumber(value) {
     const number = Number(value);
     return Number.isFinite(number) ? number : 0;
@@ -68,6 +72,44 @@ export function mergeUsage(base = emptyUsage(), next = null) {
 
 export function extractUsage(...candidates) {
     return candidates.reduce((usage, candidate) => mergeUsage(usage, candidate), emptyUsage());
+}
+
+// Snapshots are cumulative within one attempt. Billing uses the successful
+// attempt, or the last attempt when all failed, regardless of hook arrival order
+// (recursive retries finish before their parent's finally block).
+export function mergeAttemptUsage(state = {}, usage, attempt = null) {
+    if (attempt?.status === 'not_sent') return { ...state, usageAttempts: state.usageAttempts || [] };
+    if (!attempt?.attemptId) return { ...state, usage: mergeUsage(state.usage, usage) };
+    const attempts = [...(state.usageAttempts || [])];
+    const index = attempts.findIndex(item => item.attemptId === attempt.attemptId);
+    const previous = index < 0 ? {} : attempts[index];
+    const entry = {
+        attemptId: attempt.attemptId,
+        sequence: attempt.sequence,
+        status: attempt.status,
+        providerUuid: attempt.providerUuid,
+        providerName: attempt.providerName,
+        accountIdentity: attempt.accountIdentity,
+        accountEmail: attempt.accountEmail,
+        model: attempt.model,
+        toProvider: attempt.toProvider,
+        fromProvider: attempt.fromProvider,
+        usage: mergeUsage(previous.usage, usage)
+    };
+    if (index < 0) attempts.push(entry);
+    else attempts[index] = entry;
+    attempts.sort((a, b) => a.sequence - b.sequence);
+    const selected = attempts.findLast(item => item.status === 'success') || attempts.at(-1);
+    return { ...state, usageAttempts: attempts, selectedUsageAttempt: selected, usage: selected.usage };
+}
+
+export function billedAttemptMetadata(state = {}) {
+    const attempt = state.selectedUsageAttempt;
+    if (!attempt) return {};
+    // attempt.model is the tracking model. Credential overrides/remaps have a
+    // separate pricing model resolved by the content-generated hook context.
+    const { toProvider, providerUuid, providerName, accountIdentity, accountEmail } = attempt;
+    return { toProvider, providerUuid, providerName, accountIdentity, accountEmail };
 }
 
 export function toWireUsage(usage = {}) {

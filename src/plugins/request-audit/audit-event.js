@@ -184,6 +184,7 @@ function normalizeAttempts(context = {}) {
         return {
             attemptId: String(attempt.attemptId || `${context.requestId || 'request'}:${index + 1}`),
             sequence: index + 1,
+            ...(attempt.usage ? { usage: normalizeUsageCandidate(attempt.usage) } : {}),
             startedAt: attempt.startedAt || null,
             completedAt: attempt.completedAt || null,
             durationMs: Number.isFinite(Number(attempt.durationMs)) ? Number(attempt.durationMs) : null,

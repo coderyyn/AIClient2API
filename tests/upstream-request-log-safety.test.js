@@ -1,4 +1,5 @@
 import { describe, expect, jest, test } from '@jest/globals';
+jest.mock('../src/ui-modules/auth.js', () => ({ checkAuth: jest.fn(async () => false) }));
 
 jest.mock('../src/utils/logger.js', () => ({
     __esModule: true,
@@ -86,6 +87,7 @@ import { createRequestHandler } from '../src/handlers/request-handler.js';
 import { handleError } from '../src/utils/common.js';
 import { handleUIApiRequests } from '../src/services/ui-manager.js';
 import { handleAPIRequests as mockHandleAPIRequests } from '../src/services/api-manager.js';
+import { checkAuth } from '../src/ui-modules/auth.js';
 
 function makeResponse() {
     const listeners = new Map();
@@ -123,6 +125,7 @@ function makeResponse() {
 const fake = 'sk-test-FAKE-log-sentinel-0123456789';
 beforeEach(() => {
     jest.clearAllMocks();
+    checkAuth.mockResolvedValue(false);
     mockPluginManager.executeRoutes.mockResolvedValue(false);
     mockPluginManager.executeAuth.mockImplementation((req, res, url, config) => defaultAuthPlugin.authenticate(req, res, url, config));
 });
@@ -142,10 +145,25 @@ test.each([
     expect(logger.debug).toHaveBeenCalledWith('[Server] Received request: GET /v1/models');
     expect(mockHandleAPIRequests).toHaveBeenCalledTimes(valid ? 1 : 0);
 });
-test.each(['/api/potluckuser/../potluck/keys', '/api/potluckuser/%2e%2e/potluck/keys'])('raw HTTP traversal is rejected before URL normalization: %s', async url => {
+test.each(['/api/potluckuser/../potluck/keys', '/api/potluckuser/%2e%2e/potluck/keys', '/api/potluckuser/..%5Ckeys', '/api/potluckuser/..\\keys', '/api/potluckuser/%255c%252e%252e%2fkeys'])('raw HTTP traversal is rejected before URL normalization: %s', async url => {
     const handler = createRequestHandler({ UI_ENABLED: false, MODEL_PROVIDER: 'gemini-antigravity' }, null);
     const res = makeResponse();
     await handler({ method: 'GET', url, headers: { host: 'localhost:3000' }, socket: { encrypted: false } }, res);
     expect(res.statusCode).toBe(400);
     expect(mockPluginManager.executeRoutes).not.toHaveBeenCalled();
+});
+
+test.each([
+    '/api/upload-configs/download/configs%5Cprovider.json',
+    '/api/upload-configs/download/configs%2Fquota-100%25.json',
+    '/api/upload-configs/download/configs%5Cquota-100%25.json?filename=..%5Cconfig'
+])('HTTP download dispatch accepts a legitimate encoded path: %s', async url => {
+    checkAuth.mockResolvedValue(true);
+    handleUIApiRequests.mockImplementationOnce(async (_method, _path, _req, res) => { res.writeHead(200); res.end(); return true; });
+    const res = makeResponse();
+    await createRequestHandler({ UI_ENABLED: false, MODEL_PROVIDER: 'gemini-antigravity' }, null)({
+        method: 'GET', url, headers: { host: 'localhost:3000' }, socket: { encrypted: false }
+    }, res);
+    expect(res.statusCode).toBe(200);
+    expect(handleUIApiRequests).toHaveBeenCalledWith('GET', url.split('?')[0], expect.anything(), res, expect.anything(), null);
 });

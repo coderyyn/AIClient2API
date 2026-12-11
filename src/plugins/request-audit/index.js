@@ -1,7 +1,8 @@
 import { compactAuditRecord } from './compact-luna.js';
 import logger from '../../utils/logger.js';
+import { getRequestAttempts } from '../../utils/request-attempts.js';
 import { buildRequestAuditEvent, hashSecret, maskPotluckKey, normalizeUsage, resolveAuditAccountCandidate } from './audit-event.js';
-import { extractUsage as extractNormalizedUsage, mergeUsage as mergeNormalizedUsage } from '../../utils/usage-normalizer.js';
+import { extractUsage as extractNormalizedUsage, mergeAttemptUsage, billedAttemptMetadata } from '../../utils/usage-normalizer.js';
 import { getAnalysisStore, getAuditStore, handleRequestAuditRoutes, persistRawCaptureConfig, setAnalysisStore, setAuditStore, setGptDiagnosticsRunner, setGptRequestStore, setRawCaptureController } from './api-routes.js';
 import { createRequestAuditAnalyzerRunner } from './analyzer-runner.js';
 import { buildBoundedRawCaptureEvent, RequestAuditRawCaptureStore, shouldCaptureRawRequest } from './raw-capture-store.js';
@@ -95,10 +96,6 @@ function nextTick() {
     return new Promise(resolve => setImmediate(resolve));
 }
 
-function mergeUsage(base, next) {
-    return mergeNormalizedUsage(base, next);
-}
-
 function extractUsage(...candidates) {
     return extractNormalizedUsage(...candidates);
 }
@@ -107,7 +104,7 @@ function getRequestId(context = {}) {
     return context.requestId || context._monitorRequestId || null;
 }
 
-function setPendingUsage(requestId, usage) {
+function setPendingUsage(requestId, usage, usageAttempt = null) {
     if (!requestId) return;
     if (!pendingUsage.has(requestId) && pendingUsage.size >= MAX_PENDING_USAGE_ENTRIES) {
         const oldestRequestId = pendingUsage.keys().next().value;
@@ -118,7 +115,7 @@ function setPendingUsage(requestId, usage) {
     }
     const previous = pendingUsage.get(requestId) || {};
     pendingUsage.set(requestId, {
-        usage: mergeUsage(pendingUsage.get(requestId)?.usage, usage),
+        ...mergeAttemptUsage(previous, usage, usageAttempt),
         hasImageResult: previous.hasImageResult === true,
         updatedAt: Date.now()
     });
@@ -224,12 +221,21 @@ async function enqueueFinalAudit(context = {}) {
     cleanupPendingUsage(requestId);
     await ensureProviderPoolManagerRef();
     const pending = pendingUsage.get(requestId) || {};
+    context = { ...context, ...billedAttemptMetadata(pending) };
     const response = {
         ...(context.response || {}),
         hasImageResult: isImageRequest(context) ? pending.hasImageResult === true : null
     };
     const event = buildRequestAuditEvent({
         ...context,
+        requestAttempts: (() => {
+            const attempts = context.requestAttempts || getRequestAttempts(context.processedRequestBody);
+            const metered = context._runtimeUsageAttempts || pending.usageAttempts || [];
+            return (attempts.length ? attempts : metered).map(attempt => {
+                const snapshot = metered.find(item => item.attemptId === attempt.attemptId);
+                return snapshot ? { ...attempt, usage: snapshot.usage } : attempt;
+            });
+        })(),
         selectedAccount: resolveSelectedAccount(context),
         requestId,
         response,
@@ -834,9 +840,9 @@ const requestAuditPlugin = {
             observeImageResult(requestId, nativeResponse, clientResponse);
         },
 
-        async onStreamChunk({ requestId, nativeChunk, chunkToSend }) {
+        async onStreamChunk({ requestId, nativeChunk, chunkToSend, usageAttempt }) {
             if (!enabled || !acceptingAuditContext || !requestId) return;
-            setPendingUsage(requestId, extractUsage(nativeChunk, chunkToSend));
+            setPendingUsage(requestId, extractUsage(nativeChunk, chunkToSend), usageAttempt);
             observeImageResult(requestId, nativeChunk, chunkToSend);
         },
 

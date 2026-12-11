@@ -744,15 +744,48 @@ export class GeminiApiService {
     async * parseSSEStream(stream) {
         const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
         let buffer = [];
-        for await (const line of rl) {
-            if (line.startsWith("data: ")) buffer.push(line.slice(6));
-            else if (line === "" && buffer.length > 0) {
-                try { yield JSON.parse(buffer.join('\n')); } catch (e) { logger.error("[Stream] Failed to parse JSON chunk:", buffer.join('\n')); }
-                buffer = [];
+        let tailTimer;
+        let tailExpired = false;
+        const parseFrame = data => {
+            let frame;
+            try { frame = JSON.parse(data); }
+            catch { logger.error('[Stream] Failed to parse JSON chunk'); return null; }
+            const candidates = (frame.response || frame).candidates;
+            if (!tailTimer && candidates?.some(candidate => candidate.finishReason
+                && candidate.finishReason !== 'FINISH_REASON_UNSPECIFIED')) {
+                // Fixed deadline: usage-only tails and heartbeats cannot keep
+                // Claude's buffered message_stop waiting forever after STOP.
+                tailTimer = setTimeout(() => {
+                    tailExpired = true;
+                    rl.close();
+                    stream.destroy?.();
+                }, 1000);
             }
-        }
-        if (buffer.length > 0) {
-            try { yield JSON.parse(buffer.join('\n')); } catch (e) { logger.error("[Stream] Failed to parse final JSON chunk:", buffer.join('\n')); }
+            return frame;
+        };
+        try {
+            for await (const line of rl) {
+                if (tailExpired) break;
+                if (line.startsWith('data:')) buffer.push(line.slice(5).replace(/^ /, ''));
+                else if (line === '' && buffer.length > 0) {
+                    const data = buffer.join('\n').trim();
+                    buffer = [];
+                    if (data === '[DONE]') return;
+                    const frame = parseFrame(data);
+                    if (frame) yield frame;
+                }
+            }
+            if (!tailExpired && buffer.length > 0) {
+                const data = buffer.join('\n').trim();
+                if (data !== '[DONE]') {
+                    const frame = parseFrame(data);
+                    if (frame) yield frame;
+                }
+            }
+        } finally {
+            clearTimeout(tailTimer);
+            rl.close();
+            if (!stream.readableEnded) stream.destroy?.();
         }
     }
 

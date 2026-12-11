@@ -1,5 +1,6 @@
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 
+import { STREAM_USAGE_STATE } from '../../utils/usage-normalizer.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import { OAuth2Client } from 'google-auth-library';
 import logger from '../../utils/logger.js';
@@ -616,42 +617,6 @@ function geminiToAntigravity(modelName, payload, projectId) {
 }
 
 /**
- * 过滤 SSE 中的 usageMetadata（仅在最终块中保留）
- * @param {string} line - SSE 行数据
- * @returns {string} 过滤后的行数据
- */
-function filterSSEUsageMetadata(line) {
-    if (!line || typeof line !== 'string') return line;
-    
-    // 检查是否是 data: 开头的 SSE 数据
-    if (!line.startsWith('data: ')) return line;
-    
-    try {
-        const jsonStr = line.slice(6); // 移除 'data: ' 前缀
-        const data = JSON.parse(jsonStr);
-        
-        // 检查是否有 finishReason，如果没有则移除 usageMetadata
-        const hasFinishReason = data?.response?.candidates?.[0]?.finishReason ||
-                               data?.candidates?.[0]?.finishReason;
-        
-        if (!hasFinishReason) {
-            // 移除 usageMetadata
-            if (data.response) {
-                delete data.response.usageMetadata;
-            }
-            if (data.usageMetadata) {
-                delete data.usageMetadata;
-            }
-            return 'data: ' + JSON.stringify(data);
-        }
-    } catch (e) {
-        // 解析失败，返回原始数据
-    }
-    
-    return line;
-}
-
-/**
  * 将流式响应转换为非流式响应
  * 用于 Claude 模型的非流式请求（实际上是流式请求然后合并）
  * @param {Buffer|string} stream - 流式响应数据
@@ -909,7 +874,7 @@ function hasTerminalFinishReason(candidate) {
 }
 
 /** Validate Antigravity's native stream before the shared layer performs protocol conversion. */
-async function* normalizeAntigravityContentStream(stream) {
+async function* normalizeAntigravityContentStream(stream, usageState) {
     let sawCandidate = false;
     let terminalResponse;
     let usageMetadata;
@@ -928,7 +893,14 @@ async function* normalizeAntigravityContentStream(stream) {
     for await (const chunk of readFrames()) {
         const response = toGeminiApiResponse(chunk);
         if (!response) continue;
-        if (response.usageMetadata) usageMetadata = { ...usageMetadata, ...response.usageMetadata };
+        if (response.usageMetadata) {
+            const merged = { ...usageMetadata, ...response.usageMetadata };
+            for (const [key, value] of Object.entries(response.usageMetadata)) {
+                if (typeof value === 'number') merged[key] = Math.max(usageMetadata?.[key] || 0, value);
+            }
+            usageMetadata = merged;
+            if (usageState) usageState.usageMetadata = usageMetadata;
+        }
         if (Array.isArray(response.candidates) && response.candidates.length > 0) {
             sawCandidate = true;
             response.candidates = response.candidates.map(candidate => {
@@ -937,6 +909,7 @@ async function* normalizeAntigravityContentStream(stream) {
                 return pending;
             });
             if (terminalResponse) {
+                delete terminalResponse.usageMetadata;
                 yield terminalResponse;
                 terminalResponse = undefined;
             }
@@ -956,12 +929,18 @@ async function* normalizeAntigravityContentStream(stream) {
         }
         // Metadata alone is not a completed generation. Keep it only once a
         // candidate has appeared, so usage-only/empty streams fail explicitly.
+        // Usage has already been accumulated above. Expose it only on the final
+        // frame so clients that sum chunks cannot count cumulative usage twice.
+        delete response.usageMetadata;
         if (sawCandidate && !terminalResponse) yield response;
     }
     if (readError) {
         // Explicit protocol/upstream errors remain failures. Setup errors before
         // any candidate retain their original authentication / HTTP semantics.
-        if (readError.responseFailureCode || (!completed && !sawCandidate && !isRetryableNetworkError(readError))) throw readError;
+        if (readError.responseFailureCode || (!completed && !sawCandidate && !isRetryableNetworkError(readError))) {
+            if (usageMetadata) readError.usageMetadata = usageMetadata;
+            throw readError;
+        }
         if (completed) {
             const code = typeof readError.code === 'string' && /^[A-Z0-9_]+$/.test(readError.code) ? readError.code : 'UNKNOWN';
             logger.warn(`[Antigravity Stream] Upstream tail read failed (${code}); preserving the received finishReason and usage.`);
@@ -982,6 +961,7 @@ async function* normalizeAntigravityContentStream(stream) {
             'INCOMPLETE_UPSTREAM_STREAM'
         );
         if (readError) error.cause = readError;
+        if (usageMetadata) error.usageMetadata = usageMetadata;
         error.shouldSwitchCredential = true;
         // Reuse the local bounded response-failure retry budget, not generic
         // credential quarantine or the larger cross-provider retry allowance.
@@ -2616,7 +2596,7 @@ export class AntigravityApiService {
         this.prepareRequestMetadata(requestBody);
         const { payload } = this.buildAntigravityPayload(model, requestBody);
 
-        yield* normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload));
+        yield* normalizeAntigravityContentStream(this.streamApi('streamGenerateContent', payload), requestBody[STREAM_USAGE_STATE]);
     }
 
     isExpiryDateNear() {

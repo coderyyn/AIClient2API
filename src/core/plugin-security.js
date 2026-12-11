@@ -161,18 +161,29 @@ function validateStaticPath(staticPath, pluginName) {
 
 export function isSafePluginRequestPath(requestPath) {
     if (typeof requestPath !== 'string') return false;
-    let decoded = requestPath.split('?')[0];
-    try {
-        for (let i = 0; i < 3; i++) {
+    // Inspect the raw pathname before WHATWG URL normalization can erase '..'.
+    // Query values are data, not route segments.
+    const queryIndex = requestPath.indexOf('?');
+    const pathnameLength = queryIndex === -1 ? requestPath.length : queryIndex;
+    if (pathnameLength > 8192) return false;
+    let decoded = requestPath.slice(0, pathnameLength);
+    // WHATWG URL rewrites literal backslashes to slashes before route matching.
+    // Encoded %5C stays encoded in URL.pathname and is only decoded as file data.
+    if (decoded.includes('\\')) return false;
+    for (let i = 0; i < 3; i++) {
+        try {
             const next = decodeURIComponent(decoded);
             if (next === decoded) break;
             decoded = next;
+        } catch {
+            // The first decode must be valid URL encoding. A later decode may
+            // encounter a literal '%' produced by %25 in a legitimate filename.
+            if (i === 0) return false;
+            break;
         }
-    } catch {
-        return false;
     }
-    return !/[\\\0]/.test(decoded) && !/%(?:2e|2f|5c|25)/i.test(decoded) &&
-        !decoded.split('/').some(segment => segment === '.' || segment === '..');
+    return !/\0/.test(decoded) && !/%(?:00|2e|2f|5c|25)/i.test(decoded) &&
+        !decoded.split(/[\\/]/).some(segment => segment === '.' || segment === '..');
 }
 
 function validateRoute(route, pluginName, isUserPlugin) {

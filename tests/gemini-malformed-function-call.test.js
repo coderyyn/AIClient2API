@@ -76,6 +76,32 @@ test('recognizes native and wrapped malformed function call failures', () => {
     expect(strategy.classifyResponseFailure(successful)).toBeNull();
 });
 
+test.each(['IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION', 'NO_IMAGE'])('%s is a client error without credential retries for unary and streaming requests', async finishReason => {
+    const failure = { candidates: [{ finishReason }] };
+    const strategy = new GeminiStrategy();
+    expect(strategy.classifyResponseFailure(failure)).toEqual({ code: finishReason, retryable: false, status: 400 });
+    expect(strategy.classifyResponseFailure({ response: failure })).toEqual({ code: finishReason, retryable: false, status: 400 });
+    const service = {
+        generateContent: jest.fn(async () => failure),
+        generateContentStream: jest.fn(async function* () { yield failure; })
+    };
+    const pool = manager();
+    for (const execute of [runUnary, runStream]) {
+        const res = new FakeResponse();
+        await execute(service, res, pool, {});
+        // Streams send 200 SSE headers before reading the upstream response;
+        // their terminal error must still carry the client-error status.
+        expect(res.statusCode).toBe(execute === runUnary ? 400 : 200);
+        expect(res.body).toContain('"code":400');
+        expect(res.body).toContain('INVALID_ARGUMENT');
+        expect(res.body).not.toContain('[DONE]');
+    }
+    expect(service.generateContent).toHaveBeenCalledTimes(1);
+    expect(service.generateContentStream).toHaveBeenCalledTimes(1);
+    expect(mockGetApiServiceWithFallback).not.toHaveBeenCalled();
+    expect(pool.markProviderUnhealthy).not.toHaveBeenCalled();
+});
+
 test('retries a unary malformed response with another credential before reporting success', async () => {
     const first = { generateContent: jest.fn().mockResolvedValue(malformed) };
     const second = { generateContent: jest.fn().mockResolvedValue(successful) };

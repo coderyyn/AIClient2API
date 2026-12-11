@@ -4,7 +4,34 @@ import {
   reconcileDay,
   summarizeLedgerRows,
   summarizePotluckDay,
+  aggregateAuditEvents,
 } from '../../scripts/usage-ledger/daily-usage-ledger.mjs';
+
+test('optional attempt usage does not enter reconciliation billing totals', () => {
+  const event = {
+    requestId: 'gemini-retry', timestamp: '2026-12-10T01:00:00Z', beijingDate: '2026-12-10', beijingHour: '09',
+    status: { outcome: 'success' }, request: { model: 'gemini-3-flash' },
+    account: { providerType: 'gemini-antigravity', providerUuidHash: 'sha256:synthetic' },
+    usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+    attempts: [{ attemptId: 'A', status: 'error' }, { attemptId: 'B', status: 'success' }]
+  };
+  const withAttemptUsage = {
+    ...event, attempts: event.attempts.map((attempt, i) => ({ ...attempt, usage: { totalTokens: i === 0 ? 15 : 20 } }))
+  };
+  const original = aggregateAuditEvents([event]);
+  const current = aggregateAuditEvents([withAttemptUsage]);
+  assert.deepEqual(current, original);
+  const summary = summarizeLedgerRows(current.dailyRows);
+  assert.equal(summary.totalTokens, 20);
+  const result = reconcileDay({ date: '2026-12-10', auditSummary: summary,
+    ledgerSummary: summary, potluckSummary: { requestCount: 1, totalTokens: 20 } });
+  assert.equal(result.status, 'ok');
+  // Existing ledger policy excludes failed requests. Optional attempt fields
+  // must not silently change that policy or add account consumption to billing.
+  const failed = aggregateAuditEvents([{ ...withAttemptUsage, status: { outcome: 'upstream_error' } }]);
+  assert.equal(failed.dailyRows.length, 0);
+  assert.equal(failed.skipped.nonSuccess, 1);
+});
 
 function ledgerRow(requestCount, totalTokens) {
   return {

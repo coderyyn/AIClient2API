@@ -5,6 +5,7 @@
 
 import { v4 as uuidv4 } from 'uuid';
 import { BaseConverter } from '../BaseConverter.js';
+import { extractUsage, mergeUsage } from '../../utils/usage-normalizer.js';
 import {
     checkAndAssignOrDefault,
     OPENAI_DEFAULT_MAX_TOKENS,
@@ -174,6 +175,7 @@ export class GeminiConverter extends BaseConverter {
         // Gemini → OpenAI 流的按请求状态：稳定 chunk id、跨 chunk 的 tool_calls index。
         // 单例转换器会服务并发请求，状态必须显式按 requestId 隔离和释放。
         this.openAIStreamStates = new Map();
+        this.claudeStreamStates = new Map();
     }
 
     /**
@@ -184,6 +186,7 @@ export class GeminiConverter extends BaseConverter {
      */
     releaseOpenAIStreamState(requestId = null) {
         this.openAIStreamStates.delete(requestId || 'default');
+        this.claudeStreamStates.delete(requestId || 'default');
     }
 
     /** 供生命周期回归测试断言状态没有泄漏。 */
@@ -237,7 +240,7 @@ export class GeminiConverter extends BaseConverter {
             case MODEL_PROTOCOL_PREFIX.OPENAI:
                 return this.toOpenAIStreamChunk(chunk, model, requestId);
             case MODEL_PROTOCOL_PREFIX.CLAUDE:
-                return this.toClaudeStreamChunk(chunk, model);
+                return this.toClaudeStreamChunk(chunk, model, requestId);
             case MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES:
                 return this.toOpenAIResponsesStreamChunk(chunk, model, requestId);
             case MODEL_PROTOCOL_PREFIX.CODEX:
@@ -778,7 +781,30 @@ export class GeminiConverter extends BaseConverter {
     /**
      * Gemini流式响应 -> Claude流式响应
      */
-    toClaudeStreamChunk(geminiChunk, model) {
+    toClaudeStreamChunk(geminiChunk, model, requestId = null) {
+        // Calls with a stream ID buffer terminal events until an explicit EOF
+        // flush (null). ID-less legacy calls retain their single-frame API.
+        let state;
+        if (requestId) {
+            state = this.claudeStreamStates.get(requestId) || { usage: {}, hasToolUse: false, ended: false };
+            this.claudeStreamStates.set(requestId, state);
+            if (state.ended) return null;
+            state.usage = mergeUsage(state.usage, extractUsage(geminiChunk));
+            if (geminiChunk === null) {
+                state.ended = true;
+                if (!state.stopReason) return null;
+                const usage = state.usage;
+                return [{
+                    type: 'message_delta', delta: { stop_reason: state.hasToolUse ? 'tool_use' : state.stopReason },
+                    usage: {
+                        input_tokens: usage.promptTokens, output_tokens: usage.completionTokens,
+                        cache_creation_input_tokens: 0, cache_read_input_tokens: usage.cachedTokens,
+                        prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens,
+                        total_tokens: usage.totalTokens, cached_tokens: usage.cachedTokens
+                    }
+                }, { type: 'message_stop' }];
+            }
+        }
         if (!geminiChunk) return null;
 
         // 处理完整的Gemini chunk对象
@@ -786,12 +812,12 @@ export class GeminiConverter extends BaseConverter {
             const candidate = geminiChunk.candidates?.[0];
             
             if (candidate) {
+                const results = [];
+                let hasToolUse = false;
                 const parts = candidate.content?.parts;
                 
                 // thinking 和 text 块
                 if (parts && Array.isArray(parts)) {
-                    const results = [];
-                    let hasToolUse = false;
                     
                     for (const part of parts) {
                         if (!part) continue;
@@ -847,6 +873,7 @@ export class GeminiConverter extends BaseConverter {
                         // [FIX] 处理 functionCall
                         if (part.functionCall) {
                             hasToolUse = true;
+                            if (state) state.hasToolUse = true;
                             // [FIX] 规范化工具名称和参数映射
                             const toolName = normalizeToolName(part.functionCall.name);
                             const remappedArgs = remapFunctionCallArgs(toolName, part.functionCall.args || {});
@@ -875,39 +902,21 @@ export class GeminiConverter extends BaseConverter {
                         }
                     }
                     
-                    // [FIX] 如果有工具调用，添加 message_delta 事件设置 stop_reason 为 tool_use
-                    if (hasToolUse && candidate.finishReason) {
-                        const messageDelta = {
-                            type: "message_delta",
-                            delta: {
-                                stop_reason: 'tool_use'
-                            }
-                        };
-                        if (geminiChunk.usageMetadata) {
-                            messageDelta.usage = {
-                                input_tokens: geminiChunk.usageMetadata.promptTokenCount || 0,
-                                cache_creation_input_tokens: 0,
-                                cache_read_input_tokens: geminiChunk.usageMetadata.cachedContentTokenCount || 0,
-                                output_tokens: geminiChunk.usageMetadata.candidatesTokenCount || 0
-                            };
-                        }
-                        results.push(messageDelta);
-                    }
-                    
-                    // 如果有多个结果，返回数组；否则返回单个或 null
-                    if (results.length > 1) {
-                        return results;
-                    } else if (results.length === 1) {
-                        return results[0];
-                    }
                 }
-                
+
                 // 处理finishReason
                 if (candidate.finishReason) {
+                    if (state) {
+                        state.stopReason ||= candidate.finishReason === 'STOP' ? 'end_turn'
+                            : candidate.finishReason === 'MAX_TOKENS' ? 'max_tokens'
+                            : candidate.finishReason.toLowerCase();
+                        return results.length > 1 ? results : results[0] || null;
+                    }
                     const result = {
                         type: "message_delta",
                         delta: {
-                            stop_reason: candidate.finishReason === 'STOP' ? 'end_turn' :
+                            stop_reason: hasToolUse ? 'tool_use' :
+                                       candidate.finishReason === 'STOP' ? 'end_turn' :
                                        candidate.finishReason === 'MAX_TOKENS' ? 'max_tokens' :
                                        candidate.finishReason.toLowerCase()
                         }
@@ -927,8 +936,9 @@ export class GeminiConverter extends BaseConverter {
                         };
                     }
                     
-                    return result;
+                    results.push(result, { type: 'message_stop' });
                 }
+                return results.length > 1 ? results : results[0] || null;
             }
         }
 

@@ -52,7 +52,7 @@ import {
 } from './middleware.js';
 
 import logger from '../../utils/logger.js';
-import { emptyUsage, extractUsage, mergeUsage } from '../../utils/usage-normalizer.js';
+import { emptyUsage, extractUsage, mergeAttemptUsage, billedAttemptMetadata } from '../../utils/usage-normalizer.js';
 import requestContext from '../../utils/context.js';
 
 import { handlePotluckApiRoutes, handlePotluckUserApiRoutes } from './api-routes.js';
@@ -165,7 +165,7 @@ function getPendingUsageForHookContext(hookContext = {}) {
     for (const requestId of getTrackedRequestIds(hookContext)) {
         const usage = pendingUsage.get(requestId);
         if (usage) {
-            return usage;
+            return usage.usage;
         }
     }
 
@@ -431,17 +431,17 @@ const apiPotluckPlugin = {
     hooks: {
         async onUnaryResponse({ requestId, nativeResponse, clientResponse }) {
             if (!requestId) return;
-            pendingUsage.set(requestId, mergeUsage(
-                pendingUsage.get(requestId) || emptyUsage(),
+            pendingUsage.set(requestId, mergeAttemptUsage(
+                pendingUsage.get(requestId),
                 extractUsage(nativeResponse, clientResponse)
             ));
         },
 
-        async onStreamChunk({ requestId, nativeChunk, chunkToSend }) {
+        async onStreamChunk({ requestId, nativeChunk, chunkToSend, usageAttempt }) {
             if (!requestId) return;
-            pendingUsage.set(requestId, mergeUsage(
-                pendingUsage.get(requestId) || emptyUsage(),
-                extractUsage(nativeChunk, chunkToSend)
+            pendingUsage.set(requestId, mergeAttemptUsage(
+                pendingUsage.get(requestId),
+                extractUsage(nativeChunk, chunkToSend), usageAttempt
             ));
         },
 
@@ -451,6 +451,7 @@ const apiPotluckPlugin = {
          */
         async onContentGenerated(hookContext) {
             const trackedRequestIds = getTrackedRequestIds(hookContext);
+            hookContext = { ...hookContext, ...billedAttemptMetadata(pendingUsage.get(trackedRequestIds[0])) };
 
             const potluckApiKey = hookContext.potluckApiKey || resolveKeyIdByHash(hookContext.potluckKeyHash);
             if (potluckApiKey) {

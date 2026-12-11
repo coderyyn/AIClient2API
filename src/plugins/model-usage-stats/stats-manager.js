@@ -291,7 +291,7 @@ function ensureModelStore(provider, model) {
     return providerStore.models[model];
 }
 
-function getAccountKey(provider, providerUuid, accountIdentity = null, accountEmail = null, providerName = null) {
+export function getAccountKey(provider, providerUuid, accountIdentity = null, accountEmail = null, providerName = null) {
     const canonical = getCanonicalAccountIdentity(provider, providerUuid, accountIdentity, accountEmail, providerName);
     if (!canonical?.provider || !canonical?.identity) return null;
     return `${canonical.provider}:${canonical.identity}`;
@@ -776,8 +776,8 @@ function getPendingRequest(requestId, meta = {}) {
     return state;
 }
 
-function applyUsage(target, usage, timestamp) {
-    target.requestCount += 1;
+function applyUsage(target, usage, timestamp, requestCount = 1) {
+    target.requestCount += requestCount;
     target.promptTokens += usage.promptTokens;
     target.completionTokens += usage.completionTokens;
     target.reasoningTokens += usage.reasoningTokens || 0;
@@ -987,7 +987,7 @@ export function recordStreamChunkUsage({ requestId, model, provider, providerUui
     }
 }
 
-export async function finalizeRequest({ requestId, model, provider, providerUuid, providerName, accountIdentity, accountEmail, fromProvider, isStream, runtimeEventId = null }) {
+export async function finalizeRequest({ requestId, model, provider, providerUuid, providerName, accountIdentity, accountEmail, fromProvider, isStream, runtimeEventId = null, requestCounts = {} }) {
     if (!requestId) {
         logger.warn(`${getTracePrefix(null)} Skip finalize: missing requestId`);
         return false;
@@ -1051,16 +1051,16 @@ export async function finalizeRequest({ requestId, model, provider, providerUuid
         cachedTokens: state.usage.cachedTokens
     };
 
-    applyUsage(statsStore.summary, usage, timestamp);
-    applyUsage(ensureProviderStore(normalizedProvider).summary, usage, timestamp);
-    applyUsage(ensureModelStore(normalizedProvider, normalizedModel), usage, timestamp);
+    applyUsage(statsStore.summary, usage, timestamp, requestCounts.global);
+    applyUsage(ensureProviderStore(normalizedProvider).summary, usage, timestamp, requestCounts.provider);
+    applyUsage(ensureModelStore(normalizedProvider, normalizedModel), usage, timestamp, requestCounts.model);
 
     const accountStore = ensureAccountStore(normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedAccountIdentity, normalizedAccountEmail);
     let accountEventMutation = null;
     let durableAccountEvent = null;
     if (accountStore) {
-        applyUsage(accountStore.summary, usage, timestamp);
-        applyUsage(ensureAccountModelStore(normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail), usage, timestamp);
+        applyUsage(accountStore.summary, usage, timestamp, requestCounts.account);
+        applyUsage(ensureAccountModelStore(normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail), usage, timestamp, requestCounts.accountModel);
         if (runtimeEventId) {
             durableAccountEvent = {
                 timestamp,
@@ -1097,15 +1097,15 @@ export async function finalizeRequest({ requestId, model, provider, providerUuid
     }
 
     const dailyBlock = ensureDailyStore(dateKey);
-    applyUsage(dailyBlock, usage, timestamp);
-    applyUsage(ensureDailyModelStore(dateKey, normalizedModel), usage, timestamp);
+    applyUsage(dailyBlock, usage, timestamp, requestCounts.global);
+    applyUsage(ensureDailyModelStore(dateKey, normalizedModel), usage, timestamp, requestCounts.dailyModel);
     updatePeaks(dailyBlock);
     updatePeaks(ensureDailyModelStore(dateKey, normalizedModel));
 
     const dailyAccountStore = ensureDailyAccountStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedAccountIdentity, normalizedAccountEmail);
     if (dailyAccountStore) {
-        applyUsage(dailyAccountStore.summary, usage, timestamp);
-        applyUsage(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail), usage, timestamp);
+        applyUsage(dailyAccountStore.summary, usage, timestamp, requestCounts.account);
+        applyUsage(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail), usage, timestamp, requestCounts.accountModel);
         updatePeaks(dailyAccountStore.summary);
         updatePeaks(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail));
     }

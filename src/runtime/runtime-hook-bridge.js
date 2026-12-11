@@ -1,4 +1,4 @@
-import { extractUsage, mergeUsage, toWireUsage } from '../utils/usage-normalizer.js';
+import { extractUsage, mergeUsage, mergeAttemptUsage, billedAttemptMetadata, toWireUsage } from '../utils/usage-normalizer.js';
 import { createHash } from 'crypto';
 import { buildRequestFingerprint } from '../plugins/request-audit/fingerprint.js';
 import { compactAntigravitySourceAvailability } from '../utils/gemini-diagnostics.js';
@@ -350,7 +350,7 @@ export class RuntimeHookBridge {
             if (!requestId) return;
             const current = this.pending.get(requestId) || { metadata: compactMetadata(context), usage: {}, hasImage: false };
             current.metadata = { ...current.metadata, ...compactMetadata(context) };
-            current.usage = mergeUsage(current.usage, extractUsage(context.nativeChunk, context.chunkToSend));
+            Object.assign(current, mergeAttemptUsage(current, extractUsage(context.nativeChunk, context.chunkToSend), context.usageAttempt));
             current.hasImage ||= containsImage(context.nativeChunk) || containsImage(context.chunkToSend);
             this._rememberPending(requestId, current);
             return;
@@ -373,7 +373,9 @@ export class RuntimeHookBridge {
             const metadata = {
                 ...pending.metadata,
                 ...compactMetadata(context),
+                ...billedAttemptMetadata(pending),
                 _runtimeUsage: toWireUsage(pending.usage),
+                ...(pending.usageAttempts ? { _runtimeUsageAttempts: pending.usageAttempts } : {}),
                 _runtimeHasImage: pending.hasImage
             };
             await this._send({ type: 'runtime_hook', hookName, args: [metadata] });
@@ -391,8 +393,10 @@ export class RuntimeHookBridge {
             const metadata = {
                 ...(pending?.metadata || {}),
                 ...compactMetadata(context),
+                ...billedAttemptMetadata(pending),
                 ...(pending ? {
                     _runtimeUsage: toWireUsage(pending.usage),
+                    ...(pending.usageAttempts ? { _runtimeUsageAttempts: pending.usageAttempts } : {}),
                     _runtimeHasImage: pending.hasImage
                 } : {})
             };

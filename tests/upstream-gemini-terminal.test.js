@@ -8,10 +8,61 @@ jest.mock('../src/utils/proxy-utils.js', () => ({
 jest.mock('../src/auth/oauth-handlers.js', () => ({ handleGeminiAntigravityOAuth: jest.fn() }));
 jest.mock('../src/services/service-manager.js', () => ({ getProviderPoolManager: jest.fn(() => null) }));
 import { AntigravityApiService } from '../src/providers/gemini/antigravity-core.js';
+import { GeminiApiService } from '../src/providers/gemini/gemini-core.js';
 import { GeminiConverter } from '../src/converters/strategies/GeminiConverter.js';
 import { handleStreamRequest } from '../src/utils/common.js';
+import { handleAPIRequests } from '../src/services/api-manager.js';
 import logger from '../src/utils/logger.js';
+import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
+import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
 import '../src/converters/register-converters.js';
+
+test.each(['/v1%5Cchat%5Ccompletions', '/v1%5Cresponses', '/v1%5Cmessages'])('encoded backslashes never reach a model route handler: %s', async raw => {
+    const pathname = new URL(raw, 'http://localhost').pathname;
+    const req = { url: raw, headers: {}, on: jest.fn() };
+    const res = { writeHead: jest.fn(), end: jest.fn() };
+    expect(await handleAPIRequests('POST', pathname, req, res, {}, null, null, null)).toBe(false);
+    expect(req.on).not.toHaveBeenCalled();
+    expect(res.writeHead).not.toHaveBeenCalled();
+});
+
+test('Gemini CLI flushes Claude message_stop within one second of STOP on an open connection', async () => {
+    const source = new PassThrough();
+    const svc = Object.create(GeminiApiService.prototype);
+    svc.generateContentStream = async function* () {
+        for await (const frame of this.parseSSEStream(source)) yield frame.response || frame;
+    };
+    const res = Object.assign(new EventEmitter(), {
+        body: '', headersSent: false, writableEnded: false,
+        writeHead() { this.headersSent = true; },
+        write(chunk) { this.body += String(chunk); return true; },
+        end() { this.writableEnded = true; }
+    });
+    const started = Date.now();
+    const run = handleStreamRequest(res, svc, 'gemini-3-flash', {}, 'claude', 'gemini-cli-oauth',
+        'none', null, null, null, null, { CONFIG: {}, maxRetries: 0 });
+    source.write(`data: ${JSON.stringify({ response: {
+        candidates: [{ content: { parts: [{ text: 'synthetic result' }] }, finishReason: 'STOP' }]
+    } })}\n\n`);
+    const heartbeat = setInterval(() => source.write(': heartbeat\n\n'), 50);
+    const lateUsage = setTimeout(() => source.write(`data: ${JSON.stringify({ response: {
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 }
+    } })}\n\n`), 200);
+    try {
+        await run;
+        expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+        expect(Date.now() - started).toBeLessThan(1800);
+        const events = res.body.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5)));
+        expect(events.filter(event => event.type === 'message_stop')).toHaveLength(1);
+        expect(events.at(-1).type).toBe('message_stop');
+        expect(events.at(-2).usage.total_tokens).toBe(20);
+        expect(source.destroyed).toBe(true);
+    } finally {
+        clearInterval(heartbeat);
+        clearTimeout(lateUsage);
+        source.destroy();
+    }
+});
 
 function service(frames) {
     const service = Object.create(AntigravityApiService.prototype);
@@ -202,6 +253,44 @@ test('usage-only tail is merged into the client terminal chunk', async () => {
     expect(res.body).toContain('OK');
     expect(res.body).toContain('"total_tokens":9');
     expect(res.body).toContain('[DONE]');
+});
+
+test.each([false, true])('only the final native and OpenAI frames carry merged usage, with unchanged runtime and audit totals (wrapped=%s)', async wrapped => {
+    const responses = [
+        { ...text('first'), usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 1, totalTokenCount: 11, cachedContentTokenCount: 4 } },
+        { usageMetadata: { thoughtsTokenCount: 2, totalTokenCount: 13 } },
+        { ...text('last', 'STOP'), usageMetadata: { candidatesTokenCount: 3, totalTokenCount: 15 } },
+        { usageMetadata: { candidatesTokenCount: 5, totalTokenCount: 17 } }
+    ];
+    const frames = wrapped ? responses.map(response => ({ response })) : responses;
+    const native = [];
+    for await (const chunk of transportService(frames).generateContentStream('gemini-3-flash', {})) native.push(chunk);
+    expect(native.slice(0, -1).every(chunk => !Object.hasOwn(chunk, 'usageMetadata'))).toBe(true);
+    expect(native.at(-1)).toMatchObject({
+        candidates: [{ finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 17, cachedContentTokenCount: 4, thoughtsTokenCount: 2 }
+    });
+
+    const res = await run(transportService(frames));
+    const chunks = res.body.split('\n').filter(line => line.startsWith('data:') && !line.includes('[DONE]'))
+        .map(line => JSON.parse(line.slice(5)));
+    expect(chunks.slice(0, -1).every(chunk => !Object.hasOwn(chunk, 'usage'))).toBe(true);
+    expect(chunks.at(-1)).toMatchObject({ choices: [{ finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 17 } });
+    expect(chunks.reduce((sum, chunk) => sum + (chunk.usage?.total_tokens || 0), 0)).toBe(17);
+
+    async function meter(chunks, requestId) {
+        const published = [];
+        const bridge = new RuntimeHookBridge({ send: event => published.push(event) });
+        for (const nativeChunk of chunks) await bridge.handle('onStreamChunk', { requestId, nativeChunk });
+        await bridge.handle('onRequestCompleted', { requestId });
+        const usage = published[0].args[0]._runtimeUsage;
+        return { usage, audit: buildRequestAuditEvent({ requestId, usage }).usage };
+    }
+    const before = await meter(responses, 'usage-before');
+    const after = await meter(native, 'usage-after');
+    expect(after).toEqual(before);
+    expect(after.usage).toEqual({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 17, cached_tokens: 4, reasoning_tokens: 2 });
+    expect(after.audit).toMatchObject({ promptTokens: 10, completionTokens: 5, totalTokens: 17, cachedTokens: 4, reasoningTokens: 2 });
 });
 test('heartbeats after completion cannot extend the tail grace indefinitely', async () => {
     const stream = new PassThrough();
