@@ -4,6 +4,7 @@ import { readFreshUsageCacheSync } from '../../utils/codex-plan.js';
 import path from 'path';
 import logger from '../../utils/logger.js';
 import { RateManager } from '../../utils/rate-tracker.js';
+import { ProjectionMutationQueue } from '../../runtime/projection-mutation-queue.js';
 import { getBeijingDateString } from '../../utils/common.js';
 import { normalizeCodexRateLimitWindows } from '../../utils/codex-rate-limit.js';
 import {
@@ -17,7 +18,9 @@ import {
     loadModelUsageState,
     persistModelUsageEvent,
     persistModelUsageState,
-    closeModelUsageStore
+    closeModelUsageStore,
+    getModelUsageProjectionStore,
+    readModelUsageRevision
 } from './sqlite-store.js';
 
 const STATS_STORE_FILE = path.join(process.cwd(), 'configs', 'model-usage-stats.json');
@@ -32,6 +35,7 @@ const PERSIST_RETRY_DELAY_MS = 5_000;
 
 let configGetter = null;
 let statsStore = null;
+let publishedSqlRevision = null;
 let isDirty = false;
 let dirtySince = null;
 let debounceTimer = null;
@@ -44,7 +48,8 @@ let persistPromise = null;
 let persistenceStopped = false;
 let retryNotBefore = 0;
 
-const rateManager = new RateManager(60); // 使用 60 秒滑动窗口，更平滑
+let rateManager = new RateManager(60); // 使用 60 秒滑动窗口，更平滑
+export const modelUsageMutationQueue = new ProjectionMutationQueue();
 const pendingRequests = new Map();
 let lastPendingCleanupAt = 0;
 
@@ -417,11 +422,22 @@ function ensureLoaded() {
             logger.info('[Model Usage Stats] Created new stats store');
         }
     } catch (error) {
+        if (process.env.USAGE_PROJECTION_ENABLED === 'true') { statsStore = null; throw error; }
         logger.error('[Model Usage Stats] Failed to load stats store:', error.message);
         statsStore = createDefaultStore();
     }
 
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') publishedSqlRevision = readModelUsageRevision();
     applyPersistenceConfig(getConfig());
+}
+
+function committedModelUsageState() {
+    if (process.env.USAGE_PROJECTION_ENABLED !== 'true' || publishedSqlRevision === readModelUsageRevision()) return statsStore;
+    // A commit may have succeeded before publish failed. Read authoritative SQL
+    // only on a revision mismatch, not for every ordinary projection batch.
+    const committed = loadModelUsageState({ migrateLegacy: false });
+    if (!committed) throw new Error('Committed model usage revision has no durable state');
+    return normalizeStore(committed);
 }
 
 export function syncWriteToFile() {
@@ -434,7 +450,7 @@ export function syncWriteToFile() {
         }
         const heapUsedBefore = process.memoryUsage().heapUsed;
         const startedAt = process.hrtime.bigint();
-        const snapshot = JSON.stringify(statsStore);
+        const snapshot = JSON.stringify(committedModelUsageState());
         const snapshotBytes = Buffer.byteLength(snapshot, 'utf8');
         atomicWriteFileSync(STATS_STORE_FILE, snapshot, { encoding: 'utf8', mode: 0o600 });
         const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
@@ -504,7 +520,14 @@ function getPersistRetryDelayMs() {
     return Math.max(PERSIST_RETRY_DELAY_MS, currentPersistDebounceMs);
 }
 
-async function persistStatsSnapshot({ rescheduleOnFailure = true } = {}) {
+async function persistStatsSnapshot(options = {}) {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        return modelUsageMutationQueue.run(() => persistStatsSnapshotUnlocked(options));
+    }
+    return persistStatsSnapshotUnlocked(options);
+}
+
+async function persistStatsSnapshotUnlocked({ rescheduleOnFailure = true } = {}) {
     if (persistPromise) return persistPromise;
     if (!isDirty || statsStore === null) return true;
 
@@ -515,8 +538,11 @@ async function persistStatsSnapshot({ rescheduleOnFailure = true } = {}) {
     const heapUsedBefore = process.memoryUsage().heapUsed;
     const startedAt = process.hrtime.bigint();
     let snapshot;
+    let snapshotCounts;
     try {
-        snapshot = JSON.stringify(statsStore);
+        const committed = committedModelUsageState();
+        snapshot = JSON.stringify(committed);
+        snapshotCounts = { requests: committed.summary.requestCount, tokens: committed.summary.totalTokens };
     } catch (error) {
         retryNotBefore = Date.now() + getPersistRetryDelayMs();
         logger.error('[Model Usage Stats] Snapshot serialization failed:', error.message);
@@ -543,7 +569,7 @@ async function persistStatsSnapshot({ rescheduleOnFailure = true } = {}) {
             const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
             const heapUsedAfter = process.memoryUsage().heapUsed;
             const versionAfterWrite = mutationVersion;
-            logger.info(`[Model Usage Stats] Persisted stats store: version=${versionAtStart}, versionAfterWrite=${versionAfterWrite}, snapshotBytes=${snapshotBytes}, durationMs=${durationMs.toFixed(2)}, heapUsedBefore=${heapUsedBefore}, heapUsedAfter=${heapUsedAfter}, requests=${statsStore.summary.requestCount}, totalTokens=${statsStore.summary.totalTokens}`);
+            logger.info(`[Model Usage Stats] Persisted stats store: version=${versionAtStart}, versionAfterWrite=${versionAfterWrite}, snapshotBytes=${snapshotBytes}, durationMs=${durationMs.toFixed(2)}, heapUsedBefore=${heapUsedBefore}, heapUsedAfter=${heapUsedAfter}, requests=${snapshotCounts.requests}, totalTokens=${snapshotCounts.tokens}`);
             return true;
         } catch (error) {
             isDirty = true;
@@ -987,6 +1013,145 @@ export function recordStreamChunkUsage({ requestId, model, provider, providerUui
     }
 }
 
+export function initializeModelUsageProjection() { ensureLoaded(); }
+
+/** Capture/normalize only; never mutate pending state while preparing a transaction. */
+export function normalizeModelUsageProjection(metadata, usage = null) {
+    const pending = pendingRequests.get(metadata.requestId);
+    if (!usage && (!pending?.hasResponse || pending.rateRecorded)) return null;
+    const source = usage || pending.usage;
+    const provider = metadata.provider || pending?.provider || 'unknown';
+    const normalized = {
+        ...metadata, provider, model: metadata.model || pending?.model || 'unknown',
+        providerUuid: metadata.providerUuid || pending?.providerUuid || null,
+        providerName: metadata.providerName || pending?.providerName || null,
+        accountIdentity: metadata.accountIdentity || pending?.accountIdentity || null,
+        accountEmail: normalizeEmail(metadata.accountEmail || pending?.accountEmail),
+        usage: {
+            promptTokens: toNumber(source.promptTokens), completionTokens: toNumber(source.completionTokens),
+            reasoningTokens: toNumber(source.reasoningTokens), cachedTokens: toNumber(source.cachedTokens),
+            totalTokens: toNumber(source.totalTokens) || toNumber(source.promptTokens) + toNumber(source.completionTokens)
+        }
+    };
+    normalized.accountKey = getAccountKey(provider, normalized.providerUuid, normalized.accountIdentity, normalized.accountEmail, normalized.providerName);
+    normalized.dateKey = getBeijingDateStringFromDate(metadata.timestamp);
+    return normalized;
+}
+
+/** A synchronous reducer. All nested buckets and rate trackers belong to the draft. */
+export function reduceModelUsageProjection(state, rates, entry) {
+    const { provider, model, accountKey, dateKey, usage, timestamp } = entry;
+    const counts = entry.requestCounts || {};
+    const providerStore = state.providers[provider] ||= { summary: createEmptyUsage(), models: {} };
+    const modelStore = providerStore.models[model] ||= createEmptyUsage();
+    const day = state.daily[dateKey] ||= createDailyUsage();
+    const dayModel = day.models[model] ||= createEmptyUsage();
+    const touched = [state.summary, providerStore.summary, modelStore, day, dayModel];
+    applyUsage(state.summary, usage, timestamp, counts.global);
+    applyUsage(providerStore.summary, usage, timestamp, counts.provider);
+    applyUsage(modelStore, usage, timestamp, counts.model);
+    applyUsage(day, usage, timestamp, counts.global);
+    applyUsage(dayModel, usage, timestamp, counts.dailyModel);
+    if (accountKey) {
+        const ensureAccount = accounts => {
+            const account = accounts[accountKey] ||= createAccountStore(provider, entry.providerUuid, entry.providerName, entry.accountIdentity, entry.accountEmail);
+            const canonical = getCanonicalAccountIdentity(provider, entry.providerUuid, entry.accountIdentity, entry.accountEmail, entry.providerName);
+            if (canonical) Object.assign(account, { provider: canonical.provider, accountIdentity: canonical.identity, providerUuid: canonical.identity });
+            if (canonical?.accountEmail) account.accountEmail = canonical.accountEmail;
+            addProviderUuidToAccount(account, entry.providerUuid);
+            if (entry.providerName && !account.providerName) account.providerName = entry.providerName;
+            return account;
+        };
+        const account = ensureAccount(state.accounts);
+        const dayAccount = ensureAccount(day.accounts);
+        const accountModel = account.models[model] ||= createEmptyUsage();
+        const dayAccountModel = dayAccount.models[model] ||= createEmptyUsage();
+        applyUsage(account.summary, usage, timestamp, counts.account);
+        applyUsage(accountModel, usage, timestamp, counts.accountModel);
+        applyUsage(dayAccount.summary, usage, timestamp, counts.account);
+        applyUsage(dayAccountModel, usage, timestamp, counts.accountModel);
+        touched.push(account.summary, accountModel, dayAccount.summary, dayAccountModel);
+    }
+    rates.record(`provider:${provider}`, usage.totalTokens);
+    rates.record(`model:${model}`, usage.totalTokens);
+    if (accountKey) rates.record(`account:${accountKey}`, usage.totalTokens);
+    const global = rates.getGlobalStats();
+    for (const bucket of touched) {
+        bucket.maxQps = Math.max(bucket.maxQps || 0, global.qps);
+        bucket.maxRpm = Math.max(bucket.maxRpm || 0, global.rpm);
+        bucket.maxTps = Math.max(bucket.maxTps || 0, global.tps);
+    }
+    state.updatedAt = timestamp;
+}
+
+export function buildModelUsageProjectionDraft(entries) {
+    ensureLoaded();
+    const committed = committedModelUsageState();
+    const draft = { state: { ...committed, summary: structuredClone(committed.summary),
+        providers: { ...committed.providers }, accounts: { ...committed.accounts }, daily: { ...committed.daily } }, restored: committed !== statsStore,
+        rates: rateManager.clone(), entries: [], cleanupIds: new Set(entries.map(entry => entry.requestId)) };
+    const seen = new Set();
+    const copied = { providers: new Set(), accounts: new Set(), daily: new Set() };
+    for (const entry of entries) {
+        if (seen.has(entry.eventId) || hasAppliedModelUsageEvent(entry.eventId)) continue;
+        seen.add(entry.eventId);
+        // Only touched branches are deep-copied. The reducer never mutates
+        // untouched branches or accountUsageEvents; no full retained tree clone.
+        for (const [collection, key] of [['providers', entry.provider], ['accounts', entry.accountKey], ['daily', entry.dateKey]]) {
+            if (!key || copied[collection].has(key)) continue;
+            if (committed[collection][key]) draft.state[collection][key] = structuredClone(committed[collection][key]);
+            copied[collection].add(key);
+        }
+        reduceModelUsageProjection(draft.state, draft.rates, entry);
+        draft.entries.push(entry);
+    }
+    return draft;
+}
+
+export function applyModelUsageProjectionSql(draft) {
+    for (const entry of draft.entries) persistModelUsageEvent(entry.eventId, draft.state, {
+        provider: entry.provider, accountKey: entry.accountKey, dateKey: entry.dateKey,
+        accountEvent: entry.accountKey ? { timestamp: entry.timestamp, totalTokens: entry.usage.totalTokens } : null
+    });
+}
+
+export function publishModelUsageProjection(draft) {
+    statsStore = draft.state;
+    rateManager = draft.rates;
+    for (const requestId of draft.cleanupIds) {
+        const pending = pendingRequests.get(requestId);
+        if (pending) pending.rateRecorded = true;
+        pendingRequests.delete(requestId);
+    }
+    publishedSqlRevision = readModelUsageRevision();
+    if (draft.entries.length || draft.restored) markDirty();
+}
+
+async function resetModelUsageProjection(tokensOnly) {
+    const targetVersion = await modelUsageMutationQueue.run(() => {
+        ensureLoaded();
+        let version;
+        getModelUsageProjectionStore().runProjectionWrite({
+            buildDraft() {
+                const state = tokensOnly ? structuredClone(committedModelUsageState()) : createDefaultStore();
+                if (tokensOnly) resetUsageTokensInTree(state);
+                return state;
+            },
+            applySql(state) { persistModelUsageState(state); },
+            publish(state) {
+                statsStore = state;
+                pendingRequests.clear();
+                rateManager.clear();
+                publishedSqlRevision = readModelUsageRevision();
+                version = markDirty();
+            }
+        });
+        return version;
+    });
+    const persisted = await flushStatsPersistence({ targetVersion });
+    return attachPersistencePending(await getStats(), !persisted);
+}
+
 export async function finalizeRequest({ requestId, model, provider, providerUuid, providerName, accountIdentity, accountEmail, fromProvider, isStream, runtimeEventId = null, requestCounts = {} }) {
     if (!requestId) {
         logger.warn(`${getTracePrefix(null)} Skip finalize: missing requestId`);
@@ -1262,6 +1427,7 @@ export function getAccountTokenUsageSummary(provider, providerUuid, options = {}
 }
 
 export async function resetStats() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return resetModelUsageProjection(false);
     ensureLoaded();
     statsStore = createDefaultStore();
     pendingRequests.clear();
@@ -1276,6 +1442,7 @@ export async function resetStats() {
 }
 
 export async function resetTokenStats() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return resetModelUsageProjection(true);
     ensureLoaded();
 
     resetUsageTokensInTree(statsStore);

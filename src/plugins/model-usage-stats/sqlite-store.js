@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { ProjectionWriteStore } from '../../runtime/projection-write-store.js';
+import { assertUsageProjectionCompatibility } from '../../runtime/usage-projection-migration.js';
 
 let database = null;
 let databasePath = null;
@@ -15,6 +17,10 @@ function getDatabase() {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     database = new Database(target);
     databasePath = target;
+    try {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        assertUsageProjectionCompatibility(database, process.env.USAGE_PROJECTION_PRODUCER_EPOCH);
+    }
     database.pragma('journal_mode = WAL');
     database.pragma('synchronous = NORMAL');
     database.pragma('busy_timeout = 5000');
@@ -65,7 +71,19 @@ function getDatabase() {
         );
         INSERT OR IGNORE INTO model_usage_write_metrics (singleton) VALUES (1);
     `);
+    } catch (error) {
+        database.close(); database = null; databasePath = null; throw error;
+    }
     return database;
+}
+
+export function getModelUsageProjectionStore() {
+    return new ProjectionWriteStore(getDatabase(), { initialized: true });
+}
+
+export function readModelUsageRevision() {
+    const row = getDatabase().prepare('SELECT event_writes,full_state_writes FROM model_usage_write_metrics WHERE singleton=1').get();
+    return `${row.event_writes}:${row.full_state_writes}`;
 }
 
 function getModelEventStatements() {
@@ -153,7 +171,7 @@ export function loadModelAccountUsageEvents(accountKey, { since = null, until = 
     }));
 }
 
-export function loadModelUsageState() {
+export function loadModelUsageState({ migrateLegacy = true } = {}) {
     const db = getDatabase();
     const meta = db.prepare('SELECT updated_at_value, summary_json FROM model_usage_meta WHERE singleton = 1').get();
     if (meta) {
@@ -173,6 +191,7 @@ export function loadModelUsageState() {
     }
     const row = db.prepare('SELECT state_json FROM model_usage_state WHERE singleton = 1').get();
     if (!row) return null;
+    if (!migrateLegacy) throw new Error('Legacy model usage state must migrate before projection is ready');
     const state = JSON.parse(row.state_json);
     persistModelUsageState(state);
     return state;

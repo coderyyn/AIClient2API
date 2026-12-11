@@ -1,6 +1,8 @@
 # Usage projection 专用协议（本地接入阶段，禁止据此发布）
 
-协议基础与 `api-potluck` 本地接入由 `USAGE_PROJECTION_ENABLED=true` 门控；需要预先初始化兼容 metadata 和稳定业务 epoch（见 usage-projection-migration.md）。`model-usage-stats`、`request-audit` 仍走旧 hook。单插件接入与小链路不能证明完整业务一致性，不满足发布条件。
+协议基础与 `api-potluck`、`model-usage-stats` 本地接入由 `USAGE_PROJECTION_ENABLED=true` 门控；需要预先初始化兼容 metadata 和稳定业务 epoch（见 usage-projection-migration.md）。`request-audit` 仍走旧 hook。小链路不能代替完整持续验收，不满足发布条件。
+
+新模式的 control/standalone 必须注册并启用两个计量插件，缺失/配置禁用/初始化失败拒绝 ready；原始初始化 error/code/cause 重抛。运行时必需插件意外 disabled/缺失同样 fatal，保留 pending，不能 complete/ACK 跳过。execution 不是 owner，不适用该要求；legacy 和其他普通插件保留原容错策略。
 
 ## 下一阶段接入契约
 
@@ -38,10 +40,14 @@ drain 的超时仅结束调用方等待，底层任务直到实际退出仍被�
 
 ## 未完成项
 
-Potluck 已有隔离草稿、幂等 quota prepare/receipt、durable counters/request watermark 与 reset/persist 插件队列。Modelstats 的草稿、reset/persist 原子性仍待接入；maintenance 并发、完整 Linux 多 worker、最终回滚导出工具也未完成。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
+Potluck 和 modelstats 已有隔离草稿与 reset/persist 插件队列；Potluck 另有幂等 quota prepare/receipt、durable counters/request watermark。maintenance 并发、完整 Linux 多 worker、最终回滚导出工具仍未完成。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
 
 Potluck 的 BEGIN 到 COMMIT/publish 同步完成，Redis settle/release 在 prepare，月金额发布在 finalize；quota missing 当日/旧格式不视为已结算，保留 pending 和明确错误。带日期 reservation 的已过期历史事件仅在事件账期与 reservation 日期相同且早于今天时分类 expired-history，不补今天 quota。旧 UUID reservation 在 Redis 尚留存时兼容，过期且无法核实则保留 pending。重复 event marker 仍从 durable counters 恢复并继续 finalize；同 request 的多个事件使用持久 max watermark 补差额。token reset 保留 request watermark，只计后续新增差额，不承诺清除已接受未投影事件。
 
 Projection 模式的后台 persist 禁止把 live history/model totals 写回 SQL；其 JSON 标量来自已提交 counters。后续 draft/reset 同时从 SQL 恢复 history/model totals，而不是将可能滞后的 live history 与新 counters 混合。COMMIT 后 publish 失败、fatal ledger ACK 尚未返回的窗口内，真实后台 timer 仍不能倒写事务权威。非 projection 模式保留旧持久化行为。
+
+Modelstats 归一化阶段只读 pending 请求/attempt；草稿深隔离 summary/provider/account/day 与 rate trackers，按事件和 attempt 顺序归约。event/attempt marker 与聚合和 account event row 同 SQL 事务，publish 后才清 pending、更新 rates 和 dirty/version。保留 not_sent/失败空 usage 跳过、成功空 usage 计请求、同 attempt 跨两个 hook 去重及各维 requestCount 规则。token/full reset 在 SQL 提交后发布，保留 marker，不承诺删除已接受未投影事件。
+
+Modelstats 利用 SQL write metrics 的 event/full-state revision 检测提交后未 publish 状态；只有 revision 不一致时才重新读权威 SQL。后台 JSON、后续 draft 和 token reset 都不能用旧 live 覆盖新计量；正常路径不逐批重载全表。重放 marker 也会发布恢复的已提交状态并标 dirty。只读 draft 阶段禁止触发 legacy state 迁移，迁移必须在 ready 前完成。
 
 协议单测：`node --test tests/usage-projection-protocol.test.mjs`，需要真实 `better-sqlite3` binding。synthetic 插件只证明协议反例，不是完整 Linux hooks 验收。

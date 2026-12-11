@@ -76,6 +76,7 @@ async function scenario(name, dir) {
     const tokens = async () => (await keys.getKey(id)).totalTokens;
     const quota = () => coordination.getPotluckDailyQuota(id, day);
     let report;
+    let modelPlugin;
     try {
         if (name === 'existing-baseline') {
             assert.equal(await tokens(), 100);
@@ -200,6 +201,8 @@ async function scenario(name, dir) {
             assert.equal(JSON.parse(db.prepare('SELECT usage_json FROM potluck_usage_model_totals').get().usage_json).totalTokens, 8);
             report = { restartedTokens: 8, history: 8, modelTotals: 8 };
         } else if (name === 'fault-ledger') {
+            modelPlugin = (await import('../src/plugins/model-usage-stats/index.js')).default;
+            await modelPlugin.init({}); modelPlugin._enabled = true; manager.plugins.set(modelPlugin.name, modelPlugin);
             const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
             const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
             const store = new UsageEventStore({ dbPath: process.env.USAGE_EVENT_DB_PATH });
@@ -317,6 +320,7 @@ async function scenario(name, dir) {
             report = { phases, resetTokens: 0, deltaAfterReset: 2, missing: result.error.code };
         } else throw new Error('Unknown scenario');
     } finally {
+        await modelPlugin?.destroy();
         await plugin.destroy();
         getProviderPoolManager()?.shutdownRefreshQueue();
         await coordination.redis.close();

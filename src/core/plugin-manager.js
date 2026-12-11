@@ -106,6 +106,17 @@ export const PLUGIN_TYPE = {
  * 插件管理器类
  */
 class PluginManager {
+    ownsUsageProjections() {
+        return process.env.USAGE_PROJECTION_ENABLED === 'true'
+            && ['control', 'standalone'].includes(this.runtimeRole);
+    }
+
+    requiredUsageProjectionError(name) {
+        return Object.assign(new Error(`Required usage projection ${name} is unavailable`), {
+            code: 'USAGE_PROJECTION_PLUGIN_REQUIRED', projectionName: name, phase: 'availability'
+        });
+    }
+
     constructor() {
         /** @type {Map<string, Plugin>} */
         this.plugins = new Map();
@@ -291,6 +302,16 @@ class PluginManager {
     async initAll(config) {
         this.config = config;
         await this.loadConfig();
+        if (this.ownsUsageProjections()) {
+            this.initialized = false;
+            for (const name of ['api-potluck', 'model-usage-stats']) {
+                const plugin = this.plugins.get(name);
+                if (!plugin || plugin._placeholder || typeof plugin.init !== 'function'
+                    || this.pluginsConfig.plugins[name]?.enabled === false) {
+                    throw this.requiredUsageProjectionError(name);
+                }
+            }
+        }
         
         for (const [name, plugin] of this.plugins) {
             const pluginConfig = this.pluginsConfig.plugins[name] || {};
@@ -310,12 +331,20 @@ class PluginManager {
                         ? { ...config, _requestAuditExecutionLocalOnly: true }
                         : config;
                     await this.executePluginOperation(plugin, 'init', () => plugin.init(pluginInitConfig));
+                    if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(name)
+                        && !plugin.usageProjection) throw this.requiredUsageProjectionError(name);
                     logger.info(`[PluginManager] Initialized plugin: ${name}`);
                 }
                 plugin._enabled = true;
             } catch (error) {
                 this.recordPluginError(plugin, 'init', error);
                 plugin._enabled = false;
+                if (this.ownsUsageProjections()
+                    && ['api-potluck', 'model-usage-stats'].includes(name)) {
+                    // Never accept and ACK metering events after a required
+                    // projection failed to initialize its authoritative state.
+                    throw error;
+                }
             }
         }
         
@@ -664,6 +693,8 @@ class PluginManager {
 
     async executeUsageProjection(pluginName, hookName, args = [], eventId = null) {
         const plugin = this.plugins.get(pluginName);
+        if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(pluginName)
+            && (!plugin || plugin._enabled !== true || !plugin.usageProjection)) throw this.requiredUsageProjectionError(pluginName);
         if (!plugin || plugin._enabled !== true) return false;
         const hook = plugin.hooks?.[hookName];
         if (typeof hook !== 'function') return false;
@@ -680,6 +711,12 @@ class PluginManager {
 
     async executeUsageProjectionBatch(pluginName, items = [], { signal } = {}) {
         const plugin = this.plugins.get(pluginName);
+        if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(pluginName)
+            && (!plugin || plugin._enabled !== true || !plugin.usageProjection)) {
+            const error = this.requiredUsageProjectionError(pluginName);
+            return { completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                error, retryable: false, requiresRestart: true };
+        }
         if (!plugin || plugin._enabled !== true) {
             return { completed: items, failed: [] };
         }
