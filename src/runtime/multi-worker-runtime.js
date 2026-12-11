@@ -5,6 +5,7 @@ import { fork } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRuntimeProxyHandler } from './runtime-proxy.js';
 import { resolveWorkerTopology } from './worker-topology.js';
+import { usageProjectionChildEnvironment } from './usage-projection-authority.js';
 // [turn-state-disabled 2026-09-23] import { handleCodexTurnStateIpcMessage } from '../providers/openai/codex-turn-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -678,6 +679,7 @@ export function createKeyConfigAckTracker() {
 }
 
 export function startMultiWorkerRuntime({ env = process.env, args = process.argv.slice(2), logger = console } = {}) {
+    env = usageProjectionChildEnvironment(env);
     const topology = resolveWorkerTopology(env);
     const networkSecret = randomBytes(32).toString('hex');
     const publicPort = Number(env.RUNTIME_PUBLIC_PORT || 3000);

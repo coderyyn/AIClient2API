@@ -12,6 +12,7 @@ import {
 import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
 import { UsageEventStore } from '../src/runtime/usage-event-store.js';
 import { migrationCommand } from '../scripts/usage-projection/prepare-migration.mjs';
+import { usageProjectionChildEnvironment } from '../src/runtime/usage-projection-authority.js';
 
 const digest = usageProjectionDigest({ synthetic: true });
 const epoch = 'synthetic-new-epoch';
@@ -135,7 +136,8 @@ test('manifest and baseline are whitelisted; canonical hash ignores object order
 });
 
 test('real bridge durably stores producer epoch; absent epoch never upgrades old envelope identity', async () => {
-    const previous = process.env.RUNTIME_DEPLOYMENT_EPOCH;
+    const previous = process.env.USAGE_PROJECTION_PRODUCER_EPOCH;
+    const deployment = process.env.RUNTIME_DEPLOYMENT_EPOCH;
     const worker = process.env.RUNTIME_WORKER_ID;
     const events = [];
     const bridge = new RuntimeHookBridge({ durableTransport: {
@@ -143,15 +145,20 @@ test('real bridge durably stores producer epoch; absent epoch never upgrades old
         async acknowledge() {}
     } });
     try {
-        process.env.RUNTIME_DEPLOYMENT_EPOCH = epoch;
+        process.env.USAGE_PROJECTION_PRODUCER_EPOCH = epoch;
+        process.env.RUNTIME_DEPLOYMENT_EPOCH = 'deployment-A';
         process.env.RUNTIME_WORKER_ID = 'synthetic-worker';
         await bridge.handle('onContentGenerated', { requestId: 'synthetic-request', usageProducerEpoch: 'forged' });
         assert.equal(events[0].usageProducerEpoch, epoch);
-        delete process.env.RUNTIME_DEPLOYMENT_EPOCH;
+        process.env.RUNTIME_DEPLOYMENT_EPOCH = 'deployment-B';
+        await bridge.handle('onContentGenerated', { requestId: 'synthetic-request-next-deployment' });
+        assert.equal(events[1].usageProducerEpoch, epoch);
+        delete process.env.USAGE_PROJECTION_PRODUCER_EPOCH;
         await bridge.handle('onContentGenerated', { requestId: 'synthetic-request-two' });
-        assert.equal(events[1].usageProducerEpoch, null);
+        assert.equal(events[2].usageProducerEpoch, null);
     } finally {
-        if (previous === undefined) delete process.env.RUNTIME_DEPLOYMENT_EPOCH; else process.env.RUNTIME_DEPLOYMENT_EPOCH = previous;
+        if (previous === undefined) delete process.env.USAGE_PROJECTION_PRODUCER_EPOCH; else process.env.USAGE_PROJECTION_PRODUCER_EPOCH = previous;
+        if (deployment === undefined) delete process.env.RUNTIME_DEPLOYMENT_EPOCH; else process.env.RUNTIME_DEPLOYMENT_EPOCH = deployment;
         if (worker === undefined) delete process.env.RUNTIME_WORKER_ID; else process.env.RUNTIME_WORKER_ID = worker;
     }
 });
@@ -202,4 +209,18 @@ test('offline prepare/import works on synthetic files and refuses changed cumula
     writeFileSync(keys, JSON.stringify({ keys: { 'synthetic-key': { totalTokens: 3 } } }));
     assert.equal(migrationCommand(['import', '--db', file, '--keys', keys, '--manifest', output]).imported, true);
     assert.equal(assertUsageProjectionCompatibility(db, epoch).manifest.baselineHash, baselineHash);
+});
+
+test('master/worker authority survives deployment changes and refuses explicit mismatched epoch', t => {
+    const { db, file } = fixture(t);
+    initializeUsageProjectionCompatibility(db, { producerEpoch: epoch, baselineHash: digest });
+    const env = { USAGE_PROJECTION_ENABLED: 'true', USAGE_EVENT_DB_PATH: file, RUNTIME_DEPLOYMENT_EPOCH: 'A' };
+    const first = usageProjectionChildEnvironment(env);
+    assert.equal(first.USAGE_PROJECTION_PRODUCER_EPOCH, epoch);
+    assert.equal(env.USAGE_PROJECTION_PRODUCER_EPOCH, undefined);
+    const second = usageProjectionChildEnvironment({ ...first, RUNTIME_DEPLOYMENT_EPOCH: 'B' });
+    assert.equal(second.USAGE_PROJECTION_PRODUCER_EPOCH, epoch);
+    assert.throws(() => usageProjectionChildEnvironment({ ...env, USAGE_PROJECTION_PRODUCER_EPOCH: 'wrong' }), requiresMigration);
+    markUsageProjectionExported(db, { producerEpoch: epoch, manifestHash: digest });
+    assert.throws(() => usageProjectionChildEnvironment(env), requiresMigration);
 });

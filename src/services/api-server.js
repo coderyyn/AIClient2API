@@ -509,6 +509,11 @@ function gracefulShutdown(exitCode = 0) {
 
 // --- Server Initialization ---
 async function startServer() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        const { usageProjectionChildEnvironment } = await import('../runtime/usage-projection-authority.js');
+        const authority = usageProjectionChildEnvironment(process.env);
+        process.env.USAGE_PROJECTION_PRODUCER_EPOCH = authority.USAGE_PROJECTION_PRODUCER_EPOCH;
+    }
     // Initialize configuration
     await initializeConfig(process.argv.slice(2), 'configs/config.json');
     configureMainlandPolicy(CONFIG);

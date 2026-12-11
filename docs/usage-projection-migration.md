@@ -6,7 +6,11 @@
 
 旧版 request 水位只有进程内 5 分钟缓存。ledger 在投影完成后 compact raw payload 和插件 marker；剩余 eventId 哈希不能恢复 request 身份和用量。因此禁止把既有库的空 watermark 当作历史用量为零，禁止从聚合历史反算水位。
 
-首升级必须停写并排空旧来源，设置新的 `RUNTIME_DEPLOYMENT_EPOCH`。新 epoch 的新请求独立计量，旧累计标量保留；跨 epoch 同 request 不自动 max 合并。要求 server 生成 requestId。旧格式、旧 epoch 或早于 cutoff 的迟到事件必须保留 durable pending，并报告 `USAGE_PROJECTION_MIGRATION_REQUIRED`，不得补成当前 epoch 或伪报 drained。
+首升级必须停写并排空旧来源，建立持久 `USAGE_PROJECTION_PRODUCER_EPOCH`。新 epoch 的新请求独立计量，旧累计标量保留；跨 epoch 同 request 不自动 max 合并。要求 server 生成 requestId。旧格式、旧 epoch 或早于 cutoff 的迟到事件必须保留 durable pending，并报告 `USAGE_PROJECTION_MIGRATION_REQUIRED`，不得补成当前 epoch 或伪报 drained。
+
+业务 epoch 的权威是计量库 compatibility manifest，环境变量只是启动分发载体，必须匹配持久值。普通 worker/master 重启与普通发布均复用同一持久值；只有受控迁移才切换。`RUNTIME_DEPLOYMENT_EPOCH` 仍用于 Redis coordination/stream namespace 与原 stable eventId，每次发布可以变化，绝不能当作业务 epoch。
+
+当前启动校验由 `USAGE_PROJECTION_ENABLED=true` 门控：master 在创建 single/multi worker 前只读持久 epoch 并通过 child env 传播，api-server 在任何配置/插件迁移前再次校验。缺环境变量时只允许从既有持久权威读取；显式错配、未初始化库、exported 库均拒绝。此门控尚不启用业务插件，不能据此发布。首次新库 compatibility 初始化须显式完成，不能因普通进程启动自动更换业务 epoch。
 
 `RuntimeHookBridge` 在新生成 envelope 上写显式 `usageProducerEpoch`；没有环境 epoch 时写 null。原有 durable replay/spool 的 envelope 不被迁移工具重写。
 
