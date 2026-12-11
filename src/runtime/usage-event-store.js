@@ -26,6 +26,8 @@ export class UsageEventStore {
         if (error) {
             const failure = new Error(error.message);
             failure.stack = error.stack || failure.stack;
+            if (error.code) failure.code = error.code;
+            if (error.maintenance) failure.maintenance = error.maintenance;
             operation.reject(failure);
         } else {
             operation.resolve(result);
@@ -96,9 +98,10 @@ export class UsageEventStore {
         const closing = this._call('close');
         this.closed = true;
         this.closePromise = (async () => {
-            await closing;
+            const result = await closing;
             const code = await exited;
             if (code !== 0) throw new Error(`Usage event store worker exited with code ${code}`);
+            return result;
         })();
         return this.closePromise;
     }

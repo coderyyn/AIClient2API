@@ -625,12 +625,14 @@ async function startServer() {
             };
             // The SQLite worker commits/yields bounded maintenance batches.
             // Retention is independent of replay readiness and must not gate ACKs.
-            pruneUsageEvents().catch(error => logger.error('[Usage Ledger] Startup retention cleanup failed:', error.message));
+            let nextUsagePruneAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+            pruneUsageEvents().catch(error => logger.error('[Usage Ledger] Startup retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: nextUsagePruneAt }));
             scheduleUsageProjectionRefresh().catch(error => logger.error('[Usage Projection] Startup drain failed:', error.message));
             usageEventMaintenanceTimerId = setInterval(() => {
+                nextUsagePruneAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
                 pruneUsageEvents()
                     .then(() => scheduleUsageProjectionRefresh())
-                    .catch(error => logger.error('[Usage Ledger] Retention cleanup failed:', error.message));
+                    .catch(error => logger.error('[Usage Ledger] Retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: nextUsagePruneAt }));
             }, 24 * 60 * 60 * 1000);
             usageEventMaintenanceTimerId.unref?.();
             startRuntimeHookPolling();
@@ -682,7 +684,7 @@ async function startServer() {
                 .then(() => usageEventStore?.snapshot?.())
                 .then(snapshot => { usageEventStoreSnapshot = snapshot; })
                 .then(() => scheduleUsageProjectionRefresh())
-                .catch(error => logger.error('[Usage Ledger] Standalone retention cleanup failed:', error.message));
+                .catch(error => logger.error('[Usage Ledger] Standalone retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }));
         }, 24 * 60 * 60 * 1000);
         usageEventMaintenanceTimerId.unref?.();
     }

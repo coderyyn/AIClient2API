@@ -67,8 +67,8 @@ test('close interrupts active prune between batches, acknowledges accepted write
         rejectedAssertion.catch(() => {});
         expect(await append).toMatchObject({ inserted: 1, pendingEventIds: ['accepted-before-close'] });
         expect(await pruning).toMatchObject({ interrupted: true });
-        expect(await close).toBe(true);
-        expect(await repeatedClose).toBe(true);
+        expect(await close).toMatchObject({ closed: true, checkpoint: [{ busy: 0 }] });
+        expect(await repeatedClose).toMatchObject({ closed: true, checkpoint: [{ busy: 0 }] });
         await rejectedAssertion;
         expect(await exited).toBe(0);
         expect(performance.now() - startedAt).toBeLessThan(5000);

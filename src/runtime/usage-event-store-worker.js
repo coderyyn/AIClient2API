@@ -1,3 +1,4 @@
+import { runMaintenanceBatch } from './sqlite-maintenance-retry.js';
 import { installUsageStoreMetadata } from './usage-store-maintenance.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5,6 +6,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 
 const startupStartedAt = performance.now();
+const maintenanceAbort = new AbortController();
 const phaseMs = {};
 function timed(name, fn) {
     const started = performance.now();
@@ -82,7 +84,9 @@ phaseMs.countRebuildMs = metadata.countRebuildMs;
 phaseMs.startupCompactMs = 0;
 let backfill;
 do {
-    backfill = timed('backfillMs', () => metadata.backfillBatch(maintenanceBatchSize));
+    const started = performance.now();
+    backfill = await runMaintenanceBatch(db, metadata.backfillBatch, [maintenanceBatchSize], maintenanceAbort.signal);
+    phaseMs.backfillMs = (phaseMs.backfillMs || 0) + performance.now() - started;
     if (!backfill.done) await yieldToMessages();
 } while (!backfill.done);
 // These indexes bound finding a cleanup batch and avoid scanning retained
@@ -131,6 +135,8 @@ const selectPruneBatch = db.prepare(`
 `);
 const dedupeHighRowId = db.prepare('SELECT COALESCE(MAX(rowid),0) AS high FROM runtime_usage_event_dedupe');
 const pruneJobs = new Set();
+let pruneJob = null;
+let lastMaintenanceError = null;
 const pruneDedupe = db.prepare(`
     DELETE FROM runtime_usage_event_dedupe WHERE event_id = ?
     AND NOT EXISTS (SELECT 1 FROM runtime_usage_events WHERE event_id = ?)
@@ -143,6 +149,7 @@ let closing = false;
 let closeJob = null;
 let portCloseScheduled = false;
 let compactScheduled = null;
+let compactJob = null;
 const maintenanceMetrics = {compactBatches:0, compactRows:0, maxCompactBatchMs:0, maxCompactBatchRows:0, pruneBatches:0, maxPruneBatchMs:0, maxPruneBatchRows:0};
 const compactBatch = db.transaction(() => {
     const rows = selectProjectedBatch.all(maintenanceBatchSize);
@@ -154,8 +161,13 @@ const compactBatch = db.transaction(() => {
     return rows.length;
 });
 function compactProjectedState() {
+    if (compactJob) return compactJob;
+    compactJob = runCompactBatch().finally(() => { compactJob = null; });
+    return compactJob;
+}
+async function runCompactBatch() {
     const started = performance.now();
-    const count = compactBatch();
+    const count = await runMaintenanceBatch(db, compactBatch, [], maintenanceAbort.signal);
     const elapsed = performance.now() - started;
     maintenanceMetrics.compactBatches++;
     maintenanceMetrics.compactRows += count;
@@ -165,15 +177,19 @@ function compactProjectedState() {
     if (count === maintenanceBatchSize) scheduleCompact();
     return count;
 }
+function recordMaintenanceError(error) {
+    if (closing && error.name === 'AbortError') return;
+    lastMaintenanceError = { code: error.code || null, ...error.maintenance };
+}
 function scheduleCompact() {
     if (closing || compactScheduled) return;
     compactScheduled = setImmediate(() => {
         compactScheduled = null;
-        if (!closing) compactProjectedState();
+        if (!closing) compactProjectedState().catch(recordMaintenanceError);
     });
 }
 async function drainCompact() {
-    while (!closing && compactProjectedState() === maintenanceBatchSize) await yieldToMessages();
+    while (!closing && await compactProjectedState() === maintenanceBatchSize) await yieldToMessages();
 }
 scheduleCompact();
 const markProjectedEvent = db.prepare(`
@@ -357,7 +373,7 @@ function snapshot() {
     metrics.snapshotCount += 1;
     metrics.lastSnapshotMs = performance.now() - startedAt;
     metrics.maxSnapshotMs = Math.max(metrics.maxSnapshotMs, metrics.lastSnapshotMs);
-    return { phaseMs: { ...phaseMs }, maintenance: { ...maintenanceMetrics }, ...metrics, events: metadata.count(), rawEvents, pending, oldestPendingAt, projections, databaseBytes, dbPath };
+    return { phaseMs: { ...phaseMs }, maintenance: { ...maintenanceMetrics, lastError: lastMaintenanceError }, ...metrics, events: metadata.count(), rawEvents, pending, oldestPendingAt, projections, databaseBytes, dbPath };
 }
 
 const pruneBatch = db.transaction((before, cursor, high) => {
@@ -369,14 +385,25 @@ const pruneBatch = db.transaction((before, cursor, high) => {
     return {rows,deleted};
 });
 async function prune(before) {
-    await drainCompact();
+    try { await drainCompact(); } catch (error) {
+        if (closing) return { deleted: 0, interrupted: true };
+        error.maintenance = { ...error.maintenance, phase: 'compact', deleted: 0 };
+        recordMaintenanceError(error); throw error;
+    }
     if (closing) return { deleted: 0, interrupted: true };
     let deleted = 0;
     let cursor = Number.MIN_SAFE_INTEGER;
     const high = dedupeHighRowId.get().high;
     while (!closing) {
         const started = performance.now();
-        const batch = pruneBatch(before,cursor,high);
+        let batch;
+        try { batch = await runMaintenanceBatch(db, pruneBatch, [before,cursor,high], maintenanceAbort.signal); }
+        catch (error) {
+            if (closing) return { deleted, interrupted: true };
+            error.maintenance = { ...error.maintenance, phase: 'prune', cursor, high, deleted };
+            recordMaintenanceError(error);
+            throw error;
+        }
         const elapsed = performance.now() - started;
         phaseMs.pruneMs = (phaseMs.pruneMs || 0) + elapsed;
         maintenanceMetrics.pruneBatches++;
@@ -397,15 +424,21 @@ function closeStore() {
     // admission before awaiting those jobs, leaving the DB open for their last
     // complete batch and response. Synchronous accepted writes already committed.
     closing = true;
+    maintenanceAbort.abort();
     if (compactScheduled) {
         clearImmediate(compactScheduled);
         compactScheduled = null;
     }
     closeJob = (async () => {
-        await Promise.all(pruneJobs);
-        db.pragma('wal_checkpoint(TRUNCATE)');
+        await Promise.allSettled([...pruneJobs, ...(compactJob ? [compactJob] : [])]);
+        // A legacy connection may still own the writer lock. Preserve SQLite's
+        // checkpoint busy result, but do not block shutdown for its 5s timeout.
+        db.pragma('busy_timeout = 0');
+        let checkpoint;
+        try { checkpoint = db.pragma('wal_checkpoint(TRUNCATE)'); }
+        finally { db.pragma('busy_timeout = 5000'); }
         db.close();
-        return true;
+        return { closed: true, checkpoint };
     })();
     return closeJob;
 }
@@ -436,13 +469,13 @@ parentPort.on('message', async message => {
         else if (action === 'completeProjection') {
             completeProjectionStatement.run(payload.eventId, payload.projectionName);
             refreshProjectedAt(payload.eventId);
-            compactProjectedState();
+            scheduleCompact();
             result = true;
         }
         else if (action === 'completeProjections') {
             const items = Array.isArray(payload?.items) ? payload.items : [];
             result = { updated: completeProjectionsTransaction(items) };
-            compactProjectedState();
+            scheduleCompact();
         }
         else if (action === 'failProjection') {
             failProjectionStatement.run(
@@ -460,12 +493,13 @@ parentPort.on('message', async message => {
         else if (action === 'markProjected') {
             const eventIds = [...new Set((payload?.eventIds || []).filter(Boolean))];
             result = { updated: markProjectedTransaction(eventIds) };
-            compactProjectedState();
+            scheduleCompact();
         }
         else if (action === 'countEvents') result = metadata.count();
         else if (action === 'snapshot') result = snapshot();
         else if (action === 'prune') {
-            const job = prune(payload.before);
+            // Shared promise prevents concurrent scans while maintenance yields.
+            const job = pruneJob || (pruneJob = prune(payload.before).finally(() => { pruneJob = null; }));
             pruneJobs.add(job);
             try { result = await job; } finally { pruneJobs.delete(job); }
         }
@@ -485,6 +519,6 @@ parentPort.on('message', async message => {
             setImmediate(() => parentPort.close());
         }
     } catch (error) {
-        parentPort.postMessage({ id, error: { message: error.message, stack: error.stack } });
+        parentPort.postMessage({ id, error: { message: error.message, stack: error.stack, code: error.code, maintenance: error.maintenance } });
     }
 });
