@@ -908,7 +908,10 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
         isTargetReady: (role, index) => role === 'control'
             ? ready.has('control-1')
             : ready.has(`execution-${Number(index) + 1}`),
-        onProxyError: (error, detail) => logger.error?.(`[Runtime Proxy] ${detail.role} ${detail.target.port}: ${error.message}`),
+        onProxyError: (error, detail) => {
+            const level = detail.outcome === 'client_aborted' ? 'info' : 'error';
+            logger[level]?.(`[Runtime Proxy] ${JSON.stringify(detail)}`);
+        },
         getRuntimeStatus: buildRuntimeStatus
     }));
     proxy.requestTimeout = 0;

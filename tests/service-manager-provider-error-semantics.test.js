@@ -9,13 +9,34 @@ jest.mock('../src/providers/adapter.js', () => ({
 
 jest.mock('../src/ui-modules/event-broadcast.js', () => ({ broadcastEvent: jest.fn() }));
 
-import { createProviderSelectionError } from '../src/services/service-manager.js';
-import fs from 'fs';
+import { createProviderSelectionError, getApiServiceWithFallback, initApiService, getProviderPoolManager } from '../src/services/service-manager.js';
+import { PotluckKeyConcurrencyLimiter } from '../src/plugins/api-potluck/key-concurrency-limiter.js';
+import requestContext from '../src/utils/context.js';
 
 describe('provider selection error semantics', () => {
-    test('keeps Gemini Key concurrency scoped to pool routing', () => {
-        const source = fs.readFileSync('src/services/service-manager.js', 'utf8');
-        expect(source).toContain("config?.potluckKeyData?.routingMode !== 'pool'");
+    // edae754e replaced the old pool-only/mode gate with explicit Key limits.
+    // Check actual admission/release semantics rather than obsolete source text.
+    test.each(['pool', 'fixed', 'restricted'])('Gemini %s enforces an explicit Key limit before selection and releases failed admission once', async routingMode => {
+        const config = { MODEL_PROVIDER: 'gemini-antigravity',
+            potluckKeyData: { id: `fixture-${routingMode}`, routingMode, concurrencyLimit: 1, queueLimit: 0 },
+            providerPools: { 'gemini-antigravity': [{ uuid: 'fixture-gemini', isHealthy: true }] } };
+        await initApiService(config, false, { persistenceEnabled: false });
+        const manager = getProviderPoolManager();
+        const release = jest.fn(async () => {});
+        const acquire = jest.spyOn(PotluckKeyConcurrencyLimiter.prototype, 'acquire').mockResolvedValue({ release });
+        const selection = jest.spyOn(manager, 'acquireSlotWithFallback').mockImplementation(async () => {
+            expect(acquire).toHaveBeenCalledTimes(1); expect(release).not.toHaveBeenCalled();
+            throw new Error('fixture selection stopped');
+        });
+        try {
+            await requestContext.run({}, async () => {
+                await expect(getApiServiceWithFallback(config, 'gemini-2.5-flash', { acquireSlot: true }))
+                    .rejects.toThrow('fixture selection stopped');
+                expect(requestContext.get('potluckKeyConcurrencyLease')).toBeNull();
+            });
+            expect(acquire).toHaveBeenCalledWith(`fixture-${routingMode}`, expect.objectContaining({ maxConcurrency: 1, queueLimit: 0 }));
+            expect(release).toHaveBeenCalledTimes(1);
+        } finally { acquire.mockRestore(); selection.mockRestore(); clearTimeout(manager.saveTimer); }
     });
 
     test('maps temporary model cooldown to 429 with Retry-After metadata', () => {

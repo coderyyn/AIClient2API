@@ -195,6 +195,28 @@ test.each([0,1])('expired budget permits immediate Key admission with limit %s',
     });
 });
 
+test.each([true, false])('expired credential retry cannot select or construct another adapter (mixed=%s)', async mixed => {
+    config.GPT_MIXED_ROUTING_ENABLED = mixed;
+    config.potluckKeyData.queueTimeoutMs = 60000;
+    const store = {};
+    await requestContext.run(store, async () => {
+        prepareMixedRequest(config, model, {}, '/v1/responses');
+        await getApiServiceWithFallback(config, model, { acquireSlot: true });
+        const acquired = manager.coordination.acquire.mock.calls.length;
+        const adapters = getServiceAdapter.mock.calls.length;
+        store.providerQueueDeadlineAt = Date.now() - 1;
+        const deadline = store.providerQueueDeadlineAt;
+        await expect(getApiServiceWithFallback(config, model, {
+            acquireSlot: true, excludeProviderUuids: ['same-id'], retryableProviderUuids: ['same-id'],
+            allowExcludedProviderFallback: true, allowExpiredImmediateSelection: true
+        })).rejects.toMatchObject({ status: 429, providerQueueOutcome: 'timeout' });
+        expect(store.providerQueueDeadlineAt).toBe(deadline);
+        expect(manager.coordination.acquire).toHaveBeenCalledTimes(acquired);
+        expect(getServiceAdapter).toHaveBeenCalledTimes(adapters);
+        await closeProviderLeaseScope(store);
+    });
+});
+
 test('luna provider timeout traverses service fallback without selecting official Key',async()=>{
     config.providerFallbackChain={'openai-codex-oauth':['openaiResponses-custom']};
     manager.coordination.acquireWeighted=jest.fn(async()=>{throw Object.assign(new Error('queue timeout'),{

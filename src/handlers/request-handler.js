@@ -21,7 +21,7 @@ import { getRegisteredProviders, isRegisteredProvider } from '../providers/adapt
 import { countTokensAnthropic } from '../utils/token-utils.js';
 import { PROMPT_LOG_FILENAME } from '../core/config-manager.js';
 import { getPluginManager } from '../core/plugin-manager.js';
-import { randomUUID } from 'crypto';
+import { ensureRequestId } from '../utils/request-id.js';
 import { handleGrokAssetsProxy } from '../utils/grok-assets-proxy.js';
 import { instrumentResponseForAudit } from '../utils/request-audit-lifecycle.js';
 import { runtimeMetrics } from '../runtime/runtime-metrics.js';
@@ -31,13 +31,6 @@ import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
 import { getKeyEdgeAdmissionMode, getKeyAllowAnyPublicIp } from '../plugins/api-potluck/key-manager.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
-
-/**
- * Generate a collision-resistant server-side request ID.
- */
-function generateRequestId() {
-    return randomUUID();
-}
 
 function logRequestCompletion(completion, config = {}) {
     if (!completion) return;
@@ -200,7 +193,7 @@ async function renewEdgeAdmissionLease(lease) { return mutateEdgeAdmissionLease(
 export function createRequestHandler(config, providerPoolManager) {
     return async function requestHandler(req, res) {
         const network = getClientIp(req, config, { detailed: true });
-        const requestId = generateRequestId();
+        const requestId = ensureRequestId(req);
         res.setHeader('X-Request-ID', requestId);
         const initialRequestUrl = new URL(req.url, `http://${req.headers.host}`);
         const originalPath = initialRequestUrl.pathname;

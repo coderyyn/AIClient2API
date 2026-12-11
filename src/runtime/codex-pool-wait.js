@@ -9,7 +9,10 @@ export async function selectWithCodexPoolWait(select, options, deadlineAt, relea
     let lastError = null;
     while (true) {
         throwIfRequestAborted(signal);
-        if (Date.now() >= deadlineAt) throw lastError || providerQueueError('timeout');
+        const immediateOnly = Date.now() >= deadlineAt;
+        if (immediateOnly && !(first && options.allowExpiredImmediateSelection === true)) {
+            throw lastError || providerQueueError('timeout');
+        }
         const recoveryAt = nextRecoveryAt();
         const turnDeadline = Math.min(deadlineAt, Number.isFinite(recoveryAt) ? recoveryAt : deadlineAt);
         const turnSignal = signal || new AbortController().signal;
@@ -19,7 +22,7 @@ export async function selectWithCodexPoolWait(select, options, deadlineAt, relea
             if (options.selectionDiagnostics) Object.assign(options.selectionDiagnostics, { capacityExhausted: false, attempts: [] });
             const result = await select({
                 ...options, signal: turnSignal, abortSignal: turnSignal,
-                deadlineAt: turnDeadline, queueTimeout: Math.max(1, turnDeadline - Date.now()),
+                deadlineAt: turnDeadline, queueTimeout: Math.max(0, turnDeadline - Date.now()),
                 skipCredentialQueue: true,
                 excludeProviderUuids: first ? options.excludeProviderUuids : (options.excludeProviderUuids || [])
                     .filter(uuid => !(options.retryableProviderUuids || []).includes(uuid))
@@ -28,12 +31,14 @@ export async function selectWithCodexPoolWait(select, options, deadlineAt, relea
             throwIfRequestAborted(signal);
             const capacityExhausted = options.selectionDiagnostics?.capacityExhausted === true;
             if (result) return result;
+            if (immediateOnly) throw providerQueueError('timeout');
             if (!Number.isFinite(nextRecoveryAt())) { if (lastError) throw lastError; return null; }
             if (!capacityExhausted && !(options.retryableProviderUuids?.length > 0)
                 && nextRecoveryAt() >= deadlineAt) return null;
         } catch (error) {
             throwIfRequestAborted(signal);
             const status = Number(error.status || error.statusCode);
+            if (immediateOnly && status === 429) throw providerQueueError('timeout');
             if (status !== 429 || ['local_provider_policy', 'local_provider_rpm'].includes(error.origin)) throw error;
             lastError = error;
             if (!Number.isFinite(nextRecoveryAt())) throw error;

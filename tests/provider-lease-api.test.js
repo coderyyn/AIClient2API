@@ -40,7 +40,21 @@ describe('admin provider lease diagnostics', () => {
         await handleUIApiRequests('GET', '/api/provider-leases', { url: '/api/provider-leases?providerType=p&providerUuid=one' }, res, {}, { coordination: { listProviderLeases: query } });
         expect(query).toHaveBeenCalledWith({ providerType: 'p', providerUuid: 'one' });
         expect(res.headers['Cache-Control']).toBe('no-store');
-        expect(res.body).toEqual(snapshot);
+        expect(res.body).toEqual({ ...snapshot, providerQueues: [] });
+    });
+    test('includes the weighted queue snapshot with its complete diagnostics structure', async () => {
+        checkAuth.mockResolvedValue(true);
+        const snapshot = { epoch: 'current', leases: [], accounts: [], total: 0, truncated: false };
+        const queue = { providerType: 'openai-codex-oauth', total: 2, limit: 1000, keys: [{ keyId: 'sha256:hashed-key', weight: 10, waiting: 2 }] };
+        const providerQueueSnapshot = jest.fn(async () => queue);
+        const res = response();
+        await handleUIApiRequests('GET', '/api/provider-leases', { url: '/api/provider-leases' }, res, {}, {
+            coordination: { listProviderLeases: async () => snapshot, providerQueueSnapshot }
+        });
+        expect(providerQueueSnapshot).toHaveBeenCalledTimes(1);
+        expect(res.body).toEqual({ ...snapshot, providerQueues: [queue] });
+        expect(res.body.providerQueues[0]).toEqual({ providerType: 'openai-codex-oauth', total: expect.any(Number), limit: expect.any(Number),
+            keys: [expect.objectContaining({ keyId: expect.any(String), weight: expect.any(Number), waiting: expect.any(Number) })] });
     });
     test.each([null, { listProviderLeases: async () => { throw new Error('private Redis connection details'); } }])('does not report a Redis failure as empty occupancy', async coordination => {
         checkAuth.mockResolvedValue(true);
