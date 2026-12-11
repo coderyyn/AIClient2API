@@ -44,11 +44,12 @@ export function renderCodexPolicyFields(provider, t, escape) {
     return `<div class="form-grid full-width codex-egress-settings"><div class="config-item full-width"><strong>${escape(t('modal.provider.egress.title'))}</strong></div>`
         + getCodexPolicyFields(t).map(field => {
             const value = provider[field.id] ?? field.value;
+            const controlId = `codex-policy-${provider.uuid}-${field.id}`;
             const control = field.type === 'select'
-                ? `<select class="form-control" data-config-key="${field.id}" data-config-value="${escape(value)}" disabled>${field.options.map(option =>
+                ? `<select id="${escape(controlId)}" class="form-control" data-config-key="${field.id}" data-config-value="${escape(value)}" disabled>${field.options.map(option =>
                     `<option value="${escape(option.value)}" ${String(value) === String(option.value) ? 'selected' : ''}>${escape(option.label)}</option>`).join('')}</select>`
-                : `<input type="number" min="1" step="1" value="${escape(value)}" data-config-key="${field.id}" data-config-value="${escape(value)}" readonly placeholder="${escape(field.placeholder)}">`;
-            return `<div class="config-item"><label>${escape(field.label)}</label>${control}${field.help ? `<small class="form-text">${escape(field.help)}</small>` : ''}</div>`;
+                : `<input id="${escape(controlId)}" type="number" min="1" step="1" value="${escape(value)}" data-config-key="${field.id}" data-config-value="${escape(value)}" readonly placeholder="${escape(field.placeholder)}">`;
+            return `<div class="config-item"><label for="${escape(controlId)}">${escape(field.label)}</label>${control}${field.help ? `<small class="form-text">${escape(field.help)}</small>` : ''}</div>`;
         }).join('') + '</div>';
 }
 export function formatCodexRuntime(provider, t) {

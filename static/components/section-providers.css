@@ -739,6 +739,7 @@
     margin-bottom: 8px;
     color: var(--neutral-700);
     font-size: 15px;
+    overflow-wrap: anywhere;
 }
 
 .provider-meta-chips {
@@ -2124,4 +2125,5 @@
 
 .codex-egress-settings { min-width: 0; width: 100%; }
 .codex-egress-settings .config-item, .codex-egress-settings select, .codex-egress-settings input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.codex-egress-settings input:not([readonly]) { background: var(--bg-secondary); color: var(--text-primary); }
 .codex-egress-runtime { overflow-wrap: anywhere; font-size: .8rem; color: var(--text-secondary); }

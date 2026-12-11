@@ -1125,6 +1125,6 @@
 /* Codex forecast is a wrapping secondary row; it never pushes the percent off-screen. */
 .codex-usage-card .collapsed-summary-usage-row { flex-wrap: wrap; min-width: 0; }
 .codex-usage-card .collapsed-progress-bar { min-width: 3rem; }
-.codex-collapsed-timing { display: flex; flex-wrap: wrap; gap: .15rem .5rem; width: 100%; min-width: 0; font-size: .65rem; color: var(--text-tertiary); }
+.codex-collapsed-timing { display: flex; flex-wrap: wrap; gap: .15rem .5rem; width: 100%; min-width: 0; font-size: .65rem; color: var(--text-secondary); }
 .codex-collapsed-timing span, .codex-official-key-summary { max-width: 100%; overflow-wrap: anywhere; }
 .codex-official-key-summary { font-size: .75rem; color: var(--text-secondary); }

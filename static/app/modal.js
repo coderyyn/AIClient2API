@@ -733,7 +733,7 @@ async function showProviderManagerModal(data, initialSearchTerm = '') {
         <div class="provider-modal-content">
             <div class="provider-modal-header">
                 <h3 data-i18n="modal.provider.manage" data-i18n-params='{"type":"${providerType}"}'><i class="fas fa-cogs"></i> 管理 ${providerType} 提供商配置</h3>
-                <button class="modal-close" onclick="window.closeProviderModal(this)">
+                <button class="modal-close" aria-label="${escapeHtml(t('common.close'))}" onclick="window.closeProviderModal(this)">
                     <i class="fas fa-times"></i>
                 </button>
             </div>
