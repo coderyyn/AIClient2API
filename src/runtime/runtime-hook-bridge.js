@@ -226,6 +226,9 @@ export class RuntimeHookBridge {
         const outbound = {
             ...message,
             eventId,
+            // Stored on the durable envelope, never inferred from an eventId
+            // or supplied by a caller replaying old metadata.
+            usageProducerEpoch: process.env.RUNTIME_DEPLOYMENT_EPOCH || null,
             sourceWorkerId: process.env.RUNTIME_WORKER_ID || null,
             createdAt: new Date().toISOString()
         };

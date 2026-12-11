@@ -462,6 +462,9 @@ parentPort.on('message', async message => {
                         projectionName: row.projection_name,
                         attempts: Number(row.attempts || 0),
                         hookName: event.hookName,
+                        usageProducerEpoch: event.usageProducerEpoch || null,
+                        sourceWorkerId: event.sourceWorkerId || null,
+                        createdAt: event.createdAt || null,
                         args: event.args || []
                     };
                 });

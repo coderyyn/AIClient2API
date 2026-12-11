@@ -1,0 +1,38 @@
+# Usage projection 首升级与回滚契约（准备阶段，禁止据此发布）
+
+本提交仅增加离线迁移门禁和 bridge producer epoch。两个业务插件尚未接入新 projection，工具不执行生产迁移，也不代表计量修复完成。
+
+## 首升级边界
+
+旧版 request 水位只有进程内 5 分钟缓存。ledger 在投影完成后 compact raw payload 和插件 marker；剩余 eventId 哈希不能恢复 request 身份和用量。因此禁止把既有库的空 watermark 当作历史用量为零，禁止从聚合历史反算水位。
+
+首升级必须停写并排空旧来源，设置新的 `RUNTIME_DEPLOYMENT_EPOCH`。新 epoch 的新请求独立计量，旧累计标量保留；跨 epoch 同 request 不自动 max 合并。要求 server 生成 requestId。旧格式、旧 epoch 或早于 cutoff 的迟到事件必须保留 durable pending，并报告 `USAGE_PROJECTION_MIGRATION_REQUIRED`，不得补成当前 epoch 或伪报 drained。
+
+`RuntimeHookBridge` 在新生成 envelope 上写显式 `usageProducerEpoch`；没有环境 epoch 时写 null。原有 durable replay/spool 的 envelope 不被迁移工具重写。
+
+## 离线 prepare/import
+
+仅在旧 writer 停止、最终 flush 完成且准入和旧 producer 都被 fence 后操作。此要求比普通发布的 <=20 in-flight 更严格：必须 0。
+
+工具入口：`node scripts/usage-projection/prepare-migration.mjs`，需要本机真实 `better-sqlite3` binding；不可用时在隔离 Linux 环境运行。必须显式指定合成/目标文件，不加载默认生产路径。
+
+1. `baseline --db <DB> --keys <keys.json>`：只读输出累计标量摘要 hash。
+2. 人工收集至少两个时间严格递增、相同 baseline hash 的最终样本。每个样本中 `inFlight`、`pendingProjections`、`durablePending`、`spooled`、`unacked`、`redisPending`（所有旧 stream consumer group PEL）、`persistenceBacklog`、`runtimeSpooled` 必须数值 0，`writerStopped`、`flushComplete` 必须 true。不能以瞬时 health 代替来源排空证据。
+3. `prepare --db <DB> --keys <keys.json> --evidence <evidence.json> --out <manifest.json>`：只读 DB，校验后以独占创建方式写白名单 manifest，不覆盖已有文件。
+4. `import --db <DB> --keys <keys.json> --manifest <manifest.json>`：重新核对 baseline，检查 SQLite durable pending 为零，单事务建立 compatibility record。工具只能核验提供的外部排空证据形状；操作者仍须独立核实真实来源。当前工具只导入门禁，不启用插件或重建历史水位。
+
+evidence 字段白名单：`producerEpoch`、`previousEpoch`、ISO `cutoff`、64 位 SHA256 `baselineHash`、`sourceFence`、`samples`。`sourceFence` 包含来源配置标识的 `streamHash`、`spoolHash`、`bridgeHash` 和 `admissionStopped=true`、`oldProducersStopped=true`。samples 包含上一段的数值、布尔字段和 ISO `at`、相同 `baselineHash`。所有样本时间必须不晚于 cutoff。额外输入字段被剔除，禁止把账号、密钥、Cookie、配置正文放进这些标识。
+
+baseline 只包含按 key hash 索引的计量标量白名单和 model 全局 summary 计量字段；不保存完整 key、secret、配置或原始请求。schema 使用附加 `usage_projection_compat` 表。新库可首次初始化；既有 SQL/JSON 计量或已接受事件缺 manifest 时拒绝初始化。相同 epoch 重启保留 compatibility record，不重新设 cutoff。
+
+## 回滚与返升
+
+已批准的后续方案：停写排空并导出最后已提交计量到旧 JSON/旧表，校验输出 hash 后，单事务标记 `mode=exported` 并安装旧计量表触发器。旧 writer 运行时递增 `legacy_write_revision`；schema/trigger 摘要改变也作为异常。JSON-only 变化必须额外核对规范化计量摘要。
+
+`markUsageProjectionExported` 当前只提供最后标记步骤，**尚未实现最终计量导出工具，也未完成真实 old 插件写入验收，不能使用本提交执行回滚**。`inspect --db <DB>` 可只读检查标记、SQL revision 和 schema 完整性。
+
+任何 `exported` 库（包括 dirty=0）一律拒绝自动返升。只有独立受控 import/reconcile 可恢复；缺足够 request 级保留证据时不支持原库直接返升。禁止清空 watermark、用过期 counters 覆盖旧 writer 新计量，或恢复发布前整库。
+
+## 验证范围
+
+`node --test tests/usage-projection-migration.test.mjs` 使用真实 SQLite，验证迁移门禁与 bridge 身份。其简化旧表 fixture 仅验证触发器，不是完整插件计量、真实旧版管理 reset 或跨连接 overlap 验收。完整 hooks + Redis、首次 delta、同 epoch 持久水位、管理 reset、崩溃恢复、最终导出均仍待接入后验证。

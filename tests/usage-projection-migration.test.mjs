@@ -1,0 +1,205 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+    usageProjectionDigest, usageCounterBaseline, prepareUsageProjectionManifest,
+    initializeUsageProjectionCompatibility, assertUsageProjectionCompatibility,
+    assertUsageProjectionEvent, markUsageProjectionExported, inspectUsageProjectionExport
+} from '../src/runtime/usage-projection-migration.js';
+import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
+import { UsageEventStore } from '../src/runtime/usage-event-store.js';
+import { migrationCommand } from '../scripts/usage-projection/prepare-migration.mjs';
+
+const digest = usageProjectionDigest({ synthetic: true });
+const epoch = 'synthetic-new-epoch';
+const cutoff = '2026-12-12T00:00:02.000Z';
+function evidence() {
+    return {
+        producerEpoch: epoch, previousEpoch: 'synthetic-old-epoch', cutoff, baselineHash: digest,
+        sourceFence: {
+            streamHash: digest, spoolHash: digest, bridgeHash: digest,
+            admissionStopped: true, oldProducersStopped: true
+        },
+        samples: [0, 1].map(second => ({
+            at: `2026-12-12T00:00:0${second}.000Z`, writerStopped: true, flushComplete: true,
+            baselineHash: digest, inFlight: 0, pendingProjections: 0, durablePending: 0,
+            spooled: 0, unacked: 0, redisPending: 0, persistenceBacklog: 0, runtimeSpooled: 0
+        }))
+    };
+}
+function fixture(t) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'usage-migration-'));
+    const file = path.join(dir, 'usage.sqlite');
+    const db = new Database(file);
+    t.after(() => { if (db.open) db.close(); rmSync(dir, { recursive: true }); });
+    return { db, file };
+}
+const requiresMigration = error => error.code === 'USAGE_PROJECTION_MIGRATION_REQUIRED';
+
+test('fresh initializes once; same epoch restart keeps manifest; changed epoch rejects', t => {
+    const { db, file } = fixture(t);
+    const row = initializeUsageProjectionCompatibility(db, { producerEpoch: epoch, baselineHash: digest });
+    assert.equal(row.manifest.kind, 'fresh');
+    const reopened = new Database(file);
+    try {
+        assert.equal(initializeUsageProjectionCompatibility(reopened, {
+            producerEpoch: epoch, baselineHash: digest
+        }).manifest_hash, row.manifest_hash);
+        assert.throws(() => assertUsageProjectionCompatibility(reopened, 'another'), requiresMigration);
+    } finally { reopened.close(); }
+});
+
+test('existing SQL and JSON state require manifest before any schema mutation', t => {
+    const { db } = fixture(t);
+    db.exec('CREATE TABLE potluck_usage_history (key_ref TEXT, n INTEGER); INSERT INTO potluck_usage_history VALUES (\'synthetic\',3)');
+    const before = db.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all();
+    assert.throws(() => initializeUsageProjectionCompatibility(db, {
+        producerEpoch: epoch, baselineHash: digest
+    }), requiresMigration);
+    assert.deepEqual(db.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all(), before);
+    db.exec('DELETE FROM potluck_usage_history');
+    assert.throws(() => initializeUsageProjectionCompatibility(db, {
+        producerEpoch: epoch, baselineHash: digest, hasLegacyState: true
+    }), requiresMigration);
+});
+
+test('every nonzero drain dimension, unstable flush and missing source fence reject', () => {
+    for (const field of ['inFlight','pendingProjections','durablePending','spooled','unacked','redisPending','persistenceBacklog','runtimeSpooled']) {
+        const input = evidence(); input.samples[1][field] = 1;
+        assert.throws(() => prepareUsageProjectionManifest(input), requiresMigration);
+    }
+    for (const mutate of [
+        input => { input.samples[1].baselineHash = '0'.repeat(64); },
+        input => { input.samples[1].flushComplete = false; },
+        input => { input.sourceFence.oldProducersStopped = false; },
+        input => { input.samples[1].at = input.samples[0].at; },
+        input => { input.samples = input.samples.slice(0, 1); }
+    ]) {
+        const input = evidence(); mutate(input);
+        assert.throws(() => prepareUsageProjectionManifest(input), requiresMigration);
+    }
+});
+
+test('durable pending overrides supplied drained evidence without changing schema', t => {
+    const { db } = fixture(t);
+    db.exec("CREATE TABLE runtime_usage_projections(status TEXT); INSERT INTO runtime_usage_projections VALUES ('pending')");
+    assert.throws(() => initializeUsageProjectionCompatibility(db, {
+        producerEpoch: epoch, baselineHash: digest, manifest: evidence(), hasLegacyState: true
+    }), requiresMigration);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='usage_projection_compat'").get(), undefined);
+});
+
+test('existing cumulative baseline preserved; old, unidentified and pre-cutoff events stay rejected', t => {
+    const { db } = fixture(t);
+    db.exec("CREATE TABLE potluck_usage_history(key_ref TEXT, n INTEGER); INSERT INTO potluck_usage_history VALUES ('synthetic',3)");
+    initializeUsageProjectionCompatibility(db, {
+        producerEpoch: epoch, baselineHash: digest, manifest: evidence()
+    });
+    const event = { usageProducerEpoch: epoch, sourceWorkerId: 'synthetic-worker', createdAt: cutoff };
+    assertUsageProjectionEvent(db, event, epoch);
+    for (const update of [{ usageProducerEpoch: 'old' }, { usageProducerEpoch: null }, { createdAt: '2026-12-11T00:00:00Z' }, { sourceWorkerId: null }]) {
+        assert.throws(() => assertUsageProjectionEvent(db, { ...event, ...update }, epoch), requiresMigration);
+    }
+    assert.equal(db.prepare('SELECT n FROM potluck_usage_history').get().n, 3);
+});
+
+test('exported rejects even dirty zero; old writes mark dirty and dropped triggers are detected', t => {
+    const { db } = fixture(t);
+    db.exec("CREATE TABLE potluck_usage_history(key_ref TEXT,n INTEGER); INSERT INTO potluck_usage_history VALUES ('synthetic',3)");
+    initializeUsageProjectionCompatibility(db, { producerEpoch: epoch, baselineHash: digest, manifest: evidence() });
+    markUsageProjectionExported(db, { producerEpoch: epoch, manifestHash: digest });
+    assert.deepEqual(inspectUsageProjectionExport(db), {
+        mode: 'exported', legacyWriteRevision: 0, schemaIntact: true, requiresExplicitImport: true
+    });
+    assert.throws(() => assertUsageProjectionCompatibility(db, epoch), requiresMigration);
+    db.exec('UPDATE potluck_usage_history SET n=8');
+    assert.equal(inspectUsageProjectionExport(db).legacyWriteRevision, 1);
+    assert.throws(() => initializeUsageProjectionCompatibility(db, { producerEpoch: epoch, baselineHash: digest }), requiresMigration);
+    assert.equal(db.prepare('SELECT n FROM potluck_usage_history').get().n, 8);
+    db.exec('DROP TRIGGER usage_compat_potluck_usage_history_update');
+    assert.equal(inspectUsageProjectionExport(db).schemaIntact, false);
+});
+
+test('manifest and baseline are whitelisted; canonical hash ignores object order', () => {
+    const input = evidence(); input.secret = 'synthetic-secret'; input.samples[0].cookie = 'synthetic-cookie';
+    const manifest = prepareUsageProjectionManifest(input);
+    assert.ok(!JSON.stringify(manifest).includes('synthetic-secret'));
+    assert.ok(!JSON.stringify(manifest).includes('synthetic-cookie'));
+    const baseline = usageCounterBaseline({ 'synthetic-key': { totalTokens: 3, name: 'synthetic-private', secret: 'synthetic-secret' } });
+    assert.deepEqual(Object.values(baseline), [{ totalTokens: 3 }]);
+    assert.ok(!JSON.stringify(baseline).includes('synthetic-key'));
+    assert.equal(usageProjectionDigest({ a: 1, b: 2 }), usageProjectionDigest({ b: 2, a: 1 }));
+});
+
+test('real bridge durably stores producer epoch; absent epoch never upgrades old envelope identity', async () => {
+    const previous = process.env.RUNTIME_DEPLOYMENT_EPOCH;
+    const worker = process.env.RUNTIME_WORKER_ID;
+    const events = [];
+    const bridge = new RuntimeHookBridge({ durableTransport: {
+        async publish(event) { events.push(event); return { acknowledged: true }; },
+        async acknowledge() {}
+    } });
+    try {
+        process.env.RUNTIME_DEPLOYMENT_EPOCH = epoch;
+        process.env.RUNTIME_WORKER_ID = 'synthetic-worker';
+        await bridge.handle('onContentGenerated', { requestId: 'synthetic-request', usageProducerEpoch: 'forged' });
+        assert.equal(events[0].usageProducerEpoch, epoch);
+        delete process.env.RUNTIME_DEPLOYMENT_EPOCH;
+        await bridge.handle('onContentGenerated', { requestId: 'synthetic-request-two' });
+        assert.equal(events[1].usageProducerEpoch, null);
+    } finally {
+        if (previous === undefined) delete process.env.RUNTIME_DEPLOYMENT_EPOCH; else process.env.RUNTIME_DEPLOYMENT_EPOCH = previous;
+        if (worker === undefined) delete process.env.RUNTIME_WORKER_ID; else process.env.RUNTIME_WORKER_ID = worker;
+    }
+});
+
+test('real ledger restart retains epoch identity; old events stay pending and unidentified', async t => {
+    const { db, file } = fixture(t);
+    db.close();
+    let store = new UsageEventStore({ dbPath: file });
+    try {
+        await store.appendBatch([
+            { eventId: 'synthetic-current', hookName: 'onContentGenerated', usageProducerEpoch: epoch, sourceWorkerId: 'synthetic-worker', createdAt: cutoff, args: [{}] },
+            { eventId: 'synthetic-old', hookName: 'onContentGenerated', args: [{}] }
+        ]);
+        await store.close();
+        store = new UsageEventStore({ dbPath: file });
+        const items = await store.listPendingProjections();
+        assert.equal(items.filter(item => item.eventId === 'synthetic-current').length, 3);
+        for (const item of items) {
+            if (item.eventId === 'synthetic-current') {
+                assert.equal(item.usageProducerEpoch, epoch);
+                assert.equal(item.sourceWorkerId, 'synthetic-worker');
+                assert.equal(item.createdAt, cutoff);
+            } else {
+                assert.equal(item.usageProducerEpoch, null);
+                assert.equal(item.createdAt, null);
+            }
+        }
+        assert.equal((await store.snapshot()).pending, 2);
+    } finally { await store.close(); }
+});
+
+test('offline prepare/import works on synthetic files and refuses changed cumulative baseline', t => {
+    const { db, file } = fixture(t);
+    const keys = path.join(path.dirname(file), 'synthetic-keys.json');
+    const evidenceFile = path.join(path.dirname(file), 'synthetic-evidence.json');
+    const output = path.join(path.dirname(file), 'synthetic-manifest.json');
+    writeFileSync(keys, JSON.stringify({ keys: { 'synthetic-key': { totalTokens: 3 } } }));
+    const { baselineHash } = migrationCommand(['baseline', '--db', file, '--keys', keys]);
+    const input = evidence(); input.baselineHash = baselineHash;
+    for (const sample of input.samples) sample.baselineHash = baselineHash;
+    writeFileSync(evidenceFile, JSON.stringify(input));
+    const prepared = migrationCommand(['prepare', '--db', file, '--keys', keys, '--evidence', evidenceFile, '--out', output]);
+    assert.equal(prepared.prepared, true);
+    assert.ok(!readFileSync(output, 'utf8').includes('synthetic-key'));
+    writeFileSync(keys, JSON.stringify({ keys: { 'synthetic-key': { totalTokens: 8 } } }));
+    assert.throws(() => migrationCommand(['import', '--db', file, '--keys', keys, '--manifest', output]), requiresMigration);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='usage_projection_compat'").get(), undefined);
+    writeFileSync(keys, JSON.stringify({ keys: { 'synthetic-key': { totalTokens: 3 } } }));
+    assert.equal(migrationCommand(['import', '--db', file, '--keys', keys, '--manifest', output]).imported, true);
+    assert.equal(assertUsageProjectionCompatibility(db, epoch).manifest.baselineHash, baselineHash);
+});
