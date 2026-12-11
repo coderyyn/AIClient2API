@@ -9,24 +9,29 @@ export class UsageEventStore {
         this.nextMessageId = 1;
         this.pending = new Map();
         this.closed = false;
+        this.workerExited = false;
         this.worker = new Worker(new URL('./usage-event-store-worker.js', import.meta.url), {
             workerData: { dbPath }
         });
         this.worker.on('message', message => this._handleMessage(message));
         this.worker.on('error', error => this._rejectPending(error));
         this.worker.on('exit', code => {
-            if (!this.closed && code !== 0) this._rejectPending(new Error(`Usage event store worker exited with code ${code}`));
+            this.workerExited = true;
+            if (this.pending.size || !this.closed) this._rejectPending(new Error(`Usage event store worker exited with code ${code}`));
         });
     }
 
-    _handleMessage({ id, result, error } = {}) {
+    _handleMessage({ id, result, error, started } = {}) {
         const operation = this.pending.get(id);
         if (!operation) return;
+        if (started) { operation.start(); return; }
         this.pending.delete(id);
         if (error) {
             const failure = new Error(error.message);
             failure.stack = error.stack || failure.stack;
-            if (error.code) failure.code = error.code;
+            for (const field of ['code', 'phase', 'cause', 'rollbackError', 'safeToRetry']) {
+                if (error[field] !== undefined) failure[field] = error[field];
+            }
             if (error.maintenance) failure.maintenance = error.maintenance;
             operation.reject(failure);
         } else {
@@ -40,12 +45,17 @@ export class UsageEventStore {
     }
 
     _call(action, payload = {}) {
+        if (this.workerExited) return Promise.reject(new Error('Usage event store worker exited'));
         if (this.closed && action !== 'close') return Promise.reject(new Error('Usage event store is closed'));
         const id = this.nextMessageId++;
-        return new Promise((resolve, reject) => {
-            this.pending.set(id, { resolve, reject });
+        let start;
+        const started = new Promise(resolve => { start = resolve; });
+        const operation = new Promise((resolve, reject) => {
+            this.pending.set(id, { resolve, reject, start });
             this.worker.postMessage({ id, action, payload });
         });
+        operation.started = started;
+        return operation;
     }
 
     appendBatch(events) {

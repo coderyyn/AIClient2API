@@ -513,3 +513,119 @@ test('close waits for post-commit finalize and ledger ACK, rather than cancellin
     await new Promise(resolve => setImmediate(resolve)); assert.equal(closed, false);
     release(); await closing; await run; assert.deepEqual(order, ['publish', 'finalize', 'ACK', 'close']);
 });
+
+function safeLedgerBusy() {
+    return Object.assign(new Error('synthetic native BEGIN busy'), { code: 'SQLITE_BUSY', phase: 'begin', safeToRetry: true });
+}
+
+test('ACK retry retains partial hooks and complete success while retrying fail only, including recovery budget', async () => {
+    const other = { ...item, eventId: 'synthetic-failed' };
+    let hooks = 0, reads = 0, completes = 0, failures = 0, attempts = 0;
+    const projector = new RuntimeUsageProjector({ retryDelayMs: 5, retryBudgetMs: 15, recoveryDelayMs: 100,
+        store: {
+            async listPendingProjections() { reads++; return attempts ? [] : [item, other]; },
+            async completeProjections() { completes++; },
+            async failProjections() { failures++; await new Promise(r => setTimeout(r, 20)); if (failures < 3) throw safeLedgerBusy(); attempts++; },
+            async snapshot() { return { pending: attempts ? 0 : 2 }; }
+        },
+        executeProjectionBatch: async () => { hooks++; return { completed: [item], failed: [other] }; }
+    });
+    await projector.schedule();
+    assert.equal(projector.retryState, 'recovery');
+    assert.ok(projector.retryCostMs >= 20);
+    assert.equal(projector.currentACK.stage, 'fail');
+    await projector.drain({ timeoutMs: 2000 });
+    assert.equal(hooks, 1); assert.equal(completes, 1); assert.equal(failures, 3); assert.equal(attempts, 1);
+    assert.equal(projector.currentACK, null); assert.equal(projector.fatalError, null); assert.ok(reads <= 3);
+    await projector.close();
+});
+
+test('ACK queue and execution clocks are independent; unresolved ACK never replays hooks', async () => {
+    let start, reply, calls = 0, hooks = 0;
+    const started = new Promise(r => { start = r; });
+    const ack = new Promise(r => { reply = r; }); ack.started = started;
+    const projector = new RuntimeUsageProjector({ ledgerTimeoutMs: 30, ledgerQueueTimeoutMs: 150,
+        store: { async listPendingProjections() { return calls ? [] : [item]; }, completeProjections() { calls++; return ack; } },
+        executeProjectionBatch: async () => { hooks++; return { completed: [item] }; }
+    });
+    const run = projector.schedule();
+    const direct = projector.drainOnce();
+    assert.equal(projector.drainOnce(), direct);
+    await new Promise(r => setTimeout(r, 50)); assert.equal(projector.fatalError, null);
+    start(); await new Promise(r => setTimeout(r, 10));
+    assert.equal(projector.schedule(), run); assert.equal(hooks, 1);
+    reply(); await run; assert.equal(projector.fatalError, null); assert.equal(calls, 1);
+    await projector.close({ drain: false });
+});
+
+for (const kind of ['queue-timeout', 'exec-timeout', 'unknown-commit', 'worker-exit']) {
+    test(`ACK ${kind} remains fatal once and late success cannot replay hooks`, async () => {
+        let release, hooks = 0, callbacks = 0;
+        const ack = new Promise(r => { release = r; });
+        if (kind === 'queue-timeout') ack.started = new Promise(() => {});
+        const error = Object.assign(new Error(kind), { code: kind === 'unknown-commit' ? 'SQLITE_BUSY' : 'WORKER_EXIT', phase: 'commit' });
+        const projector = new RuntimeUsageProjector({ ledgerTimeoutMs: 10, ledgerQueueTimeoutMs: 10,
+            store: { async listPendingProjections() { return [item]; }, completeProjections() { return kind.endsWith('timeout') ? ack : Promise.reject(error); } },
+            executeProjectionBatch: async () => { hooks++; return { completed: [item] }; },
+            onFatalProjectionError() { callbacks++; }
+        });
+        await projector.schedule(); await projector.schedule(); assert.equal(callbacks, 1); assert.equal(hooks, 1);
+        if (kind.endsWith('timeout')) {
+            await assert.rejects(projector.close({ drain: false, timeoutMs: 10 }), /timed out/);
+            assert.equal(projector.closed, false); release();
+        }
+        await projector.close({ drain: false }); assert.equal(hooks, 1); assert.equal(callbacks, 1);
+    });
+}
+
+test('real worker ACK BEGIN BUSY is explicitly safe and carries phase without losing pending tracking', async t => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ack-native-'));
+    const file = path.join(dir, 'usage.sqlite');
+    const store = new UsageEventStore({ dbPath: file });
+    await store.appendBatch([{ eventId: 'native-ack', args: [] }]);
+    const blocker = new Database(file); blocker.exec('BEGIN IMMEDIATE');
+    t.after(async () => { if (blocker.inTransaction) blocker.exec('ROLLBACK'); blocker.close(); await store.close(); rmSync(dir, { recursive: true }); });
+    const operation = store.completeProjections([{ eventId: 'native-ack', projectionName: 'api-potluck' }]);
+    await operation.started; assert.equal(store.pending.size, 1);
+    await assert.rejects(operation, e => e.code === 'SQLITE_BUSY' && e.phase === 'begin' && e.safeToRetry === true);
+    assert.equal(store.pending.size, 0); blocker.exec('ROLLBACK');
+    const db = new Database(file); const before = db.prepare('SELECT status,attempts FROM runtime_usage_projections WHERE projection_name=?').get('api-potluck');
+    assert.deepEqual(before, { status: 'pending', attempts: 0 }); db.close();
+    await store.completeProjections([{ eventId: 'native-ack', projectionName: 'api-potluck' }]);
+});
+
+test('real ACK retry budget expires during native wait then recovers without traffic or hook replay', async t => {
+    const { Worker } = await import('node:worker_threads');
+    const dir = mkdtempSync(path.join(tmpdir(), 'ack-budget-'));
+    const file = path.join(dir, 'usage.sqlite'); const store = new UsageEventStore({ dbPath: file });
+    await store.appendBatch([{ eventId: 'budget-native', args: [] }]);
+    const writer = new Worker(`const {parentPort,workerData}=require('node:worker_threads');const Database=require(workerData.module);const db=new Database(workerData.file);db.exec('BEGIN IMMEDIATE');parentPort.postMessage('locked');setTimeout(()=>{db.exec('ROLLBACK');db.close();parentPort.close();},6200);`, { eval: true, workerData: { module: '/app/node_modules/better-sqlite3', file } });
+    const exited = new Promise(r => writer.once('exit', r)); await new Promise(r => writer.once('message', r));
+    let hooks = 0; const projector = new RuntimeUsageProjector({ store, retryBudgetMs: 100, recoveryDelayMs: 100,
+        executeProjectionBatch: async (name, items) => { hooks++; return { completed: items }; } });
+    t.after(async () => { await exited; await projector.close({ drain: false }); await store.close(); rmSync(dir, { recursive: true }); });
+    await projector.schedule(); assert.equal(projector.retryState, 'recovery'); assert.ok(projector.retryCostMs >= 4900);
+    assert.equal(projector.currentACK.stage, 'complete'); assert.equal(hooks, 3);
+    await projector.drain({ timeoutMs: 5000 }); await exited;
+    assert.equal(projector.fatalError, null); assert.equal(hooks, 3); assert.equal((await store.snapshot()).pending, 0);
+    const db = new Database(file); assert.equal(db.prepare('SELECT COALESCE(SUM(attempts),0) n FROM runtime_usage_projections').get().n, 0); db.close();
+});
+
+test('actual ledger worker exit after lost ACK is fatal and store close rejects', async t => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ack-worker-exit-')); const file = path.join(dir, 'usage.sqlite');
+    const store = new UsageEventStore({ dbPath: file }); await store.appendBatch([{ eventId: 'exit-native', args: [] }]);
+    let entered, ackId; const lostReply = new Promise(r => { entered = r; });
+    const complete = store.completeProjections.bind(store); const handle = store._handleMessage.bind(store);
+    store.completeProjections = items => { ackId = store.nextMessageId; return complete(items); };
+    // Drop only the terminal ACK after the worker has left native SQLite code.
+    // Terminating inside native busy_timeout crashes this Node/addon combination.
+    store._handleMessage = message => { if (message.id === ackId && !message.started) { entered(); return; } handle(message); };
+    let hooks = 0, fatal = 0; const projector = new RuntimeUsageProjector({ store,
+        executeProjectionBatch: async (name, items) => { hooks++; return { completed: items }; }, onFatalProjectionError() { fatal++; } });
+    t.after(async () => { await store.worker.terminate(); rmSync(dir, { recursive: true }); });
+    const run = projector.schedule(); await lostReply; assert.equal(store.pending.size, 1);
+    await store.worker.terminate(); await run;
+    assert.equal(fatal, 1); assert.equal(hooks, 3); assert.match(projector.fatalError.message, /worker exited/);
+    await projector.schedule(); assert.equal(fatal, 1); assert.equal(hooks, 3); assert.equal(store.pending.size, 0);
+    await assert.rejects(store.close(), /worker exited/); await projector.close({ drain: false });
+});

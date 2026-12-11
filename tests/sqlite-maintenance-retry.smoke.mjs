@@ -124,3 +124,17 @@ test('scan releases snapshot; revalidation protects inserted raw, changed retent
  assert.equal(b.prepare('SELECT count(*) n FROM model_usage_applied_events').get().n,0);
  assert.equal((await store.snapshot()).rawEvents,0);
 });
+
+test('million retained rows scan without fixed sleeps while append ACK and close remain responsive', async t => {
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worker-retained-million-'));const file=path.join(dir,'usage.sqlite');
+ const store=createUsageEventStore({dbPath:file});await store.snapshot();const seed=new Database(file);
+ seed.exec("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000000) INSERT INTO runtime_usage_event_dedupe SELECT 'retained-'||i,'2099-01-01' FROM n");
+ seed.close();t.after(async()=>{await store.close();fs.rmSync(dir,{recursive:true});});
+ let stopped=false,appends=0,maxACK=0;
+ const producer=(async()=>{while(!stopped){const start=performance.now();await store.appendBatch([{eventId:`append-${appends++}`,createdAt:'2099-01-01'}]);maxACK=Math.max(maxACK,performance.now()-start);await new Promise(r=>setTimeout(r,2));}})();
+ const start=performance.now();assert.deepEqual(await store.prune({before:'2026-07-01'}),{deleted:0});const elapsed=performance.now()-start;
+ stopped=true;await producer;
+ const state=await store.snapshot();assert.equal(state.events,1000000+appends);assert.equal(state.pending,appends);assert.ok(appends>0);assert.ok(maxACK<2000);assert.ok(elapsed<15000,`retained scan ${elapsed}ms must avoid 40s fixed sleeps`);
+ const closeStart=performance.now();await store.close();assert.ok(performance.now()-closeStart<2000);
+ console.log(JSON.stringify({fixture:'retained-million',elapsed,appends,maxACK,closeMs:performance.now()-closeStart,pruneBatches:state.maintenance.pruneBatches}));
+});

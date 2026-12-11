@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { projectionErrorDiagnostics } from './projection-error.js';
 import { assertUsageProjectionCompatibility } from './usage-projection-migration.js';
 
 const startupStartedAt = performance.now();
@@ -165,19 +166,20 @@ async function runCompactBatch() {
     maintenanceMetrics.maxCompactBatchRows = Math.max(maintenanceMetrics.maxCompactBatchRows,count);
     maintenanceMetrics.maxCompactBatchMs = Math.max(maintenanceMetrics.maxCompactBatchMs,elapsed);
     phaseMs.compactMs = (phaseMs.compactMs || 0) + elapsed;
-    if (rows.length === maintenanceBatchSize) scheduleCompact();
+    if (rows.length === maintenanceBatchSize) scheduleCompact(true);
     return rows.length;
 }
 function recordMaintenanceError(error) {
     if (closing && error.name === 'AbortError') return;
     lastMaintenanceError = { code: error.code || null, ...error.maintenance };
 }
-function scheduleCompact() {
+function scheduleCompact(writerCandidate = false) {
     if (closing || compactScheduled) return;
-    compactScheduled = setTimeout(() => {
+    const schedule = writerCandidate ? fn => setTimeout(fn, 10) : setImmediate;
+    compactScheduled = schedule(() => {
         compactScheduled = null;
         if (!closing) compactProjectedState().catch(recordMaintenanceError);
-    }, 10);
+    });
 }
 async function drainCompact() {
     while (!closing && await compactProjectedState() === maintenanceBatchSize) await pauseMaintenance();
@@ -222,7 +224,7 @@ const failProjectionStatement = db.prepare(`
         updated_at = CURRENT_TIMESTAMP
     WHERE event_id = ? AND projection_name = ?
 `);
-const completeProjectionsTransaction = db.transaction(items => {
+const completeProjectionsTransaction = items => {
     const eventIds = new Set();
     let updated = 0;
     for (const item of items) {
@@ -232,8 +234,8 @@ const completeProjectionsTransaction = db.transaction(items => {
     }
     for (const eventId of eventIds) refreshProjectedAt(eventId);
     return updated;
-});
-const failProjectionsTransaction = db.transaction(items => {
+};
+const failProjectionsTransaction = items => {
     let updated = 0;
     for (const item of items) {
         if (!item?.eventId || !item?.projectionName) continue;
@@ -245,7 +247,29 @@ const failProjectionsTransaction = db.transaction(items => {
         ).changes;
     }
     return updated;
-});
+};
+// Only a clean native BEGIN failure proves no business statement ran.
+function acknowledgeProjections(write, items) {
+    const clean = !db.inTransaction;
+    let phase = 'begin';
+    try {
+        if (!clean) throw new Error('Projection ACK connection already in transaction');
+        db.exec('BEGIN IMMEDIATE');
+        phase = 'sql';
+        const updated = write(items);
+        phase = 'commit';
+        db.exec('COMMIT');
+        return updated;
+    } catch (error) {
+        error.phase = phase;
+        error.safeToRetry = clean && phase === 'begin' && error.code === 'SQLITE_BUSY' && !db.inTransaction;
+        if (db.inTransaction) {
+            try { db.exec('ROLLBACK'); } catch (rollbackError) { error.rollbackError = rollbackError; }
+            error.safeToRetry = false;
+        }
+        throw error;
+    }
+}
 const countProjectionLag = db.prepare(`
     SELECT COUNT(*) AS count FROM runtime_usage_projections
     WHERE projection_name = ? AND status != 'completed'
@@ -386,7 +410,7 @@ async function prune(before) {
             const candidates = maintenanceBatches.pruneCandidates(rows, before);
             const committed = candidates.length
                 ? await runMaintenanceBatch(db, maintenanceBatches.prune, [candidates,before], maintenanceAbort.signal) : 0;
-            batch = { rows, deleted: committed };
+            batch = { rows, deleted: committed, writerCandidate: candidates.length > 0 };
         }
         catch (error) {
             if (closing) return { deleted, interrupted: true };
@@ -403,7 +427,7 @@ async function prune(before) {
         if (batch.rows.length < maintenanceBatchSize) break;
         const last = batch.rows.at(-1);
         cursor = last.row_id;
-        try { await pauseMaintenance(); } catch (error) { if (!closing) throw error; }
+        try { await (batch.writerCandidate ? pauseMaintenance() : yieldToMessages()); } catch (error) { if (!closing) throw error; }
     }
     return closing ? { deleted, interrupted: true } : { deleted };
 }
@@ -417,6 +441,7 @@ function closeStore() {
     maintenanceAbort.abort();
     if (compactScheduled) {
         clearTimeout(compactScheduled);
+        clearImmediate(compactScheduled);
         compactScheduled = null;
     }
     closeJob = (async () => {
@@ -441,6 +466,7 @@ parentPort.on('message', async message => {
     const { id, action, payload } = message || {};
     try {
         if (closing && action !== 'close') throw new Error('Usage event store is closing');
+        parentPort.postMessage({ id, started: true });
         let result;
         if (action === 'appendBatch') result = appendBatch(payload?.events);
         else if (action === 'listPendingProjections') {
@@ -467,7 +493,7 @@ parentPort.on('message', async message => {
         }
         else if (action === 'completeProjections') {
             const items = Array.isArray(payload?.items) ? payload.items : [];
-            result = { updated: completeProjectionsTransaction(items) };
+            result = { updated: acknowledgeProjections(completeProjectionsTransaction, items) };
             scheduleCompact();
         }
         else if (action === 'failProjection') {
@@ -481,7 +507,7 @@ parentPort.on('message', async message => {
         }
         else if (action === 'failProjections') {
             const items = Array.isArray(payload?.items) ? payload.items : [];
-            result = { updated: failProjectionsTransaction(items) };
+            result = { updated: acknowledgeProjections(failProjectionsTransaction, items) };
         }
         else if (action === 'markProjected') {
             const eventIds = [...new Set((payload?.eventIds || []).filter(Boolean))];
@@ -512,6 +538,6 @@ parentPort.on('message', async message => {
             setImmediate(() => parentPort.close());
         }
     } catch (error) {
-        parentPort.postMessage({ id, error: { message: error.message, stack: error.stack, code: error.code, maintenance: error.maintenance } });
+        parentPort.postMessage({ id, error: { ...projectionErrorDiagnostics(error), safeToRetry: error.safeToRetry === true, maintenance: error.maintenance } });
     }
 });

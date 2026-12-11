@@ -5,7 +5,7 @@ export class RuntimeUsageProjector {
         onFatalProjectionError = null, onProgress = null, progressIntervalMs = 1000,
         batchSize = 100, retryDelayMs = 1000, maxBatchesPerRun = 10,
         drainTimeoutMs = 30000, retryBudgetMs = 30000, maxRetryAttempts = 6,
-        maxRetryDelayMs = 30000, recoveryDelayMs = 60000, ledgerTimeoutMs = 5000 } = {}) {
+        maxRetryDelayMs = 30000, recoveryDelayMs = 60000, ledgerTimeoutMs = 7500, ledgerQueueTimeoutMs = 30000 } = {}) {
         Object.assign(this, { store, executeProjection, executeProjectionBatch, onFatalProjectionError, onProgress });
         this.progressIntervalMs = Math.max(0, Number(progressIntervalMs) || 0);
         this.lastProgressAt = 0;
@@ -17,7 +17,9 @@ export class RuntimeUsageProjector {
         this.maxRetryAttempts = Math.max(1, Number(maxRetryAttempts) || 6);
         this.maxRetryDelayMs = Math.max(1, Number(maxRetryDelayMs) || 30000);
         this.recoveryDelayMs = Math.max(100, Number(recoveryDelayMs) || 60000);
-        this.ledgerTimeoutMs = Math.max(1, Number(ledgerTimeoutMs) || 5000);
+        this.ledgerTimeoutMs = Math.max(1, Number(ledgerTimeoutMs) || 7500);
+        this.ledgerQueueTimeoutMs = Math.max(1, Number(ledgerQueueTimeoutMs) || 30000);
+        this.currentACK = null;
         this.running = null;
         this.retryTimer = null;
         this.retryDueAt = 0;
@@ -71,12 +73,13 @@ export class RuntimeUsageProjector {
         this.retryState = exhausted ? 'recovery' : 'backoff';
         const delay = exhausted ? Math.max(100, this.recoveryDelayMs)
             : Math.min(this.maxRetryDelayMs, Math.max(1, this.retryDelayMs) * 2 ** Math.min(20, this.retryAttempts - 1));
-        this.retryCostMs += delay;
         return delay;
     }
 
     _storeCall(method, ...args) {
-        const operation = Promise.resolve().then(() => this.store[method](...args));
+        let operation;
+        try { operation = this.store[method](...args); } catch (error) { operation = Promise.reject(error); }
+        operation = operation || Promise.resolve();
         this.ledgerOperations.add(operation);
         operation.then(() => this.ledgerOperations.delete(operation), () => this.ledgerOperations.delete(operation));
         return operation;
@@ -85,22 +88,43 @@ export class RuntimeUsageProjector {
     async _ledger(method, items) {
         const operation = this._storeCall(method, items);
         let timer;
+        let settled = false;
         try {
             return await Promise.race([operation, new Promise((_, reject) => {
-                timer = setTimeout(() => reject(projectionError(new Error('Projection ledger ACK timed out'), { phase: method })), this.ledgerTimeoutMs);
+                const arm = (ms, phase) => {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => reject(projectionError(new Error('Projection ledger ACK timed out'), { phase })), ms);
+                };
+                arm(operation.started ? this.ledgerQueueTimeoutMs : this.ledgerTimeoutMs, `${method}:queue`);
+                operation.started?.then(() => { if (!settled) arm(this.ledgerTimeoutMs, `${method}:exec`); });
             })]);
-        } finally { clearTimeout(timer); }
+        } finally { settled = true; clearTimeout(timer); }
     }
 
-    async drainOnce() {
+    drainOnce() {
+        if (this.batchRunning) return this.batchRunning;
+        const task = this._drainOnce();
+        this.batchRunning = task.finally(() => { this.batchRunning = null; });
+        return this.batchRunning;
+    }
+
+    async _drainOnce() {
         if (this.closed) throw new Error('Usage projector is closed');
         if (this.fatalError) throw this.fatalError;
-        const pending = await this._storeCall('listPendingProjections', { limit: this.batchSize });
+        if (this.retryWaitStarted !== undefined) {
+            this.retryCostMs += performance.now() - this.retryWaitStarted;
+            this.retryWaitStarted = undefined;
+        }
+        const retainedACK = this.currentACK;
+        const pending = retainedACK?.pending || await this._storeCall('listPendingProjections', { limit: this.batchSize });
         const completed = [];
         const failed = [];
         let fatalError = null;
         let retryDelay = 0;
-        if (this.executeProjectionBatch) {
+        if (retainedACK) {
+            completed.push(...retainedACK.completed); failed.push(...retainedACK.failed);
+            fatalError = retainedACK.fatalError; retryDelay = retainedACK.retryDelay;
+        } else if (this.executeProjectionBatch) {
             const groups = new Map();
             for (const item of pending) {
                 if (!groups.has(item.projectionName)) groups.set(item.projectionName, []);
@@ -135,16 +159,35 @@ export class RuntimeUsageProjector {
                 }
             }
         }
+        const ack = this.currentACK ||= { pending, completed, failed, fatalError, retryDelay, stage: 'complete' };
+        const ackStarted = performance.now();
         try {
-            if (completed.length > 0) await this._ledger('completeProjections', completed);
+            if (ack.stage === 'complete') {
+                if (completed.length > 0) await this._ledger('completeProjections', completed);
+                ack.stage = 'fail';
+            }
             if (failed.length > 0) await this._ledger('failProjections', failed);
+            if (this.retryAttempts) this.retryCostMs += performance.now() - ackStarted;
+            this.currentACK = null;
         } catch (error) {
+            if (!fatalError && error.safeToRetry === true && error.code === 'SQLITE_BUSY' && error.phase === 'begin') {
+                retryDelay = this._retryDelay(performance.now() - ackStarted);
+                this.retryDueAt = Date.now() + retryDelay;
+                this.retryWaitStarted = performance.now();
+                this._armRetry();
+                return { count: pending.length, failures: Math.max(1, failed.length) };
+            }
             if (fatalError) fatalError.ledgerError = error;
             else fatalError = projectionError(error, { phase: error.phase || 'ledger' });
         }
         if (fatalError) this._notifyFatal(fatalError);
         else if (retryDelay) {
+            if (this.retryCostMs >= this.retryBudgetMs || this.retryAttempts >= this.maxRetryAttempts) {
+                this.retryState = 'recovery';
+                retryDelay = this.recoveryDelayMs;
+            }
             this.retryDueAt = Date.now() + retryDelay;
+            this.retryWaitStarted = performance.now();
             this._armRetry();
         } else if (pending.length && !failed.length) {
             this.retryAttempts = 0; this.retryCostMs = 0; this.retryState = 'idle'; this.retryDueAt = 0;
@@ -249,6 +292,7 @@ export class RuntimeUsageProjector {
             // ACK remains active. A timeout leaves the DB owned by the caller.
             await this._bounded((async () => {
                 await this.running;
+                await this.batchRunning;
                 await Promise.allSettled([this.drainTask]);
                 await Promise.allSettled([...this.ledgerOperations]);
             })(), timeoutMs);
