@@ -29,7 +29,9 @@ test('close interrupts active prune between batches, acknowledges accepted write
         const exited = new Promise(resolve => worker.once('exit', resolve));
         const pending = new Map();
         let nextId = 0;
-        worker.on('message', ({ id, result, error }) => {
+        worker.on('message', message => {
+            const { id, started, result, error } = message;
+            if (started || (!Object.hasOwn(message, 'result') && !Object.hasOwn(message, 'error'))) return;
             const request = pending.get(id);
             pending.delete(id);
             if (error) request.reject(new Error(error.message));
