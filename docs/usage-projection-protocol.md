@@ -40,7 +40,7 @@ drain 的超时仅结束调用方等待，底层任务直到实际退出仍被�
 
 ## 未完成项
 
-Potluck 和 modelstats 已有隔离草稿与 reset/persist 插件队列；Potluck 另有幂等 quota prepare/receipt、durable counters/request watermark。maintenance 并发、完整 Linux 多 worker、最终回滚导出工具仍未完成。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
+Potluck 和 modelstats 已有隔离草稿与 reset/persist 插件队列；Potluck 另有幂等 quota prepare/receipt、durable counters/request watermark。maintenance 已将候选扫描移到事务外，250 条批次与 rowid 高水位不变；无候选不抢 writer，短事务重核身份、时间与 pending/raw 状态，失败不推进 cursor/deleted。成功批间 10ms 可取消节流仅提供让锁机会，不保证跨连接公平。最终回滚导出已有本地工具，仍需独立审查；reset 规模上界与完整 Linux 多 worker 持续压力验收未完成。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
 
 Potluck 的 BEGIN 到 COMMIT/publish 同步完成，Redis settle/release 在 prepare，月金额发布在 finalize；quota missing 当日/旧格式不视为已结算，保留 pending 和明确错误。带日期 reservation 的已过期历史事件仅在事件账期与 reservation 日期相同且早于今天时分类 expired-history，不补今天 quota。旧 UUID reservation 在 Redis 尚留存时兼容，过期且无法核实则保留 pending。重复 event marker 仍从 durable counters 恢复并继续 finalize；同 request 的多个事件使用持久 max watermark 补差额。token reset 保留 request watermark，只计后续新增差额，不承诺清除已接受未投影事件。
 

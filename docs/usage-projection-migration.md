@@ -33,16 +33,24 @@ baseline 只包含按 key hash 索引的计量标量白名单和 model 全局 su
 
 已批准的后续方案：停写排空并导出最后已提交计量到旧 JSON/旧表，校验输出 hash 后，单事务标记 `mode=exported` 并安装旧计量表触发器。旧 writer 运行时递增 `legacy_write_revision`；schema/trigger 摘要改变也作为异常。JSON-only 变化必须额外核对规范化计量摘要。
 
-`markUsageProjectionExported` 当前只提供最后标记步骤，**尚未实现最终计量导出工具，也未完成真实 old 插件写入验收，不能使用本提交执行回滚**。`inspect --db <DB>` 可只读检查标记、SQL revision 和 schema 完整性。
+本地离线工具：`scripts/usage-projection/export-rollback.mjs`（Linux，真实 SQLite binding）。该工具尚未完成独立审查和生产验收，禁止据此发布/生产回滚。
+
+1. `baseline --db /absolute/usage.sqlite --keys /absolute/keys.json` 读取一致 SQL 快照，输出 `baselineHash`、epoch 与 revision。所有现存 Key 必须有 durable counters；缺失时拒绝，不能回退 JSON 或猜零。
+2. 采集与 prepare 相同的两次最终停写排空/flush 证据，`baselineHash` 使用上一步最终 SQL 输出，`producerEpoch` 使用当前持久 epoch，`previousEpoch` 是来源标识。工具仅校验外部证据形状/摘要，操作者必须独立核实真实 stream PEL、bridge、spool、inflight 都为 0。
+3. `export --db /absolute/usage.sqlite --keys /absolute/keys.json --model /absolute/model.json --state /private/export-state --evidence /absolute/evidence.json`。state 必须 0700，仅限离线已停止全部 writer。输出包含现有 Key 配置，可能含凭据，只可在受权限保护的目标环境保存，禁止归档到仓库/报告。
+4. 工具先写带规范 hash 的 `intent.json`，使用 SQLite backup API 保留含 WAL 的最终库备份及旧 JSON，阶段为 planned/backed-up/json-written/complete。JSON 在同目录 0600 临时文件中 fsync 后 rename；最终 IMMEDIATE 快照再次核对 source/schema/revision，恢复旧兼容 totals/state/account events，核对 JSON/SQL 后才安装 dirty triggers 并提交 exported。marker、request watermark 不删除。
+5. 跨 SQL 与 JSON 不能原子提交；**仅返回 complete 且 intent.phase=complete、所有 hash 一致后才允许旧版启动**。中断时保持 fence，使用完全相同参数重跑；工具核对 intent 摘要、源快照和输出，幂等完成。禁止手动把阶段改为 complete 或恢复发布前整库。exported 后旧 writer 已修改 SQL 或 JSON 时拒绝重跑，不覆盖旧值。
+
+工具严格检查所用表的列白名单和 user_version；旧 schema、未知新版列和无法证明的 account event snapshot 基线均拒绝，需要显式迁移。当前不支持自动 reconcile。`prepare-migration.mjs inspect --db <DB>` 仍可只读检查 exported 标记、SQL revision 和 schema 完整性。
 
 任何 `exported` 库（包括 dirty=0）一律拒绝自动返升。只有独立受控 import/reconcile 可恢复；缺足够 request 级保留证据时不支持原库直接返升。禁止清空 watermark、用过期 counters 覆盖旧 writer 新计量，或恢复发布前整库。
 
 ## 验证范围
 
-`node --test tests/usage-projection-migration.test.mjs` 使用真实 SQLite，验证迁移门禁与 bridge 身份。其简化旧表 fixture 仅验证触发器，尚未做真实旧版插件的返升验收。
+`node --test tests/usage-projection-migration.test.mjs` 使用真实 SQLite，验证迁移门禁与 bridge 身份。其简化旧表 fixture 仅验证触发器。`tests/usage-projection-export.test.mjs` 另以真实 schema 验证导出、exit73 中断恢复和返升拒绝；`OLD_USAGE_SOURCE` 必须指向固定旧源码 src（本地验证 f1f84c93），真实旧插件读取 7、增量到 10、token reset 到 0 后，新版拒绝启动且工具不覆盖旧值。
 
 `REDIS_URL=<专用Redis> node --test tests/potluck-usage-projection.test.mjs` 使用真实 Potluck、SQLite binding、Redis/Lua 和短时子进程，覆盖已有累计基准、同 request delta、部分 SQL/COMMIT 前后/publish/finalize/ledger ACK 故障、COMMIT 后实际进程退出恢复、reset 保留水位、prepare 取消、quota missing/历史/旧 reservation 格式。没有 REDIS_URL 时这些集成样本明确 skip。
 
 `node --test tests/model-usage-projection.test.mjs` 使用真实 modelstats、SQLite 和进程退出/重启，覆盖同 attempt 两 hook、失败空 usage、维度 requestCount、部分 SQL 回滚保留 pending、reset 失败保留 live、COMMIT 前后错误、publish 与延迟 ledger 故障后的 SQL/JSON 权威、旧 JSON 写入顺序。完整三个插件的单事件管理路由 overlap 另有本轮隔离证据；不能视为持续多 worker 验收通过。
 
-最终计量导出、真实旧版增量/reset 返升拒绝、全部 reset 的规模上界、双插件跨投影全链恢复和多 worker/maintenance 验收仍未完成。新库显式初始化 API 可首次生成并持久保存随机业务 epoch；普通启动只读既有值，不自动初始化未迁移库。
+最终计量导出仍需独立窄审；全部 reset 的规模上界和多 worker 持续压力验收仍未完成。`scripts/usage-projection/reset-scale-probe.mjs run /absolute/report.json` 是仅合成临时库的真实管理 HTTP 路由测量入口，计划 10/100/1000 Key、各 30 天历史，独立连接观测 writer 阻塞；单批 500ms 预算超限停止，不能把原子 reset 拆成半成功。当前入口修复了观测 worker 退出，但按两次失败预算停止，未完成测量，不能给出可用上线规模上界。新库显式初始化 API 可首次生成并持久保存随机业务 epoch；普通启动只读既有值，不自动初始化未迁移库。
