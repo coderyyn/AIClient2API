@@ -109,7 +109,9 @@ test('groups a ledger batch by projection before committing checkpoints', async 
 
     expect(result).toEqual({ count: 4, failures: 0 });
     expect(executeProjectionBatch).toHaveBeenCalledTimes(3);
-    expect(executeProjectionBatch).toHaveBeenCalledWith('api-potluck', [pending[0], pending[2]]);
+    expect(executeProjectionBatch).toHaveBeenCalledWith('api-potluck', [pending[0], pending[2]], {
+        signal: expect.any(AbortSignal)
+    });
     expect(store.completeProjections).toHaveBeenCalledWith(expect.arrayContaining(pending));
     expect(store.completeProjections.mock.calls[0][0]).toHaveLength(pending.length);
     expect(store.failProjections).not.toHaveBeenCalled();

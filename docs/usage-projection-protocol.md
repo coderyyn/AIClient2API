@@ -1,0 +1,39 @@
+# Usage projection 专用协议（第一阶段，禁止据此发布）
+
+本阶段仅提供可选协议、同步事务 runner 和 projector 生命周期基础。
+`api-potluck`、`model-usage-stats`、`request-audit` 仍走旧 hook；没有修复完整业务链的互锁或计量一致性，不满足发布条件。
+
+## 下一阶段接入契约
+
+插件声明 `usageProjection`：
+
+```js
+usageProjection: {
+    store: new ProjectionWriteStore(db, { initialized: true }),
+    async prepare(items, { signal }) { /* 外部幂等准备，无 SQLite writer */ },
+    buildDraft(items, prepared) { /* 同步，读取数据库，构造隔离草稿 */ },
+    applySql(draft) { /* 同步，计数与 event marker/watermark 同事务 */ },
+    publish(draft) { /* 同步，COMMIT 后一次发布内存状态 */ },
+    async finalize(draft, prepared) { /* 无 writer 的异步收尾，提交后等待完成 */ }
+}
+```
+
+- `ProjectionWriteStore` 持有专用连接；初始化/schema 必须在置 `initialized=true` 前完成。已有事务不可嵌套。
+- BEGIN、buildDraft、applySql、COMMIT、publish 在同一同步调用栈内；禁止回调返回 Promise、安排稍后写入或网络调用。已知 async 回调在调用前拒绝；普通函数返回 thenable 同样拒绝，但插件仍须遵守纯同步约束。
+- prepare 可取消且不能变更已发布内存；网络副作用必须按 event ID 幂等。安全 BEGIN 重试会重新 prepare，成功 SQL 后 ledger ACK 丢失也可能在进程恢复后重放。不能依赖进程内缓存证明幂等。
+- buildDraft/applySql 不可提前修改 live 内存；publish 失败属于不可恢复状态，即使数据库已经提交。finalize 失败也默认 fatal，不能盲目回放。
+- 仅初始化完成、BEGIN 前后 `inTransaction=false`、精确 `SQLITE_BUSY`、且任何 draft/SQL/publish 未开始时，runner 标记安全重试。扩展 busy、已有事务、SQL/COMMIT/rollback/publish 失败均 fatal，原始 Error/cause 保留，rollback 错误附加。
+- 插件依次 prepare/write/publish/finalize，不能持一个连接的 writer 等另一连接或 Redis。普通 hook 不使用本协议。
+- 新协议整批成功或整批失败，fatal 后不再执行后续插件。ledger ACK 出错同样 fatal；原 fatal 不被 ACK 错误覆盖。日志只导出 code/name/message/stack/cause/phase/projectionName 与附加故障，不导出任意属性。
+
+## 重试与关闭
+
+安全 BEGIN 失败经 ledger 保存 pending/attempt 后，单个 timer 自动唤醒。同步 SQLite busy 等待耗时计入预算；默认最多 6 次或 30 秒预算，指数退避上限 30 秒，超预算后保留 pending、每 60 秒低频恢复。`snapshot()` 显示 backoff/recovery/fatal/closed 状态。旧 hook 失败不会新增自动重放。
+
+`drain()` 检查 durable pending（包括尚未到期的 retry），未排空则超时失败。`close()` 默认 drain；`close({drain:false})` 用于停机取消 prepare，清除 timer，并等待正在运行的事务/prepare/ledger ACK。prepare 必须遵守 AbortSignal。关闭超时不代表关闭成功，不得据此关闭数据库。成功关闭后拒绝 schedule；shutdown helper 在 projector 关闭成功后才 checkpoint/close ledger。
+
+## 未完成项
+
+下一阶段须实现 potluck/modelstats 的草稿、幂等 prepare、durable counters/watermarks、reset/persist 语义；再处理 maintenance 并发与完整 Linux 多 worker 验收。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
+
+协议单测：`node --test tests/usage-projection-protocol.test.mjs`，需要真实 `better-sqlite3` binding。synthetic 插件只证明协议反例，不是完整 Linux hooks 验收。

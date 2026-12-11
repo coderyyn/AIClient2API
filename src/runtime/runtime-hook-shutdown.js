@@ -38,6 +38,7 @@ export async function drainRuntimeHookTransport({
     await stream?.flushSpool?.();
     await projector?.drain?.({ timeoutMs: projectorTimeoutMs });
     await waitForProjectionRefresh?.();
+    await projector?.close?.({ drain: false, timeoutMs: projectorTimeoutMs });
 
     let usageEventStoreSnapshot = null;
     if (usageEventStore) {

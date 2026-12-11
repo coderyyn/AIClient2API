@@ -9,6 +9,7 @@
  */
 
 import { atomicWriteFile } from '../utils/file-lock.js';
+import { projectionError } from '../runtime/projection-error.js';
 import { promises as fs } from 'fs';
 import logger from '../utils/logger.js';
 import { existsSync } from 'fs';
@@ -676,10 +677,46 @@ class PluginManager {
         );
     }
 
-    async executeUsageProjectionBatch(pluginName, items = []) {
+    async executeUsageProjectionBatch(pluginName, items = [], { signal } = {}) {
         const plugin = this.plugins.get(pluginName);
         if (!plugin || plugin._enabled !== true) {
             return { completed: items, failed: [] };
+        }
+        if (plugin.usageProjection) {
+            const protocol = plugin.usageProjection;
+            let phase = 'prepare';
+            try {
+                signal?.throwIfAborted();
+                const prepared = await protocol.prepare?.(items, { signal });
+                signal?.throwIfAborted();
+                phase = 'transaction';
+                const draft = protocol.store.runProjectionWrite({
+                    buildDraft: protocol.buildDraft.bind(protocol, items, prepared),
+                    applySql: protocol.applySql.bind(protocol),
+                    publish: protocol.publish.bind(protocol)
+                });
+                if (draft && typeof draft.then === 'function') {
+                    Promise.resolve(draft).catch(() => {});
+                    throw new TypeError('Projection store runner must be synchronous');
+                }
+                phase = 'finalize';
+                // Once committed, finish finalization and its ledger ACK even
+                // when shutdown cancels pre-transaction preparation.
+                await protocol.finalize?.(draft, prepared);
+                return { completed: items, failed: [] };
+            } catch (caught) {
+                const error = projectionError(caught, { projectionName: pluginName });
+                error.phase ||= phase;
+                // prepare/finalize failures are not replayable without a durable
+                // plugin-specific idempotency contract. Default to fail-closed.
+                const cancelled = phase === 'prepare' && signal?.aborted && caught === signal.reason;
+                const retryable = cancelled || (phase === 'transaction' && error.safeToRetry === true);
+                return {
+                    completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                    error, retryable, requiresRestart: !retryable,
+                    attemptDurationMs: error.attemptDurationMs || 0
+                };
+            }
         }
         const completed = [];
         const failed = [];
@@ -696,11 +733,13 @@ class PluginManager {
             await plugin.commitUsageProjectionBatch?.();
             return { completed, failed };
         } catch (error) {
-            await plugin.rollbackUsageProjectionBatch?.();
+            try { await plugin.rollbackUsageProjectionBatch?.(); }
+            catch (rollbackError) { error.rollbackError = rollbackError; }
             return {
                 completed: [],
                 failed: items.map(item => ({ ...item, error: error?.message || String(error) })),
-                requiresRestart: true
+                requiresRestart: true,
+                error: projectionError(error, { projectionName: pluginName, phase: error.phase || 'legacy-batch' })
             };
         }
     }

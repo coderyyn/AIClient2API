@@ -24,6 +24,7 @@ import { RuntimeEventConsumer, createDurableRuntimeHookApply } from '../runtime/
 import { createRuntimeHookStreamFromEnv } from '../runtime/runtime-hook-stream.js';
 import { createUsageEventStore } from '../runtime/usage-event-store.js';
 import { RuntimeUsageProjector } from '../runtime/runtime-usage-projector.js';
+import { projectionErrorDiagnostics } from '../runtime/projection-error.js';
 import { RuntimeEventBatcher } from '../runtime/runtime-event-batcher.js';
 import { drainRuntimeHookTransport } from '../runtime/runtime-hook-shutdown.js';
 import { RuntimeHookPoller } from '../runtime/runtime-hook-poller.js';
@@ -595,12 +596,13 @@ async function startServer() {
             runtimeUsageProjector = new RuntimeUsageProjector({
                 store: usageEventStore,
                 batchSize: resolveRuntimeBatchConfig({ env: process.env, config: CONFIG }).projectionBatchSize,
-                executeProjectionBatch: (projectionName, items) => getPluginManager()?.executeUsageProjectionBatch?.(
+                executeProjectionBatch: (projectionName, items, options) => getPluginManager()?.executeUsageProjectionBatch?.(
                     projectionName,
-                    items
+                    items,
+                    options
                 ),
                 onFatalProjectionError: error => {
-                    logger.error('[Usage Projection] Fatal batch failure; restarting control worker:', error.message);
+                    logger.error('[Usage Projection] Fatal batch failure; restarting control worker:', projectionErrorDiagnostics(error));
                     setImmediate(() => process.exit(1));
                 },
                 onProgress: async () => {
@@ -644,12 +646,13 @@ async function startServer() {
         runtimeUsageProjector = new RuntimeUsageProjector({
             store: usageEventStore,
             batchSize: resolveRuntimeBatchConfig({ env: process.env, config: CONFIG }).projectionBatchSize,
-            executeProjectionBatch: (projectionName, items) => getPluginManager()?.executeUsageProjectionBatch?.(
+            executeProjectionBatch: (projectionName, items, options) => getPluginManager()?.executeUsageProjectionBatch?.(
                 projectionName,
-                items
+                items,
+                options
             ),
             onFatalProjectionError: error => {
-                logger.error('[Usage Projection] Fatal batch failure; restarting standalone worker:', error.message);
+                logger.error('[Usage Projection] Fatal batch failure; restarting standalone worker:', projectionErrorDiagnostics(error));
                 setImmediate(() => process.exit(1));
             },
             onProgress: async () => {
