@@ -1,12 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import requestContext from '../src/utils/context.js';
 
 const mockRoute = jest.fn();
 const mockHook = jest.fn();
 jest.mock('../src/services/service-manager.js', () => ({ getApiServiceWithFallback: (...args) => mockRoute(...args) }));
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager: () => ({ executeHook: (...args) => mockHook(...args) }) }));
-import { ENDPOINT_TYPE, handleContentGenerationRequest } from '../src/utils/common.js';
+import { ENDPOINT_TYPE, FETCH_SYSTEM_PROMPT_FILE, handleContentGenerationRequest } from '../src/utils/common.js';
+import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import '../src/converters/register-converters.js';
 
 const codex = 'openai-codex-oauth';
@@ -16,7 +18,18 @@ const cases = ['gpt-5.4', 'gpt-5.3-codex-spark'].flatMap(model =>
             ['2026-12-11T04:00:00Z', '2026-12-12T16:00:00Z'].flatMap(now =>
                 [false, true].map(stream => [model, path, key, now, stream])))));
 
-afterEach(() => jest.useRealTimers());
+let originalPromptFile;
+beforeAll(() => {
+    originalPromptFile = fs.existsSync(FETCH_SYSTEM_PROMPT_FILE) ? fs.readFileSync(FETCH_SYSTEM_PROMPT_FILE) : null;
+});
+afterEach(async () => {
+    await flushSystemPromptPersistence();
+    jest.useRealTimers();
+});
+afterAll(() => {
+    if (originalPromptFile === null) fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
+    else fs.writeFileSync(FETCH_SYSTEM_PROMPT_FILE, originalPromptFile);
+});
 
 test.each(cases)('legacy settings ignored: %s %s %s %s stream=%s', async (model, path, key, now, stream) => {
     jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate', 'setTimeout', 'performance'] });
