@@ -32,6 +32,7 @@ const originalCwd = process.cwd();
 let tempDir;
 let accountPlugin, resetStats, getStats, shutdownStatsPersistence, closeModelUsageStore;
 beforeAll(async () => {
+    fs.mkdirSync(path.join(originalCwd, 'outputs/gemini-stream-usage-fix'), { recursive: true });
     tempDir = fs.mkdtempSync(path.join(originalCwd, 'outputs/gemini-stream-usage-fix/account-fixture-'));
     process.chdir(tempDir);
     accountPlugin = (await import('../src/plugins/model-usage-stats/index.js')).default;
@@ -266,15 +267,13 @@ test.each(['local', 'runtime'].flatMap(mode => [
     const lastRejected = scenario === 'rpm-last-rejected';
     const middleRejected = scenario === 'rpm-middle-rejected';
     const firstRejected = scenario === 'rpm-first-rejected' || allRejected;
-    const retry = scenario !== 'codex-single' && scenario !== 'gemini-codex-fallback';
+    const retry = scenario !== 'codex-single';
     const first = scenario === 'codex-single' ? success : failure(firstRejected ? rejected : failed, lastRejected || middleRejected);
     const last = allRejected || lastRejected || middleRejected ? failure(rejected, false) : success;
     if (retry) mockRoute.mockResolvedValueOnce({ service: last, uuid: 'actual-B', actualModel: 'gpt-6-sol', actualProviderType: codex,
         serviceConfig: { codexEmail: 'b@example.invalid', codexAccountKey: 'actual-B' } });
     if (middleRejected) mockRoute.mockResolvedValueOnce({ service: failure(failed, true), uuid: 'actual-C', actualModel: 'gpt-6-sol',
         actualProviderType: codex, serviceConfig: { codexEmail: 'c@example.invalid', codexAccountKey: 'actual-C' } });
-    const fallback = jest.fn().mockResolvedValue({ service: success, uuid: 'actual-B', model: 'gpt-6-sol', requestBody: {},
-        toProvider: codex, accountIdentity: 'actual-B', accountEmail: 'b@example.invalid' });
     const res = response();
     const audit = {};
     const body = {};
@@ -288,10 +287,7 @@ test.each(['local', 'runtime'].flatMap(mode => [
     const pool = { releaseSlot: jest.fn(), markProviderUnhealthy: jest.fn(), markProviderHealthy: jest.fn() };
     await requestContext.run({ requestAudit: audit }, () => handleStreamRequest(res, first, 'gpt-6-sol', body,
         'openaiResponses', provider, 'none', null, pool, 'actual-A', 'A', {
-            CONFIG: config, maxRetries: retry ? 1 : 0,
-            ...(scenario === 'gemini-codex-fallback' ? {
-                temporaryRoute: { fallbackToOriginal: true }, temporaryRouteFallback: fallback
-            } : {})
+            CONFIG: config, maxRetries: retry ? 1 : 0
         }, 'actual-A', 'a@example.invalid'));
     const expectedTotal = allRejected ? 0 : lastRejected || middleRejected ? 15 : 20;
     const expectedAccount = middleRejected ? 'actual-C' : scenario === 'codex-single' || lastRejected ? 'actual-A' : 'actual-B';
@@ -328,7 +324,7 @@ test.each(['local', 'runtime'].flatMap(mode => [
     if (retry) expect(mockRoute).toHaveBeenCalledTimes(middleRejected || allRejected || lastRejected ? 2 : 1);
     if (middleRejected) expect([...new Set(sent.map(attempt => attempt.sequence))].sort()).toEqual([1, 3]);
     if (!allRejected && !lastRejected && !middleRejected) expect(res.body).toContain('Codex synthetic body');
-    if (scenario === 'gemini-codex-fallback') expect(fallback).toHaveBeenCalledTimes(1);
+    if (scenario === 'gemini-codex-fallback') expect(mockRoute).toHaveBeenCalledTimes(1);
 });
 
 test('orphaned model usage attempts expire after ten minutes', async () => {

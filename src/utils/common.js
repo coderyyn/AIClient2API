@@ -4081,9 +4081,9 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     const finalUsageModelForAudit = temporaryRouteResult?.actualModel
         || CONFIG._codexRouteResult?.actualModel
         || finalUsageModel;
-    const usagePricingModel = (isCodexProvider(toProvider)
-        ? getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true })
-        : null)
+    // A credential retry may switch from Gemini to Codex. Use successful
+    // outbound evidence regardless of the provider selected at request entry.
+    const usagePricingModel = getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true })
         || finalUsageModelForAudit;
     const finalUsageAccount = resolveFinalUsageAccountContext(finalRouteResult, {
         providerUuid: actualUuid,

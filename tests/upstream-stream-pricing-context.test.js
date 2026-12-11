@@ -22,7 +22,6 @@ jest.mock('../src/plugins/api-potluck/key-manager.js', () => ({
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { ENDPOINT_TYPE, handleContentGenerationRequest } from '../src/utils/common.js';
 import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
-import { hashTemporaryRouteKey } from '../src/utils/temporary-key-model-routing.js';
 import requestContext from '../src/utils/context.js';
 import potluckPlugin from '../src/plugins/api-potluck/index.js';
 import auditPlugin from '../src/plugins/request-audit/index.js';
@@ -76,13 +75,14 @@ test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-cod
         codexEmail: 'pricing@example.invalid' };
     const path = '/openai-codex-oauth/v1/responses';
     if (fallback) {
-        config.temporaryKeyModelRoutes = [{ id: 'pricing-fallback', enabled: true,
-            keyHash: hashTemporaryRouteKey(config.potluckApiKey), paths: [path], modelFamilies: ['gpt-6'],
-            targetProviderType: 'gemini-antigravity', targetModel: 'gemini-3-flash',
-            fallbackModel: outboundModel, fallbackToOriginal: true, preserveResponseModel: true }];
-        mockRoute.mockResolvedValueOnce({ service: { async *generateContentStream() { throw new Error('synthetic Gemini failure'); } },
-            actualProviderType: 'gemini-antigravity', actualModel: 'gemini-3-flash', uuid: 'pricing-gemini' });
-        mockRoute.mockResolvedValueOnce({ service, actualProviderType: codex, actualModel: outboundModel,
+        config.MODEL_PROVIDER = 'gemini-antigravity';
+        config.CREDENTIAL_SWITCH_MAX_RETRIES = 1;
+        mockRoute.mockResolvedValueOnce({ service: { async *generateContentStream() {
+            throw Object.assign(new Error('synthetic Gemini credential failure'), {
+                shouldSwitchCredential: true, skipErrorCount: true, isGeminiMalformedFunctionCall: true
+            });
+        } }, actualProviderType: 'gemini-antigravity', actualModel: requestedModel, uuid: 'pricing-gemini' });
+        mockRoute.mockResolvedValueOnce({ service, actualProviderType: codex, actualModel: requestedModel,
             uuid: 'pricing-codex', serviceConfig: { codexEmail: 'pricing@example.invalid' } });
     }
     const req = Object.assign(new EventEmitter(), { headers: {}, resume() {}, destroy() {} });
@@ -90,13 +90,14 @@ test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-cod
         body: '', writeHead() { this.headersSent = true; }, setHeader() {},
         write(chunk) { this.body += String(chunk); return true; }, end() { this.writableEnded = true; } });
     const audit = {};
+    const pool = fallback ? { releaseSlot: jest.fn(), markProviderHealthy: jest.fn(), markProviderUnhealthy: jest.fn() } : null;
     try {
         queueMicrotask(() => {
             req.emit('data', Buffer.from(JSON.stringify({ model: requestedModel, stream: true, input: [] })));
             req.emit('end');
         });
         await requestContext.run({ requestAudit: audit }, () => handleContentGenerationRequest(req, res,
-            fallback ? null : service, ENDPOINT_TYPE.OPENAI_RESPONSES, config, null, null, 'pricing-codex', path));
+            fallback ? null : service, ENDPOINT_TYPE.OPENAI_RESPONSES, config, null, pool, 'pricing-codex', path));
         const generated = mockHook.mock.calls.find(([name]) => name === 'onContentGenerated')?.[1];
         expect(generated).toBeDefined();
         // This assertion executes common.js's baseline pricing decision before consumer metadata is applied.
