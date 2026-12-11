@@ -48,5 +48,3 @@ test('legacy absent policy flags stay unknown and compact records do not synthes
  for(const key of ['stream','reasoningProgress','replayDisabled']) assert.equal(audit.attempts[0][key],null);
  assert.equal(audit.attempts[0].noContentReason,null);
 });
-
-
