@@ -623,7 +623,9 @@ async function startServer() {
                 await usageEventStore?.prune({ before });
                 usageEventStoreSnapshot = await usageEventStore?.snapshot();
             };
-            await pruneUsageEvents();
+            // The SQLite worker commits/yields bounded maintenance batches.
+            // Retention is independent of replay readiness and must not gate ACKs.
+            pruneUsageEvents().catch(error => logger.error('[Usage Ledger] Startup retention cleanup failed:', error.message));
             scheduleUsageProjectionRefresh().catch(error => logger.error('[Usage Projection] Startup drain failed:', error.message));
             usageEventMaintenanceTimerId = setInterval(() => {
                 pruneUsageEvents()

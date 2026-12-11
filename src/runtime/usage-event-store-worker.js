@@ -1,8 +1,15 @@
+import { installUsageStoreMetadata } from './usage-store-maintenance.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 
+const startupStartedAt = performance.now();
+const phaseMs = {};
+function timed(name, fn) {
+    const started = performance.now();
+    try { return fn(); } finally { phaseMs[name] = (phaseMs[name] || 0) + performance.now() - started; }
+}
 const dbPath = workerData.dbPath;
 const PROJECTION_NAMES = ['api-potluck', 'model-usage-stats', 'request-audit'];
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -62,14 +69,34 @@ db.exec(`
     CREATE INDEX IF NOT EXISTS runtime_usage_projections_pending_idx
         ON runtime_usage_projections (status, next_attempt_at, projection_name);
 `);
-db.exec(`
-    INSERT OR IGNORE INTO runtime_usage_event_dedupe (event_id, created_at)
-    SELECT event_id, created_at FROM runtime_usage_events;
-`);
+phaseMs.initMs = performance.now() - startupStartedAt;
 const runtimeEventColumns = new Set(db.prepare('PRAGMA table_info(runtime_usage_events)').all().map(row => row.name));
 if (!runtimeEventColumns.has('projected_at')) {
     db.exec('ALTER TABLE runtime_usage_events ADD COLUMN projected_at TEXT');
 }
+
+const maintenanceBatchSize = 250;
+const yieldToMessages = () => new Promise(resolve => setImmediate(resolve));
+const metadata = timed('metadataMs', () => installUsageStoreMetadata(db));
+phaseMs.countRebuildMs = metadata.countRebuildMs;
+phaseMs.startupCompactMs = 0;
+let backfill;
+do {
+    backfill = timed('backfillMs', () => metadata.backfillBatch(maintenanceBatchSize));
+    if (!backfill.done) await yieldToMessages();
+} while (!backfill.done);
+// These indexes bound finding a cleanup batch and avoid scanning retained
+// payloads for pending counts or the last projection status.
+timed('indexesMs', () => db.exec(`
+    CREATE INDEX IF NOT EXISTS runtime_usage_events_projected_sequence_idx
+        ON runtime_usage_events(sequence) WHERE projected_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS runtime_usage_events_pending_sequence_idx
+        ON runtime_usage_events(sequence) WHERE projected_at IS NULL;
+    CREATE INDEX IF NOT EXISTS runtime_usage_projections_last_state_idx
+        ON runtime_usage_projections(projection_name,updated_at DESC);
+    CREATE INDEX IF NOT EXISTS runtime_usage_projections_lag_idx
+        ON runtime_usage_projections(projection_name,updated_at) WHERE status != 'completed';
+`));
 
 const insertEvent = db.prepare(`
     INSERT OR IGNORE INTO runtime_usage_events (
@@ -90,36 +117,63 @@ const findRawEvent = db.prepare('SELECT 1 FROM runtime_usage_events WHERE event_
 const findPendingRawEvent = db.prepare(`
     SELECT 1 FROM runtime_usage_events WHERE event_id = ? AND projected_at IS NULL
 `);
-const countEvents = db.prepare('SELECT COUNT(*) AS count FROM runtime_usage_event_dedupe');
+
 const countRawEvents = db.prepare('SELECT COUNT(*) AS count FROM runtime_usage_events');
 const countPendingEvents = db.prepare('SELECT COUNT(*) AS count FROM runtime_usage_events WHERE projected_at IS NULL');
 const oldestPendingEvent = db.prepare(`
     SELECT created_at FROM runtime_usage_events
     WHERE projected_at IS NULL ORDER BY sequence LIMIT 1
 `);
+const selectPruneBatch = db.prepare(`
+    SELECT rowid AS row_id, event_id, created_at FROM runtime_usage_event_dedupe
+    WHERE rowid > ? AND rowid <= ?
+    ORDER BY rowid LIMIT ?
+`);
+const dedupeHighRowId = db.prepare('SELECT COALESCE(MAX(rowid),0) AS high FROM runtime_usage_event_dedupe');
+const pruneJobs = new Set();
 const pruneDedupe = db.prepare(`
-    DELETE FROM runtime_usage_event_dedupe
-    WHERE created_at < ?
-      AND NOT EXISTS (
-          SELECT 1 FROM runtime_usage_events e
-          WHERE e.event_id = runtime_usage_event_dedupe.event_id
-      )
+    DELETE FROM runtime_usage_event_dedupe WHERE event_id = ?
+    AND NOT EXISTS (SELECT 1 FROM runtime_usage_events WHERE event_id = ?)
 `);
-const deleteProjectedPotluckMarkers = db.prepare(`
-    DELETE FROM potluck_applied_events
-    WHERE event_id IN (SELECT event_id FROM runtime_usage_events WHERE projected_at IS NOT NULL)
-`);
-const deleteProjectedModelMarkers = db.prepare(`
-    DELETE FROM model_usage_applied_events
-    WHERE event_id IN (SELECT event_id FROM runtime_usage_events WHERE projected_at IS NOT NULL)
-`);
-const deleteProjectedEvents = db.prepare('DELETE FROM runtime_usage_events WHERE projected_at IS NOT NULL');
+const selectProjectedBatch = db.prepare('SELECT event_id FROM runtime_usage_events WHERE projected_at IS NOT NULL ORDER BY sequence LIMIT ?');
+const deletePotluckMarker = db.prepare('DELETE FROM potluck_applied_events WHERE event_id = ?');
+const deleteModelMarker = db.prepare('DELETE FROM model_usage_applied_events WHERE event_id = ?');
+const deleteProjectedEvent = db.prepare('DELETE FROM runtime_usage_events WHERE event_id = ? AND projected_at IS NOT NULL');
+let closing = false;
+let compactScheduled = null;
+const maintenanceMetrics = {compactBatches:0, compactRows:0, maxCompactBatchMs:0, maxCompactBatchRows:0, pruneBatches:0, maxPruneBatchMs:0, maxPruneBatchRows:0};
+const compactBatch = db.transaction(() => {
+    const rows = selectProjectedBatch.all(maintenanceBatchSize);
+    for (const row of rows) {
+        deletePotluckMarker.run(row.event_id);
+        deleteModelMarker.run(row.event_id);
+        deleteProjectedEvent.run(row.event_id);
+    }
+    return rows.length;
+});
 function compactProjectedState() {
-    deleteProjectedPotluckMarkers.run();
-    deleteProjectedModelMarkers.run();
-    return deleteProjectedEvents.run().changes;
+    const started = performance.now();
+    const count = compactBatch();
+    const elapsed = performance.now() - started;
+    maintenanceMetrics.compactBatches++;
+    maintenanceMetrics.compactRows += count;
+    maintenanceMetrics.maxCompactBatchRows = Math.max(maintenanceMetrics.maxCompactBatchRows,count);
+    maintenanceMetrics.maxCompactBatchMs = Math.max(maintenanceMetrics.maxCompactBatchMs,elapsed);
+    phaseMs.compactMs = (phaseMs.compactMs || 0) + elapsed;
+    if (count === maintenanceBatchSize) scheduleCompact();
+    return count;
 }
-db.transaction(compactProjectedState)();
+function scheduleCompact() {
+    if (closing || compactScheduled) return;
+    compactScheduled = setImmediate(() => {
+        compactScheduled = null;
+        if (!closing) compactProjectedState();
+    });
+}
+async function drainCompact() {
+    while (!closing && compactProjectedState() === maintenanceBatchSize) await yieldToMessages();
+}
+scheduleCompact();
 const markProjectedEvent = db.prepare(`
     UPDATE runtime_usage_events
     SET projected_at = COALESCE(projected_at, CURRENT_TIMESTAMP)
@@ -137,7 +191,6 @@ const markProjectedTransaction = db.transaction(eventIds => {
         completeAll.run(eventId);
         updated += markProjectedEvent.run(eventId).changes;
     }
-    compactProjectedState();
     return updated;
 });
 const selectProjectionPending = db.prepare(`
@@ -169,7 +222,6 @@ const completeProjectionsTransaction = db.transaction(items => {
         eventIds.add(item.eventId);
     }
     for (const eventId of eventIds) refreshProjectedAt(eventId);
-    compactProjectedState();
     return updated;
 });
 const failProjectionsTransaction = db.transaction(items => {
@@ -236,12 +288,13 @@ const metrics = {
     lastBatchSize: 0,
     lastCommitMs: 0,
     lastCommittedAt: null,
-    eventCountLoads: 1,
+    eventCountLoads: metadata.rebuilt ? 1 : 0,
     snapshotCount: 0,
     lastSnapshotMs: 0,
     maxSnapshotMs: 0
 };
-let eventCount = Number(countEvents.get()?.count || 0);
+timed('countMs', () => metadata.count());
+phaseMs.startupMs = performance.now() - startupStartedAt;
 
 function getBeijingDateKey(value) {
     const date = new Date(value);
@@ -253,7 +306,6 @@ function appendBatch(events = []) {
     const normalized = events.filter(event => event?.eventId);
     const startedAt = performance.now();
     const { insertedEventIds, payloadBytes } = appendTransaction(normalized);
-    eventCount += insertedEventIds.length;
     const pendingEventIds = normalized
         .filter(event => findPendingRawEvent.get(event.eventId))
         .map(event => event.eventId);
@@ -274,8 +326,8 @@ function appendBatch(events = []) {
 
 function snapshot() {
     const startedAt = performance.now();
-    const rawEvents = Number(countRawEvents.get()?.count || 0);
-    const pending = Number(countPendingEvents.get()?.count || 0);
+    const rawEvents = timed('snapshotRawCountMs', () => Number(countRawEvents.get()?.count || 0));
+    const pending = timed('snapshotPendingCountMs', () => Number(countPendingEvents.get()?.count || 0));
     const oldestPendingAt = oldestPendingEvent.get()?.created_at || null;
     let databaseBytes = 0;
     for (const suffix of ['', '-wal', '-shm']) {
@@ -284,6 +336,7 @@ function snapshot() {
         } catch {}
     }
     const projections = {};
+    const projectionStartedAt = performance.now();
     for (const projectionName of PROJECTION_NAMES) {
         const state = projectionLastState.get(projectionName) || {};
         const retryState = projectionRetryState.get(projectionName) || {};
@@ -297,23 +350,49 @@ function snapshot() {
                 : 0
         };
     }
+    phaseMs.snapshotProjectionMs = (phaseMs.snapshotProjectionMs || 0) + performance.now() - projectionStartedAt;
+    phaseMs.snapshotMs = (phaseMs.snapshotMs || 0) + performance.now() - startedAt;
     metrics.snapshotCount += 1;
     metrics.lastSnapshotMs = performance.now() - startedAt;
     metrics.maxSnapshotMs = Math.max(metrics.maxSnapshotMs, metrics.lastSnapshotMs);
-    return { ...metrics, events: eventCount, rawEvents, pending, oldestPendingAt, projections, databaseBytes, dbPath };
+    return { phaseMs: { ...phaseMs }, maintenance: { ...maintenanceMetrics }, ...metrics, events: metadata.count(), rawEvents, pending, oldestPendingAt, projections, databaseBytes, dbPath };
 }
 
-function prune(before) {
-    const deleted = pruneDedupe.run(before).changes;
-    eventCount = Math.max(0, eventCount - deleted);
-    return { deleted };
+const pruneBatch = db.transaction((before, cursor, high) => {
+    const rows = selectPruneBatch.all(cursor,high,maintenanceBatchSize);
+    let deleted = 0;
+    for (const row of rows) {
+        if (row.created_at < before) deleted += pruneDedupe.run(row.event_id,row.event_id).changes;
+    }
+    return {rows,deleted};
+});
+async function prune(before) {
+    await drainCompact();
+    let deleted = 0;
+    let cursor = Number.MIN_SAFE_INTEGER;
+    const high = dedupeHighRowId.get().high;
+    while (!closing) {
+        const started = performance.now();
+        const batch = pruneBatch(before,cursor,high);
+        const elapsed = performance.now() - started;
+        phaseMs.pruneMs = (phaseMs.pruneMs || 0) + elapsed;
+        maintenanceMetrics.pruneBatches++;
+        maintenanceMetrics.maxPruneBatchRows = Math.max(maintenanceMetrics.maxPruneBatchRows,batch.rows.length);
+        maintenanceMetrics.maxPruneBatchMs = Math.max(maintenanceMetrics.maxPruneBatchMs,elapsed);
+        deleted += batch.deleted;
+        if (batch.rows.length < maintenanceBatchSize) break;
+        const last = batch.rows.at(-1);
+        cursor = last.row_id;
+        await yieldToMessages();
+    }
+    return {deleted};
 }
 
 function refreshProjectedAt(eventId) {
     if (Number(countEventProjectionLag.get(eventId)?.count || 0) === 0) markProjectedEvent.run(eventId);
 }
 
-parentPort.on('message', message => {
+parentPort.on('message', async message => {
     const { id, action, payload } = message || {};
     try {
         let result;
@@ -340,6 +419,7 @@ parentPort.on('message', message => {
         else if (action === 'completeProjections') {
             const items = Array.isArray(payload?.items) ? payload.items : [];
             result = { updated: completeProjectionsTransaction(items) };
+            compactProjectedState();
         }
         else if (action === 'failProjection') {
             failProjectionStatement.run(
@@ -357,14 +437,22 @@ parentPort.on('message', message => {
         else if (action === 'markProjected') {
             const eventIds = [...new Set((payload?.eventIds || []).filter(Boolean))];
             result = { updated: markProjectedTransaction(eventIds) };
+            compactProjectedState();
         }
-        else if (action === 'countEvents') result = eventCount;
+        else if (action === 'countEvents') result = metadata.count();
         else if (action === 'snapshot') result = snapshot();
-        else if (action === 'prune') result = prune(payload.before);
+        else if (action === 'prune') {
+            const job = prune(payload.before);
+            pruneJobs.add(job);
+            try { result = await job; } finally { pruneJobs.delete(job); }
+        }
         else if (action === 'checkpoint') {
             db.pragma('wal_checkpoint(TRUNCATE)');
             result = snapshot();
         } else if (action === 'close') {
+            await Promise.all(pruneJobs);
+            closing = true;
+            if (compactScheduled) clearImmediate(compactScheduled);
             db.pragma('wal_checkpoint(TRUNCATE)');
             db.close();
             result = true;
