@@ -429,11 +429,11 @@ const apiPotluckPlugin = {
      * 钩子函数
      */
     hooks: {
-        async onUnaryResponse({ requestId, nativeResponse, clientResponse }) {
+        async onUnaryResponse({ requestId, nativeResponse, clientResponse, usageAttempt }) {
             if (!requestId) return;
             pendingUsage.set(requestId, mergeAttemptUsage(
                 pendingUsage.get(requestId),
-                extractUsage(nativeResponse, clientResponse)
+                extractUsage(nativeResponse, clientResponse), usageAttempt
             ));
         },
 

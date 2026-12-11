@@ -834,9 +834,9 @@ const requestAuditPlugin = {
             scheduleExecutionRawCapture();
         },
 
-        async onUnaryResponse({ requestId, nativeResponse, clientResponse }) {
+        async onUnaryResponse({ requestId, nativeResponse, clientResponse, usageAttempt }) {
             if (!enabled || !acceptingAuditContext || !requestId) return;
-            setPendingUsage(requestId, extractUsage(nativeResponse, clientResponse));
+            setPendingUsage(requestId, extractUsage(nativeResponse, clientResponse), usageAttempt);
             observeImageResult(requestId, nativeResponse, clientResponse);
         },
 

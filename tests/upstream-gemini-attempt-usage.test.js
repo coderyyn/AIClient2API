@@ -339,3 +339,32 @@ test('orphaned model usage attempts expire after ten minutes', async () => {
         expect((await getStats()).summary.requestCount).toBe(0);
     } finally { jest.useRealTimers(); }
 });
+
+
+test.each([['direct',15],['runtime',15],['direct',null],['runtime',null]])('Codex unary %s usage=%s keeps failed usage and bills only the successful attempt',async (mode,lastTotal)=>{
+    resetStats();incrementUsage.mockClear();
+    const requestId=`codex-unary-${mode}`,provider='openai-codex-oauth';
+    const store={append:jest.fn(),cleanup:jest.fn()};
+    await auditPlugin.init({REQUEST_AUDIT_ENABLED:true,REQUEST_AUDIT_ANALYZER_ENABLED:false,_requestAuditStore:store});
+    const published=[],bridge=new RuntimeHookBridge({send:event=>published.push(event)});
+    const invoke=async(name,context)=>{
+        if(mode==='runtime')await bridge.handle(name,context);
+        else for(const plugin of [potluckPlugin,auditPlugin,accountPlugin])await plugin.hooks[name]?.(context);
+    };
+    const attempt=(id,status,sequence)=>({attemptId:id,status,sequence,isStream:false,toProvider:provider,fromProvider:provider,providerUuid:`account-${id}`,accountIdentity:`account-${id}`,accountEmail:`${id.toLowerCase()}@example.invalid`,model:'gpt-6-sol'});
+    const first=attempt('A','error',1),last={...attempt('B','success',2),usageKnown:lastTotal!=null};
+    await invoke('onStreamChunk',{requestId,nativeChunk:{usage:{input_tokens:6,output_tokens:3,total_tokens:9}},usageAttempt:first});
+    await invoke('onUnaryResponse',{requestId,nativeResponse:lastTotal==null?{}:{usage:{input_tokens:10,output_tokens:5,total_tokens:15}},usageAttempt:last});
+    const context={requestId,_monitorRequestId:requestId,_requestAuditLifecycle:true,model:'gpt-6-sol',toProvider:provider,providerUuid:'account-B',accountIdentity:'account-B',accountEmail:'b@example.invalid',potluckApiKey:'test-fixture-key',isStream:false,processedRequestBody:{model:'gpt-6-sol'},requestAttempts:[{...first,providerType:provider,stream:false},{...last,providerType:provider,stream:false}],response:{httpStatus:200,completed:true}};
+    await invoke('onContentGenerated',context);await invoke('onRequestCompleted',context);
+    if(mode==='runtime')for(const event of JSON.parse(JSON.stringify(published)))for(const plugin of [potluckPlugin,auditPlugin,accountPlugin])await plugin.hooks[event.hookName]?.(event.args[0]);
+    await auditPlugin.destroy();
+    expect(incrementUsage).toHaveBeenCalledTimes(1);expect(incrementUsage.mock.calls[0][3]?.totalTokens || 0).toBe(lastTotal||0);
+    expect(incrementUsage.mock.calls[0][5].providerUuid).toBe('account-B');
+    expect(store.append.mock.calls[0][0].attempts[0].usage.totalTokens).toBe(9);
+    if(lastTotal==null)expect(store.append.mock.calls[0][0].attempts[1]).not.toHaveProperty('usage');
+    else expect(store.append.mock.calls[0][0].attempts[1].usage.totalTokens).toBe(lastTotal);
+    const stats=await getStats();expect(stats.summary.totalTokens).toBe(9+(lastTotal||0));expect(stats.summary.requestCount).toBe(1);
+    expect(stats.accounts[`${provider}:a@example.invalid`].summary.totalTokens).toBe(9);
+    expect(stats.accounts[`${provider}:b@example.invalid`].summary.totalTokens).toBe(lastTotal||0);
+});

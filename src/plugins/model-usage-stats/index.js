@@ -63,7 +63,7 @@ async function finalizeAttempts(config, attempts) {
             model: attempt.model, provider: attempt.toProvider,
             providerUuid: attempt.providerUuid, providerName: attempt.providerName,
             accountIdentity: attempt.accountIdentity, accountEmail: attempt.accountEmail,
-            fromProvider: attempt.fromProvider, isStream: true,
+            fromProvider: attempt.fromProvider, isStream: attempt.isStream ?? true,
             requestCounts: {
                 global: countOnce('global'),
                 provider: countOnce(`provider:${attempt.toProvider}`),
@@ -144,7 +144,11 @@ const modelUsageStatsPlugin = {
     staticPaths: ['model-usage-stats.html'],
 
     hooks: {
-        async onUnaryResponse({ requestId, model, fromProvider, toProvider, providerUuid, providerName, accountIdentity, accountEmail, nativeResponse, clientResponse }) {
+        async onUnaryResponse({ requestId, model, fromProvider, toProvider, providerUuid, providerName, accountIdentity, accountEmail, nativeResponse, clientResponse, usageAttempt }) {
+            if (usageAttempt?.attemptId) {
+                await modelUsageStatsPlugin.hooks.onStreamChunk({ requestId, nativeChunk: nativeResponse, chunkToSend: clientResponse, usageAttempt });
+                return;
+            }
             recordUnaryUsage({
                 requestId,
                 model,

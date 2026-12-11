@@ -345,8 +345,8 @@ export class RuntimeHookBridge {
             const usage = extractUsage(context.nativeResponse, context.clientResponse);
             const current = this.pending.get(requestId) || { metadata: {}, usage: {}, hasImage: false };
             this._rememberPending(requestId, {
+                ...mergeAttemptUsage(current, usage, context.usageAttempt),
                 metadata: { ...current.metadata, ...compactMetadata(context) },
-                usage: mergeUsage(current.usage, usage),
                 hasImage: current.hasImage || containsImage(context.nativeResponse) || containsImage(context.clientResponse)
             });
             return;

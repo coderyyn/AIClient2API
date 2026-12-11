@@ -1,0 +1,134 @@
+import { StringDecoder } from 'node:string_decoder';
+import requestContext from '../utils/context.js';
+import { REQUEST_ROUTING_MODE } from './request-abort.js';
+
+export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
+const BUDGET_MS = 110000;
+
+// Fail closed: only self-contained text turns can be sent to another account.
+export function isReplayableText(body) {
+    if (!body || body.stream === true || body.tools !== undefined || body.functions !== undefined
+        || body.tool_choice !== undefined || body.function_call !== undefined
+        || body.previous_response_id || body.conversation || body.resume || body.turn_state
+        || body.audio || body.modalities || body.attachments
+        || Object.keys(body._codexFingerprintContext?.inboundCodexHeaders || {}).some(k => k.toLowerCase() === 'x-codex-turn-state')) return false;
+    const content = value => typeof value === 'string' || (Array.isArray(value) && value.every(part =>
+        part && ['text', 'input_text'].includes(part.type) && typeof part.text === 'string'));
+    const messages = body.input ?? body.messages;
+    return typeof messages === 'string' || (Array.isArray(messages) && messages.length > 0
+        && messages.every(item => item && ['user', 'assistant', 'system', 'developer'].includes(item.role)
+            && (!item.type || item.type === 'message') && !item.tool_calls && !item.function_call && !item.tool_call_id && !item.call_id && !item.tool_use_id
+            && content(item.content)));
+}
+
+export function getNoContentPolicy(body, config, imageEdit) {
+    if (body[NO_CONTENT_POLICY]) return body[NO_CONTENT_POLICY];
+    const mode = body[REQUEST_ROUTING_MODE] ?? config.potluckKeyData?.routingMode;
+    if (imageEdit || mode !== 'pool' || !String(config.MODEL_PROVIDER || '').startsWith('openai-codex-oauth')
+        || !isReplayableText(body)) return null;
+    const timeout = Number(config.CODEX_NO_CONTENT_TIMEOUT_MS ?? process.env.CODEX_NO_CONTENT_TIMEOUT_MS);
+    const edge = requestContext.get('edgeAdmissionLease');
+    const edgeWaitMs = edge?.verified === true ? Math.max(0, Number(edge.waitedMs) || 0) : 0;
+    const policy = { startedAt: (requestContext.get('requestEnteredAt') ?? performance.now()) - edgeWaitMs,
+        timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 45000, sends: 0, retried: false };
+    Object.defineProperty(body, NO_CONTENT_POLICY, { value: policy });
+    return policy;
+}
+
+export const remainingNoContentBudget = policy => BUDGET_MS - (performance.now() - policy.startedAt);
+export function noContentError(reason, retry = true) {
+    return Object.assign(new Error(`Codex produced no usable content: ${reason}`), {
+        code: reason === 'timeout' ? 'CODEX_NO_CONTENT_TIMEOUT' : 'CODEX_NO_CONTENT',
+        status: 504, statusCode: 504, noContentReason: reason, isCodexNoContent: true,
+        skipErrorCount: true, skipRetry: true, shouldSwitchCredential: retry
+    });
+}
+
+// Keep the original SSE string for the existing aggregation/repair parser.
+// This observer owns only progress, replay safety, and the attempt timeout.
+export async function readObservedCodexResponse(send, config, policy, attempt, requestSignal) {
+    const remaining = remainingNoContentBudget(policy);
+    if (policy.sends >= 2 || remaining <= 0 || (policy.sends > 0 && remaining < policy.timeoutMs)) {
+        throw noContentError('attempt_budget', false);
+    }
+    policy.sends++;
+    const controller = new AbortController();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
+    const started = performance.now();
+    let timer, stream, response, timedOut = false, text = '', pending = '';
+    let valid = false, unsafe = false, terminal = false, failedTerminal = false;
+    const disarm = () => clearTimeout(timer);
+    const effective = () => {
+        if (!valid) attempt.ttftMs = performance.now() - started;
+        valid = true; disarm();
+    };
+    const inspectPart = part => {
+        if (!part) return;
+        if (part.type === 'output_text' || part.type === 'text') { if (part.text) effective(); }
+        else if (part.type === 'refusal') { if (part.refusal) effective(); }
+        else { unsafe = true; disarm(); }
+    };
+    const inspectItem = item => {
+        if (!item) return;
+        if (item.type === 'message') (item.content || []).forEach(inspectPart);
+        else if (item.type === 'reasoning') attempt.reasoningProgress = true;
+        else { unsafe = true; disarm(); }
+    };
+    const observe = line => {
+        const raw = line.trim().replace(/^data:\s?/, '');
+        if (!raw || raw === '[DONE]' || line.startsWith(':') || /^(event|id|retry):/.test(line)) return;
+        let event;
+        try { event = JSON.parse(raw); } catch { unsafe = true; disarm(); return; }
+        const type = event.type || '';
+        const usage = event.response?.usage;
+        if (usage && ['input_tokens','output_tokens','total_tokens'].some(k => typeof usage[k] === 'number' && Number.isFinite(usage[k]) && usage[k] >= 0)) attempt.usage = usage;
+        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
+        else if (type === 'response.output_text.done') { if (event.text) effective(); }
+        else if (type === 'response.refusal.done') { if (event.refusal) effective(); }
+        else if (type.startsWith('response.reasoning')) attempt.reasoningProgress = true;
+        else if (['response.output_item.added', 'response.output_item.done'].includes(type)) inspectItem(event.item);
+        else if (['response.content_part.added', 'response.content_part.done'].includes(type)) inspectPart(event.part);
+        else if (['response.created', 'response.in_progress', 'response.queued', 'response.completed', 'response.failed', 'response.incomplete', 'error'].includes(type)) {
+            (event.response?.output || []).forEach(inspectItem);
+            if (type === 'response.completed') terminal = true;
+            if (['response.failed','response.incomplete','error'].includes(type)) failedTerminal = true;
+        } else { unsafe = true; disarm(); }
+    };
+    timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(noContentError('timeout'));
+        stream?.destroy?.(noContentError('timeout'));
+    }, Math.min(policy.timeoutMs, remainingNoContentBudget(policy)));
+    try {
+        response = await send({ ...config, responseType: 'stream', signal });
+        stream = response.data;
+        if (signal.aborted) { stream?.destroy?.(); throw signal.reason || noContentError('timeout'); }
+        const decoder = new StringDecoder('utf8');
+        const consume = chunk => {
+            text += chunk; pending += chunk;
+            let end;
+            while ((end = pending.indexOf('\n')) >= 0) {
+                observe(pending.slice(0, end)); pending = pending.slice(end + 1);
+            }
+        };
+        if (stream?.[Symbol.asyncIterator]) {
+            for await (const chunk of stream) consume(typeof chunk === 'string' ? chunk : decoder.write(chunk));
+            consume(decoder.end());
+        } else consume(typeof stream === 'string' ? stream : String(stream));
+        if (pending.trim()) observe(pending);
+        if (!valid && !unsafe && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
+        return { ...response, data: text };
+    } catch (error) {
+        // A received terminal error takes precedence over the empty-output
+        // policy; let the original parser preserve quota/auth/error semantics.
+        if (timedOut && failedTerminal && !requestSignal?.aborted) return { ...response, data:text };
+        if (timedOut && !requestSignal?.aborted) error = noContentError('timeout');
+        if (valid || unsafe) { error.skipRetry = true; error.shouldSwitchCredential = false; }
+        throw error;
+    } finally {
+        disarm();
+        attempt.noContentReason = failedTerminal ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
+        attempt.replayDisabled = unsafe;
+        policy.hasContent = valid; policy.replayDisabled = unsafe;
+    }
+}

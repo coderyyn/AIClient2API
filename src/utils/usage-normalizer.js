@@ -87,6 +87,7 @@ export function mergeAttemptUsage(state = {}, usage, attempt = null) {
         attemptId: attempt.attemptId,
         sequence: attempt.sequence,
         status: attempt.status,
+        ...(typeof attempt.isStream === 'boolean' ? {isStream:attempt.isStream} : {}),
         providerUuid: attempt.providerUuid,
         providerName: attempt.providerName,
         accountIdentity: attempt.accountIdentity,
@@ -94,7 +95,10 @@ export function mergeAttemptUsage(state = {}, usage, attempt = null) {
         model: attempt.model,
         toProvider: attempt.toProvider,
         fromProvider: attempt.fromProvider,
-        usage: mergeUsage(previous.usage, usage)
+        ...(attempt.usageKnown === false
+            ? (previous.usage ? {usage:previous.usage} : {})
+            : {usage:mergeUsage(previous.usage, usage)}),
+        ...(typeof attempt.usageKnown === 'boolean' ? {usageKnown:attempt.usageKnown} : {})
     };
     if (index < 0) attempts.push(entry);
     else attempts[index] = entry;

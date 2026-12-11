@@ -1,3 +1,4 @@
+import { NO_CONTENT_POLICY, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { StringDecoder } from 'node:string_decoder';
 import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
@@ -26,7 +27,7 @@ import {
     extractOriginalCodexWindowNumber
 } from '../providers/openai/codex-fingerprint.js';
 import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../providers/openai/codex-turn-state.js';
-import { beginRequestAttempt, finishRequestAttempt, getSuccessfulOutboundModel } from './request-attempts.js';
+import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
@@ -3020,6 +3021,28 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 }
 
 
+function unaryNoContentUsageAttempt(body, fields, attempt = getRequestAttempts(body).at(-1)) {
+    if (!attempt) return null;
+    return { ...fields, attemptId: attempt.attemptId, sequence: getRequestAttempts(body).indexOf(attempt) + 1,
+        status: attempt.status, isStream: false, usageKnown: Boolean(attempt.usage), providerUuid: attempt.providerUuid || fields.pooluuid,
+        providerName: fields.customName };
+}
+
+async function meterNoContentAttempts(body, config, fields) {
+    const requestId = getPluginHookRequestId(config);
+    if (!requestId) return;
+    for (const attempt of getRequestAttempts(body)) {
+        if (!attempt.usage || attempt.noContentMetered || attempt.status === 'success') continue;
+        attempt.noContentMetered = true;
+        try {
+            await getPluginManager().executeHook('onStreamChunk', {
+                requestId, nativeChunk: { usage: attempt.usage }, chunkToSend: null,
+                usageAttempt: unaryNoContentUsageAttempt(body, fields, attempt), ...fields
+            });
+        } catch {}
+    }
+}
+
 export async function handleUnaryRequest(res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext = null, accountIdentity = null, accountEmail = null) {
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
@@ -3117,6 +3140,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             );
         }
 
+        // Preserve known failed-attempt usage before the successful attempt selects billing.
+        if (requestBody[NO_CONTENT_POLICY]) await meterNoContentAttempts(requestBody, CONFIG, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
         // 监控钩子：非流式响应
         const hookRequestId = getPluginHookRequestId(CONFIG);
         if (hookRequestId) {
@@ -3125,6 +3150,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 await pluginManager.executeHook('onUnaryResponse', {
                     nativeResponse,
                     clientResponse,
+                    ...(requestBody[NO_CONTENT_POLICY] ? { usageAttempt: unaryNoContentUsageAttempt(requestBody, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail }) } : {}),
                     fromProvider,
                     toProvider,
                     providerUuid: pooluuid,
@@ -3154,6 +3180,48 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             status: abortSignal.aborted ? 'client_aborted' : 'error',
             ...requestAttemptFailureFields(error)
         });
+        const noContentPolicy = requestBody[NO_CONTENT_POLICY];
+        if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+            error.skipRetry = true;
+            error.shouldSwitchCredential = false;
+        }
+        if (error.isCodexNoContent) {
+            await meterNoContentAttempts(requestBody, CONFIG, { model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
+            if (!abortSignal.aborted && error.shouldSwitchCredential && !noContentPolicy.retried
+                && noContentPolicy.sends < 2 && remainingNoContentBudget(noContentPolicy) >= noContentPolicy.timeoutMs) {
+                noContentPolicy.retried = true;
+                await releaseAccountSlotOnce();
+                try {
+                    throwIfRequestAborted(abortSignal);
+                    const { getCodexNoContentAlternative } = await import('../services/service-manager.js');
+                    const result = await getCodexNoContentAlternative(CONFIG, model, {
+                        providerType: toProvider, providerUuid: pooluuid, signal: abortSignal,
+                        allowExpiredDeadline: error.noContentReason === 'timeout'
+                    });
+                    if (abortSignal.aborted) {
+                        await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
+                        throw requestAbortedError(abortSignal);
+                    }
+                    if (remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                        await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
+                        throw noContentError('attempt_budget', false);
+                    }
+                    getRequestAttempts(requestBody).at(-1).noContentRetryResult = 'switched';
+                    return await handleUnaryRequest(res, result.service, model, requestBody, fromProvider, toProvider,
+                        PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, result.uuid,
+                        result.serviceConfig?.customName, retryContext, result.serviceConfig?.codexAccountKey,
+                        result.serviceConfig?.codexEmail);
+                } catch (selectionError) {
+                    error = selectionError;
+                    getRequestAttempts(requestBody).at(-1).noContentRetryResult = selectionError.noContentReason || 'cancelled';
+                }
+            }
+            if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
+            const response = createErrorResponse(error, fromProvider);
+            await handleUnifiedResponse(res, JSON.stringify(response), false, getNumericHttpStatus(error) ?? 504);
+            return;
+        }
+        if (noContentPolicy) await meterNoContentAttempts(requestBody, CONFIG, { model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
         // The Codex adapter still returns 499 to its caller; retain any known
         // upstream failure solely for the account-state updates below.
         error = error.providerFailure || error;
@@ -3261,7 +3329,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerPoolManager?.recordAntigravityRoutingEvent?.('retrySuppressed');
             logger.warn(`[Retry] Upstream attempt cap (${getMaxUpstreamAttempts(CONFIG, error, retryBudgetModel)}) reached for ${toProvider}/${model}; not switching credential again.`);
         }
-        const shouldSwitchNow = shouldAttemptCredentialSwitch({
+        const shouldSwitchNow = !error.skipRetry && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,

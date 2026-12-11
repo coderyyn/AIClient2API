@@ -1,0 +1,197 @@
+import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { jest } from '@jest/globals';
+import axios from 'axios';
+import { getPluginManager } from '../src/core/plugin-manager.js';
+import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.js';
+import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
+import { REQUEST_ABORT_SIGNAL } from '../src/runtime/request-abort.js';
+import { CodexApiService } from '../src/providers/openai/codex-core.js';
+import requestContext from '../src/utils/context.js';
+import { handleUnaryRequest } from '../src/utils/common.js';
+import { getRequestAttempts } from '../src/utils/request-attempts.js';
+import { getNoContentPolicy, NO_CONTENT_POLICY, isReplayableText, readObservedCodexResponse } from '../src/runtime/codex-no-content.js';
+import { getCodexNoContentAlternative } from '../src/services/service-manager.js';
+jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager:()=>({executeHook:mockExecuteHook}) }));
+const mockExecuteHook=jest.fn();
+jest.mock('axios', () => ({ request: jest.fn() }));
+jest.mock('../src/utils/logger.js', () => ({ __esModule:true, default:{info:jest.fn(),warn:jest.fn(),error:jest.fn(),debug:jest.fn()} }));
+jest.mock('../src/auth/oauth-handlers.js', () => ({ refreshCodexTokensWithRetry:jest.fn() }));
+jest.mock('../src/services/service-manager.js', () => ({ getProviderPoolManager:()=>null, getCodexNoContentAlternative:jest.fn() }));
+jest.mock('../src/utils/proxy-utils.js', () => ({configureTLSSidecar:jest.fn(c=>c),isTLSSidecarEnabledForProvider:()=>false,getProxyConfigForProvider:()=>null}));
+const services=[];
+const config={MODEL_PROVIDER:'openai-codex-oauth',potluckKeyData:{routingMode:'pool',queueTimeoutMs:40000},CODEX_NO_CONTENT_TIMEOUT_MS:25};
+function service(uuid='a', extra={}) { const s=new CodexApiService({...config,uuid,...extra});s.isInitialized=true;s.accessToken='offline';s.isExpiryDateNear=()=>false;services.push(s);return s; }
+const frame=e=>'data: '+JSON.stringify(e)+'\r\n\r\n';
+const completed=(output=[])=>({type:'response.completed',response:{status:'completed',model:'gpt-6-sol',output}});
+const text=()=>completed([{type:'message',role:'assistant',content:[{type:'output_text',text:'你好'}]}]);
+const response=(events)=>({status:200,data:Readable.from(events.map(frame))});
+afterEach(()=>{services.splice(0).forEach(s=>s.stopCacheCleanup());axios.request.mockReset();getCodexNoContentAlternative.mockReset();mockExecuteHook.mockReset();});
+
+test.each([
+ {input:'hello',tools:[]},{input:'hello',previous_response_id:'x'},
+ {input:[{type:'function_call_output',call_id:'x',output:'x'}]},
+ {messages:[{role:'assistant',content:'x',tool_calls:[]}]},
+ {input:[{role:'user',content:[{type:'input_image',image_url:'offline'}]}]},
+ {input:[{role:'user',content:[{type:'input_audio',data:'offline'}]}]}
+])('excludes unsafe request %j',body=>expect(isReplayableText(body)).toBe(false));
+
+test('first timeout aborts only transport, awaits reader exit, releases account then switches once',async()=>requestContext.run({requestEnteredAt:performance.now(),providerQueueDeadlineAt:Date.now()-5000},async()=>{
+ const body={input:'offline'},events=[];let transport;
+ axios.request.mockImplementationOnce(async c=>{transport=c.signal;return {status:200,data:new Readable({read(){},destroy(err,cb){events.push('transport_exit');cb(err);}})};})
+  .mockResolvedValueOnce(response([text()]));
+ const releaseAccountSlot=jest.fn(async(t,id)=>events.push('release:'+id));
+ const manager={releaseAccountSlot,markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn()};
+ getCodexNoContentAlternative.mockImplementation(async()=>{events.push('select');expect(transport.aborted).toBe(true);return {service:service('b'),uuid:'b',serviceConfig:{codexAccountKey:'other'}};});
+ const res=Object.assign(new EventEmitter(),{writableEnded:false,headersSent:false,setHeader(){},writeHead(status){this.status=status},end(s){this.body=s;this.writableEnded=true}});
+ await handleUnaryRequest(res,service(),'gpt-6-sol',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config},'first');
+ expect(axios.request).toHaveBeenCalledTimes(2);expect(events.slice(0,3)).toEqual(['transport_exit','release:a','select']);
+ expect(releaseAccountSlot.mock.calls.map(x=>x[1])).toEqual(['a','b']);expect(manager.markProviderUnhealthy).not.toHaveBeenCalled();
+ expect(getRequestAttempts(body).map(x=>x.status)).toEqual(['error','success']);expect(res.status).toBe(200);
+}));
+
+test('UTF8 split chunks, CRLF and a final frame keep original aggregation',async()=>{
+ const bytes=Buffer.from(frame({type:'response.output_item.added',item:{id:'i',type:'message',role:'assistant'}})+frame({type:'response.output_text.delta',item_id:'i',delta:'你好'})+frame(completed([])).trimEnd());
+ axios.request.mockResolvedValue({status:200,data:Readable.from([...bytes].map(x=>Buffer.from([x])))});
+ const result=await service().generateContent('gpt-6-sol',{input:'offline'});
+ expect(result.response.output[0].content[0].text).toBe('你好');
+});
+
+test.each(['response.failed','response.incomplete'])('valid text followed by %s never replays',async type=>{
+ const body={input:'offline'};axios.request.mockResolvedValue(response([{type:'response.output_text.delta',item_id:'i',delta:'visible'}, {type,response:{error:{code:'server_error',message:'offline failure'},incomplete_details:{reason:'server_error'}}}]));
+ await expect(service().generateContent('gpt-6-sol',body)).rejects.toMatchObject({skipRetry:true,shouldSwitchCredential:false});expect(axios.request).toHaveBeenCalledTimes(1);
+});
+
+test('reasoning-only completed is an explicit empty error with known usage',async()=>{
+ const body={input:'offline'};const end=completed([{type:'reasoning',summary:[]}]);end.response.usage={input_tokens:7,output_tokens:2,total_tokens:9};axios.request.mockResolvedValue(response([end]));
+ await expect(service().generateContent('gpt-6-sol',body)).rejects.toMatchObject({isCodexNoContent:true,noContentReason:'completed_empty',skipErrorCount:true});
+ expect(getRequestAttempts(body)[0]).toMatchObject({reasoningProgress:true,usage:end.response.usage});
+});
+
+test.each(['function_call','image_generation_call','future_item'])('%s disables replay permanently',async type=>{
+ const body={input:'offline'};axios.request.mockResolvedValue(response([{type:'response.output_item.added',item:{type,id:'i'}},completed([])]));
+ await service().generateContent('gpt-6-sol',body);expect(body[NO_CONTENT_POLICY].replayDisabled).toBe(true);
+});
+
+test('refusal is effective content and disarms no-content deadline',async()=>{
+ const body={input:'offline'};axios.request.mockResolvedValue(response([completed([{type:'message',content:[{type:'refusal',refusal:'cannot'}]}])]));
+ await service().generateContent('gpt-6-sol',body);expect(getRequestAttempts(body)[0].ttftMs).toBeGreaterThanOrEqual(0);
+});
+
+test('initial queue time consumes monotonic 110s budget; no send with insufficient second-attempt time',async()=>requestContext.run({requestEnteredAt:performance.now()-110001},async()=>{
+ axios.request.mockResolvedValue(response([text()]));await expect(service().generateContent('gpt-6-sol',{input:'offline'})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(axios.request).not.toHaveBeenCalled();
+}));
+
+test('nested rejected-field and overload retries cannot send a third request',async()=>{
+ const body={input:'offline',temperature:1};axios.request.mockRejectedValue(Object.assign(new Error('overloaded'),{isCodexOverload:true,response:{status:503}}));
+ await expect(service('a',{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-sol',body)).rejects.toMatchObject({skipRetry:true});expect(axios.request).toHaveBeenCalledTimes(2);
+});
+
+test('content can run beyond no-content budget without a hard cutoff',async()=>{
+ const policy={startedAt:performance.now()-109950,timeoutMs:20,sends:0};const attempt={};
+ const send=async()=>({data:Readable.from((async function*(){yield frame({type:'response.output_text.delta',delta:'yes'});await new Promise(r=>setTimeout(r,70));yield frame(text());})())});
+ await expect(readObservedCodexResponse(send,{},policy,attempt)).resolves.toBeDefined();expect(policy.hasContent).toBe(true);
+});
+
+
+function responseObject() { return Object.assign(new EventEmitter(),{writableEnded:false,headersSent:false,setHeader(){},writeHead(status){this.status=status},end(s){this.body=s;this.writableEnded=true}}); }
+test('failed usage is retained, success selects its own billing usage, and no success hook is forged',async()=>requestContext.run({},async()=>{
+ const body={input:'offline'},first=completed([]),second=text();first.response.usage={input_tokens:7,output_tokens:2,total_tokens:9};second.response.usage={input_tokens:10,output_tokens:5,total_tokens:15};
+ axios.request.mockResolvedValueOnce(response([first])).mockResolvedValueOnce(response([second]));
+ getCodexNoContentAlternative.mockResolvedValue({service:service('b'),uuid:'b',serviceConfig:{codexAccountKey:'other'}});
+ const manager={releaseAccountSlot:jest.fn(),markProviderRequestSucceeded:jest.fn()};
+ await handleUnaryRequest(responseObject(),service(),'gpt-6-sol',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:{...config,_monitorRequestId:'offline-meter'}});
+ const hooks=mockExecuteHook.mock.calls.filter(([name])=>['onStreamChunk','onUnaryResponse'].includes(name));
+ expect(hooks.map(x=>x[0])).toEqual(['onStreamChunk','onUnaryResponse']);
+ let state={};for(const [name,args] of hooks) state=mergeAttemptUsage(state,extractUsage(args.nativeChunk||args.nativeResponse),args.usageAttempt);
+ expect(state.usage.totalTokens).toBe(15);expect(state.usageAttempts.map(a=>a.usage.totalTokens)).toEqual([9,15]);expect(state.usageAttempts.map(a=>a.status)).toEqual(['error','success']);
+}));
+
+test.each(['waiting','selection','second'])('external cancellation during %s stops further sends and releases owned slots once',async phase=>requestContext.run({},async()=>{
+ const controller=new AbortController(),body={input:'offline',[REQUEST_ABORT_SIGNAL]:controller.signal};
+ if(phase==='waiting') axios.request.mockImplementation(async c=>{const data=new Readable({read(){}});setTimeout(()=>controller.abort(),5);c.signal.addEventListener('abort',()=>data.destroy(new Error('cancel')),{once:true});return {data};});
+ else {axios.request.mockResolvedValueOnce(response([completed([])]));
+ getCodexNoContentAlternative.mockImplementation(async()=>{if(phase==='selection'){controller.abort();throw new Error('cancel');}return {service:service('b'),uuid:'b',serviceConfig:{codexAccountKey:'other'}};});
+ if(phase==='second')axios.request.mockImplementationOnce(async()=>response([completed([])])).mockImplementationOnce(async c=>{controller.abort();throw new Error('cancel');});}
+ const manager={releaseAccountSlot:jest.fn(),markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn()};
+ await handleUnaryRequest(responseObject(),service(),'gpt-6-sol',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config});
+ expect(axios.request.mock.calls.length).toBeLessThanOrEqual(phase==='second'?2:1);
+ const released=manager.releaseAccountSlot.mock.calls.map(x=>x[1]);expect(new Set(released).size).toBe(released.length);
+}));
+
+test('no immediately idle account returns explicit error without an extra upstream call',async()=>requestContext.run({},async()=>{
+ axios.request.mockResolvedValueOnce(response([completed([])]));getCodexNoContentAlternative.mockRejectedValue(Object.assign(new Error('no immediate account'),{status:504,noContentReason:'no_immediate_account'}));
+ const res=responseObject(),body={input:'offline'},manager={releaseAccountSlot:jest.fn()};
+ await handleUnaryRequest(res,service(),'gpt-6-sol',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config});
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(res.status).toBe(504);expect(getRequestAttempts(body)[0].noContentRetryResult).toBe('no_immediate_account');
+}));
+
+
+test('default 45s no-content timer can fire after a 40s queue deadline without aborting the request',async()=>{
+ jest.useFakeTimers();
+ try {
+  const external=new AbortController(),body={input:'offline'};
+  const policy=getNoContentPolicy(body,{...config,CODEX_NO_CONTENT_TIMEOUT_MS:undefined});expect(policy.timeoutMs).toBe(45000);
+  const queueDeadline=Date.now()+40000,attempt={};
+  const result=readObservedCodexResponse(async()=>({data:new Readable({read(){}})}),{},policy,attempt,external.signal).catch(e=>e);
+  await jest.advanceTimersByTimeAsync(45001);
+  expect(Date.now()).toBeGreaterThan(queueDeadline);expect(await result).toMatchObject({code:'CODEX_NO_CONTENT_TIMEOUT',shouldSwitchCredential:true});expect(external.signal.aborted).toBe(false);
+ } finally {jest.useRealTimers();}
+});
+
+test('runtime bridge retains failed and successful unary attempt usage and serializes only success for billing',async()=>{
+ const published=[],bridge=new RuntimeHookBridge({send:e=>published.push(e)}),requestId='offline-runtime-unary';
+ const failed={attemptId:'a',sequence:1,status:'error',toProvider:'openai-codex-oauth',providerUuid:'a',isStream:false};
+ await bridge.handle('onStreamChunk',{requestId,nativeChunk:{usage:{input_tokens:6,output_tokens:3,total_tokens:9}},usageAttempt:failed});
+ await bridge.handle('onUnaryResponse',{requestId,nativeResponse:{usage:{input_tokens:10,output_tokens:5,total_tokens:15}},usageAttempt:{...failed,attemptId:'b',sequence:2,status:'success',providerUuid:'b'}});
+ await bridge.handle('onRequestCompleted',{requestId,_requestAuditLifecycle:true});
+ const context=JSON.parse(JSON.stringify(published[0])).args[0];expect(context._runtimeUsage.total_tokens).toBe(15);
+ expect(context._runtimeUsageAttempts.map(a=>[a.status,a.usage.totalTokens,a.isStream])).toEqual([['error',9,false],['success',15,false]]);
+});
+
+test('rejected max_output_tokens followed by overload still consumes no more than two sends',async()=>{
+ const body={input:'offline',max_output_tokens:100};
+ axios.request.mockRejectedValueOnce(Object.assign(new Error('Unsupported parameter: max_output_tokens'),{response:{status:400,data:{error:{param:'max_output_tokens',message:'Unsupported parameter: max_output_tokens'}}}}));
+ axios.request.mockRejectedValueOnce(Object.assign(new Error('overloaded'),{isCodexOverload:true,response:{status:503}}));
+ const s=service('a',{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0});
+ // The current sanitizer drops this field. Inject it into the prepared body
+ // to exercise the independent nested retry guard against future allowlisting.
+ const prepare=s.prepareRequestBody.bind(s);s.prepareRequestBody=async(...args)=>({...await prepare(...args),max_output_tokens:100});
+ await expect(s.generateContent('gpt-6-sol',body)).rejects.toMatchObject({skipRetry:true});
+ expect(axios.request).toHaveBeenCalledTimes(2);
+});
+
+
+test('a second attempt requires its full configured no-content window after initial queue time',async()=>{
+ const policy={startedAt:performance.now()-60000,timeoutMs:60000,sends:1};const send=jest.fn();
+ await expect(readObservedCodexResponse(send,{},policy,{})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(send).not.toHaveBeenCalled();
+});
+
+
+test('a terminal quota failure without text preserves the original terminal error instead of empty-output retry',async()=>{
+ const body={input:'offline'};axios.request.mockResolvedValue(response([{type:'response.failed',response:{error:{code:'insufficient_quota',type:'insufficient_quota',message:'offline quota failure'}}}]));
+ try {await service().generateContent('gpt-6-sol',body);throw new Error('expected failure');}catch(error){expect(error.isCodexNoContent).toBeUndefined();expect(error.message).toContain('offline quota failure');}
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(getRequestAttempts(body)[0].noContentReason).toBeNull();
+});
+
+test('reasoning-only incomplete output cannot become an empty successful unary response',async()=>{
+ axios.request.mockResolvedValue(response([{type:'response.incomplete',response:{status:'incomplete',output:[{type:'reasoning',summary:[]}],usage:{output_tokens:2}}}]));
+ await expect(service().generateContent('gpt-6-sol',{input:'offline'})).rejects.toMatchObject({isCodexNoContent:true,noContentReason:'completed_empty'});
+});
+
+
+test('verified edge admission queue time is deducted once from the entry budget',async()=>requestContext.run({requestEnteredAt:performance.now()-45000,edgeAdmissionLease:{verified:true,waitedMs:40000}},async()=>{
+ const body={input:'offline'},policy=getNoContentPolicy(body,{...config,CODEX_NO_CONTENT_TIMEOUT_MS:45000});
+ expect(performance.now()-policy.startedAt).toBeGreaterThanOrEqual(85000);policy.sends=1;
+ const send=jest.fn();await expect(readObservedCodexResponse(send,{},policy,{})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(send).not.toHaveBeenCalled();
+ expect(getNoContentPolicy(body,config)).toBe(policy);
+}));
+
+
+test('unknown unary success usage remains absent in attempt metadata instead of becoming a synthetic zero',()=>{
+ const failed={attemptId:'a',sequence:1,status:'error',usageKnown:true};
+ let state=mergeAttemptUsage({},extractUsage({usage:{total_tokens:9,input_tokens:6,output_tokens:3}}),failed);
+ state=mergeAttemptUsage(state,extractUsage({}),{attemptId:'b',sequence:2,status:'success',usageKnown:false});
+ expect(state.usageAttempts[0].usage.totalTokens).toBe(9);
+ expect(state.usageAttempts[1]).not.toHaveProperty('usage');expect(state.selectedUsageAttempt.attemptId).toBe('b');expect(state.usage).toBeUndefined();
+});

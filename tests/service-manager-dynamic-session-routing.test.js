@@ -24,6 +24,7 @@ jest.mock('../src/providers/adapter.js', () => ({
 }));
 
 import {
+    getCodexNoContentAlternative,
     getApiServiceWithFallback,
     getProviderPoolManager,
     initApiService
@@ -624,4 +625,57 @@ describe('B5 quota recovery regressions', () => {
    await jest.advanceTimersByTimeAsync(1100);expect(await pending).toBe(error);
   }finally{jest.useRealTimers();}
  });
+});
+
+
+test('no-content immediate alternative excludes every UUID of the same canonical account and keeps expired deadline', async () => {
+    const config = createConfig({ sessionId: null, providers: [provider('a', {codexAccountKey:'same'}), provider('alias', {codexAccountKey:'SAME'}), provider('b')], keyData: {queueTimeoutMs:40000} });
+    const manager = await initialize(config);
+    const store = {providerQueueDeadlineAt:Date.now()-5000,providerSelectionStarted:true};
+    await requestContext.run(store, async () => {
+        const deadline=store.providerQueueDeadlineAt;
+        const result=await getCodexNoContentAlternative(config, MODEL, {providerType,providerUuid:'a',allowExpiredDeadline:true});
+        expect(result.uuid).toBe('b');expect(store.providerQueueDeadlineAt).toBe(deadline);
+        expect(config._codexRouteResult).toMatchObject({selectedProviderUuid:'b',consistencyStatus:'consistent',actualModel:MODEL});
+        await manager.releaseAccountSlot(providerType,result.uuid);
+    });
+});
+
+test('no-content alternative cannot wait, cross provider, or downgrade when the only different account is busy', async () => {
+    const config=createConfig({sessionId:null,providers:[provider('a'),provider('b',{concurrencyLimit:1})],keyData:{queueTimeoutMs:40000}});
+    const manager=await initialize(config);
+    await requestContext.run({providerQueueDeadlineAt:Date.now()-5000},async()=>{
+        await manager.acquireSlot(providerType,MODEL,{allowedProviderUuids:['b']});
+        const started=Date.now();
+        await expect(getCodexNoContentAlternative(config,MODEL,{providerType,providerUuid:'a',allowExpiredDeadline:true})).rejects.toMatchObject({noContentReason:'no_immediate_account'});
+        expect(Date.now()-started).toBeLessThan(500);
+        await manager.releaseAccountSlot(providerType,'b');
+    });
+});
+
+
+test('completed-empty replay does not borrow the timeout-only expired deadline exception',async()=>{
+    const config=createConfig({sessionId:null,keyData:{queueTimeoutMs:40000}});await initialize(config);
+    await requestContext.run({providerQueueDeadlineAt:Date.now()-1},async()=>{
+        await expect(getCodexNoContentAlternative(config,MODEL,{providerType,providerUuid:'codex-a'})).rejects.toMatchObject({noContentReason:'queue_deadline'});
+    });
+});
+
+
+test('no-content account handoff keeps the original Key lease until request scope closes',async()=>{
+    const config=createConfig({sessionId:null,providers:[provider('a'),provider('b')],keyData:{queueTimeoutMs:40000,concurrencyLimit:1}});
+    const manager=await initialize(config),store={};
+    await requestContext.run(store,async()=>{
+        try {
+            const first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true,allowedProviderUuids:['a']});
+            const keyLease=store.potluckKeyConcurrencyLease;expect(keyLease).toBeTruthy();
+            await manager.releaseAccountSlot(providerType,first.uuid);
+            store.providerQueueDeadlineAt=Date.now()-1;
+            const next=await getCodexNoContentAlternative(config,MODEL,{providerType,providerUuid:first.uuid,allowExpiredDeadline:true});
+            expect(next.uuid).toBe('b');expect(store.potluckKeyConcurrencyLease).toBe(keyLease);
+            expect(manager.providerStatus[providerType].find(p=>p.uuid==='a').state.activeCount).toBe(0);
+            expect(manager.providerStatus[providerType].find(p=>p.uuid==='b').state.activeCount).toBe(1);
+        } finally { await closeProviderLeaseScope(store); }
+        expect(store.potluckKeyConcurrencyLease).toBeNull();
+    });
 });
