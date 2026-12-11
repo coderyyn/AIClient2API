@@ -1,3 +1,5 @@
+import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
+import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError } from '../runtime/request-abort.js';
 import { resolveCodexAffinityKey } from './codex-affinity.js';
 export { resolveCodexAffinityKey } from './codex-affinity.js';
 import { selectMixedRoute, wrapMixedService, assertAffinityProvider } from './gpt-mixed-routing.js';
@@ -492,10 +494,37 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
         preferredProviderUuid: null
     }, { forceSticky: true });
     let selectedResult;
-    try {
+    if (useAcquire && Number(config.potluckKeyData?.queueTimeoutMs) > 0) {
+        const deadlineAt = requestContext.get('providerQueueDeadlineAt')
+            ?? Date.now() + Math.min(300000, Number(config.potluckKeyData.queueTimeoutMs));
+        const waitState = () => providerPoolManager.getCodexPoolWaitState(providerType, requestedModel, poolOptions, deadlineAt);
+        selectedResult = await selectWithCodexPoolWait(async selectionOptions => {
+            const state = waitState();
+            const result = await selectFromPool({
+                ...selectionOptions,
+                excludeProviderUuids: [...new Set([
+                    ...(selectionOptions.excludeProviderUuids || []), ...state.excludedProviderUuids
+                ])]
+            });
+            // Quota exclusions must preserve the quota 429 semantics even if
+            // they remove every candidate before the normal quota filter runs.
+            if (!result && state.quotaBlockedProviderUuids?.length > 0) {
+                throw Object.assign(new Error('All Codex providers are waiting for quota recovery'), {
+                    status: 429, statusCode: 429, code: 429,
+                    details: { reason: 'CODEX_QUOTA_EXHAUSTED', candidateGroupId: null,
+                        candidateProviderCount: state.quotaBlockedProviderUuids.length,
+                        unavailableProviderCount: state.quotaBlockedProviderUuids.length }
+                });
+            }
+            return result;
+        }, {
+            ...poolOptions,
+            keyId: options.queueKey || config.potluckKeyData.id,
+            signal: getRequestAbortSignal(null, options.signal || options.abortSignal)
+        }, deadlineAt, result => providerPoolManager.releaseAccountSlot(
+            result.actualProviderType || providerType, result.config?.uuid), () => waitState().recoveryAt);
+    } else {
         selectedResult = await selectFromPool(poolOptions);
-    } catch (error) {
-        throw error;
     }
     updateCodexRoutingDiagnostics(config, {
         routingMode: 'pool',
@@ -557,7 +586,7 @@ async function acquirePotluckKeyConcurrencyLeaseIfNeeded(config, providerType, o
         });
         if(getProviderLeaseScope().closed || getProviderLeaseScope().abortController.signal.aborted){
             await lease.release();
-            throw Object.assign(new Error('Request key admission cancelled'),{status:503,code:'COORDINATION_UNAVAILABLE'});
+            throw requestAbortedError(getProviderLeaseScope().abortController.signal);
         }
         requestContext.set('potluckKeyConcurrencyLease', lease);
         requestContext.set('potluckKeyConcurrencyKeyId', keyData.id);
@@ -1352,6 +1381,9 @@ async function _resolveEffectiveRouting(config, requestedModel, options = {}) {
  */
 export async function getApiService(config, requestedModel = null, options = {}) {
     const store = requestContext.getStore();
+    const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
+    throwIfRequestAborted(signal);
+    options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
     const previousKeyLease = store.potluckKeyConcurrencyLease;
@@ -1494,6 +1526,9 @@ export async function listCodex62UltrafastModels(config, pool, service) {
  */
 export async function getApiServiceWithFallback(config, requestedModel = null, options = {}) {
     const store = requestContext.getStore();
+    const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
+    throwIfRequestAborted(signal);
+    options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
     const previousKeyLease = store.potluckKeyConcurrencyLease;

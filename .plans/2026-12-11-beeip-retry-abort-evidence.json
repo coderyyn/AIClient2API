@@ -1,0 +1,317 @@
+{
+  "review-baseline-tests.json": {
+    "suites": {
+      "passed": 0,
+      "failed": 3,
+      "skipped": 0
+    },
+    "tests": {
+      "passed": 1,
+      "failed": 26,
+      "skipped": 50
+    },
+    "failedTests": [
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility pool capacity diagnostics reset between wait turns"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility pending weighted acquire is cancelled promptly if all candidates become disabled"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility B2 long-cooldown returns promptly with original selection semantics"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility B2 free returns promptly with original selection semantics"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility B2 disabled-during-wait returns promptly with original selection semantics"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility B2 quota-during-wait returns promptly with original selection semantics"
+      },
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility B3 pool 429 with cooldown=false preserves fixed-key behavior"
+      },
+      {
+        "file": "codex-core-request-abort.test.js",
+        "name": "unary abort during upstream call finalizes the audit attempt"
+      },
+      {
+        "file": "codex-core-request-abort.test.js",
+        "name": "stream abort during upstream call finalizes the audit attempt"
+      },
+      {
+        "file": "codex-core-request-abort.test.js",
+        "name": "B4 actual Codex unary adapter retains known quota failure while reporting abort"
+      },
+      {
+        "file": "codex-core-request-abort.test.js",
+        "name": "B4 actual Codex stream adapter retains known quota failure while reporting abort"
+      },
+      {
+        "file": "codex-core-request-abort.test.js",
+        "name": "image edit abort finalizes its existing attempt"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 invalid Retry-After 0 uses configured cooldown plus jitter"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 invalid Retry-After -1 uses configured cooldown plus jitter"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 invalid Retry-After Wed, 01 Jan 2020 00:00:00 GMT uses configured cooldown plus jitter"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 invalid Retry-After undefined uses configured cooldown plus jitter"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 invalid Retry-After garbage uses configured cooldown plus jitter"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 quota reset is preserved for five days rather than capped at 300 seconds"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B4 unary preserves provider marks after disconnect"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B4 stream preserves provider marks after disconnect"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 unary pool retry obeys maxRetries"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 stream pool retry obeys maxRetries"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 unary pool retry respects exhausted upstream and time budgets"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 stream pool retry respects exhausted upstream and time budgets"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 unary releases a selected account if the retry window expired while waiting"
+      },
+      {
+        "file": "codex-request-abort-retry.test.js",
+        "name": "review regressions: cooldown and cancellation state B1 stream releases a selected account if the retry window expired while waiting"
+      }
+    ]
+  },
+  "review-weighted-baseline.json": {
+    "suites": {
+      "passed": 0,
+      "failed": 1,
+      "skipped": 0
+    },
+    "tests": {
+      "passed": 0,
+      "failed": 1,
+      "skipped": 39
+    },
+    "failedTests": [
+      {
+        "file": "service-manager-dynamic-session-routing.test.js",
+        "name": "review regressions: pool recovery feasibility pending weighted acquire is cancelled promptly if all candidates become disabled"
+      }
+    ]
+  },
+  "review-focused-tests.json": {
+    "suites": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "tests": {
+      "passed": 155,
+      "failed": 0,
+      "skipped": 0
+    },
+    "failedTests": []
+  },
+  "review-final-tests.json": {
+    "suites": {
+      "passed": 176,
+      "failed": 1,
+      "skipped": 1
+    },
+    "tests": {
+      "passed": 1639,
+      "failed": 1,
+      "skipped": 2
+    },
+    "failedTests": [
+      {
+        "file": "service-manager-provider-error-semantics.test.js",
+        "name": "provider selection error semantics keeps Gemini Key concurrency scoped to pool routing"
+      }
+    ]
+  },
+  "concurrency": {
+    "callers": 20,
+    "upstreamDelayMs": 500,
+    "windowMs": 40000,
+    "calls": 60,
+    "initialBurst": 20,
+    "retryBurst": 9
+  },
+  "baselineNote": "首次基线回放有26项失败；weighted pending用例补齐显式signal后单独在3af1fa7d重新回放，按预期提前结束断言失败。源文件均逐字节恢复后才进行最终验证。",
+  "review-final-focused-tests.json": {
+    "suites": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "tests": {
+      "passed": 163,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "review-no-wait-713-tests.json": {
+    "suites": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0
+    },
+    "tests": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 37
+    }
+  },
+  "finalValidationNote": "完整套件仅跑一次，之后追加无等待兼容门禁与本地RPM取消保护；最终源码定向163项通过，完整套件1639/1/2对应追加前源码，未复跑完整套件。",
+  "concurrencyFinal": {
+    "callers": 20,
+    "upstreamDelayMs": 500,
+    "windowMs": 40000,
+    "calls": 60,
+    "initialBurst": 20,
+    "retryBurst": 9
+  },
+  "b5Followup": {
+    "baseline": "19bc978b482e20224cd7d59d008f7d36f6b51381",
+    "baselineReplay": {
+      "suites": {
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0
+      },
+      "tests": {
+        "passed": 1,
+        "failed": 7,
+        "skipped": 39
+      },
+      "failedTests": [
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "review regressions: pool recovery feasibility B2 quota-during-wait returns promptly with original selection semantics"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 local 100 percent then 0 percent selects again"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 persisted reset-less quota marker null is reevaluated"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 persisted reset-less quota marker undefined is reevaluated"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 persisted reset-less quota marker invalid is reevaluated"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 upstream quota without reset recovers for a request one hour later"
+        },
+        {
+          "file": "service-manager-dynamic-session-routing.test.js",
+          "name": "B5 quota recovery regressions B5 slow mixed-pool selection survives transient infeasibility and returns its grant"
+        }
+      ]
+    },
+    "focused": {
+      "suites": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "tests": {
+        "passed": 170,
+        "failed": 0,
+        "skipped": 0
+      },
+      "failedTests": []
+    },
+    "final": {
+      "suites": {
+        "passed": 177,
+        "failed": 1,
+        "skipped": 1
+      },
+      "tests": {
+        "passed": 1732,
+        "failed": 1,
+        "skipped": 2
+      },
+      "failedTests": [
+        {
+          "file": "service-manager-provider-error-semantics.test.js",
+          "name": "provider selection error semantics keeps Gemini Key concurrency scoped to pool routing"
+        }
+      ]
+    },
+    "finalCommand": "npx jest tests/provider-pool- tests/runtime- tests/codex tests/api-potluck tests/potluck- tests/request-audit tests/upstream- tests/service-manager tests/image-edits-multipart.test.js --runInBand --silent",
+    "scenarios": [
+      {
+        "name": "local usage 100% -> 0% with selection snapshots cleared",
+        "before": "503",
+        "after": "selected codex-a"
+      },
+      {
+        "name": "persisted missing/null/invalid quota recovery timestamp",
+        "before": "503 in all three variants",
+        "after": "selected codex-a and healthy in all three variants"
+      },
+      {
+        "name": "upstream usage_limit_reached without reset, new request one hour later",
+        "before": "503",
+        "after": "selected codex-a; finite default recovery around 30000ms"
+      }
+    ],
+    "quotaDuringWait": {
+      "before": "503 PROVIDER_CREDENTIALS_UNAVAILABLE",
+      "after": "429 code=429 CODEX_QUOTA_EXHAUSTED"
+    },
+    "slowSelectionStub": {
+      "selectionMs": 2000,
+      "infeasibleAfterMs": 50,
+      "before": "null after 100ms eligibility abort",
+      "after": "original grant returned; one selection; no release"
+    },
+    "productionBoundary": "No production access or config migration. Historical persisted marker compatibility verified with serialized synthetic fixtures.",
+    "artifacts": "Raw Jest output was summarized here with relative filenames and removed from this checkout."
+  }
+}

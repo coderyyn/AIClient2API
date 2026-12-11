@@ -95,7 +95,7 @@ describe('PotluckKeyConcurrencyLimiter', () => {
         });
         await Promise.resolve();
         controller.abort();
-        await expect(pending).rejects.toMatchObject({ details: { reason: 'key_queue_cancelled' } });
+        await expect(pending).rejects.toMatchObject({ status: 499, code: 'REQUEST_ABORTED', details: { reason: 'request_aborted' } });
         expect(reservations.size).toBe(0);
     });
 

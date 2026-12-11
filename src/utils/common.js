@@ -41,10 +41,12 @@ import {
 } from './gemini-diagnostics.js';
 import { getCachedModelList } from '../services/model-list-cache.js';
 import { RPM_ERROR } from '../runtime/provider-rpm.js';
-import { releaseProviderLease } from '../runtime/provider-lease-scope.js';
+import { getProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { hasCodexRetryBudget } from '../providers/openai/codex-retry-policy.js';
 import { UpstreamErrorLogSampler } from './upstream-error-sampler.js';
 import { isTransientProviderJitterError } from './provider-error-classification.js';
+
+import { REQUEST_ABORT_SIGNAL, REQUEST_ROUTING_MODE, REQUEST_POOL_WAIT_ENABLED, hasConfiguredCodexPoolWait, throwIfRequestAborted, waitWithAbort, requestAbortedError } from '../runtime/request-abort.js';
 
 const upstreamErrorLogSampler = new UpstreamErrorLogSampler();
 
@@ -84,6 +86,21 @@ const DEFAULT_ANTIGRAVITY_CAPACITY_MAX_UPSTREAM_ATTEMPTS = 6;
 const DEFAULT_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS = 20;
 const DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES = 5;
 const GEMINI_MALFORMED_FUNCTION_CALL_MAX_RETRIES = 2;
+
+function accountSlotRelease(manager, providerType, uuid) {
+    let operation;
+    return () => operation ||= Promise.resolve().then(() => {
+        if (!manager || !uuid) return;
+        return (manager.releaseAccountSlot || manager.releaseSlot)?.call(manager, providerType, uuid);
+    });
+}
+
+function requestAbortSignal(retryContext) {
+    const scopeSignal = getProviderLeaseScope().abortController.signal;
+    const provided = retryContext?.abortSignal;
+    if (!provided || provided === scopeSignal) return provided || scopeSignal;
+    return AbortSignal.any([provided, scopeSignal]);
+}
 
 function throwIfGeminiResponseFailed(response, provider) {
     if (!isGeminiDiagnosticsProvider(provider)) return;
@@ -338,6 +355,7 @@ function isCodexUpstreamRateLimit(error, providerType) {
 }
 
 function getCodexGroupRateLimitWaitMs(config, error) {
+    if (hasConfiguredCodexPoolWait(config)) return 0;
     const configured = Number(config?.CODEX_GROUP_RATE_LIMIT_WAIT_MS ?? 30_000);
     const maxWaitMs = Number.isFinite(configured) ? Math.min(300_000, Math.max(0, configured)) : 30_000;
     if (maxWaitMs <= 0) return 0;
@@ -1241,7 +1259,11 @@ async function handleLocalProviderRpmFailure(error, args) {
     const { res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE,
         PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext,
         accountIdentity, accountEmail, stream } = args;
-    if (providerPoolManager?.coordination) await releaseProviderLease(toProvider, pooluuid);
+    await args.releaseAccountSlotOnce();
+    if (retryContext?.abortSignal?.aborted) {
+        recordTerminalRequestFailure(requestAbortedError(retryContext.abortSignal));
+        return;
+    }
     const excluded = [...new Set([...(retryContext?.rpmExcludedUuids || []), pooluuid].filter(Boolean))];
     requestContext.set('providerRpmExcludedUuids', excluded);
     const audit = requestContext.get('requestAudit');
@@ -1285,6 +1307,11 @@ async function handleLocalProviderRpmFailure(error, args) {
 function recordTerminalRequestFailure(error) {
     const audit = requestContext.get('requestAudit');
     if (!audit || typeof audit !== 'object') return null;
+    if (error?.code === 'REQUEST_ABORTED' || error?.status === 499) {
+        audit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+        return audit.terminal;
+    }
+    if (audit.terminal?.outcome === 'client_aborted') return audit.terminal;
     const diagnostic = getSafeUpstreamErrorDiagnostic(error)
         || buildSafeUpstreamDiagnostic(error, { payload: error?.response?.data });
     const upstream = Boolean(error?.response || String(error?.origin || '').startsWith('upstream_'));
@@ -1325,8 +1352,19 @@ function logUpstreamResponse(error, scope, providerType = null, model = null, de
 }
 
 function getCodexRateLimitCooldownRecoveryTime(error, config = {}, now = Date.now()) {
-    if (!config?.RATE_LIMIT_COOLDOWN_ENABLED || Number(getErrorStatusCode(error)) !== 429) {
+    const isPoolRateLimit = hasConfiguredCodexPoolWait(config) && isCodexUpstreamRateLimit(error, MODEL_PROVIDER.CODEX_API);
+    if ((!config?.RATE_LIMIT_COOLDOWN_ENABLED && !isPoolRateLimit) || Number(getErrorStatusCode(error)) !== 429) {
         return null;
+    }
+
+    if (isPoolRateLimit) {
+        // Pool waits use the operator's existing cooldown and jitter policy.
+        const retryAfterMs = getRetryAfterMs(error, now);
+        if (!(retryAfterMs > 0)) return getRateLimitCooldownRecoveryTime({ response: { status: 429 } }, {
+            ...config, RATE_LIMIT_COOLDOWN_ENABLED: true
+        }, now);
+        const maxCooldownMs = getPositiveInteger(config.RATE_LIMIT_COOLDOWN_MAX_MS, 300000);
+        return new Date(now + Math.min(retryAfterMs, maxCooldownMs));
     }
 
     const defaultCooldownMs = getPositiveInteger(config.CODEX_RATE_LIMIT_COOLDOWN_MS, 3000);
@@ -1436,7 +1474,9 @@ export function applyProviderRateLimitCooldown({
     }
 
     const isCodexProvider = isCodexProviderType(providerType);
-    const isCodexQuotaExhaustion = isCodexProvider && isCodexUsageLimitReached(error);
+    const isCodexQuotaExhaustion = isCodexProvider && (isCodexUsageLimitReached(error)
+        || (hasConfiguredCodexPoolWait(config)
+            && String(error?.response?.data?.error?.code || '').toLowerCase() === 'usage_limit_reached'));
     const rateLimitRecoveryTime = isCodexProvider
         ? getCodexRateLimitCooldownRecoveryTime(error, config)
         : getRateLimitCooldownRecoveryTime(error, config);
@@ -1447,18 +1487,22 @@ export function applyProviderRateLimitCooldown({
     // disabled. This prevents immediate reuse of an exhausted account while
     // leaving reset-less transient 429s on the existing policy path.
     if (isCodexQuotaExhaustion && providerPoolManager && providerUuid) {
-        const resetDelayMs = getRetryAfterMs(error);
-        const quotaRecoveryTime = resetDelayMs !== null
-            ? new Date(Date.now() + resetDelayMs)
-            : rateLimitRecoveryTime;
-        if (quotaRecoveryTime && typeof providerPoolManager.markCodexQuotaBucketUnhealthy === 'function') {
+        const poolMode = hasConfiguredCodexPoolWait(config);
+        const resetDelayMs = poolMode
+            ? (getRetryDelayFromBody(error?.response?.data) ?? getRetryAfterMs(error))
+            : getRetryAfterMs(error);
+        const quotaRecoveryTime = poolMode
+            ? (resetDelayMs > 0 ? new Date(Date.now() + resetDelayMs)
+                : getRateLimitCooldownRecoveryTime({ response: { status: 429 } }, {
+                    ...config, RATE_LIMIT_COOLDOWN_ENABLED: true
+                }))
+            : (resetDelayMs !== null ? new Date(Date.now() + resetDelayMs) : rateLimitRecoveryTime);
+        if ((quotaRecoveryTime || poolMode) && typeof providerPoolManager.markCodexQuotaBucketUnhealthy === 'function') {
             const bucket = resolveCodexQuotaBucketForModel(requestedModel);
-            if (bucket) {
-                if (rateLimitRecoveryTime === null) {
-                    logger.info(`${loggerPrefix} Persisting Codex ${bucket} quota exhaustion for ${providerType} (${providerUuid}) until ${quotaRecoveryTime.toISOString()}`);
-                    providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, { uuid: providerUuid }, bucket, 'Codex quota exhausted until upstream reset', quotaRecoveryTime);
-                    return true;
-                }
+            if (bucket && (rateLimitRecoveryTime === null || poolMode)) {
+                logger.info(`${loggerPrefix} Persisting Codex ${bucket} quota exhaustion for ${providerType} (${providerUuid}) until ${quotaRecoveryTime?.toISOString() || 'explicit recovery'}`);
+                providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, { uuid: providerUuid }, bucket, 'Codex quota exhausted until upstream reset', quotaRecoveryTime);
+                return true;
             }
         }
     }
@@ -1497,6 +1541,12 @@ export function applyProviderRateLimitCooldown({
     if (isCodexProvider && typeof providerPoolManager.markCodexRateLimitCooldown === 'function') {
         const bucket = resolveCodexQuotaBucketForModel(requestedModel);
         if (bucket) {
+            if (hasConfiguredCodexPoolWait(config) && !config.RATE_LIMIT_COOLDOWN_ENABLED) {
+                const store = requestContext.getStore();
+                store.codexPoolRateLimitCooldowns ||= new Map();
+                store.codexPoolRateLimitCooldowns.set(providerUuid, rateLimitRecoveryTime.getTime());
+                return true;
+            }
             logger.info(`${loggerPrefix} Applying Codex ${bucket} rate-limit cooldown for ${providerType} (${providerUuid}) until ${rateLimitRecoveryTime.toISOString()}`);
             try {
                 providerPoolManager.markCodexRateLimitCooldown(providerType, { uuid: providerUuid }, bucket, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
@@ -2231,6 +2281,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     // Shared by every recursive route, even when conversion creates a new body.
     const usageAttemptSequence = retryContext?.usageAttemptSequence || { value: 0 };
     retryContext = { ...retryContext, streamCompletion, usageAttemptSequence };
+    const localAbortController = retryContext?.abortController || new AbortController();
+    const abortSignal = AbortSignal.any([requestAbortSignal(retryContext), localAbortController.signal]);
+    retryContext.abortController = localAbortController;
+    retryContext.abortSignal = abortSignal;
+    const releaseAccountSlotOnce = accountSlotRelease(providerPoolManager, toProvider, pooluuid);
     const isRetry = currentRetry > 0;
     
     // 使用共享的 clientDisconnected 状态（如果是重试，继承上层的状态）
@@ -2242,12 +2297,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     // 监听客户端断开连接事件（命名函数，便于移除）
     const onClientClose = () => {
         clientDisconnected.value = true;
+        localAbortController.abort();
         logger.info('[Stream] Client disconnected, stopping stream processing');
         logGeminiCleanupDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, clientAborted: true, upstreamAborted: true, startedAt: retryContext?._startedAt });
     };
     
     const onClientError = (err) => {
         clientDisconnected.value = true;
+        localAbortController.abort();
         logger.error('[Stream] Response stream error:', err.message);
     };
     
@@ -2303,6 +2360,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             serviceTier: requestBody?.service_tier || null,
             stream: true
         }) : null;
+        throwIfRequestAborted(abortSignal);
+        Object.defineProperty(requestBody, REQUEST_ABORT_SIGNAL, { value: abortSignal, configurable: true });
+        Object.defineProperty(requestBody, REQUEST_ROUTING_MODE, { value: CONFIG?._codexRouting?.routingMode || CONFIG?.potluckKeyData?.routingMode || 'legacy', configurable: true });
+        Object.defineProperty(requestBody, REQUEST_POOL_WAIT_ENABLED, { value: hasConfiguredCodexPoolWait(CONFIG), configurable: true });
         const nativeStream = await service.generateContentStream(model, requestBody);
         
         // 如果提供者内部发生了模型回退（如 Antigravity 自动降级），同步更新本地 model 变量
@@ -2508,9 +2569,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         meteringAttempt.status = ['local_provider_rpm', 'local_provider_policy'].includes(error.origin)
             ? 'not_sent' : 'error';
         finishRequestAttempt(genericAttempt, {
-            status: 'error',
+            status: abortSignal.aborted ? 'client_aborted' : 'error',
             ...requestAttemptFailureFields(error)
         });
+        // The Codex adapter still returns 499 to its caller; retain any known
+        // upstream failure solely for the account-state updates below.
+        error = error.providerFailure || error;
         const upstreamLogDecision = getUpstreamErrorLogDecision(error, 'Server', toProvider, model);
         if (upstreamLogDecision.log) logger.error('\n[Server] Error during stream processing:', error.stack);
         logUpstreamResponse(error, 'Server', toProvider, model, upstreamLogDecision);
@@ -2525,15 +2589,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerUuid: pooluuid, requestedModel: model
         })) error.credentialMarkedUnhealthy = true;
 
-        // 如果客户端已断开，不需要发送错误响应
-        if (clientDisconnected.value) {
-            logger.info('[Stream] Skipping error response due to client disconnect');
-            responseClosed = true;
-            return;
-        }
-        
         // 如果已经发送了数据（包括 metadata），不进行重试（避免响应数据损坏或顺序错误）
-        if (anyDataSent) {
+        if (anyDataSent && !clientDisconnected.value && !abortSignal.aborted) {
             logger.info(`[Stream Retry] Cannot retry: data already sent to client`);
             // 直接发送错误并结束
             normalizeAntigravityCapacityExhaustion(error, toProvider, model);
@@ -2556,7 +2613,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             return await handleLocalProviderRpmFailure(error, {
                 res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE,
                 PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext,
-                accountIdentity, accountEmail, stream: true
+                accountIdentity, accountEmail, releaseAccountSlotOnce, stream: true
             });
         }
 
@@ -2632,6 +2689,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
         }
         
+        // 如果客户端已断开，不需要发送错误响应
+        if (abortSignal.aborted) recordTerminalRequestFailure(requestAbortedError(abortSignal));
+        if (clientDisconnected.value || abortSignal.aborted) {
+            logger.info('[Stream] Skipping error response due to client disconnect');
+            responseClosed = true;
+            return;
+        }
+
         // 如果需要切换凭证（无论是否标记不健康），都设置标记以触发重试
         if (shouldSwitchCredential && !credentialMarkedUnhealthy) {
             credentialMarkedUnhealthy = true; // 触发下面的重试逻辑
@@ -2668,6 +2733,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 ...(retryContext?.failedCredentialUuids || []),
                 pooluuid
             ].filter(Boolean);
+            const rateLimitedCredentialUuids = [...new Set([
+                ...(retryContext?.rateLimitedCredentialUuids || []),
+                ...(isCodexUpstreamRateLimit(error, toProvider) ? [pooluuid] : [])
+            ].filter(Boolean))];
             const failedProviderTypes = [
                 ...(retryContext?.failedProviderTypes || []),
                 toProvider
@@ -2678,7 +2747,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 : 0;
             const randomDelay = groupRateLimitWaitMs > 0
                 ? groupRateLimitWaitMs
-                : (isProviderTransient ? 0 : Math.floor(Math.random() * 10000));
+                : ((isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
             if (groupRateLimitWaitMs > 0) {
                 CONFIG._codexRouting = {
                     ...(CONFIG._codexRouting || {}),
@@ -2690,7 +2759,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             updateGeminiRequestMetadata({ retryCount: currentRetry + 1 });
             logGeminiRetryDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'scheduled' });
             logger.info(`[Stream Retry] Credential switch requested. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, randomDelay));
+            await releaseAccountSlotOnce();
+            try {
+                await waitWithAbort(randomDelay, abortSignal);
+                throwIfRequestAborted(abortSignal);
+            } catch (abortError) {
+                recordTerminalRequestFailure(abortError);
+                return;
+            }
             
             try {
                 // 动态导入以避免循环依赖
@@ -2699,10 +2775,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
                 const result = await getApiServiceWithFallback(CONFIG, model, {
                     acquireSlot: true,
-                    abortSignal: retryContext?.abortSignal,
+                    abortSignal,
                     queueKey: retryContext?.queueKey,
                     queueRequestBytes: retryContext?.queueRequestBytes,
                     excludeProviderUuids: failedCredentialUuids,
+                    retryableProviderUuids: rateLimitedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
                     allowExcludedProviderFallback: isCodexTransient,
                     ...(shouldForceCodexFamilyFallback(error, toProvider, model)
@@ -2728,6 +2805,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     });
                 }
                 
+                if (result?.service && hasConfiguredCodexPoolWait(CONFIG)
+                    && !hasActiveCodexRetryBudget(retryContext, CONFIG)) {
+                    await providerPoolManager.releaseAccountSlot(result.actualProviderType || toProvider, result.uuid);
+                    throw error;
+                }
                 if (result && result.service) {
                     updateGeminiRequestMetadata({ providerUuid: result.uuid });
                     logGeminiRetryDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: true, nextEligibleCount: selectionDiagnostics.eligibleCandidateCount, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'switch' });
@@ -2747,6 +2829,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         currentRetry: currentRetry + 1,
                         maxRetries,
                         failedCredentialUuids,
+                        rateLimitedCredentialUuids,
                         failedProviderTypes,
                         clientDisconnected,  // 传递断开状态
                         anyDataSent          // 传递数据发送状态
@@ -2786,6 +2869,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     });
                 }
             } catch (retryError) {
+                if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
                 if (shouldRecordRetryAudit(error)) {
                     codexTransientRetryObservability.record({
                         ...getCodexRetryAuditFields(CONFIG, error),
@@ -2868,9 +2952,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         }
 
         // 释放并发插槽
-        if (providerPoolManager && pooluuid) {
-            providerPoolManager.releaseSlot(toProvider, pooluuid);
-        }
+        await releaseAccountSlotOnce();
         logGeminiCleanupDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, clientAborted: clientDisconnected.value, leaseReleased: Boolean(providerPoolManager && pooluuid), upstreamAborted: clientDisconnected.value, retryTimerCancelled: false, startedAt: retryContext?._startedAt });
 
         // 只在首次请求时移除事件监听器（避免重试时误删）
@@ -2944,10 +3026,20 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const maxRetries = retryContext?.maxRetries ?? 5;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG;
+    const ownsAbortController = !retryContext?.abortController;
+    const localAbortController = retryContext?.abortController || new AbortController();
+    const abortSignal = ownsAbortController
+        ? AbortSignal.any([requestAbortSignal(retryContext), localAbortController.signal])
+        : retryContext.abortSignal;
+    const onClientClose = () => { if (!res.writableEnded) localAbortController.abort(); };
+    if (ownsAbortController) res.on?.('close', onClientClose);
+    retryContext = { ...retryContext, abortSignal, abortController: localAbortController };
+    const releaseAccountSlotOnce = accountSlotRelease(providerPoolManager, toProvider, pooluuid);
     const cleanupStartedAt = performance.now();
     let genericAttempt = null;
     
     try{
+        throwIfRequestAborted(abortSignal);
         // The service returns the response in its native format (toProvider).
         const needsConversion = getProtocolPrefix(fromProvider) !== getProtocolPrefix(toProvider);
         requestBody.model = model;
@@ -2974,6 +3066,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             serviceTier: requestBody?.service_tier || null,
             stream: false
         }) : null;
+        throwIfRequestAborted(abortSignal);
+        Object.defineProperty(requestBody, REQUEST_ABORT_SIGNAL, { value: abortSignal, configurable: true });
+        Object.defineProperty(requestBody, REQUEST_ROUTING_MODE, { value: CONFIG?._codexRouting?.routingMode || CONFIG?.potluckKeyData?.routingMode || 'legacy', configurable: true });
+        Object.defineProperty(requestBody, REQUEST_POOL_WAIT_ENABLED, { value: hasConfiguredCodexPoolWait(CONFIG), configurable: true });
         const nativeResponse = await service.generateContent(model, requestBody);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
         const antigravityRequestModel = isAntigravityProvider(toProvider)
@@ -3055,9 +3151,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         }
     } catch (error) {
         finishRequestAttempt(genericAttempt, {
-            status: 'error',
+            status: abortSignal.aborted ? 'client_aborted' : 'error',
             ...requestAttemptFailureFields(error)
         });
+        // The Codex adapter still returns 499 to its caller; retain any known
+        // upstream failure solely for the account-state updates below.
+        error = error.providerFailure || error;
         const upstreamLogDecision = getUpstreamErrorLogDecision(error, 'Server', toProvider, model);
         if (upstreamLogDecision.log) logger.error('\n[Server] Error during unary processing:', error.stack);
         logUpstreamResponse(error, 'Server', toProvider, model, upstreamLogDecision);
@@ -3071,7 +3170,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             return await handleLocalProviderRpmFailure(error, {
                 res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE,
                 PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext,
-                accountIdentity, accountEmail, stream: false
+                accountIdentity, accountEmail, releaseAccountSlotOnce, stream: false
             });
         }
 
@@ -3147,6 +3246,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             }
         }
         
+        if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
+
         // 如果需要切换凭证（无论是否标记不健康），都设置标记以触发重试
         if (shouldSwitchCredential && !credentialMarkedUnhealthy) {
             credentialMarkedUnhealthy = true; // 触发下面的重试逻辑
@@ -3183,6 +3284,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 ...(retryContext?.failedCredentialUuids || []),
                 pooluuid
             ].filter(Boolean);
+            const rateLimitedCredentialUuids = [...new Set([
+                ...(retryContext?.rateLimitedCredentialUuids || []),
+                ...(isCodexUpstreamRateLimit(error, toProvider) ? [pooluuid] : [])
+            ].filter(Boolean))];
             const failedProviderTypes = [
                 ...(retryContext?.failedProviderTypes || []),
                 toProvider
@@ -3193,7 +3298,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 : 0;
             const randomDelay = groupRateLimitWaitMs > 0
                 ? groupRateLimitWaitMs
-                : (isProviderTransient ? 0 : Math.floor(Math.random() * 10000));
+                : ((isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
             if (groupRateLimitWaitMs > 0) {
                 CONFIG._codexRouting = {
                     ...(CONFIG._codexRouting || {}),
@@ -3205,7 +3310,14 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             updateGeminiRequestMetadata({ retryCount: currentRetry + 1 });
             logGeminiRetryDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'scheduled' });
             logger.info(`[Unary Retry] Credential switch requested. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await new Promise(resolve => setTimeout(resolve, randomDelay));
+            await releaseAccountSlotOnce();
+            try {
+                await waitWithAbort(randomDelay, abortSignal);
+                throwIfRequestAborted(abortSignal);
+            } catch (abortError) {
+                recordTerminalRequestFailure(abortError);
+                return;
+            }
             
             try {
                 // 动态导入以避免循环依赖
@@ -3214,10 +3326,11 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
                 const result = await getApiServiceWithFallback(CONFIG, model, {
                     acquireSlot: true,
-                    abortSignal: retryContext?.abortSignal,
+                    abortSignal,
                     queueKey: retryContext?.queueKey,
                     queueRequestBytes: retryContext?.queueRequestBytes,
                     excludeProviderUuids: failedCredentialUuids,
+                    retryableProviderUuids: rateLimitedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
                     allowExcludedProviderFallback: isCodexTransient,
                     ...(shouldForceCodexFamilyFallback(error, toProvider, model)
@@ -3243,6 +3356,11 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     });
                 }
                 
+                if (result?.service && hasConfiguredCodexPoolWait(CONFIG)
+                    && !hasActiveCodexRetryBudget(retryContext, CONFIG)) {
+                    await providerPoolManager.releaseAccountSlot(result.actualProviderType || toProvider, result.uuid);
+                    throw error;
+                }
                 if (result && result.service) {
                     updateGeminiRequestMetadata({ providerUuid: result.uuid });
                     logGeminiRetryDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: true, nextEligibleCount: selectionDiagnostics.eligibleCandidateCount, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'switch' });
@@ -3262,6 +3380,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         currentRetry: currentRetry + 1,
                         maxRetries,
                         failedCredentialUuids,
+                        rateLimitedCredentialUuids,
                         failedProviderTypes
                     };
                     if (shouldPreserveFallbackResponseModel(retryModelRouting)) {
@@ -3299,6 +3418,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     });
                 }
             } catch (retryError) {
+                if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
                 if (shouldRecordRetryAudit(error)) {
                     codexTransientRetryObservability.record({
                         ...getCodexRetryAuditFields(CONFIG, error),
@@ -3357,9 +3477,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         );
     } finally {
         // 确保在请求结束或出错时释放插槽
-        if (providerPoolManager && pooluuid) {
-            providerPoolManager.releaseSlot(toProvider, pooluuid);
-        }
+        await releaseAccountSlotOnce();
+        if (ownsAbortController) res.off?.('close', onClientClose);
         logGeminiCleanupDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, clientAborted: false, leaseReleased: Boolean(providerPoolManager && pooluuid), startedAt: cleanupStartedAt });
     }
 }

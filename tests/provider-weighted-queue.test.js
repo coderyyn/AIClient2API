@@ -1,7 +1,7 @@
 jest.mock('../src/providers/adapter.js', () => ({getServiceAdapter:jest.fn(),getRegisteredProviders:()=>[],invalidateServiceAdapter:jest.fn()}));
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
 import requestContext from '../src/utils/context.js';
-import { getProviderLeaseScope, closeProviderLeaseScope } from '../src/runtime/provider-lease-scope.js';
+import { getProviderLeaseScope, closeProviderLeaseScope, registerProviderLease } from '../src/runtime/provider-lease-scope.js';
 import { prepareMixedRequest, selectMixedRoute } from '../src/services/gpt-mixed-routing.js';
 import { fork } from 'node:child_process';
 import path from 'node:path';
@@ -373,6 +373,37 @@ suite('Codex weighted queue with real Redis', () => {
         expect((await workers[0].listProviderLeases()).total).toBe(1);
         await workers[1].release(claimed.grants[0].leaseId);
         expect((await workers[0].listProviderLeases()).total).toBe(0);
+    });
+
+    test('abortSignal alias cancels Redis waiting with REQUEST_ABORTED and leaves no grant', async () => {
+        const hold = await workers[0].acquire([codex()]);
+        const controller = new AbortController();
+        const pending = workers[1].acquireWeighted([codex()], {}, options('abort-alias', { abortSignal: controller.signal })).catch(e => e);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        controller.abort();
+        expect(await pending).toMatchObject({ status: 499, code: 'REQUEST_ABORTED', providerQueueOutcome: 'cancelled' });
+        await workers[0].release(hold.leaseId);
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+        expect((await workers[0].listProviderLeases()).total).toBe(0);
+    });
+    test('account rotation across workers retains exactly one Key lease until request scope closes', async () => {
+        const store = {};
+        await requestContext.run(store, async () => {
+            const scope = getProviderLeaseScope();
+            store.potluckKeyConcurrencyLease = await workers[0].acquirePotluckKeyLease('rotation-key', { maxConcurrency: 1, leaseScope: scope });
+            const manager = new ProviderPoolManager({}, { coordination: workers[0], persistenceEnabled: false });
+            const first = await workers[0].acquireWeighted([codex('a')], {}, options('rotation-key'));
+            await registerProviderLease(scope, workers[0], first, 'gpt-6-sol');
+            await manager.releaseAccountSlot(first.providerType, first.uuid);
+            const second = await workers[0].acquireWeighted([codex('a')], {}, options('rotation-key'));
+            await registerProviderLease(scope, workers[0], second, 'gpt-6-sol');
+            expect((await workers[1].acquirePotluckKeyLease('rotation-key', { maxConcurrency: 1 })).acquired).toBe(false);
+            expect((await workers[0].listProviderLeases()).total).toBe(1);
+            await Promise.all([closeProviderLeaseScope(store, 'response_close'), closeProviderLeaseScope(store, 'handler_return')]);
+            expect((await workers[0].listProviderLeases()).total).toBe(0);
+            const admitted = await workers[1].acquirePotluckKeyLease('rotation-key', { maxConcurrency: 1 });
+            expect(admitted.acquired).toBe(true); await admitted.release();
+        });
     });
 
 });

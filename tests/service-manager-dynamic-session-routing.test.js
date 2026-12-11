@@ -11,7 +11,8 @@ jest.mock('../src/utils/logger.js', () => ({
         info: jest.fn(),
         warn: jest.fn(),
         error: jest.fn(),
-        debug: jest.fn()
+        debug: jest.fn(),
+        getCurrentRequestId: () => null
     }
 }));
 
@@ -57,6 +58,7 @@ function createConfig({
         MODEL_PROVIDER: providerType,
         PROVIDER_POOLS_FILE_PATH: path.join(tempDir, 'provider-pools.json'),
         CODEX_POTLUCK_STICKY_PROVIDER_ENABLED: true,
+        CODEX_RETRY_AUDIT_DIR: path.join(tempDir, 'retry-audit'),
         potluckApiKey: 'maki_test_secret_not_persisted',
         potluckKeyData: {
             id: keyId,
@@ -288,4 +290,314 @@ describe('verified Edge leases and the application key limiter', () => {
         });
         expect(acquire).toHaveBeenCalledTimes(verified ? 0 : 1);
     });
+});
+
+import { closeProviderLeaseScope } from '../src/runtime/provider-lease-scope.js';
+import { selectWithCodexPoolWait } from '../src/runtime/codex-pool-wait.js';
+
+describe('pool admission retains the original request deadline', () => {
+    test.each(['release', 'cooldown'])('rechecks pool eligibility after %s and retains a single Key lease', async kind => {
+        const config = createConfig({ providers: [provider('codex-a', { concurrencyLimit: 1, queueLimit: 1 })], keyData: { concurrencyLimit: 1, queueLimit: 1, queueTimeoutMs: 40000 } });
+        const pool = await initialize(config);
+        const account = pool.providerStatus[providerType][0];
+        if (kind === 'release') account.state.activeCount = 1;
+        else pool.markCodexRateLimitCooldown(providerType, { uuid: 'codex-a' }, 'general', 'offline 429', new Date(Date.now()+120));
+        const store = {};
+        await requestContext.run(store, async () => {
+            const pending = getApiServiceWithFallback(config, MODEL, { acquireSlot: true });
+            if (kind === 'release') setTimeout(() => { pool.releaseAccountSlot(providerType, 'codex-a'); }, 120);
+            const start = Date.now();
+            const result = await pending;
+            expect(result.uuid).toBe('codex-a');
+            expect(Date.now()-start).toBeLessThan(2000);
+            expect(store.providerQueueDeadlineAt).toBeLessThanOrEqual(start+40000);
+            expect(store.potluckKeyConcurrencyLease).toBeTruthy();
+            const releaseKey = jest.spyOn(store.potluckKeyConcurrencyLease, 'release');
+            await pool.releaseAccountSlot(providerType, 'codex-a');
+            expect(account.state.activeCount).toBe(0);
+            expect(releaseKey).not.toHaveBeenCalled();
+            await closeProviderLeaseScope(store);
+            expect(releaseKey).toHaveBeenCalledTimes(1);
+        });
+    });
+    test('does not extend the original 40000ms deadline when the whole pool remains full', async () => {
+        const config=createConfig({providers:[provider('codex-a',{concurrencyLimit:1,queueLimit:1})],keyData:{queueTimeoutMs:40000}});
+        const pool=await initialize(config);pool.providerStatus[providerType][0].state.activeCount=1;
+        jest.useFakeTimers();
+        try {
+            await requestContext.run({},async()=>{
+                const start=Date.now();const pending=getApiServiceWithFallback(config,MODEL,{acquireSlot:true}).catch(e=>e);
+                await jest.advanceTimersByTimeAsync(39999);
+                let settled=false;pending.then(()=>{settled=true;});await Promise.resolve();expect(settled).toBe(false);
+                await jest.advanceTimersByTimeAsync(101);
+                expect(await pending).toMatchObject({status:429,providerQueueOutcome:'timeout'});
+                expect(Date.now()-start).toBeLessThanOrEqual(40100);
+            });
+        } finally {jest.useRealTimers();}
+    });
+    test('abortSignal cancels full-pool waiting immediately with 499',async()=>{
+        const config=createConfig({providers:[provider('codex-a',{concurrencyLimit:1,queueLimit:1})],keyData:{queueTimeoutMs:40000}});
+        const pool=await initialize(config);pool.providerStatus[providerType][0].state.activeCount=1;
+        const controller=new AbortController();
+        await requestContext.run({},async()=>{
+            const start=Date.now();const pending=getApiServiceWithFallback(config,MODEL,{acquireSlot:true,abortSignal:controller.signal});
+            setTimeout(()=>controller.abort(),20);
+            await expect(pending).rejects.toMatchObject({status:499,code:'REQUEST_ABORTED'});
+            expect(Date.now()-start).toBeLessThan(500);
+            expect(pool.providerStatus[providerType][0].state.activeCount).toBe(1);
+        });
+    });
+    test('without configured waiting the existing immediate capacity failure is retained',async()=>{
+        const config=createConfig({providers:[provider('codex-a',{concurrencyLimit:1,queueLimit:0})]});
+        const pool=await initialize(config);pool.providerStatus[providerType][0].state.activeCount=1;
+        const start=Date.now();
+        await requestContext.run({},async()=>{
+            await expect(getApiServiceWithFallback(config,MODEL,{acquireSlot:true})).rejects.toMatchObject({status:429});
+        });
+        expect(Date.now()-start).toBeLessThan(500);
+    });
+});
+
+import { EventEmitter } from 'node:events';
+import { getServiceAdapter } from '../src/providers/adapter.js';
+import { handleUnaryRequest, handleStreamRequest, applyProviderRateLimitCooldown } from '../src/utils/common.js';
+class OfflinePoolResponse extends EventEmitter {
+    constructor(){super();this.body='';this.headersSent=false;this.writableEnded=false;}
+    writeHead(status){this.statusCode=status;this.headersSent=true;}
+    setHeader(){}
+    write(chunk){this.body+=String(chunk);return true;}
+    end(chunk=''){this.body+=String(chunk);this.writableEnded=true;}
+}
+function offlineRateLimit(){return Object.assign(new Error('offline upstream 429'),{
+    response:{status:429,headers:{'retry-after':'0.2'}},origin:'upstream_codex',isCodexRateLimit:true,
+    shouldSwitchCredential:true,skipErrorCount:true,details:{reason:'UPSTREAM_RATE_LIMIT'}
+});}
+describe('pool retry end-to-end with local account slots',()=>{
+    test.each(['unary','stream'])('%s all accounts 429 waits for cooldown, succeeds and holds only one account and Key',async mode=>{
+        const config=createConfig({keyId:`retry-${mode}`,providers:['codex-a','codex-b'].map(uuid=>provider(uuid,{concurrencyLimit:1})),keyData:{concurrencyLimit:1,queueLimit:1,queueTimeoutMs:40000}});
+        const pool=await initialize(config);pool.providerStatus[providerType].forEach(p=>{p.state.activeCount=0;});const seen=new Set();const res=new OfflinePoolResponse();
+        const acquireKey=jest.spyOn(PotluckKeyConcurrencyLimiter.prototype,'acquire');
+        getServiceAdapter.mockImplementation(()=>({
+            async generateContent(){if(seen.size<2){seen.add(config._codexRouting.selectedProviderUuid);throw offlineRateLimit();}return {id:'recovered'};},
+            async *generateContentStream(){if(seen.size<2){seen.add(config._codexRouting.selectedProviderUuid);throw offlineRateLimit();}yield {id:'recovered',choices:[{delta:{content:'recovered'},finish_reason:'stop'}]};}
+        }));
+        const release=jest.spyOn(pool,'releaseAccountSlot');const originalRelease=release.getMockImplementation();
+        release.mockImplementation((...args)=>{expect(pool.providerStatus[providerType].reduce((sum,p)=>sum+p.state.activeCount,0)).toBeLessThanOrEqual(1);return originalRelease.apply(pool,args);});
+        await requestContext.run({requestAudit:{}},async()=>{
+            const first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});
+            const started=Date.now();
+            await (mode==='unary'?handleUnaryRequest:handleStreamRequest)(res,first.service,MODEL,{},providerType,providerType,'none',null,pool,first.uuid,null,{CONFIG:config,maxRetries:2});
+            expect(seen.size).toBe(2);expect(res.body).toContain('recovered');expect(Date.now()-started).toBeGreaterThanOrEqual(190);
+            expect(acquireKey).toHaveBeenCalledTimes(1);expect(pool.providerStatus[providerType].every(p=>p.state.activeCount===0)).toBe(true);
+            expect(release).toHaveBeenCalledTimes(3);await closeProviderLeaseScope(requestContext.getStore());
+        });
+    });
+    test('repeated upstream 429s stop at the ordinary retry cap before the deadline',async()=>{
+        const config=createConfig({keyId:'deadline-429',providers:[provider('codex-a',{concurrencyLimit:1})],keyData:{queueTimeoutMs:40000}});
+        const pool=await initialize(config);pool.providerStatus[providerType].forEach(p=>{p.state.activeCount=0;});const res=new OfflinePoolResponse();let attempts=0;
+        getServiceAdapter.mockImplementation(()=>({async generateContent(){attempts++;throw offlineRateLimit();}}));
+        jest.useFakeTimers();
+        try{
+            await requestContext.run({},async()=>{
+                const first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});const start=Date.now();
+                let settled=false;const pending=handleUnaryRequest(res,first.service,MODEL,{},providerType,providerType,'none',null,pool,first.uuid,null,{CONFIG:config,maxRetries:1}).then(()=>{settled=true;});
+                await jest.advanceTimersByTimeAsync(39999);expect(settled).toBe(true);
+                await jest.advanceTimersByTimeAsync(101);await pending;
+                expect(attempts).toBe(2);expect(res.statusCode).toBe(429);expect(Date.now()-start).toBeLessThanOrEqual(40100);
+                expect(pool.providerStatus[providerType][0].state.activeCount).toBe(0);await closeProviderLeaseScope(requestContext.getStore());
+            });
+        }finally{jest.useRealTimers();}
+    });
+});
+
+describe('review regressions: pool recovery feasibility',()=>{
+ test('pool capacity diagnostics reset between wait turns',async()=>{
+  jest.useFakeTimers();
+  try{
+   const diagnostics={},deadline=Date.now()+40000;let calls=0,settled=false;
+   const pending=selectWithCodexPoolWait(async()=>{if(++calls===1)diagnostics.capacityExhausted=true;return null;},{selectionDiagnostics:diagnostics},deadline).then(()=>{settled=true;});
+   await jest.advanceTimersByTimeAsync(600);expect(settled).toBe(true);expect(calls).toBe(2);await pending;
+  }finally{jest.useRealTimers();}
+ });
+ test('pending weighted acquire retains its waiter until external cancellation',async()=>{
+  jest.useFakeTimers();
+  const controller=new AbortController();
+  try{
+   const deadline=Date.now()+40000;let disabled=false,settled=false,calls=0;
+   const pending=selectWithCodexPoolWait(({signal})=>{calls++;return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{status:499})),{once:true}));},{selectionDiagnostics:{},signal:controller.signal},deadline,async()=>{},()=>disabled?Infinity:deadline).catch(error=>{settled=true;return error;});
+   await jest.advanceTimersByTimeAsync(150);expect(calls).toBe(1);disabled=true;
+   await jest.advanceTimersByTimeAsync(150);expect(settled).toBe(false);expect(calls).toBe(1);
+   controller.abort();expect(await pending).toMatchObject({status:499,code:'REQUEST_ABORTED'});
+  }finally{controller.abort();jest.useRealTimers();}
+ });
+ test.each(['long-cooldown','free','disabled-during-wait','quota-during-wait'])('B2 %s returns promptly with original selection semantics',async kind=>{
+  const config=createConfig({providers:[provider('codex-a',{concurrencyLimit:1})],keyData:{concurrencyLimit:1,queueTimeoutMs:40000}});
+  const pool=await initialize(config),account=pool.providerStatus[providerType][0];
+  pool._codexQuotaFilterSnapshots.clear();pool._codexPoolExhaustedSnapshots.clear();
+  if(kind==='long-cooldown')pool.markCodexRateLimitCooldown(providerType,{uuid:'codex-a'},'general','offline',new Date(Date.now()+3600000));
+  else if(kind==='free')account.config.lastKnownCodexPlan='free';
+  else account.state.activeCount=1;
+  jest.useFakeTimers();const controller=new AbortController();
+  try{await requestContext.run({},async()=>{
+   let outcome;
+   const pending=getApiServiceWithFallback(config,MODEL,{acquireSlot:true,signal:controller.signal}).then(r=>{outcome=r;},e=>{outcome=e;});
+   if(kind==='disabled-during-wait')setTimeout(()=>{account.config.isDisabled=true;},150);
+   if(kind==='quota-during-wait')setTimeout(()=>{pool.markCodexQuotaBucketUnhealthy(providerType,{uuid:'codex-a'},'general','offline quota',new Date(Date.now()+432000000));},150);
+   await jest.advanceTimersByTimeAsync(600);
+   try{
+    expect(outcome).toBeDefined();
+    expect(outcome.code).not.toBe('PROVIDER_CONCURRENCY_EXHAUSTED');
+    if(['long-cooldown','free','quota-during-wait'].includes(kind))expect(outcome).toMatchObject({status:429,code:429,details:{reason:'CODEX_QUOTA_EXHAUSTED'}});
+    expect(requestContext.get('potluckKeyConcurrencyLease')).toBeFalsy();
+   }finally{controller.abort();await pending;await closeProviderLeaseScope(requestContext.getStore());account.state.activeCount=0;}
+  });}finally{jest.useRealTimers();}
+ });
+ test.each([false,true])('B3 pool 429 with cooldown=%s preserves fixed-key behavior',async enabled=>{
+  const config=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}});config.RATE_LIMIT_COOLDOWN_ENABLED=enabled;
+  const pool=await initialize(config);
+  await requestContext.run({},async()=>{
+   applyProviderRateLimitCooldown({error:offlineRateLimit(),config:{...config,_codexRouting:{routingMode:'pool'}},providerPoolManager:pool,providerType,providerUuid:'codex-a',requestedModel:MODEL});
+   const fixed=createConfig({providers:config.providerPools[providerType],keyData:{routingMode:'fixed',fixedCredential:{uuid:'codex-a',providerType}}});
+   if(enabled)await expect(getApiServiceWithFallback(fixed,MODEL)).rejects.toMatchObject({code:'FIXED_CREDENTIAL_UNAVAILABLE'});
+   else expect((await getApiServiceWithFallback(fixed,MODEL)).uuid).toBe('codex-a');
+  });
+ });
+});
+
+describe('review regressions: upstream attempt measurements',()=>{
+ test.each(['0',undefined])('B1 Retry-After=%s stays within budget and cooldown minimum',async header=>{
+  const config=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}});
+  Object.assign(config,{RATE_LIMIT_COOLDOWN_ENABLED:true,RATE_LIMIT_COOLDOWN_MS:3000,RATE_LIMIT_COOLDOWN_JITTER_MS:5000});
+  const pool=await initialize(config),calls=[];
+  getServiceAdapter.mockImplementation(()=>({async generateContent(){calls.push(Date.now());const error=offlineRateLimit();error.response.headers={'retry-after':header};throw error;}}));
+  jest.useFakeTimers();let seed=11;jest.spyOn(Math,'random').mockImplementation(()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;});
+  try{await requestContext.run({},async()=>{
+   const first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});
+   const pending=handleUnaryRequest(new OfflinePoolResponse(),first.service,MODEL,{},providerType,providerType,'none',null,pool,first.uuid,null,{CONFIG:config,maxRetries:2});
+   await jest.advanceTimersByTimeAsync(40000);await pending;
+   expect(calls).toHaveLength(3);expect(calls[1]-calls[0]).toBeGreaterThanOrEqual(3000);expect(calls[2]-calls[1]).toBeGreaterThanOrEqual(3000);
+   expect(pool.providerStatus[providerType][0].state.activeCount).toBe(0);await closeProviderLeaseScope(requestContext.getStore());
+  });}finally{jest.useRealTimers();}
+ });
+ test.each(['usage_limit_reached','insufficient_quota'])('B1 %s dispatches once before five-day reset',async reason=>{
+  const config=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}});config.RATE_LIMIT_COOLDOWN_ENABLED=true;
+  const pool=await initialize(config);let attempts=0;
+  getServiceAdapter.mockImplementation(()=>({async generateContent(){attempts++;const error=offlineRateLimit();error.response.data={error:{type:reason,resets_in_seconds:432000}};throw error;}}));
+  jest.useFakeTimers();
+  try{await requestContext.run({},async()=>{
+   const start=Date.now(),first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});
+   const pending=handleUnaryRequest(new OfflinePoolResponse(),first.service,MODEL,{},providerType,providerType,'none',null,pool,first.uuid,null,{CONFIG:config,maxRetries:5});
+   await jest.advanceTimersByTimeAsync(1000);await pending;
+   expect(attempts).toBe(1);expect(Date.parse(pool.providerStatus[providerType][0].config.codexQuotaHealth.general.scheduledRecoveryTime)-start).toBe(432000000);
+   await closeProviderLeaseScope(requestContext.getStore());
+  });}finally{jest.useRealTimers();}
+ });
+ test('B1 twenty concurrent callers spread retry wakeups across 100ms windows',async()=>{
+  const base=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}});
+  Object.assign(base,{RATE_LIMIT_COOLDOWN_ENABLED:true,RATE_LIMIT_COOLDOWN_MS:3000,RATE_LIMIT_COOLDOWN_JITTER_MS:5000});
+  const pool=await initialize(base),calls=[];
+  getServiceAdapter.mockImplementation(()=>({async generateContent(){calls.push({at:Date.now(),caller:requestContext.get('offlineCaller')});await new Promise(r=>setTimeout(r,500));const error=offlineRateLimit();error.response.headers={'retry-after':'0'};throw error;}}));
+  jest.useFakeTimers();let seed=7;jest.spyOn(Math,'random').mockImplementation(()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;});
+  try{
+   const start=Date.now();
+   const pending=Array.from({length:20},(_,caller)=>requestContext.run({offlineCaller:caller},async()=>{
+    const config={...nextRequest(base,`burst-${caller}`),RATE_LIMIT_COOLDOWN_ENABLED:true,RATE_LIMIT_COOLDOWN_MS:3000,RATE_LIMIT_COOLDOWN_JITTER_MS:5000};
+    const first=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});
+    await handleUnaryRequest(new OfflinePoolResponse(),first.service,MODEL,{},providerType,providerType,'none',null,pool,first.uuid,null,{CONFIG:config,maxRetries:2});
+    await closeProviderLeaseScope(requestContext.getStore());
+   }));
+   await jest.advanceTimersByTimeAsync(40000);await Promise.all(pending);
+   const retryCalls=calls.filter(call=>call.at>start+500);
+   const peak=entries=>Math.max(0,...entries.map(call=>entries.filter(other=>other.at>=call.at&&other.at<call.at+100).length));
+   const metrics={callers:20,upstreamDelayMs:500,windowMs:40000,calls:calls.length,initialBurst:peak(calls),retryBurst:peak(retryCalls)};
+   if(process.env.RETRY_REVIEW_METRICS_PATH)fs.writeFileSync(process.env.RETRY_REVIEW_METRICS_PATH,JSON.stringify(metrics,null,2));
+   expect(calls.length).toBeLessThanOrEqual(60);expect(retryCalls.length).toBeGreaterThan(0);expect(metrics.retryBurst).toBeLessThan(10);
+   expect(pool.providerStatus[providerType][0].state.activeCount).toBe(0);
+  }finally{jest.useRealTimers();}
+ });
+ test('selection diagnostic history is bounded',async()=>{
+  const config=createConfig({providers:[provider('codex-a')]});const pool=await initialize(config),selectionDiagnostics={};
+  for(let i=0;i<80;i++)await pool.selectProvider(providerType,MODEL,{selectionDiagnostics,skipUsageCount:true});
+  expect(selectionDiagnostics.attempts.length).toBeLessThanOrEqual(32);
+ });
+});
+
+describe('B5 quota recovery regressions', () => {
+ function mockUsage(percent = 0) {
+  const target = path.resolve('configs/usage-cache.json');
+  let revision = 1;
+  const cache = () => JSON.stringify({timestamp:new Date(Date.now()+revision).toISOString(),providers:{[providerType]:{instances:[{uuid:'codex-a',success:true,usage:{summary:{plan:'Pro'},items:[{id:'primary_window',percent,unit:'percent'},{id:'secondary_window',percent:0,unit:'percent'}]}}]}}});
+  const exists = fs.existsSync.bind(fs), stat = fs.statSync.bind(fs), read = fs.readFileSync.bind(fs);
+  const matches = p => typeof p === 'string' && path.resolve(p) === target;
+  jest.spyOn(fs,'existsSync').mockImplementation(p=>matches(p)?true:exists(p));
+  jest.spyOn(fs,'statSync').mockImplementation((p,...args)=>matches(p)?{mtimeMs:revision,size:cache().length}:stat(p,...args));
+  jest.spyOn(fs,'readFileSync').mockImplementation((p,...args)=>matches(p)?cache():read(p,...args));
+  return value => {percent=value;revision++;};
+ }
+ async function selectAndRelease(config,pool) {
+  return requestContext.run({},async()=>{
+   try {
+    const result=await getApiServiceWithFallback(config,MODEL,{acquireSlot:true});
+    await pool.releaseAccountSlot(providerType,result.uuid);
+    return result;
+   }
+   finally { await closeProviderLeaseScope(requestContext.getStore()); }
+  });
+ }
+ test('B5 local 100 percent then 0 percent selects again',async()=>{
+  const updateUsage=mockUsage(100);
+  const config=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}}),pool=await initialize(config);
+  await expect(selectAndRelease(config,pool)).rejects.toMatchObject({status:429});
+  expect(pool.providerStatus[providerType][0].config.codexQuotaHealth.general).toMatchObject({isHealthy:false,scheduledRecoveryTime:null});
+  updateUsage(0);pool._codexQuotaFilterSnapshots.clear();pool._codexPoolExhaustedSnapshots.clear();
+  expect((await selectAndRelease(nextRequest(config,'recovered'),pool)).uuid).toBe('codex-a');
+  expect(pool.providerStatus[providerType][0].state.activeCount).toBe(0);
+ });
+ test.each([null,undefined,'invalid'])('B5 persisted reset-less quota marker %s is reevaluated',async recovery=>{
+  mockUsage(0);
+  const persisted=JSON.parse(JSON.stringify(provider('codex-a',{codexQuotaHealth:{general:{isHealthy:false,scheduledRecoveryTime:recovery}}})));
+  const config=createConfig({providers:[persisted],keyData:{queueTimeoutMs:40000}}),pool=await initialize(config);
+  expect((await selectAndRelease(config,pool)).uuid).toBe('codex-a');
+  expect(pool.providerStatus[providerType][0].config.codexQuotaHealth.general.isHealthy).toBe(true);
+ });
+ test('B5 upstream quota without reset recovers for a request one hour later',async()=>{
+  mockUsage(0);
+  const config=createConfig({providers:[provider('codex-a')],keyData:{queueTimeoutMs:40000}}),pool=await initialize(config);
+  const error=offlineRateLimit();error.response.data={error:{type:'usage_limit_reached'}};delete error.response.headers;
+  const start=Date.now();
+  await requestContext.run({},()=>applyProviderRateLimitCooldown({error,config:{...config,_codexRouting:{routingMode:'pool'}},providerPoolManager:pool,providerType,providerUuid:'codex-a',requestedModel:MODEL}));
+  const recovery=pool.providerStatus[providerType][0].config.codexQuotaHealth.general.scheduledRecoveryTime;
+  jest.spyOn(Date,'now').mockReturnValue(start+3600000);
+  pool._codexQuotaFilterSnapshots.clear();pool._codexPoolExhaustedSnapshots.clear();
+  expect((await selectAndRelease(nextRequest(config,'one-hour-later'),pool)).uuid).toBe('codex-a');
+  expect(Date.parse(recovery)).toBeGreaterThanOrEqual(start+30000);
+  expect(Date.parse(recovery)).toBeLessThanOrEqual(start+30100);
+ });
+ test('B5 slow mixed-pool selection survives transient infeasibility and returns its grant',async()=>{
+  jest.useFakeTimers();
+  try {
+   const deadline=Date.now()+40000,result={config:{uuid:'slow-mixed-candidate'}},release=jest.fn();let feasible=true;
+   const select=jest.fn(({signal})=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>resolve(result),2000);
+    signal.addEventListener('abort',()=>{clearTimeout(timer);reject(Object.assign(new Error('aborted'),{status:499}));},{once:true});
+   }));
+   const pending=selectWithCodexPoolWait(select,{},deadline,release,()=>feasible?deadline:Infinity);
+   await jest.advanceTimersByTimeAsync(50);feasible=false;
+   await jest.advanceTimersByTimeAsync(2000);
+   expect(await pending).toBe(result);expect(select).toHaveBeenCalledTimes(1);expect(release).not.toHaveBeenCalled();
+  }finally{jest.useRealTimers();}
+ });
+ test('B5 quota exhaustion during wait returns the original 429 object',async()=>{
+  jest.useFakeTimers();
+  try {
+   const deadline=Date.now()+40000,error=Object.assign(new Error('original quota rejection'),{status:429,code:429,details:{reason:'CODEX_QUOTA_EXHAUSTED'}});let feasible=true;
+   const select=jest.fn().mockRejectedValueOnce(error).mockImplementation(({signal})=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>resolve(null),1000);
+    signal.addEventListener('abort',()=>{clearTimeout(timer);reject(Object.assign(new Error('aborted'),{status:499}));},{once:true});
+   }));
+   const pending=selectWithCodexPoolWait(select,{},deadline,async()=>{},()=>feasible?deadline:Infinity).catch(e=>e);
+   await jest.advanceTimersByTimeAsync(600);feasible=false;
+   await jest.advanceTimersByTimeAsync(1100);expect(await pending).toBe(error);
+  }finally{jest.useRealTimers();}
+ });
 });

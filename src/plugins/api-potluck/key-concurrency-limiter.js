@@ -14,6 +14,16 @@ export function createKeyConcurrencyError(keyId, reason, extra = {}) {
     return error;
 }
 
+function createRequestAbortedError(keyId, extra = {}) {
+    const error = new Error('Request aborted while waiting for Potluck key concurrency');
+    error.name = 'AbortError';
+    error.status = 499;
+    error.statusCode = 499;
+    error.code = 'REQUEST_ABORTED';
+    error.details = { keyId: String(keyId), reason: 'request_aborted', ...extra };
+    return error;
+}
+
 export class PotluckKeyConcurrencyLimiter {
     constructor({ onEvent = null, now = () => Date.now() } = {}) {
         this.states = new Map();
@@ -37,8 +47,11 @@ export class PotluckKeyConcurrencyLimiter {
         const queueLimit = Math.max(0, Number(options.queueLimit) || 0);
         const queueTimeoutMs = Math.max(1, Number(options.queueTimeoutMs) || 300_000);
         const signal = options.signal;
-        if (signal?.aborted) throw createKeyConcurrencyError(id, 'key_queue_cancelled');
+        // An unlimited key has no queue to cancel.  Preserve its shadow lease
+        // even when the request is already aborting; the request scope owns its
+        // eventual cleanup.
         if (maxConcurrency <= 0) return this._lease(id, false);
+        if (signal?.aborted) throw createRequestAbortedError(id);
 
         if (typeof options.coordination?.acquirePotluckKeyLease === 'function') {
             return this._acquireDistributed(id, { maxConcurrency, queueLimit, queueTimeoutMs, deadlineAt: options.deadlineAt, signal, leaseScope: options.leaseScope, coordination: options.coordination });
@@ -67,8 +80,9 @@ export class PotluckKeyConcurrencyLimiter {
                 const index = state.queue.indexOf(waiter);
                 if (index >= 0) state.queue.splice(index, 1);
                 clearTimeout(waiter.timer);
-                this._emit('key_429', id, { reason: 'key_queue_cancelled', waiting: state.waiting });
-                reject(createKeyConcurrencyError(id, 'key_queue_cancelled', {waitedMs:Math.max(0,this.now()-waiter.createdAt)}));
+                signal?.removeEventListener?.('abort', waiter.onAbort);
+                this._emit('key_queue_cancelled', id, { reason: 'request_aborted', waiting: state.waiting });
+                reject(createRequestAbortedError(id, { waitedMs: Math.max(0, this.now()-waiter.createdAt) }));
             };
             signal?.addEventListener?.('abort', waiter.onAbort, { once: true });
             waiter.timer = setTimeout(() => {
@@ -97,7 +111,7 @@ export class PotluckKeyConcurrencyLimiter {
         };
         const immediate = await attempt();
         if (immediate?.acquired) {
-            if(signal?.aborted){await immediate.release();throw createKeyConcurrencyError(keyId,'key_queue_cancelled');}
+            if(signal?.aborted){await immediate.release();throw createRequestAbortedError(keyId);}
             return { keyId, shadow:false, waitedMs:0, release:immediate.release };
         }
 
@@ -149,15 +163,14 @@ export class PotluckKeyConcurrencyLimiter {
                 if (error) {error.details = {...error.details,waitedMs};reject(error);}
                 else resolve({ keyId, shadow: false, waitedMs, release: lease.release });
             };
-            waiter.onAbort = () => waiter.finish(createKeyConcurrencyError(keyId, 'key_queue_cancelled'));
+            waiter.onAbort = () => waiter.finish(createRequestAbortedError(keyId));
             signal?.addEventListener?.('abort', waiter.onAbort, { once: true });
             if (signal?.aborted) waiter.onAbort();
-            waiter.timer = setTimeout(() => {
-                if (waiter.settled) return;
-                this._emit('key_429', keyId, { reason: 'key_queue_timeout', waiting: state.waiting });
-                waiter.finish(createKeyConcurrencyError(keyId, 'key_queue_timeout', { queueTimeoutMs }));
-            }, queueTimeoutMs);
             if (!waiter.settled) {
+                waiter.timer = setTimeout(() => {
+                    this._emit('key_429', keyId, { reason: 'key_queue_timeout', waiting: state.waiting });
+                    waiter.finish(createKeyConcurrencyError(keyId, 'key_queue_timeout', { queueTimeoutMs }));
+                }, queueTimeoutMs);
                 state.queue.push(waiter);
                 this._ensureDistributedPoller(keyId, state, coordination, maxConcurrency, queueTimeoutMs);
             }

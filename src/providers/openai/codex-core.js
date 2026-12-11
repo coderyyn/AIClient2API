@@ -1,4 +1,4 @@
-import { setTimeout as delay } from 'node:timers/promises';
+import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
 import { normalizeCodexPageContext } from './codex-page-context.js';
@@ -676,9 +676,12 @@ export class CodexApiService {
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
+        const requestAbortSignal = getRequestAbortSignal(requestBody, imageEdit?.signal);
         while (true) {
+            throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
             await this.consumeProviderRpm();
+            throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
             const attempt = beginRequestAttempt(requestBody, {
                 providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
@@ -699,6 +702,7 @@ export class CodexApiService {
                 const config = {
                     headers,
                     responseType: 'text', // 确保以文本形式接收 SSE 流
+                    signal: requestAbortSignal,
                     timeout: 300000 // 5 分钟超时，适应慢速模型
                 };
 
@@ -733,6 +737,16 @@ export class CodexApiService {
                 });
                 return parsed;
             } catch (error) {
+                if (requestAbortSignal?.aborted) {
+                    finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
+                    const aborted = requestAbortedError(requestAbortSignal);
+                    if (error.response?.status) {
+                        error.origin ||= 'upstream_codex';
+                        if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                        aborted.providerFailure = error;
+                    }
+                    throw aborted;
+                }
                 if (imageEdit) {
                     finishRequestAttempt(attempt, {
                         status: imageEdit.signal.aborted ? 'client_aborted' : 'error',
@@ -767,20 +781,20 @@ export class CodexApiService {
                     const delayMs = getCodexOverloadRetryDelayMs(this.config);
                     logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
                     if (delayMs > 0) {
-                        await delay(delayMs, undefined, { signal: imageEdit?.signal });
+                        await waitWithAbort(delayMs, requestAbortSignal);
                     }
                     if (imageEdit?.hasSeen520()) throw error;
                     continue;
                 }
 
-                if (!imageEdit?.hasSeen520() && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                if (!imageEdit?.hasSeen520() && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
                     rateLimitRetryCount += 1;
                     const delayMs = getCodexRetryDelayMs(error, {
                         fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
                         maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
                     });
                     logger.warn(`[Codex] Upstream rate limited; retrying same credential once after ${delayMs}ms`);
-                    if (delayMs > 0) await delay(delayMs, undefined, { signal: imageEdit?.signal });
+                    if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
                     if (imageEdit?.hasSeen520()) throw error;
                     continue;
                 }
@@ -860,8 +874,11 @@ export class CodexApiService {
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
+        const requestAbortSignal = getRequestAbortSignal(requestBody);
         while (true) {
+            throwIfRequestAborted(requestAbortSignal);
             await this.consumeProviderRpm();
+            throwIfRequestAborted(requestAbortSignal);
             const attempt = beginRequestAttempt(requestBody, {
                 providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                 providerUuid: this.config.uuid || null,
@@ -886,6 +903,7 @@ export class CodexApiService {
                 const config = {
                     headers,
                     responseType: 'stream',
+                    signal: requestAbortSignal,
                     timeout: 300000 // 5 分钟超时
                 };
 
@@ -950,6 +968,16 @@ export class CodexApiService {
                 });
                 return;
             } catch (error) {
+                if (requestAbortSignal?.aborted) {
+                    finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
+                    const aborted = requestAbortedError(requestAbortSignal);
+                    if (error.response?.status) {
+                        error.origin ||= 'upstream_codex';
+                        if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                        aborted.providerFailure = error;
+                    }
+                    throw aborted;
+                }
                 const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                 finishRequestAttempt(attempt, {
                     status: 'error',
@@ -986,19 +1014,19 @@ export class CodexApiService {
                     const delayMs = getCodexOverloadRetryDelayMs(this.config);
                     logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
                     if (delayMs > 0) {
-                        await new Promise(resolve => setTimeout(resolve, delayMs));
+                        await waitWithAbort(delayMs, requestAbortSignal);
                     }
                     continue;
                 }
 
-                if (!hasVisibleOutput && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                if (!hasVisibleOutput && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
                     rateLimitRetryCount += 1;
                     const delayMs = getCodexRetryDelayMs(error, {
                         fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
                         maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
                     });
                     logger.warn(`[Codex] Upstream rate limited stream; retrying same credential once after ${delayMs}ms`);
-                    if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+                    if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
                     continue;
                 }
 
@@ -1200,10 +1228,13 @@ export class CodexApiService {
      * 准备请求体
      */
     async* generateNativeImageStream(model, requestBody) {
+        const signal = getRequestAbortSignal(requestBody, requestBody.signal);
+        throwIfRequestAborted(signal);
         const prepared = prepareNativeImageRequest(model, requestBody);
         await this.consumeProviderRpm();
+        throwIfRequestAborted(signal);
         const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
-            headers: this.buildHeaders(undefined, true), timeout: 300000, signal: requestBody.signal };
+            headers: this.buildHeaders(undefined, true), timeout: 300000, signal };
         this._applySidecar(config);
         const attempt = beginRequestAttempt(requestBody, { providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
             providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: true });
@@ -1232,10 +1263,11 @@ export class CodexApiService {
     }
 
     async generateNativeImage(model, requestBody, imageEdit) {
-        imageEdit?.signal.throwIfAborted();
+        const signal = getRequestAbortSignal(requestBody, imageEdit?.signal || requestBody.signal);
+        throwIfRequestAborted(signal);
         const prepared = prepareNativeImageRequest(model, requestBody);
         await this.consumeProviderRpm();
-        imageEdit?.signal.throwIfAborted();
+        throwIfRequestAborted(signal);
         const attempt = beginRequestAttempt(requestBody, {
             providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
             providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false,
@@ -1243,7 +1275,7 @@ export class CodexApiService {
         });
         try {
             const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
-                headers: this.buildHeaders(undefined, false), timeout: 300000, signal: requestBody.signal };
+                headers: this.buildHeaders(undefined, false), timeout: 300000, signal };
             this._applySidecar(config);
             const result = imageEdit
                 ? await sendCodexImageEdit(config, imageEdit, attempt)

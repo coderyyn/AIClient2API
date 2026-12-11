@@ -2205,7 +2205,7 @@ export class ProviderPoolManager {
             return config;
         }
 
-        if (queueLimit > 0 && state.waitingCount < queueLimit) {
+        if (options.skipCredentialQueue !== true && queueLimit > 0 && state.waitingCount < queueLimit) {
             this._log('info', `[Concurrency] Node ${this._getDisplayName(config)} busy (${state.activeCount}/${concurrencyLimit}), enqueuing request (queue: ${state.waitingCount + 1}/${queueLimit})`);
 
             state.waitingCount++;
@@ -2691,7 +2691,7 @@ export class ProviderPoolManager {
         }
 
         // 超过并发限制，尝试进入队列
-        if (queueLimit > 0 && state.waitingCount < queueLimit) {
+        if (options.skipCredentialQueue !== true && queueLimit > 0 && state.waitingCount < queueLimit) {
             this._log('info', `[Concurrency] Node ${this._getDisplayName(config)} busy (${state.activeCount}/${concurrencyLimit}), enqueuing request (queue: ${state.waitingCount + 1}/${queueLimit})`);
             
             state.waitingCount++;
@@ -2736,14 +2736,8 @@ export class ProviderPoolManager {
     /**
      * 释放提供商插槽
      */
-    releaseSlot(providerType, uuid) {
+    releaseAccountSlot(providerType, uuid) {
         if (!providerType || !uuid) return;
-
-        const keyLease = requestContext.get('potluckKeyConcurrencyLease');
-        if (keyLease) {
-            requestContext.set('potluckKeyConcurrencyLease', null);
-            Promise.resolve(keyLease.release()).catch(error => this._log('warn', `[Potluck Key Concurrency] release failed: ${error.message}`));
-        }
 
         if (this.coordination) {
             const released = releaseProviderLease(providerType, uuid);
@@ -2768,6 +2762,12 @@ export class ProviderPoolManager {
             }
         }
         this._notifyGeminiElasticWaiters(providerType);
+    }
+
+    // Kept for non-request callers; request-level Key leases are released by
+    // the provider lease scope, independently of account slot rotation.
+    releaseSlot(providerType, uuid) {
+        return this.releaseAccountSlot(providerType, uuid);
     }
 
     /**
@@ -2813,11 +2813,57 @@ export class ProviderPoolManager {
                     ? callerDiagnostics.attempts
                     : [];
                 attempts.push({ ...attemptDiagnostics });
+                if (attempts.length > 32) attempts.splice(0, attempts.length - 32);
                 Object.assign(callerDiagnostics, attemptDiagnostics, { attempts });
                 callerDiagnostics.capacityExhausted = attempts.some(attempt => attempt.capacityExhausted === true);
             }
             this._logSlowProviderSelection(providerType, requestedModel, selectionStartedAt);
         }
+    }
+
+    // Pool-only feasibility check. Never relax plan, model, quota or health
+    // eligibility just because a request has time left in its queue deadline.
+    getCodexPoolWaitState(providerType, requestedModel, options, deadlineAt) {
+        const now = Date.now();
+        const usageCache = readFreshUsageCacheSync();
+        const excluded = new Set((options.excludeProviderUuids || [])
+            .filter(uuid => !(options.retryableProviderUuids || []).includes(uuid)));
+        const blocked = [];
+        const quotaBlocked = [];
+        const recoveries = [];
+        for (const provider of this.providerStatus[providerType] || []) {
+            const config = provider.config;
+            const uuid = config.uuid || provider.uuid;
+            if (excluded.has(uuid) || config.isDisabled || config.isArchived || config.needsRefresh) continue;
+            if (options.allowedProviderUuids && !options.allowedProviderUuids.includes(uuid)) continue;
+            const supported = getConfiguredSupportedModels(providerType, config);
+            if (requestedModel && (supported.length ? !supported.includes(requestedModel) : config.notSupportedModels?.includes(requestedModel))) continue;
+            if (!getCodexPlanStatusForProvider(providerType, uuid, usageCache, config).allowed) continue;
+            if (getCodexTokenQuotaStatus(providerType, provider, usageCache).exceeded) continue;
+            let recoveryAt = now;
+            const states = [
+                config.isHealthy === false ? config : null,
+                config.codexQuotaHealth?.general?.isHealthy === false
+                    && Number.isFinite(Date.parse(config.codexQuotaHealth.general.scheduledRecoveryTime || ''))
+                    ? config.codexQuotaHealth.general : null,
+                config.codexRateLimitCooldown?.general?.isCoolingDown === true ? config.codexRateLimitCooldown.general : null
+            ].filter(Boolean);
+            for (const state of states) {
+                const time = Date.parse(state.scheduledRecoveryTime || '');
+                recoveryAt = Math.max(recoveryAt, Number.isFinite(time) ? time : Infinity);
+            }
+            recoveryAt = Math.max(recoveryAt, requestContext.get('codexPoolRateLimitCooldowns')?.get(uuid) || 0);
+            const quota = config.codexQuotaHealth?.general;
+            const quotaResetAt = Date.parse(quota?.scheduledRecoveryTime || '');
+            if (quota?.isHealthy === false && Number.isFinite(quotaResetAt) && quotaResetAt > now) {
+                blocked.push(uuid);
+                quotaBlocked.push(uuid);
+            } else if ((requestContext.get('codexPoolRateLimitCooldowns')?.get(uuid) || 0) > now) blocked.push(uuid);
+            // Eligible but full accounts may free a slot at any point. Keep
+            // their weighted waiter until the original deadline.
+            if (recoveryAt < deadlineAt) recoveries.push(recoveryAt > now ? recoveryAt : deadlineAt);
+        }
+        return { recoveryAt: Math.min(Infinity, ...recoveries), excludedProviderUuids: blocked, quotaBlockedProviderUuids: quotaBlocked };
     }
 
     _getProviderSelectionSlowWarnMs() {

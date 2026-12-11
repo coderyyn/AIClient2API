@@ -6,7 +6,7 @@ export const CODEX_QUEUE = 'openai-codex-oauth';
 export function providerQueueError(outcome) {
     return Object.assign(new Error(`Codex provider queue: ${outcome}`), {
         status: outcome === 'cancelled' ? 499 : 429, statusCode: outcome === 'cancelled' ? 499 : 429,
-        code: 'PROVIDER_CONCURRENCY_EXHAUSTED', providerQueueOutcome: outcome, terminalProviderQueue: true,
+        code: outcome === 'cancelled' ? 'REQUEST_ABORTED' : 'PROVIDER_CONCURRENCY_EXHAUSTED', providerQueueOutcome: outcome, terminalProviderQueue: true,
         shouldSwitchCredential: false, skipErrorCount: true, details: {reason:'PROVIDER_CONCURRENCY_EXHAUSTED', outcome}
     });
 }
@@ -37,7 +37,8 @@ export class ProviderWeightedQueue {
         const started = Date.now();
         const store = requestContext.getStore();
         const scope = getProviderLeaseScope(store);
-        const signal = options.signal ? AbortSignal.any([options.signal, scope.abortController.signal]) : scope.abortController.signal;
+        const suppliedSignal = options.signal || options.abortSignal;
+        const signal = suppliedSignal ? AbortSignal.any([suppliedSignal, scope.abortController.signal]) : scope.abortController.signal;
         const deadlineAt = Number(options.deadlineAt ?? store.providerQueueDeadlineAt ?? (started + 60000));
         const audit = store.requestAudit;
         const record = outcome => {
