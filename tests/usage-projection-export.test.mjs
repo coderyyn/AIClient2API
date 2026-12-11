@@ -36,6 +36,13 @@ async function scenario(name,dir) {
  const evidence={producerEpoch:'synthetic-export',previousEpoch:'synthetic-old',baselineHash:snapshot.sourceHash,cutoff:'2026-12-12T01:00:00Z',sourceFence:{streamHash:digest('stream'),spoolHash:digest('spool'),bridgeHash:digest('bridge'),admissionStopped:true,oldProducersStopped:true},samples:[{...zero,at:'2026-12-12T00:00:00Z'},{...zero,at:'2026-12-12T00:00:01Z'}]};
  fs.writeFileSync(options.evidence,JSON.stringify(evidence));
  const original=fs.readFileSync(options.keys,'utf8');
+ const hostileTmp=options.keys+'.export-tmp', victim=path.join(dir,'victim.json');
+ if(['tmp-public','tmp-symlink','tmp-hardlink'].includes(name)){
+  fs.writeFileSync(victim,'sentinel',{mode:0o644});
+  if(name==='tmp-public')fs.writeFileSync(hostileTmp,'pre-existing',{mode:0o644});
+  else if(name==='tmp-symlink')fs.symlinkSync(victim,hostileTmp);
+  else fs.linkSync(victim,hostileTmp);
+ }
  if(name==='drain'){
   evidence.samples[1].redisPending=1;fs.writeFileSync(options.evidence,JSON.stringify(evidence));
   await assert.rejects(exportRollback(options),/not drained/);assert.equal(fs.readFileSync(options.keys,'utf8'),original);
@@ -50,6 +57,14 @@ async function scenario(name,dir) {
    assert.notEqual(JSON.parse(fs.readFileSync(path.join(options.state,'intent.json'))).body.phase,'complete');}
   assert.equal((await exportRollback(options)).complete,true);
   assert.equal((await exportRollback(options)).complete,true);
+  for(const target of [options.keys,options.model,path.join(options.state,'intent.json')]){
+   assert.ok(fs.lstatSync(target).isFile());assert.equal(fs.statSync(target).mode&0o777,0o600);
+  }
+  if(['tmp-public','tmp-symlink','tmp-hardlink'].includes(name)){
+   assert.equal(fs.readFileSync(victim,'utf8'),'sentinel');
+   assert.equal(fs.readFileSync(hostileTmp,'utf8'),name==='tmp-public'?'pre-existing':'sentinel');
+   if(name==='tmp-symlink')assert.ok(fs.lstatSync(hostileTmp).isSymbolicLink());
+  }
   const output=JSON.parse(fs.readFileSync(options.keys));assert.equal(output.keys[key.id].totalTokens,7);
   const modelOutput=JSON.parse(fs.readFileSync(options.model));assert.equal(modelOutput.summary.totalTokens,7);
   assert.equal(modelOutput.accountUsageEvents['synthetic:account'].reduce((n,e)=>n+e.totalTokens,0),7);
@@ -84,7 +99,7 @@ async function old(dir,id){
 if(process.argv[2]==='scenario')await scenario(process.argv[3],process.argv[4]);
 else if(process.argv[2]==='export-child')await exportRollback(JSON.parse(process.argv[3]),{afterPhase(p){if(p===process.argv[4])process.exit(73);}});
 else if(process.argv[2]==='old')await old(process.argv[3],process.argv[4]);
-else for(const name of ['drain','schema','pending','after-json','before-commit','after-commit','old-writer'])test(`rollback export ${name}`,()=>{
+else for(const name of ['drain','schema','pending','tmp-public','tmp-symlink','tmp-hardlink','after-json','before-commit','after-commit','old-writer'])test(`rollback export ${name}`,()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rollback-export-'));
  try{const child=spawnSync(process.execPath,[file,'scenario',name,dir],{encoding:'utf8',timeout:30000});assert.equal(child.status,0,child.stderr+child.stdout);assert.match(child.stdout,/RESULT/);}finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

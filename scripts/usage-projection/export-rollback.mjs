@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { usageProjectionDigest as digest, usageCounterBaseline, prepareUsageProjectionManifest,
@@ -13,11 +13,23 @@ function syncDirectory(dir) {
     const fd = fs.openSync(dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function atomic(file, value) {
-    const tmp = `${file}.export-tmp`;
-    // Only the explicit export target's temporary sibling is reused on recovery.
-    const fd = fs.openSync(tmp, 'w', 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, file); syncDirectory(path.dirname(file));
+    const tmp = `${file}.export-${randomBytes(24).toString('hex')}.tmp`;
+    // Exclusive creation never adopts a pre-existing sibling, link or inode.
+    let fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT
+        | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    let renamed = false;
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) fail('unsafe export temporary file');
+        fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd);
+        fs.closeSync(fd); fd = null;
+        fs.renameSync(tmp, file); renamed = true;
+        syncDirectory(path.dirname(file));
+    } finally {
+        // Only this invocation's exclusively created file is eligible for cleanup.
+        if (fd !== null) fs.closeSync(fd);
+        if (!renamed) fs.unlinkSync(tmp);
+    }
 }
 function schema(db) {
     return db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
