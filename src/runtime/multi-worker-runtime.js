@@ -215,12 +215,6 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
             lastMissingAt: null,
             byWorker: {}
         },
-        temporaryRouting: {
-            scheduledBypasses: 0,
-            calendarDegraded: false,
-            missingCalendarYears: [],
-            byWorker: {}
-        },
         inFlight: 0,
         process: { rss: 0, heapUsed: 0, heapTotal: 0, external: 0, heapLimit: 0, byWorker: {}, maxEventLoopUtilization: 0, eventLoopDelay: { p95: 0, p99: 0, max: 0 } },
         providerCoordination: {
@@ -445,16 +439,6 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
                 if (candidate && (!current || candidate > current)) result.pricingDiagnostics[field] = candidate;
             }
         }
-        if (snapshot?.temporaryRouting) {
-            result.temporaryRouting.byWorker[workerId] = snapshot.temporaryRouting;
-            result.temporaryRouting.scheduledBypasses += Number(snapshot.temporaryRouting.scheduledBypasses || 0);
-            result.temporaryRouting.calendarDegraded ||= snapshot.temporaryRouting.calendarDegraded === true;
-            result.temporaryRouting.missingCalendarYears.push(
-                ...(Array.isArray(snapshot.temporaryRouting.missingCalendarYears)
-                    ? snapshot.temporaryRouting.missingCalendarYears.map(Number).filter(Number.isInteger)
-                    : [])
-            );
-        }
         if (snapshot?.providerCoordination) {
             result.providerCoordination.byWorker[workerId] = snapshot.providerCoordination;
             for (const field of ['cooldownWrites', 'probeAcquired', 'probeRejected', 'rateLimited', 'retryAttempts', 'fallbacks']) {
@@ -560,8 +544,6 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
             }
         }
     }
-    result.temporaryRouting.missingCalendarYears = [...new Set(result.temporaryRouting.missingCalendarYears)]
-        .sort((a, b) => a - b);
     const quotaCalls = result.codexQuotaFilter.codexQuotaFilterCalls;
     result.codexQuotaFilter.cacheHitRatio = quotaCalls > 0
         ? result.codexQuotaFilter.codexQuotaFilterCacheHits / quotaCalls
@@ -586,7 +568,7 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
 
 export function resolveRuntimeHealthStatus({ topologyReady, metrics } = {}) {
     if (!topologyReady) return 'starting';
-    if (metrics?.hooks?.available === false || metrics?.temporaryRouting?.calendarDegraded === true) {
+    if (metrics?.hooks?.available === false) {
         return 'degraded';
     }
     return 'healthy';

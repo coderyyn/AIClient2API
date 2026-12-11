@@ -50,7 +50,7 @@ describe('runtime durable hook integration source', () => {
         expect(runtime).toContain('getPersistenceBacklog(aggregateWorkerMetrics(workerMetrics)).total');
         expect(runtime).toContain('persistenceBacklogByLayer: getPersistenceBacklog(metrics)');
         expect(runtime).toContain('resolveRuntimeHealthStatus({ topologyReady, metrics })');
-        expect(runtime).toContain("metrics?.temporaryRouting?.calendarDegraded === true");
+        expect(runtime).toContain("metrics?.hooks?.available === false");
         expect(ledgerStore).toContain("db.pragma('synchronous = FULL')");
         expect(potluckStore).toContain("database.pragma('synchronous = NORMAL')");
         expect(modelStore).toContain("database.pragma('synchronous = NORMAL')");

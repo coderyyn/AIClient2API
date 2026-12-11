@@ -631,3 +631,13 @@ describe('request audit event', () => {
     });
   });
 });
+
+
+test('new audit events ignore retired route metadata from older callers', () => {
+  const event = buildRequestAuditEvent({
+    model: 'gpt-5.4', toProvider: 'openai-codex-oauth', originalRequestBody: { model: 'gpt-5.4' },
+    _temporaryKeyModelRouteResult: { id: 'retired', targetModel: 'gemini-2.5-flash', actualModel: 'gpt-6-luna' }
+  });
+  expect(event.request.plannedModel).toBe('gpt-5.4');
+  expect(event.routing).not.toHaveProperty('temporaryModelRoute');
+});

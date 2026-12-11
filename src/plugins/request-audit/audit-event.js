@@ -288,7 +288,6 @@ export function buildRequestAuditEvent(context = {}) {
         || lastAttempt?.upstreamResponseModel
         || null;
     const plannedModel = context._modelRouting?.actualModel
-        || context._temporaryKeyModelRouteResult?.targetModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
     const codex62 = /^gpt-6\.2-(?:astra|sol)$/.test(outboundModel);
@@ -400,19 +399,6 @@ export function buildRequestAuditEvent(context = {}) {
                 candidateGroupId: context._codexRouting?.candidateGroupId || null,
                 candidateProviderCount: toNumber(context._codexRouting?.candidateProviderCount),
                 unavailableProviderCount: toNumber(context._codexRouting?.unavailableProviderCount)
-            } : {}),
-            ...(context._temporaryKeyModelRouteResult ? {
-                temporaryModelRoute: {
-                    id: context._temporaryKeyModelRouteResult.id || null,
-                    targetProviderType: context._temporaryKeyModelRouteResult.targetProviderType || null,
-                    targetModel: context._temporaryKeyModelRouteResult.targetModel || null,
-                    actualProviderType: context._temporaryKeyModelRouteResult.actualProviderType || null,
-                    actualModel: context._temporaryKeyModelRouteResult.actualModel || null,
-                    credentialRetryUsed: context._temporaryKeyModelRouteResult.credentialRetryUsed === true,
-                    fallbackUsed: context._temporaryKeyModelRouteResult.fallbackUsed === true,
-                    fallbackReason: context._temporaryKeyModelRouteResult.fallbackReason || null,
-                    targetAttempted: context._temporaryKeyModelRouteResult.targetAttempted !== false
-                }
             } : {})
         },
         cache: {

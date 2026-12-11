@@ -94,21 +94,6 @@ function compactCodexRouting(routing) {
     };
 }
 
-function compactTemporaryModelRoute(route) {
-    if (!route || typeof route !== 'object') return undefined;
-    return {
-        id: route.id || null,
-        targetProviderType: route.targetProviderType || null,
-        targetModel: route.targetModel || null,
-        actualProviderType: route.actualProviderType || null,
-        actualModel: route.actualModel || null,
-        credentialRetryUsed: route.credentialRetryUsed === true,
-        fallbackUsed: route.fallbackUsed === true,
-        fallbackReason: route.fallbackReason || null,
-        targetAttempted: route.targetAttempted !== false
-    };
-}
-
 function compactMetadata(context = {}) {
     const allowedStages = new Set([
         'providerFilterMs', 'keyQueueWaitMs', 'selectionComputeMs',
@@ -157,7 +142,6 @@ function compactMetadata(context = {}) {
         providerPolicyRejections: context.providerPolicyRejections?.map(item => ({
             providerType: item.providerType, providerUuid: item.providerUuid, code: item.code, reason: item.reason
         })),
-        _temporaryKeyModelRouteResult: compactTemporaryModelRoute(context._temporaryKeyModelRouteResult),
         originalRequestBody: context.originalRequestBody?.model
             ? {
                 model: context.originalRequestBody.model,

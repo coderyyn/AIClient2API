@@ -520,7 +520,7 @@ describe('RuntimeHookBridge', () => {
         const bridge = new RuntimeHookBridge({ send: message => messages.push(message) });
 
         await bridge.handle('onContentGenerated', {
-            requestId: 'temporary-route-1',
+            requestId: 'route-metadata-1',
             model: 'gemini-2.5-flash',
             fromProvider: 'openaiResponses',
             toProvider: 'gemini-antigravity',
@@ -528,19 +528,7 @@ describe('RuntimeHookBridge', () => {
             originalRequestBody: { model: 'gpt-5.4-mini', input: 'private prompt' },
             processedRequestBody: { model: 'gemini-2.5-flash', contents: [{ text: 'private prompt' }] },
             potluckKeyData: { id: 'raw-key-id', name: 'Route smoke key' },
-            _temporaryKeyModelRouteResult: {
-                id: 'temporary-antigravity-flash',
-                targetProviderType: 'gemini-antigravity',
-                targetModel: 'gemini-2.5-flash',
-                actualProviderType: 'gemini-antigravity',
-                actualModel: 'gemini-2.5-flash',
-                providerUuid: 'raw-provider-uuid',
-                providerName: 'provider@example.com',
-                accountIdentity: 'account-1',
-                accountEmail: 'provider@example.com',
-                credentialRetryUsed: true,
-                fallbackUsed: false
-            }
+            _temporaryKeyModelRouteResult: { id: 'retired-route', actualModel: 'ignored' }
         });
 
         expect(messages[0].args[0]).toMatchObject({
@@ -550,23 +538,15 @@ describe('RuntimeHookBridge', () => {
             isStream: true,
             originalRequestBody: { model: 'gpt-5.4-mini' },
             processedRequestBody: { model: 'gemini-2.5-flash' },
-            potluckKeyData: { name: 'Route smoke key' },
-            _temporaryKeyModelRouteResult: {
-                id: 'temporary-antigravity-flash',
-                actualProviderType: 'gemini-antigravity',
-                actualModel: 'gemini-2.5-flash',
-                credentialRetryUsed: true,
-                fallbackUsed: false
-            }
+            potluckKeyData: { name: 'Route smoke key' }
         });
         const serialized = JSON.stringify(messages[0]);
         expect(serialized).not.toContain('private prompt');
         expect(serialized).not.toContain('raw-key-id');
-        expect(messages[0].args[0]._temporaryKeyModelRouteResult).not.toHaveProperty('providerUuid');
-        expect(messages[0].args[0]._temporaryKeyModelRouteResult).not.toHaveProperty('accountIdentity');
+        expect(messages[0].args[0]).not.toHaveProperty('_temporaryKeyModelRouteResult');
     });
 
-    test('reuses one event id when a Luna fallback usage event is replayed', async () => {
+    test('reuses one event id when a Codex usage event is replayed', async () => {
         const published = [];
         const bridge = new RuntimeHookBridge({
             send: jest.fn(),
@@ -584,16 +564,7 @@ describe('RuntimeHookBridge', () => {
             fromProvider: 'openaiResponses',
             toProvider: 'openai-codex-oauth',
             originalRequestBody: { model: 'gpt-5.4-mini' },
-            processedRequestBody: { model: 'gpt-5.6-luna' },
-            _temporaryKeyModelRouteResult: {
-                id: 'temporary-antigravity-flash',
-                targetProviderType: 'gemini-antigravity',
-                targetModel: 'gemini-2.5-flash',
-                actualProviderType: 'openai-codex-oauth',
-                actualModel: 'gpt-5.6-luna',
-                credentialRetryUsed: true,
-                fallbackUsed: true
-            }
+            processedRequestBody: { model: 'gpt-5.6-luna' }
         };
 
         await bridge.handle('onContentGenerated', fallbackPayload);
@@ -603,12 +574,7 @@ describe('RuntimeHookBridge', () => {
         expect(published[0].eventId).toBe(published[1].eventId);
         expect(published[0].args[0]).toMatchObject({
             model: 'gpt-5.6-luna',
-            toProvider: 'openai-codex-oauth',
-            _temporaryKeyModelRouteResult: {
-                actualProviderType: 'openai-codex-oauth',
-                actualModel: 'gpt-5.6-luna',
-                fallbackUsed: true
-            }
+            toProvider: 'openai-codex-oauth'
         });
     });
 

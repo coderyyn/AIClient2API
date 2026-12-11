@@ -319,3 +319,23 @@ describe('request audit store', () => {
     expect(rows.map(row => row.requestId)).toEqual(['second', 'first']);
   });
 });
+
+
+test('historical events with retired route metadata remain queryable and summarizable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-retired-route-'));
+  const store = new RequestAuditStore({ dir });
+  try {
+    const event = { eventId: 'legacy-route', requestId: 'legacy-route', timestamp: '2026-12-01T01:00:00.000Z',
+      request: { model: 'gpt-5.4', toProvider: 'openai-codex-oauth' }, status: { outcome: 'success', httpStatus: 200 },
+      routing: { temporaryModelRoute: { id: 'retired', targetModel: 'gemini-2.5-flash', actualModel: 'gpt-6-luna' } } };
+    await store.append(event);
+    const rows = await store.query({ requestId: event.requestId });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].routing).toEqual(event.routing);
+    const { buildAuditSummary } = await import('../src/plugins/request-audit/api-routes.js');
+    expect(() => buildAuditSummary(rows)).not.toThrow();
+  } finally {
+    store.close?.();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
