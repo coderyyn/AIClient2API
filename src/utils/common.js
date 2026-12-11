@@ -31,11 +31,6 @@ import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
 import {
-    preserveTemporaryRouteResponseModel,
-    recordTemporaryRouteScheduleBypass,
-    resolveTemporaryKeyModelRoute
-} from './temporary-key-model-routing.js';
-import {
     applyModelFallbackResponseHeaders,
     shouldPreserveFallbackResponseModel
 } from './model-fallback-response-metadata.js';
@@ -223,60 +218,15 @@ export function resolveFinalUsageAccountContext(finalRouteResult = null, fallbac
     };
 }
 
-function getTemporaryRouteRetryConfig(retryContext) {
-    const route = retryContext?.temporaryRoute;
-    return route && typeof route === 'object' ? route : null;
-}
-
 function preserveClientResponseModel(value, retryContext) {
-    const route = getTemporaryRouteRetryConfig(retryContext);
-    const requestedModel = route?.preserveResponseModel
-        ? route.requestedModel
-        : retryContext?.clientResponseModel;
-    if (!requestedModel) return value;
-    return preserveTemporaryRouteResponseModel(value, requestedModel);
-}
-
-function recordTemporaryRouteResult(retryContext, {
-    actualProviderType,
-    actualModel,
-    providerUuid = null,
-    providerName = null,
-    accountIdentity = null,
-    accountEmail = null
-}) {
-    const route = getTemporaryRouteRetryConfig(retryContext);
-    const config = retryContext?.CONFIG;
-    if (!route || !config) return;
-    config._temporaryKeyModelRouteResult = {
-        id: route.id,
-        keyHash: route.keyHash || null,
-        requestedModel: route.requestedModel,
-        targetProviderType: route.targetProviderType,
-        targetModel: route.targetModel,
-        actualProviderType,
-        actualModel,
-        providerUuid,
-        providerName,
-        accountIdentity,
-        accountEmail,
-        credentialRetryUsed: Number(retryContext?.currentRetry || 0) > 0,
-        fallbackUsed: retryContext?.temporaryRouteFallbackAttempted === true,
-        fallbackReason: route.scheduleBypass?.reason || null,
-        targetAttempted: route.scheduleBypass?.targetAttempted !== false
-    };
-}
-
-async function tryTemporaryRouteFallback(retryContext) {
-    const route = getTemporaryRouteRetryConfig(retryContext);
-    if (
-        !route?.fallbackToOriginal
-        || retryContext?.temporaryRouteFallbackAttempted === true
-        || typeof retryContext?.temporaryRouteFallback !== 'function'
-    ) {
-        return null;
+    const requestedModel = retryContext?.clientResponseModel;
+    if (!value || typeof value !== 'object' || !requestedModel) return value;
+    if (Array.isArray(value)) {
+        return value.map(item => preserveClientResponseModel(item, retryContext));
     }
-    return retryContext.temporaryRouteFallback();
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [
+        key, key === 'model' ? requestedModel : preserveClientResponseModel(child, retryContext)
+    ]));
 }
 
 // ==================== 时间与时区 ====================
@@ -2282,14 +2232,6 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     const usageAttemptSequence = retryContext?.usageAttemptSequence || { value: 0 };
     retryContext = { ...retryContext, streamCompletion, usageAttemptSequence };
     const isRetry = currentRetry > 0;
-    recordTemporaryRouteResult(retryContext, {
-        actualProviderType: toProvider,
-        actualModel: model,
-        providerUuid: pooluuid,
-        providerName: customName,
-        accountIdentity,
-        accountEmail
-    });
     
     // 使用共享的 clientDisconnected 状态（如果是重试，继承上层的状态）
     let clientDisconnected = retryContext?.clientDisconnected || { value: false };
@@ -2559,14 +2501,6 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             const recordSuccess = providerPoolManager.markProviderRequestSucceeded || providerPoolManager.markProviderHealthy;
             recordSuccess.call(providerPoolManager, toProvider, { uuid: pooluuid });
         }
-        recordTemporaryRouteResult(retryContext, {
-            actualProviderType: toProvider,
-            actualModel: model,
-            providerUuid: pooluuid,
-            providerName: customName,
-            accountIdentity,
-            accountEmail
-        });
 
     }  catch (error) {
         // Local admission failures did not make an upstream request. Keep their
@@ -2768,7 +2702,6 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     abortSignal: retryContext?.abortSignal,
                     queueKey: retryContext?.queueKey,
                     queueRequestBytes: retryContext?.queueRequestBytes,
-                    ...(retryContext?.temporaryRoute ? { disableProviderFallback: true } : {}),
                     excludeProviderUuids: failedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
                     allowExcludedProviderFallback: isCodexTransient,
@@ -2887,42 +2820,6 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 maxRetries,
                 upstreamBudgetAvailable
             });
-        }
-
-        if (!anyDataSent && !isTerminalAntigravityUnavailable) {
-            try {
-                const fallback = hasUpstreamAttemptBudget(CONFIG, error, resolveRetryBudgetModel(retryContext, model)) ? await tryTemporaryRouteFallback(retryContext) : null;
-                if (fallback?.service) {
-                    providerPoolManager?.recordGeminiSchedulingEvent?.('fallbacks');
-                    updateGeminiRequestMetadata({ fallbackCount: (retryContext?.geminiFallbackCount || 0) + 1 });
-                    logGeminiRetryDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry, maxRetries, error, switchedProvider: true, fallbackCount: (retryContext?.geminiFallbackCount || 0) + 1, outcome: 'fallback' });
-                    logger.warn(`[Temporary Route] Falling back before stream start: ${toProvider}/${model} -> ${fallback.toProvider}/${fallback.model}`);
-                    return await handleStreamRequest(
-                        res,
-                        fallback.service,
-                        fallback.model,
-                        fallback.requestBody,
-                        fromProvider,
-                        fallback.toProvider,
-                        PROMPT_LOG_MODE,
-                        PROMPT_LOG_FILENAME,
-                        providerPoolManager,
-                        fallback.uuid,
-                        fallback.customName || null,
-                        {
-                            ...retryContext,
-                            temporaryRouteFallbackAttempted: true,
-                            currentRetry: currentRetry + 1,
-                            failedCredentialUuids: [],
-                            failedProviderTypes: []
-                        },
-                        fallback.accountIdentity || null,
-                        fallback.accountEmail || null
-                    );
-                }
-            } catch (fallbackError) {
-                logger.error('[Temporary Route] scoped stream fallback failed:', fallbackError.message);
-            }
         }
 
         // 使用新方法创建符合 fromProvider 格式的流式错误响应
@@ -3049,14 +2946,6 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const CONFIG = retryContext?.CONFIG;
     const cleanupStartedAt = performance.now();
     let genericAttempt = null;
-    recordTemporaryRouteResult(retryContext, {
-        actualProviderType: toProvider,
-        actualModel: model,
-        providerUuid: pooluuid,
-        providerName: customName,
-        accountIdentity,
-        accountEmail
-    });
     
     try{
         // The service returns the response in its native format (toProvider).
@@ -3164,14 +3053,6 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             const recordSuccess = providerPoolManager.markProviderRequestSucceeded || providerPoolManager.markProviderHealthy;
             recordSuccess.call(providerPoolManager, toProvider, { uuid: pooluuid });
         }
-        recordTemporaryRouteResult(retryContext, {
-            actualProviderType: toProvider,
-            actualModel: model,
-            providerUuid: pooluuid,
-            providerName: customName,
-            accountIdentity,
-            accountEmail
-        });
     } catch (error) {
         finishRequestAttempt(genericAttempt, {
             status: 'error',
@@ -3336,7 +3217,6 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     abortSignal: retryContext?.abortSignal,
                     queueKey: retryContext?.queueKey,
                     queueRequestBytes: retryContext?.queueRequestBytes,
-                    ...(retryContext?.temporaryRoute ? { disableProviderFallback: true } : {}),
                     excludeProviderUuids: failedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
                     allowExcludedProviderFallback: isCodexTransient,
@@ -3455,45 +3335,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             });
         }
 
-        try {
-            if (isTerminalAntigravityUnavailable) {
-                normalizeAntigravityCapacityExhaustion(error, toProvider, model);
-                const terminalResponse = createErrorResponse(error, fromProvider);
-                const terminalStatus = getNumericHttpStatus(error) ?? 429;
-                await handleUnifiedResponse(res, JSON.stringify(terminalResponse), false, terminalStatus, getErrorResponseHeaders(error, terminalStatus));
-                return;
-            }
-            const fallback = hasUpstreamAttemptBudget(CONFIG, error, resolveRetryBudgetModel(retryContext, model)) ? await tryTemporaryRouteFallback(retryContext) : null;
-            if (fallback?.service) {
-                providerPoolManager?.recordGeminiSchedulingEvent?.('fallbacks');
-                updateGeminiRequestMetadata({ fallbackCount: (retryContext?.geminiFallbackCount || 0) + 1 });
-                logGeminiRetryDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry, maxRetries, error, switchedProvider: true, fallbackCount: (retryContext?.geminiFallbackCount || 0) + 1, outcome: 'fallback' });
-                logger.warn(`[Temporary Route] Falling back before unary response: ${toProvider}/${model} -> ${fallback.toProvider}/${fallback.model}`);
-                return await handleUnaryRequest(
-                    res,
-                    fallback.service,
-                    fallback.model,
-                    fallback.requestBody,
-                    fromProvider,
-                    fallback.toProvider,
-                    PROMPT_LOG_MODE,
-                    PROMPT_LOG_FILENAME,
-                    providerPoolManager,
-                    fallback.uuid,
-                    fallback.customName || null,
-                    {
-                        ...retryContext,
-                        temporaryRouteFallbackAttempted: true,
-                        currentRetry: 0,
-                        failedCredentialUuids: [],
-                        failedProviderTypes: []
-                    },
-                    fallback.accountIdentity || null,
-                    fallback.accountEmail || null
-                );
-            }
-        } catch (fallbackError) {
-                logger.error('[Temporary Route] scoped unary fallback failed:', fallbackError.message);
+        if (isTerminalAntigravityUnavailable) {
+            normalizeAntigravityCapacityExhaustion(error, toProvider, model);
+            const terminalResponse = createErrorResponse(error, fromProvider);
+            const terminalStatus = getNumericHttpStatus(error) ?? 429;
+            await handleUnifiedResponse(res, JSON.stringify(terminalResponse), false, terminalStatus, getErrorResponseHeaders(error, terminalStatus));
+            return;
         }
 
         // 使用新方法创建符合 fromProvider 格式的错误响应
@@ -3741,7 +3588,6 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     const fromProvider = clientProviderMap[endpointType];
     // 使用实际的提供商类型（可能是 fallback 后的类型）
     let toProvider = CONFIG.actualProviderType || CONFIG.MODEL_PROVIDER;
-    const originalProviderType = toProvider;
     let actualUuid = pooluuid;
     
     if (!fromProvider) {
@@ -3762,88 +3608,6 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         auditContext.requestedModel = clientRequestedModel;
     }
 
-    const temporaryRoute = resolveTemporaryKeyModelRoute({
-        config: CONFIG,
-        apiKey: CONFIG.potluckApiKey,
-        requestPath: CONFIG._originalRequestPath || requestPath,
-        model,
-        originalProviderType
-    });
-    if (temporaryRoute) {
-        const scheduleBypass = temporaryRoute.scheduleBypass || null;
-        CONFIG._temporaryKeyModelRoute = temporaryRoute;
-        CONFIG.MODEL_PROVIDER = scheduleBypass?.fallbackProviderType || temporaryRoute.targetProviderType;
-        delete CONFIG.actualProviderType;
-        toProvider = CONFIG.MODEL_PROVIDER;
-        model = scheduleBypass?.fallbackModel || temporaryRoute.targetModel;
-        service = null;
-        if (scheduleBypass) {
-            recordTemporaryRouteScheduleBypass(scheduleBypass);
-            logger.info(`[Temporary Route] Rule '${temporaryRoute.id}' target suppressed by schedule: ${originalProviderType}/${temporaryRoute.requestedModel} -> ${toProvider}/${model}`);
-            if (scheduleBypass.calendarDegraded) {
-                logger.warn(`[Temporary Route] Workday calendar missing for ${scheduleBypass.calendarYear}; using weekday protection`);
-            }
-        } else {
-            logger.info(`[Temporary Route] Matched rule '${temporaryRoute.id}': ${originalProviderType}/${temporaryRoute.requestedModel} -> ${toProvider}/${model} (key: ${temporaryRoute.keyHash})`);
-        }
-    }
-
-    let temporaryRouteFallbackUsed = Boolean(temporaryRoute?.scheduleBypass);
-    const temporaryFallbackModel = temporaryRoute?.fallbackModel
-        || temporaryRoute?.scheduleBypass?.fallbackModel
-        || null;
-    const buildTemporaryLunaFallback = temporaryRoute?.fallbackToOriginal && temporaryFallbackModel
-        ? async () => {
-            const fallbackProviderType = temporaryRoute.scheduleBypass?.fallbackProviderType
-                || temporaryRoute.originalProviderType;
-            const fallbackModel = temporaryFallbackModel;
-            CONFIG.MODEL_PROVIDER = fallbackProviderType;
-            delete CONFIG.actualProviderType;
-            const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-            const selectionOptions = {
-                acquireSlot: Boolean(providerPoolManager && CONFIG.providerPools),
-                disableProviderFallback: true
-            };
-            const result = await getApiServiceWithFallback(
-                CONFIG,
-                fallbackModel,
-                selectionOptions
-            );
-            let fallbackRequestBody = { ...originalRequestBody };
-            if (isCodexProvider(result.actualProviderType)) {
-                fallbackRequestBody[CODEX_FINGERPRINT_CONTEXT_KEY] = inboundCodexFingerprintContext;
-            }
-            if (CONFIG._monitorRequestId) fallbackRequestBody._monitorRequestId = CONFIG._monitorRequestId;
-            if (CONFIG.requestBaseUrl) fallbackRequestBody._requestBaseUrl = CONFIG.requestBaseUrl;
-            if (getProtocolPrefix(fromProvider) !== getProtocolPrefix(result.actualProviderType)) {
-                const preConvertBody = fallbackRequestBody;
-                fallbackRequestBody = convertData(
-                    preConvertBody,
-                    'request',
-                    fromProvider,
-                    result.actualProviderType
-                );
-                Object.keys(preConvertBody).forEach(key => {
-                    if (key.startsWith('_') && fallbackRequestBody[key] === undefined) {
-                        fallbackRequestBody[key] = preConvertBody[key];
-                    }
-                });
-            }
-            fallbackRequestBody = await _applySystemPromptFromFile(CONFIG, fallbackRequestBody, result.actualProviderType);
-            await _manageSystemPrompt(fallbackRequestBody, result.actualProviderType);
-            return {
-                service: result.service,
-                model: result.actualModel || fallbackModel,
-                requestBody: fallbackRequestBody,
-                toProvider: result.actualProviderType,
-                uuid: result.uuid,
-                customName: result.serviceConfig?.customName || null,
-                accountIdentity: result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || null,
-                accountEmail: result.serviceConfig?.codexEmail || null
-            };
-        }
-        : null;
-    
     // 2.1. 处理自定义模型映射和别名
     const customModelConfig = getCustomModelConfig(model, CONFIG.MODEL_PROVIDER);
     CONFIG.customConfig = customModelConfig || null;
@@ -3891,37 +3655,13 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
             model,
             body: originalRequestBody
         });
-        let result;
-        try {
-            result = await getApiServiceWithFallback(CONFIG, model, {
-                acquireSlot: shouldSelectByPool,
-                abortSignal: selectionAbortController.signal,
-                queueKey,
-                queueRequestBytes,
-                ...(temporaryRoute ? { disableProviderFallback: true } : {}),
-                ...(routingStrategy ? { routingStrategy } : {})
-            });
-        } catch (selectionError) {
-            if (!buildTemporaryLunaFallback) throw selectionError;
-            logger.warn(`[Temporary Route] Target selection failed; using ${temporaryFallbackModel}: ${selectionError.message}`);
-            const fallback = await buildTemporaryLunaFallback();
-            providerPoolManager?.recordGeminiSchedulingEvent?.('fallbacks');
-            temporaryRouteFallbackUsed = true;
-            result = {
-                service: fallback.service,
-                actualModel: fallback.model,
-                actualProviderType: fallback.toProvider,
-                uuid: fallback.uuid,
-                serviceConfig: {
-                    customName: fallback.customName,
-                    codexAccountKey: fallback.accountIdentity,
-                    codexEmail: fallback.accountEmail
-                },
-                isFallback: true
-            };
-            model = fallback.model;
-            toProvider = fallback.toProvider;
-        }
+        const result = await getApiServiceWithFallback(CONFIG, model, {
+            acquireSlot: shouldSelectByPool,
+            abortSignal: selectionAbortController.signal,
+            queueKey,
+            queueRequestBytes,
+            ...(routingStrategy ? { routingStrategy } : {})
+        });
 
         service = result.service;
         toProvider = result.actualProviderType;
@@ -4037,17 +3777,12 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         abortSignal: selectionAbortController.signal,
         queueKey,
         queueRequestBytes,
-        ...(!temporaryRoute && (
+        ...((
             (isCodexProvider(toProvider) && model !== clientRequestedModel)
             || shouldPreserveFallbackResponseModel(CONFIG._modelRouting)
         )
             ? { clientResponseModel: clientRequestedModel }
-            : {}),
-        ...(temporaryRoute ? {
-            temporaryRoute,
-            temporaryRouteFallback: buildTemporaryLunaFallback,
-            temporaryRouteFallbackAttempted: temporaryRouteFallbackUsed
-        } : {})
+            : {})
     };
     requestContext.get('runtimeRequest')?.setMetadata?.({
         ...(CONFIG._geminiSelectionDiagnostic ? { geminiSelection: CONFIG._geminiSelectionDiagnostic } : {}),
@@ -4068,18 +3803,9 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     if (processedRequestBody.model && processedRequestBody.model !== model) {
         model = processedRequestBody.model;
     }
-    const temporaryRouteResult = CONFIG._temporaryKeyModelRouteResult || null;
-    const finalRouteResult = temporaryRouteResult
-        ? {
-            selectedProviderUuid: temporaryRouteResult.providerUuid,
-            providerName: temporaryRouteResult.providerName,
-            accountIdentity: temporaryRouteResult.accountIdentity,
-            accountEmail: temporaryRouteResult.accountEmail
-        }
-        : CONFIG._codexRouteResult || null;
+    const finalRouteResult = CONFIG._codexRouteResult || null;
     const finalUsageModel = getUsageTrackingModel(model, processedRequestBody, toProvider);
-    const finalUsageModelForAudit = temporaryRouteResult?.actualModel
-        || CONFIG._codexRouteResult?.actualModel
+    const finalUsageModelForAudit = CONFIG._codexRouteResult?.actualModel
         || finalUsageModel;
     // A credential retry may switch from Gemini to Codex. Use successful
     // outbound evidence regardless of the provider selected at request entry.
@@ -4100,7 +3826,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
             originalRequestBody,
             processedRequestBody,
             fromProvider,
-            toProvider: temporaryRouteResult?.actualProviderType || toProvider,
+            toProvider,
             ...finalUsageAccount,
             model: finalUsageModelForAudit,
             usagePricingModel,

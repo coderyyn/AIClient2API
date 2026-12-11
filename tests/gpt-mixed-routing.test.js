@@ -66,13 +66,12 @@ test('mixed entry requires full input while explicit custom entry keeps native c
     expect(await selectMixedRoute(m, direct, model)).toBeNull();
 }));
 
-test('image endpoints and explicitly scoped model routes keep their existing routing', async () => requestContext.run({}, async () => {
+test('image endpoints and explicit provider entries keep their existing routing', async () => requestContext.run({}, async () => {
     const cfg = config();
     const m = manager([provider('a')], [provider('b')]);
     prepareMixedRequest(cfg, model, {}, '/v1/images/generations');
     expect(await selectMixedRoute(m, cfg, model)).toBeNull();
     prepareMixedRequest(cfg, model, {}, '/v1/responses');
-    expect(await selectMixedRoute(m, { ...cfg, _temporaryKeyModelRoute: { id: 'explicit-route' } }, model)).toBeNull();
     expect(await selectMixedRoute(m, { ...cfg, MODEL_PROVIDER: MIXED_KEY }, model)).toBeNull();
     expect(m.coordination.acquire).not.toHaveBeenCalled();
 }));

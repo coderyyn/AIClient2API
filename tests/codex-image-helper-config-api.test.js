@@ -189,3 +189,26 @@ test('control save publishes a revisioned event which updates execution config a
     expect(applyCodexRuntimeConfigEvent(event, workerConfig, workerInstances).invalidated).toBe(1);
     expect(workerConfig.CODEX_IMAGE_HELPER_MODEL).toBe('gpt-6.1-terra');
 });
+
+
+test('config GET, save and reload silently ignore retired route and calendar settings', async () => {
+    const retired = { temporaryKeyModelRoutes: [{ enabled: true }], workdayCalendars: { old: {} } };
+    const config = { MODEL_PROVIDER: providerType, ...retired };
+    Object.assign(CONFIG, retired);
+    const getRes = response();
+    await handleGetConfig({}, getRes, config);
+    for (const key of Object.keys(retired)) expect(result(getRes)).not.toHaveProperty(key);
+    const res = response();
+    await handleUpdateConfig(request({ MAX_ERROR_COUNT: 8, ...retired }), res, config);
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expect(JSON.parse(mockFiles.get(configPath)).MAX_ERROR_COUNT).toBe(8);
+    for (const key of Object.keys(retired)) {
+        expect(config).not.toHaveProperty(key);
+        expect(CONFIG).not.toHaveProperty(key);
+        expect(JSON.parse(mockFiles.get(configPath))).not.toHaveProperty(key);
+    }
+    // Reload an old file directly too; every file operation uses the in-memory fixture.
+    mockFiles.set(configPath, JSON.stringify({ MODEL_PROVIDER: providerType, LOG_ENABLED: false, ...retired }));
+    const loaded = await reloadConfig(null);
+    for (const key of Object.keys(retired)) expect(loaded).not.toHaveProperty(key);
+});

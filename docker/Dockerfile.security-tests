@@ -12,4 +12,4 @@ RUN --mount=type=cache,target=/root/.npm \
     npm_config_proxy="$HTTP_PROXY" npm_config_https_proxy="$HTTPS_PROXY" npm ci
 COPY . .
 ENV HTTP_PROXY="" HTTPS_PROXY="" http_proxy="" https_proxy=""
-CMD ["node", "node_modules/jest/bin/jest.js", "tests/provider-pool-", "tests/antigravity-", "tests/runtime-", "tests/management-", "tests/safe-config-merge.test.js", "tests/quota-reset-time.test.js", "tests/temporary-key-model-routing.test.js", "tests/request-handler-provider-leases.test.js", "--runInBand", "--silent"]
+CMD ["node", "node_modules/jest/bin/jest.js", "tests/provider-pool-", "tests/antigravity-", "tests/runtime-", "tests/management-", "tests/safe-config-merge.test.js", "tests/quota-reset-time.test.js", "tests/request-handler-provider-leases.test.js", "--runInBand", "--silent"]

@@ -3,7 +3,7 @@ import logger from '../utils/logger.js';
 import { promises as fs } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { CONFIG } from '../core/config-manager.js';
+import { CONFIG, ignoreRetiredRoutingConfig } from '../core/config-manager.js';
 import { serviceInstances } from '../providers/adapter.js';
 import { initApiService } from '../services/service-manager.js';
 import { getRequestBody } from '../utils/common.js';
@@ -211,8 +211,6 @@ export async function handleGetConfig(req, res, currentConfig) {
         REFRESH_CONCURRENCY_PER_PROVIDER: currentConfig.REFRESH_CONCURRENCY_PER_PROVIDER,
         providerFallbackChain: currentConfig.providerFallbackChain,
         modelFallbackMapping: currentConfig.modelFallbackMapping,
-        temporaryKeyModelRoutes: currentConfig.temporaryKeyModelRoutes || [],
-        workdayCalendars: currentConfig.workdayCalendars || {},
         antigravityElasticRouting: currentConfig.antigravityElasticRouting,
         PROXY_URL: currentConfig.PROXY_URL,
         PROXY_ENABLED_PROVIDERS: currentConfig.PROXY_ENABLED_PROVIDERS,
@@ -263,6 +261,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
         const nextImageHelperModel = Object.hasOwn(newConfig, 'CODEX_IMAGE_HELPER_MODEL')
             ? normalizeCodexImageHelperModel(newConfig.CODEX_IMAGE_HELPER_MODEL)
             : currentConfig.CODEX_IMAGE_HELPER_MODEL;
+        ignoreRetiredRoutingConfig(currentConfig);
         const previousProxyRuntimeConfig = snapshotProxyRuntimeConfig(currentConfig);
         const previousCodexRuntimeConfig = snapshotCodexRuntimeConfig(currentConfig);
 
@@ -391,8 +390,6 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
         if (newConfig.REFRESH_CONCURRENCY_PER_PROVIDER !== undefined) currentConfig.REFRESH_CONCURRENCY_PER_PROVIDER = newConfig.REFRESH_CONCURRENCY_PER_PROVIDER;
         if (newConfig.providerFallbackChain !== undefined) currentConfig.providerFallbackChain = newConfig.providerFallbackChain;
         if (newConfig.modelFallbackMapping !== undefined) currentConfig.modelFallbackMapping = newConfig.modelFallbackMapping;
-        if (newConfig.temporaryKeyModelRoutes !== undefined) currentConfig.temporaryKeyModelRoutes = newConfig.temporaryKeyModelRoutes;
-        if (newConfig.workdayCalendars !== undefined) currentConfig.workdayCalendars = newConfig.workdayCalendars;
         if (newConfig.antigravityElasticRouting !== undefined) {
             currentConfig.antigravityElasticRouting = normalizeAntigravityElasticRoutingUpdate(
                 newConfig.antigravityElasticRouting,
@@ -593,8 +590,6 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 REFRESH_CONCURRENCY_PER_PROVIDER: currentConfig.REFRESH_CONCURRENCY_PER_PROVIDER,
                 providerFallbackChain: currentConfig.providerFallbackChain,
                 modelFallbackMapping: currentConfig.modelFallbackMapping,
-                temporaryKeyModelRoutes: currentConfig.temporaryKeyModelRoutes || [],
-                workdayCalendars: currentConfig.workdayCalendars || {},
                 antigravityElasticRouting: currentConfig.antigravityElasticRouting,
                 PROXY_URL: currentConfig.PROXY_URL,
                 PROXY_ENABLED_PROVIDERS: currentConfig.PROXY_ENABLED_PROVIDERS,
@@ -640,7 +635,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
 
         // Update the global CONFIG object to reflect changes immediately
         currentConfig.CODEX_IMAGE_HELPER_MODEL = nextImageHelperModel;
-        Object.assign(CONFIG, currentConfig);
+        Object.assign(ignoreRetiredRoutingConfig(CONFIG), currentConfig);
         if (hasProxyRuntimeConfigChanged(previousProxyRuntimeConfig, currentConfig)) {
             invalidateServiceInstancesForProxyChange();
         }

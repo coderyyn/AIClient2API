@@ -9,6 +9,13 @@ import logger from '../utils/logger.js';
 export let CONFIG = {}; // Make CONFIG exportable
 export let PROMPT_LOG_FILENAME = ''; // Make PROMPT_LOG_FILENAME exportable
 
+// Compatibility only: retired routing settings in old config files are ignored.
+export function ignoreRetiredRoutingConfig(config) {
+    delete config.temporaryKeyModelRoutes;
+    delete config.workdayCalendars;
+    return config;
+}
+
 const ALL_MODEL_PROVIDERS = Object.values(MODEL_PROVIDER);
 const BYTES_PER_MB = 1024 * 1024;
 const ANTIGRAVITY_ELASTIC_ROUTING_DEFAULTS = Object.freeze({
@@ -261,8 +268,6 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         providerFallbackChain: {}, // 跨类型 Fallback 链配置
         antigravityElasticRouting: { ...ANTIGRAVITY_ELASTIC_ROUTING_DEFAULTS },
         ANTIGRAVITY_COOLDOWN_PROBE_ENABLED: true,
-        temporaryKeyModelRoutes: [], // 临时按 Key 哈希、入口和模型进行跨 Provider 路由；默认关闭
-        workdayCalendars: {}, // 可选的法定工作日历；缺失年份时路由层按周一至周五保护性降级
         LOG_ENABLED: true,
         LOG_OUTPUT_MODE: "all",
         LOG_LEVEL: "info",
@@ -292,7 +297,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
     try {
         const configData = fs.readFileSync(configFilePath, 'utf8');
         const loadedConfig = JSON.parse(configData);
-        Object.assign(currentConfig, loadedConfig);
+        Object.assign(currentConfig, ignoreRetiredRoutingConfig(loadedConfig));
         if (
             loadedConfig.MODEL_USAGE_STATS_PERSIST_DEBOUNCE_MS === undefined
             && loadedConfig.MODEL_USAGE_STATS_PERSIST_INTERVAL !== undefined
@@ -476,7 +481,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
     }
 
     // Assign to the exported CONFIG
-    Object.assign(CONFIG, currentConfig);
+    Object.assign(ignoreRetiredRoutingConfig(CONFIG), currentConfig);
 
     // Initialize logger
     logger.initialize({

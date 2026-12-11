@@ -87,7 +87,7 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         return null;
     }
     const previousState = requestContext.get('gptMixedState');
-    if (config._temporaryKeyModelRoute || options.routingStrategy === 'image-round-robin') return null;
+    if (options.routingStrategy === 'image-round-robin') return null;
     const model = normalizeMixedModel(requestedModel);
     if (!isMixedTextModel(model)) return null;
     const explicitPrefix = String(requestedModel || '').split(':');

@@ -36,7 +36,6 @@ import { CODEX_FINGERPRINT_AUDIT_SYNC_TYPE, applyRemoteCodexFingerprintAudit } f
 import { runtimeImageCapacity } from '../runtime/runtime-image-capacity.js';
 import { buildKeyConfigSyncAck } from '../runtime/multi-worker-runtime.js';
 import { getPricingDiagnostics } from '../plugins/api-potluck/cost-estimator.js';
-import { getTemporaryRouteScheduleDiagnostics } from '../utils/temporary-key-model-routing.js';
 
 /**
  * @license
@@ -327,7 +326,6 @@ function buildRuntimeMetricsSnapshot() {
         gptMixedRoutingEnabled: CONFIG.GPT_MIXED_ROUTING_ENABLED === true,
         imageCapacity: runtimeImageCapacity.snapshot(),
         pricingDiagnostics: getPricingDiagnostics(),
-        temporaryRouting: getTemporaryRouteScheduleDiagnostics(),
         providerCoordination: getProviderPoolManager()?.coordination?.getStatus?.() || null,
         codexQuotaFilter: getProviderPoolManager()?.getCodexQuotaFilterMetrics?.() || null,
         antigravityAvailability: getProviderPoolManager()?.getAntigravityAvailabilityMetrics?.() || null,

@@ -67,3 +67,15 @@ describe('model usage persistence configuration compatibility', () => {
         expect(config.MODEL_USAGE_STATS_PERSIST_DEBOUNCE_MS).toBe(7_000);
     });
 });
+
+
+test('startup silently ignores retired route and calendar settings in an existing config', async () => {
+    const configPath = writeConfig({
+        temporaryKeyModelRoutes: [{ enabled: true, targetProviderType: 'gemini-antigravity' }],
+        workdayCalendars: { obsolete: { years: {} } }
+    });
+    const config = await initializeConfig([], configPath);
+    expect(config).not.toHaveProperty('temporaryKeyModelRoutes');
+    expect(config).not.toHaveProperty('workdayCalendars');
+    expect(config.MODEL_PROVIDER).toBeDefined();
+});
