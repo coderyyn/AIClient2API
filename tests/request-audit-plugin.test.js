@@ -16,6 +16,11 @@ async function waitFor(expectation, timeoutMs = 1000) {
 }
 
 describe('request audit plugin', () => {
+  afterEach(async () => {
+    // Every init owns a runner and stores; release them before the next init replaces them.
+    await plugin.destroy();
+  });
+
   test('exposes Chinese plugin description in plugin manager', () => {
     expect(plugin.description).toContain('请求审计');
     expect(plugin.description).toContain('不保存原始 prompt');
@@ -238,6 +243,7 @@ describe('request audit plugin', () => {
     resolveAppend();
     await durableHook;
 
+    await plugin.destroy();
     const failedStore = { append: jest.fn().mockRejectedValue(new Error('audit disk unavailable')), cleanup: jest.fn() };
     await plugin.init({ REQUEST_AUDIT_ENABLED: true, _requestAuditStore: failedStore });
     await expect(plugin.hooks.onContentGenerated({

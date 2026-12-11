@@ -6,10 +6,12 @@ import path from 'path';
 const originalCwd = process.cwd();
 let tempDir;
 let consoleSpies = [];
+let statsManager;
 
 async function loadStatsManager() {
     jest.resetModules();
-    return await import('../src/plugins/model-usage-stats/stats-manager.js');
+    statsManager = await import('../src/plugins/model-usage-stats/stats-manager.js');
+    return statsManager;
 }
 
 // 逐请求审计日志已降为 debug 级别，直接监听 logger.debug，避免依赖全局日志级别。
@@ -25,10 +27,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+    // Drain the loaded module before restoring logging, changing cwd, or deleting its store.
+    if (statsManager) {
+        expect(await statsManager.shutdownStatsPersistence()).toBe(true);
+        statsManager = null;
+    }
     consoleSpies.forEach((spy) => spy.mockRestore());
     consoleSpies = [];
     process.chdir(originalCwd);
-    try { (await import('../src/plugins/model-usage-stats/sqlite-store.js')).closeModelUsageStore(); } catch { /* release sqlite handle before removing the temp dir (Windows) */ }
     fs.rmSync(tempDir, { recursive: true, force: true });
 });
 

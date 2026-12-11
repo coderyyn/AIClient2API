@@ -1,8 +1,30 @@
+import fs from 'node:fs';
+import { FETCH_SYSTEM_PROMPT_FILE } from '../src/utils/common.js';
+import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import requestContext from '../src/utils/context.js';
 import { mixedRetryBody } from '../src/utils/common.js';
 import { convertData } from '../src/convert/convert.js';
 import { MIXED_CODEX, MIXED_KEY } from '../src/services/gpt-mixed-routing.js';
 import '../src/converters/register-converters.js';
+
+let originalPromptFile;
+beforeAll(() => {
+    originalPromptFile = fs.existsSync(FETCH_SYSTEM_PROMPT_FILE)
+        ? fs.readFileSync(FETCH_SYSTEM_PROMPT_FILE) : null;
+});
+
+afterEach(async () => {
+    // mixedRetryBody schedules persistence even for an empty system prompt.
+    await flushSystemPromptPersistence();
+});
+
+afterAll(() => {
+    if (originalPromptFile === null) {
+        fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
+    } else {
+        fs.writeFileSync(FETCH_SYSTEM_PROMPT_FILE, originalPromptFile);
+    }
+});
 
 const model = 'gpt-6-sol';
 const body = {
