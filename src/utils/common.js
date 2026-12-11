@@ -1,4 +1,4 @@
-import { NO_CONTENT_POLICY, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
+import { activeNoContentPolicy, assertNoContentFallbackAllowed, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { StringDecoder } from 'node:string_decoder';
 import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
@@ -1239,6 +1239,7 @@ function requestAttemptFailureFields(error) {
 }
 
 export async function mixedRetryBody(body, previousProvider, nextProvider, retryContext) {
+    assertNoContentFallbackAllowed(body);
     if (!requestContext.get('gptMixedState') || getProtocolPrefix(previousProvider) === getProtocolPrefix(nextProvider)) return body;
     const source = retryContext?.mixedRequestSource;
     if (!source) throw Object.assign(new Error('Original GPT request is unavailable for provider switching'), {
@@ -1275,7 +1276,7 @@ async function handleLocalProviderRpmFailure(error, args) {
             code: error.code, limit: error.details?.rpmLimit, used: error.details?.used,
             reason: error.details?.reason, retryAfterMs: error.retryAfterMs });
     }
-    if ((error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
+    if (!activeNoContentPolicy(requestBody) && (error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
         try {
             const { getApiServiceWithFallback } = await import('../services/service-manager.js');
             const result = await getApiServiceWithFallback(retryContext.CONFIG, model, {
@@ -3141,7 +3142,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         }
 
         // Preserve known failed-attempt usage before the successful attempt selects billing.
-        if (requestBody[NO_CONTENT_POLICY]) await meterNoContentAttempts(requestBody, CONFIG, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
+        if (activeNoContentPolicy(requestBody)) await meterNoContentAttempts(requestBody, CONFIG, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
         // 监控钩子：非流式响应
         const hookRequestId = getPluginHookRequestId(CONFIG);
         if (hookRequestId) {
@@ -3150,7 +3151,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 await pluginManager.executeHook('onUnaryResponse', {
                     nativeResponse,
                     clientResponse,
-                    ...(requestBody[NO_CONTENT_POLICY] ? { usageAttempt: unaryNoContentUsageAttempt(requestBody, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail }) } : {}),
+                    ...(activeNoContentPolicy(requestBody) ? { usageAttempt: unaryNoContentUsageAttempt(requestBody, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail }) } : {}),
                     fromProvider,
                     toProvider,
                     providerUuid: pooluuid,
@@ -3180,8 +3181,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             status: abortSignal.aborted ? 'client_aborted' : 'error',
             ...requestAttemptFailureFields(error)
         });
-        const noContentPolicy = requestBody[NO_CONTENT_POLICY];
-        if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+        const noContentPolicy = activeNoContentPolicy(requestBody);
+        if (noContentPolicy) noContentPolicy.lastError = error;
+        if (noContentPolicy && (!error.isCodexNoContent || noContentPolicy.hasContent
+            || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
         }

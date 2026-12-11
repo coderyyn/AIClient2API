@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { resolveCodexAffinityKey } from './codex-affinity.js';
 import requestContext from '../utils/context.js';
+import { assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
 import { getProviderModels } from '../providers/provider-models.js';
 import { resolveCodexOutboundModel } from '../providers/openai/codex-model-capabilities.js';
@@ -221,6 +222,9 @@ export function assertAffinityProvider(type) {
 }
 
 export async function validateMixedSend(type, uuid) {
+    // An activated Codex request must never enter the Key adapter's own retry
+    // loop, even if a caller reconstructs a body or bypasses normal selection.
+    if (type === MIXED_KEY) assertNoContentFallbackAllowed();
     assertAffinityProvider(type);
     const state = requestContext.get('gptMixedState');
     const policy = requestContext.get('gptRequestPolicy');

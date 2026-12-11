@@ -1,4 +1,4 @@
-import { noContentError } from '../runtime/codex-no-content.js';
+import { noContentError, assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
 import { providerQueueError } from '../runtime/provider-weighted-queue.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError } from '../runtime/request-abort.js';
@@ -1400,6 +1400,7 @@ export async function getApiService(config, requestedModel = null, options = {})
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
+    assertNoContentFallbackAllowed();
     options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
@@ -1546,6 +1547,7 @@ export async function getApiServiceWithFallback(config, requestedModel = null, o
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
+    assertNoContentFallbackAllowed();
     options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());

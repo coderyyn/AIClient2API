@@ -4,6 +4,34 @@ import { REQUEST_ROUTING_MODE } from './request-abort.js';
 
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
 const BUDGET_MS = 110000;
+const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
+
+// Consume non-2xx bodies before releasing this attempt's timer/transport.
+// Preserve the original HTTP error; a diagnostic read timeout is not a new 504.
+async function readErrorBody(stream, signal) {
+    const chunks = [];
+    let bytes = 0;
+    const abort = () => stream.destroy();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+        if (signal.aborted) abort();
+        for await (const chunk of stream) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+            const kept = buffer.subarray(0, ERROR_BODY_LIMIT_BYTES - bytes);
+            chunks.push(kept);
+            bytes += kept.length;
+            if (bytes >= ERROR_BODY_LIMIT_BYTES) break;
+        }
+    } catch {
+        // Abort/socket failures may leave a useful partial diagnostic. The
+        // received status and headers still own auth/quota/retry classification.
+    } finally {
+        signal.removeEventListener('abort', abort);
+        if (!stream.readableEnded) stream.destroy();
+    }
+    const text = Buffer.concat(chunks, bytes).toString('utf8');
+    try { return JSON.parse(text); } catch { return text; }
+}
 
 // Fail closed: only self-contained text turns can be sent to another account.
 export function isReplayableText(body) {
@@ -21,8 +49,27 @@ export function isReplayableText(body) {
             && content(item.content)));
 }
 
+// The request owns this policy. Protocol conversion may replace the body and
+// drop its non-enumerable compatibility reference, but must never reset sends.
+export function activeNoContentPolicy(body) {
+    const policy = requestContext.get('codexNoContentPolicy') || body?.[NO_CONTENT_POLICY];
+    if (policy) requestContext.set('codexNoContentPolicy', policy);
+    return policy;
+}
+
+export function assertNoContentFallbackAllowed(body) {
+    const policy = activeNoContentPolicy(body);
+    if (policy) throw policy.lastError || Object.assign(new Error('Codex request cannot change routes after no-content policy activation'), {
+        status: 503, code: 'CODEX_NO_CONTENT_ROUTE_LOCKED', skipRetry: true, shouldSwitchCredential: false, skipErrorCount: true
+    });
+}
+
 export function getNoContentPolicy(body, config, imageEdit) {
-    if (body[NO_CONTENT_POLICY]) return body[NO_CONTENT_POLICY];
+    const existing = activeNoContentPolicy(body);
+    if (existing) {
+        if (!body[NO_CONTENT_POLICY]) Object.defineProperty(body, NO_CONTENT_POLICY, { value: existing });
+        return existing;
+    }
     const mode = body[REQUEST_ROUTING_MODE] ?? config.potluckKeyData?.routingMode;
     if (imageEdit || mode !== 'pool' || !String(config.MODEL_PROVIDER || '').startsWith('openai-codex-oauth')
         || !isReplayableText(body)) return null;
@@ -32,6 +79,7 @@ export function getNoContentPolicy(body, config, imageEdit) {
     const policy = { startedAt: (requestContext.get('requestEnteredAt') ?? performance.now()) - edgeWaitMs,
         timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 45000, sends: 0, retried: false };
     Object.defineProperty(body, NO_CONTENT_POLICY, { value: policy });
+    requestContext.set('codexNoContentPolicy', policy);
     return policy;
 }
 
@@ -55,7 +103,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const started = performance.now();
-    let timer, stream, response, timedOut = false, text = '', pending = '';
+    let timer, stream, response, timedOut = false, httpError = false, text = '', pending = '';
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
     const disarm = () => clearTimeout(timer);
     const effective = () => {
@@ -119,6 +167,15 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (!valid && !unsafe && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
     } catch (error) {
+        if (error.response?.status) {
+            httpError = true;
+            const data = error.response.data;
+            if (data?.[Symbol.asyncIterator]) {
+                stream = data;
+                error.response.data = await readErrorBody(stream, signal);
+            }
+            throw error;
+        }
         // A received terminal error takes precedence over the empty-output
         // policy; let the original parser preserve quota/auth/error semantics.
         if (timedOut && failedTerminal && !requestSignal?.aborted) return { ...response, data:text };
@@ -127,7 +184,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         throw error;
     } finally {
         disarm();
-        attempt.noContentReason = failedTerminal ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
+        attempt.noContentReason = failedTerminal || httpError ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
         attempt.replayDisabled = unsafe;
         policy.hasContent = valid; policy.replayDisabled = unsafe;
     }
