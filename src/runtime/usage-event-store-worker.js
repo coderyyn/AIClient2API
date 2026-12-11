@@ -1,3 +1,5 @@
+import { createUsageMaintenanceBatches } from './usage-maintenance-batches.js';
+import { setTimeout as maintenanceDelay } from 'node:timers/promises';
 import { runMaintenanceBatch } from './sqlite-maintenance-retry.js';
 import { installUsageStoreMetadata } from './usage-store-maintenance.js';
 import fs from 'node:fs';
@@ -132,38 +134,20 @@ const oldestPendingEvent = db.prepare(`
     SELECT created_at FROM runtime_usage_events
     WHERE projected_at IS NULL ORDER BY sequence LIMIT 1
 `);
-const selectPruneBatch = db.prepare(`
-    SELECT rowid AS row_id, event_id, created_at FROM runtime_usage_event_dedupe
-    WHERE rowid > ? AND rowid <= ?
-    ORDER BY rowid LIMIT ?
-`);
 const dedupeHighRowId = db.prepare('SELECT COALESCE(MAX(rowid),0) AS high FROM runtime_usage_event_dedupe');
+const maintenanceBatches = createUsageMaintenanceBatches(db, maintenanceBatchSize);
 const pruneJobs = new Set();
 let pruneJob = null;
 let lastMaintenanceError = null;
-const pruneDedupe = db.prepare(`
-    DELETE FROM runtime_usage_event_dedupe WHERE event_id = ?
-    AND NOT EXISTS (SELECT 1 FROM runtime_usage_events WHERE event_id = ?)
-`);
-const selectProjectedBatch = db.prepare('SELECT event_id FROM runtime_usage_events WHERE projected_at IS NOT NULL ORDER BY sequence LIMIT ?');
-const deletePotluckMarker = db.prepare('DELETE FROM potluck_applied_events WHERE event_id = ?');
-const deleteModelMarker = db.prepare('DELETE FROM model_usage_applied_events WHERE event_id = ?');
-const deleteProjectedEvent = db.prepare('DELETE FROM runtime_usage_events WHERE event_id = ? AND projected_at IS NOT NULL');
 let closing = false;
 let closeJob = null;
 let portCloseScheduled = false;
 let compactScheduled = null;
 let compactJob = null;
 const maintenanceMetrics = {compactBatches:0, compactRows:0, maxCompactBatchMs:0, maxCompactBatchRows:0, pruneBatches:0, maxPruneBatchMs:0, maxPruneBatchRows:0};
-const compactBatch = db.transaction(() => {
-    const rows = selectProjectedBatch.all(maintenanceBatchSize);
-    for (const row of rows) {
-        deletePotluckMarker.run(row.event_id);
-        deleteModelMarker.run(row.event_id);
-        deleteProjectedEvent.run(row.event_id);
-    }
-    return rows.length;
-});
+// A small abortable background delay gives the other connections an opportunity
+// to acquire the writer. It is throttling, not a cross-connection fairness guarantee.
+const pauseMaintenance = () => maintenanceDelay(10, undefined, { signal: maintenanceAbort.signal });
 function compactProjectedState() {
     if (compactJob) return compactJob;
     compactJob = runCompactBatch().finally(() => { compactJob = null; });
@@ -171,15 +155,18 @@ function compactProjectedState() {
 }
 async function runCompactBatch() {
     const started = performance.now();
-    const count = await runMaintenanceBatch(db, compactBatch, [], maintenanceAbort.signal);
+    maintenanceAbort.signal.throwIfAborted();
+    const rows = maintenanceBatches.scanCompact();
+    if (!rows.length) return 0;
+    const count = await runMaintenanceBatch(db, maintenanceBatches.compact, [rows], maintenanceAbort.signal);
     const elapsed = performance.now() - started;
     maintenanceMetrics.compactBatches++;
     maintenanceMetrics.compactRows += count;
     maintenanceMetrics.maxCompactBatchRows = Math.max(maintenanceMetrics.maxCompactBatchRows,count);
     maintenanceMetrics.maxCompactBatchMs = Math.max(maintenanceMetrics.maxCompactBatchMs,elapsed);
     phaseMs.compactMs = (phaseMs.compactMs || 0) + elapsed;
-    if (count === maintenanceBatchSize) scheduleCompact();
-    return count;
+    if (rows.length === maintenanceBatchSize) scheduleCompact();
+    return rows.length;
 }
 function recordMaintenanceError(error) {
     if (closing && error.name === 'AbortError') return;
@@ -187,13 +174,13 @@ function recordMaintenanceError(error) {
 }
 function scheduleCompact() {
     if (closing || compactScheduled) return;
-    compactScheduled = setImmediate(() => {
+    compactScheduled = setTimeout(() => {
         compactScheduled = null;
         if (!closing) compactProjectedState().catch(recordMaintenanceError);
-    });
+    }, 10);
 }
 async function drainCompact() {
-    while (!closing && await compactProjectedState() === maintenanceBatchSize) await yieldToMessages();
+    while (!closing && await compactProjectedState() === maintenanceBatchSize) await pauseMaintenance();
 }
 scheduleCompact();
 const markProjectedEvent = db.prepare(`
@@ -380,14 +367,6 @@ function snapshot() {
     return { phaseMs: { ...phaseMs }, maintenance: { ...maintenanceMetrics, lastError: lastMaintenanceError }, ...metrics, events: metadata.count(), rawEvents, pending, oldestPendingAt, projections, databaseBytes, dbPath };
 }
 
-const pruneBatch = db.transaction((before, cursor, high) => {
-    const rows = selectPruneBatch.all(cursor,high,maintenanceBatchSize);
-    let deleted = 0;
-    for (const row of rows) {
-        if (row.created_at < before) deleted += pruneDedupe.run(row.event_id,row.event_id).changes;
-    }
-    return {rows,deleted};
-});
 async function prune(before) {
     try { await drainCompact(); } catch (error) {
         if (closing) return { deleted: 0, interrupted: true };
@@ -401,7 +380,14 @@ async function prune(before) {
     while (!closing) {
         const started = performance.now();
         let batch;
-        try { batch = await runMaintenanceBatch(db, pruneBatch, [before,cursor,high], maintenanceAbort.signal); }
+        try {
+            maintenanceAbort.signal.throwIfAborted();
+            const rows = maintenanceBatches.scanPrune(cursor, high);
+            const candidates = maintenanceBatches.pruneCandidates(rows, before);
+            const committed = candidates.length
+                ? await runMaintenanceBatch(db, maintenanceBatches.prune, [candidates,before], maintenanceAbort.signal) : 0;
+            batch = { rows, deleted: committed };
+        }
         catch (error) {
             if (closing) return { deleted, interrupted: true };
             error.maintenance = { ...error.maintenance, phase: 'prune', cursor, high, deleted };
@@ -417,7 +403,7 @@ async function prune(before) {
         if (batch.rows.length < maintenanceBatchSize) break;
         const last = batch.rows.at(-1);
         cursor = last.row_id;
-        await yieldToMessages();
+        try { await pauseMaintenance(); } catch (error) { if (!closing) throw error; }
     }
     return closing ? { deleted, interrupted: true } : { deleted };
 }
@@ -430,7 +416,7 @@ function closeStore() {
     closing = true;
     maintenanceAbort.abort();
     if (compactScheduled) {
-        clearImmediate(compactScheduled);
+        clearTimeout(compactScheduled);
         compactScheduled = null;
     }
     closeJob = (async () => {

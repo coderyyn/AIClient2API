@@ -52,7 +52,7 @@ test('real worker prune retries, preserves pending and ACK/count/dedupe, and is 
  assert.equal((await store.appendBatch([{eventId:'pending'}])).duplicates,1);
  const snap=await store.snapshot();assert.equal(snap.events,2);assert.equal(snap.pending,2);
  assert.equal(b.prepare('SELECT count(*) n FROM runtime_usage_event_dedupe').get().n,2);
- b.exec('BEGIN IMMEDIATE');const pruning=store.prune({before:'2027-01-01'});
+ b.exec("INSERT INTO runtime_usage_event_dedupe VALUES ('close-expired','2026-01-01'); BEGIN IMMEDIATE");const pruning=store.prune({before:'2027-01-01'});
  await new Promise(r=>setTimeout(r,100));const start=performance.now();const closed=await store.close();
  assert.ok(performance.now()-start<500);assert.equal((await pruning).interrupted,true);
  assert.equal(closed.closed,true);assert.equal(closed.checkpoint[0].busy,1);
@@ -85,4 +85,42 @@ test('failed prune batch retains already committed cursor/deleted progress and e
  b.exec('ROLLBACK');assert.equal((await store.countEvents()),total-result.maintenance.deleted);
  const remainder=await store.prune({before:'2026-07-01'});assert.equal(remainder.deleted,total-result.maintenance.deleted);
  assert.equal(await store.countEvents(),0);
+});
+
+import {createUsageMaintenanceBatches} from '../src/runtime/usage-maintenance-batches.js';
+
+test('retained scan and empty compact finish under independent writer without acquiring it',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'empty-maint-'));const dbPath=path.join(dir,'usage.sqlite');
+ const store=createUsageEventStore({dbPath});await store.snapshot();const b=new Database(dbPath);
+ t.after(async()=>{if(b.inTransaction)b.exec('ROLLBACK');b.close();await store.close();fs.rmSync(dir,{recursive:true});});
+ const add=b.prepare("INSERT INTO runtime_usage_event_dedupe VALUES (?,'2026-12-01')");
+ b.transaction(()=>{for(let i=0;i<501;i++)add.run(`retained-${i}`);})();
+ b.exec('BEGIN IMMEDIATE');const start=performance.now();
+ assert.deepEqual(await store.prune({before:'2026-07-01'}),{deleted:0});
+ assert.ok(performance.now()-start<500);assert.equal((await store.snapshot()).events,501);
+});
+
+test('scan releases snapshot; revalidation protects inserted raw, changed retention and reused rowid',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'scan-recheck-'));const dbPath=path.join(dir,'usage.sqlite');
+ const store=createUsageEventStore({dbPath});await store.snapshot();const a=new Database(dbPath),b=new Database(dbPath);
+ t.after(async()=>{a.close();b.close();await store.close();fs.rmSync(dir,{recursive:true});});
+ const batches=createUsageMaintenanceBatches(a);
+ b.exec("INSERT INTO runtime_usage_event_dedupe VALUES ('raw','2026-01-01'),('retention','2026-01-01'),('replaced','2026-01-01')");
+ const rows=batches.scanPrune(0,3);assert.equal(a.inTransaction,false);
+ b.exec("INSERT INTO runtime_usage_events(event_id,hook_name,created_at,billing_date,payload_json) VALUES ('raw','test','2026-01-01','2026-01-01','{}'); UPDATE runtime_usage_event_dedupe SET created_at='2026-12-01' WHERE event_id='retention'; DELETE FROM runtime_usage_event_dedupe WHERE event_id='replaced'; INSERT INTO runtime_usage_event_dedupe VALUES ('replacement','2026-01-01')");
+ assert.equal(await runMaintenanceBatch(a,batches.prune,[batches.pruneCandidates(rows,'2026-07-01'),'2026-07-01'],new AbortController().signal),0);
+ assert.equal(b.prepare('SELECT count(*) n FROM runtime_usage_event_dedupe').get().n,3);
+ b.exec("UPDATE runtime_usage_events SET projected_at='done' WHERE event_id='raw'; INSERT INTO potluck_applied_events(event_id,key_ref) VALUES ('raw','fixture'); INSERT INTO model_usage_applied_events VALUES ('raw','done')");
+ const compact=batches.scanCompact();assert.equal(a.inTransaction,false);
+ b.exec("UPDATE runtime_usage_events SET projected_at=NULL WHERE event_id='raw'");
+ assert.equal(await runMaintenanceBatch(a,batches.compact,[compact],new AbortController().signal),0);
+ assert.equal(b.prepare('SELECT count(*) n FROM potluck_applied_events').get().n,1);
+ b.exec("UPDATE runtime_usage_events SET projected_at='done' WHERE event_id='raw'");
+ const again=batches.scanCompact();
+ b.exec("DELETE FROM runtime_usage_events WHERE event_id='raw'; INSERT INTO runtime_usage_events(event_id,hook_name,created_at,billing_date,payload_json,projected_at) VALUES ('raw','test','2026-01-01','2026-01-01','{}','done')");
+ assert.equal(await runMaintenanceBatch(a,batches.compact,[again],new AbortController().signal),0);
+ assert.equal(b.prepare('SELECT count(*) n FROM model_usage_applied_events').get().n,1);
+ assert.equal(await runMaintenanceBatch(a,batches.compact,[batches.scanCompact()],new AbortController().signal),1);
+ assert.equal(b.prepare('SELECT count(*) n FROM model_usage_applied_events').get().n,0);
+ assert.equal((await store.snapshot()).rawEvents,0);
 });
