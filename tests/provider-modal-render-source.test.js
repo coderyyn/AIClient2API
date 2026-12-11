@@ -2,11 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
 import { getProviderModels } from '../src/providers/provider-models.js';
+import * as codexEgressUi from '../static/app/codex-egress-ui.js';
 
 function loadImageHelperFormContext() {
     const utils = fs.readFileSync('static/app/utils.js', 'utf8').replace(/\r\n/g, '\n');
     const modal = fs.readFileSync('static/app/modal.js', 'utf8').replace(/\r\n/g, '\n');
     const context = vm.createContext({
+        ...codexEgressUi,
         t: key => key,
         escapeHtml: value => String(value ?? ''),
         currentProviderType: 'openai-codex-oauth',
@@ -29,6 +31,22 @@ function loadImageHelperFormContext() {
 }
 
 describe('provider modal source regressions', () => {
+    test('Codex policy controls render once and runtime objects remain read-only', () => {
+        const context = loadImageHelperFormContext();
+        const html = context.renderProviderConfig({ uuid: 'Test-1', codexFingerprintMode: 'full', codexPolicy: { identity: 'fixed' }, codexGroups: {} });
+        for (const key of codexEgressUi.CODEX_POLICY_FIELDS) expect((html.match(new RegExp(`data-config-key="${key}"`, 'g')) || []).length).toBe(1);
+        expect(html).not.toContain('data-config-key="codexGroups"');
+        expect(html).not.toContain('data-config-key="codexPolicy"');
+    });
+    test('the real draft collector preserves policy strings, positive limits and empty inheritance', () => {
+        const context = loadImageHelperFormContext();
+        const selects = [['identity', 'fixed'], ['identityVersion', '0.169.0'], ['session', 'mapped'], ['retryPolicy', 'strict'], ['timeContext', 'proxy']]
+            .map(([key, value]) => ({ dataset: { configKey: key }, value }));
+        const inputs = [['lunaConcurrencyLimit', '4'], ['nonLunaConcurrencyLimit', '']].map(([key, value]) => ({ dataset: { configKey: key }, value }));
+        const detail = { querySelectorAll: selector => selector === 'select[data-config-key]' ? selects : selector === 'input[data-config-key]' ? inputs : [] };
+        expect(context.collectDraftProviderConfig(detail, 'openai-codex-oauth', 'Test-1')).toMatchObject({ identity: 'fixed', identityVersion: '0.169.0',
+            session: 'mapped', retryPolicy: 'strict', timeContext: 'proxy', lunaConcurrencyLimit: 4, nonLunaConcurrencyLimit: null });
+    });
     test('image helper candidates match the backend catalog and global form', () => {
         const context = loadImageHelperFormContext();
         const field = context.getProviderTypeFields('openai-codex-oauth').find(item => item.id === 'CODEX_IMAGE_HELPER_MODEL');

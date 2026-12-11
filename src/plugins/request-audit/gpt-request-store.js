@@ -1,3 +1,4 @@
+import { queryFinalOfficialKeyEvents } from './official-key-query.js';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { captureStatus } from './capture-status.js';
@@ -222,6 +223,10 @@ export class GptRequestStore {
         const { clauses, params } = this.buildFilter(filters, { includeCursor: false });
         const sql = `SELECT payload_json FROM gpt_requests${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY timestamp ASC, request_id ASC`;
         return this.db.prepare(sql).all(params).map(row => JSON.parse(row.payload_json));
+    }
+
+    queryFinalOfficialKeyEvents(window) {
+        return queryFinalOfficialKeyEvents(this.db, window);
     }
 
     querySummary(filters = {}) {

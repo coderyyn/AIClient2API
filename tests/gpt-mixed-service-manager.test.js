@@ -103,6 +103,27 @@ test('an exhausted Codex pool still permits an eligible Key credential', async (
     });
 });
 
+test.each(['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED'])('Luna retains capacity 429 without official Key fallback (%s)', async code => {
+    await requestContext.run({}, async () => {
+        const requested = 'gpt-6-luna';
+        manager.providerStatus[MIXED_KEY][0].config.supportedModels = [requested];
+        manager.providerStatus[MIXED_CODEX][0].config.lunaConcurrencyLimit = 1;
+        const full = Object.assign(new Error('synthetic group full'), { status: 429, code });
+        jest.spyOn(manager, 'acquireSlotWithFallback').mockRejectedValue(full);
+        manager.coordination.acquire.mockImplementation(async candidates => {
+            if (candidates[0].providerType === MIXED_CODEX) throw full;
+            return { ...candidates[0], leaseId: 'synthetic-key-lease' };
+        });
+        prepareMixedRequest(config, requested, {}, '/v1/responses');
+        await expect(getApiServiceWithFallback(config, requested, { acquireSlot: true })).rejects.toBe(full);
+        expect(manager.acquireSlotWithFallback).toHaveBeenCalledTimes(1);
+        expect(manager.coordination.acquire).not.toHaveBeenCalled();
+        expect(getServiceAdapter).not.toHaveBeenCalled();
+        await closeProviderLeaseScope(requestContext.getStore());
+        jest.restoreAllMocks();
+    });
+});
+
 test('pool affinity permits official fallback when OAuth is exhausted',async()=>{
  config.potluckApiKey='fixture';config.CODEX_POTLUCK_STICKY_PROVIDER_ENABLED=true;config._codexCacheAffinityScope={threadId:'fixture-thread'};
  await requestContext.run({},async()=>{

@@ -6,6 +6,7 @@ import { serviceInstances } from '../src/providers/adapter.js';
 import { atomicWriteFile } from '../src/utils/file-lock.js';
 import { resolveCodexImageHelperModel } from '../src/providers/openai/codex-image-helper.js';
 import { applyCodexRuntimeConfigEvent, resetCodexRuntimeConfigSyncForTests } from '../src/runtime/codex-runtime-config-sync.js';
+import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
 
 const mockFiles = new Map();
 jest.mock('fs', () => {
@@ -125,6 +126,17 @@ test('global save round-trips through GET and real configuration reload', async 
     expect(resolveCodexImageHelperModel(loaded, loaded.providerPools[providerType][0])).toBe('gpt-6.1-terra');
 });
 
+test('retired CODEX_PREWARM fields are silently ignored on load and update', async () => {
+    mockFiles.set(configPath, JSON.stringify({ CODEX_PREWARM_ENABLED: true, CODEX_PREWARM_UNKNOWN: 'retired' }));
+    const loaded = await reloadConfig(null);
+    expect(Object.keys(loaded).filter(key => key.startsWith('CODEX_PREWARM_'))).toEqual([]);
+    const res = response();
+    await handleUpdateConfig(request({ CODEX_PREWARM_ENABLED: true, CODEX_PREWARM_UNKNOWN: 'retired' }), res, loaded);
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expect(Object.keys(loaded).filter(key => key.startsWith('CODEX_PREWARM_'))).toEqual([]);
+    expect(Object.keys(JSON.parse(mockFiles.get(configPath))).filter(key => key.startsWith('CODEX_PREWARM_'))).toEqual([]);
+});
+
 test.each([null, '', '   '])('clearing node to %p persists inheritance and clearing global restores default', async value => {
     const config = { CODEX_IMAGE_HELPER_MODEL: 'gpt-6.1-sol' };
     const manager = { publishProviderConfig: jest.fn() };
@@ -211,4 +223,50 @@ test('config GET, save and reload silently ignore retired route and calendar set
     mockFiles.set(configPath, JSON.stringify({ MODEL_PROVIDER: providerType, LOG_ENABLED: false, ...retired }));
     const loaded = await reloadConfig(null);
     for (const key of Object.keys(retired)) expect(loaded).not.toHaveProperty(key);
+});
+
+test('execution cannot persist account strategy changes through add or update', async () => {
+    process.env.RUNTIME_WORKER_ROLE = 'execution';
+    const before = [...mockFiles.entries()];
+    for (const operation of [handleAddProvider, handleUpdateProvider]) {
+        const res = response();
+        await operation(request({ providerType, providerConfig: { identity: 'fixed', retryPolicy: 'strict', session: 'mapped' } }), res, {}, null, providerType, 'a');
+        expect(res.writeHead.mock.calls[0][0]).toBe(403);
+        expect(result(res).error.code).toBe('CONTROL_WORKER_REQUIRED');
+    }
+    expect(atomicWriteFile).not.toHaveBeenCalled();
+    expect([...mockFiles.entries()]).toEqual(before);
+});
+
+test('control persists and publishes account policy fields without adding defaults to other fields', async () => {
+    process.env.RUNTIME_WORKER_ROLE = 'control';
+    const fields = { identity: 'fixed', identityVersion: '0.175.0', retryPolicy: 'strict', session: 'mapped', timeContext: 'native',
+        lunaConcurrencyLimit: 4, lunaRpmLimit: 150, nonLunaConcurrencyLimit: 1, nonLunaRpmLimit: 20 };
+    const manager = { publishProviderConfig: jest.fn() };
+    const res = response();
+    await handleUpdateProvider(request({ providerConfig: fields }), res, {}, manager, providerType, 'a');
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expect(JSON.parse(mockFiles.get(poolsPath))[providerType][0]).toMatchObject(fields);
+    expect(manager.publishProviderConfig.mock.calls[0][1][0]).toMatchObject(fields);
+});
+
+test.each(['lunaConcurrencyLimit', 'lunaRpmLimit', 'nonLunaConcurrencyLimit', 'nonLunaRpmLimit'])('API rejects invalid %s before persisting', async key => {
+    for (const value of [0, -1, 1.5, 'invalid']) {
+        const res = response();
+        await handleUpdateProvider(request({ providerConfig: { [key]: value } }), res, {}, null, providerType, 'a');
+        expect(res.writeHead.mock.calls[0][0]).toBe(400);
+        expect(result(res).error.code).toBe('INVALID_CODEX_POLICY');
+    }
+    expect(atomicWriteFile).not.toHaveBeenCalled();
+});
+test('clearing session persists inheritance and preserves the previous legacy fingerprint mode', async () => {
+    mockFiles.set(poolsPath, JSON.stringify({ [providerType]: [{ uuid: 'a', session: 'mapped', codexFingerprintMode: 'full' }] }));
+    const manager = { publishProviderConfig: jest.fn() };
+    const res = response();
+    await handleUpdateProvider(request({ providerConfig: { session: null, nonLunaConcurrencyLimit: null } }), res, {}, manager, providerType, 'a');
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    const saved = JSON.parse(mockFiles.get(poolsPath))[providerType][0];
+    expect(saved).toMatchObject({ session: null, nonLunaConcurrencyLimit: null, codexFingerprintMode: 'full' });
+    expect(createCodexEgressPolicy(saved).session).toBe('full');
+    expect(manager.publishProviderConfig.mock.calls[0][1][0]).toMatchObject(saved);
 });

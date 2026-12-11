@@ -15,12 +15,34 @@ local function read(id)
   local raw = redis.call('HGET', meta, id)
   return raw and cjson.decode(raw) or nil
 end
+local function groupExpiry(item, expiresAt)
+  local lease = item.grant
+  local candidates = cjson.decode(item.args[5])
+  for _,candidate in ipairs(candidates) do
+    if candidate.uuid == lease.uuid and candidate.providerType == lease.providerType and candidate.limitGroup and candidate.limitGroup ~= '' then
+      local key = KEYS[1] .. ':active:' .. lease.providerType .. ':' .. lease.uuid .. ':' .. candidate.limitGroup
+      if expiresAt then redis.call('ZADD',key,expiresAt,lease.leaseId)
+      else redis.call('ZREM',key,lease.leaseId) end
+      break
+    end
+  end
+end
+-- Per-ID terminal reasons survive cleanup by another worker. Each has an independent
+-- finite TTL, so a dead owner cannot retain state indefinitely or extend other records.
+local function terminalKey(id) return root .. ':terminal:' .. id end
+local function rememberTerminal(id,outcome)
+  local item=read(id)
+  if item then
+    redis.call('SET',terminalKey(id),cjson.encode({id=id,outcome=outcome,workerId=item.args[4]}),'PX',335000)
+  end
+end
 local function remove(id, refund)
   local item = read(id)
   if item then
     if refund and item.grant then
       release(item.grant.leaseId)
       redis.call('ZREM',KEYS[1] .. ':active:' .. item.grant.providerType .. ':' .. item.grant.uuid,item.grant.leaseId)
+      groupExpiry(item,nil)
       local candidates=cjson.decode(item.args[5])
       for _,candidate in ipairs(candidates) do
         if candidate.uuid==item.grant.uuid and candidate.probeHash then
@@ -42,8 +64,8 @@ if not boot or boot ~= payload.bootId then
   redis.call('DEL',waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
   return cjson.encode({coordinationRestarted=true})
 end
-for _, id in ipairs(redis.call('ZRANGEBYSCORE', waiting, '-inf', now)) do remove(id,true) end
-for _, id in ipairs(redis.call('ZRANGEBYSCORE', grants, '-inf', now)) do remove(id,true) end
+for _, id in ipairs(redis.call('ZRANGEBYSCORE', waiting, '-inf', now)) do rememberTerminal(id,'timeout');remove(id,true) end
+for _, id in ipairs(redis.call('ZRANGEBYSCORE', grants, '-inf', now)) do rememberTerminal(id,'claim_expired');remove(id,true) end
 local function tidy()
   if redis.call('HLEN', meta) == 0 then
     redis.call('DEL', waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
@@ -53,7 +75,7 @@ local function tidy()
   end
 end
 local operation = ARGV[1]
-if operation == 'cancel' then remove(payload.id,true);tidy();return '{}' end
+if operation == 'cancel' then remove(payload.id,true);redis.call('DEL',terminalKey(payload.id));tidy();return '{}' end
 if operation == 'snapshot' then
   local rows = {}; local values = redis.call('HGETALL',weights)
   for i=1,#values,2 do table.insert(rows,{keyId='sha256:' .. values[i],weight=tonumber(values[i+1]),waiting=redis.call('ZCARD',root .. ':key:' .. values[i])}) end
@@ -77,7 +99,7 @@ if operation == 'enqueue' then
   redis.call('PEXPIRE',root .. ':key:' .. payload.keyId,335000)
   tidy();return cjson.encode({queued=true})
 end
-local result={grants={},expiredIds={}}
+local result={grants={},expiredIds={},terminals={}}
 if operation == 'pump' then
   local excluded={};local seed=tonumber(payload.random) or 0.5
   -- Bound work in a single Lua invocation, while skipping unserviceable heads.
@@ -114,6 +136,7 @@ if operation == 'pump' then
         -- Unclaimed grants cannot retain live capacity after the claim grace.
         redis.call('PEXPIRE',KEYS[1] .. ':lease:' .. lease.leaseId,math.max(1,item.claimUntil-now))
         redis.call('ZADD',KEYS[1] .. ':active:' .. lease.providerType .. ':' .. lease.uuid,item.claimUntil,lease.leaseId)
+        groupExpiry(item,item.claimUntil)
       else
         excluded[selected]=true
         local retry=math.max(1,tonumber(lease.retryAfterMs) or 75)
@@ -130,11 +153,21 @@ if operation == 'pump' then
         local ttl=tonumber(item.args[3])
         redis.call('PEXPIRE',KEYS[1] .. ':lease:' .. lease.leaseId,ttl)
         redis.call('ZADD',KEYS[1] .. ':active:' .. lease.providerType .. ':' .. lease.uuid,now+ttl,lease.leaseId)
+        groupExpiry(item,now+ttl)
         table.insert(result.grants,lease)
       end
-      if redis.call('EXISTS',KEYS[1] .. ':lease:' .. lease.leaseId)==0 then table.insert(result.expiredIds,id) end
+      if redis.call('EXISTS',KEYS[1] .. ':lease:' .. lease.leaseId)==0 then table.insert(result.terminals,{id=id,outcome='claim_expired'}) end
       remove(id,false)
-    elseif not item then table.insert(result.expiredIds,id)
+    elseif not item then
+      local raw=redis.call('GET',terminalKey(id))
+      local terminal=raw and cjson.decode(raw) or nil
+      if terminal and terminal.workerId==payload.workerId then
+        table.insert(result.terminals,{id=id,outcome=terminal.outcome})
+        redis.call('DEL',terminalKey(id))
+      elseif not terminal then
+        -- Missing/TTL-expired state is coordination loss, never a time-domain guess.
+        table.insert(result.terminals,{id=id,outcome='coordination_lost'})
+      end
     end
   end
 end

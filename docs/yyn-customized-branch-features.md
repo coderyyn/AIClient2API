@@ -25,8 +25,7 @@
 
 - provider 配置中支持 Codex 5h/周用量百分比阈值，用官方剩余额度判断是否跳过账号。
 - 移除了前端绝对 token 上限输入，后端保留旧字段兼容历史配置。
-- 新增 Codex 预热服务：默认关闭；只有显式设置 `CODEX_PREWARM_ENABLED=true` 后，才会在 `06:30` 和 `11:30` 对符合条件的 Codex 账号触发轻量请求，每个窗口默认 2 次。
-- 预热用于提前启动 5 小时额度窗口，会消耗少量请求和 token；没有明确短窗口/5h quota 的账号会被跳过。
+- Codex 预热服务已于 2026-12 移除（订阅已无 5 小时短窗口，定时预热只会制造固定周期请求）；配置中残留的 `CODEX_PREWARM_*` 字段会被静默忽略。
 
 ### API Potluck 分发 key 统计
 
@@ -72,11 +71,6 @@
 
 ## 关键配置项
 
-- `CODEX_PREWARM_ENABLED`：是否启用 Codex 预热，默认 `false`，显式设置为 `true` 才会发送预热请求。
-- `CODEX_PREWARM_TIMES`：预热时间列表，例如 `06:30,11:30`。
-- `CODEX_PREWARM_ATTEMPTS`：每个预热窗口触发次数。
-- `CODEX_PREWARM_TIMEZONE`：预热时区。
-- `CODEX_PREWARM_MODEL`：预热请求使用的模型。
 - `CODEX_POTLUCK_STICKY_PROVIDER_ENABLED`：是否启用 API Potluck 同 key 固定 Codex provider。
 - `PROXY_URL`：出站代理地址。
 - `PROXY_ENABLED_PROVIDERS`：启用代理的 provider 类型列表。

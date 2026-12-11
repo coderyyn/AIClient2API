@@ -27,7 +27,9 @@ afterEach(async () => {
     jest.useRealTimers();
 });
 afterAll(() => {
-    if (originalPromptFile === null) fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
+    if (originalPromptFile === null) {
+        if (fs.existsSync(FETCH_SYSTEM_PROMPT_FILE)) fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
+    }
     else fs.writeFileSync(FETCH_SYSTEM_PROMPT_FILE, originalPromptFile);
 });
 

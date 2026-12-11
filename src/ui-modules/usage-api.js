@@ -14,6 +14,8 @@ import path from 'path';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import {
     appendQuotaSnapshot,
+    appendCodexDepletionSnapshot,
+    estimateCodexDepletion,
     estimateCurrentPeriodQuota,
     getWeeklyQuotaPercent,
     getWeeklyQuotaWindow,
@@ -147,7 +149,7 @@ function enrichCodexWeeklyEstimates(providerData, accountSummary, observedAt = n
     store.accounts = store.accounts && typeof store.accounts === 'object' ? store.accounts : {};
 
     for (const instance of providerData.instances || []) {
-        if (!instance?.success || !instance.usage) continue;
+        if (!instance?.success || !instance.usage || instance.staleUsage || instance.subscriptionExpired) continue;
         const usedPercent = getWeeklyQuotaPercent(instance.usage.items);
         const account = findAccountSummaryForInstance(accountSummary, instance);
         const window = getWeeklyQuotaWindow(instance.usage.items, instance.usage.summary?.resetAt);
@@ -181,6 +183,40 @@ function enrichCodexWeeklyEstimates(providerData, accountSummary, observedAt = n
 
     writeCodexWeeklyEstimateStore(store);
     return providerData;
+}
+
+function collectCodexDepletionSnapshots(providerData) {
+    const store = readCodexWeeklyEstimateStore();
+    store.depletionAccounts = store.depletionAccounts && typeof store.depletionAccounts === 'object' && !Array.isArray(store.depletionAccounts)
+        ? store.depletionAccounts : {};
+    for (const instance of providerData.instances || []) {
+        if (!instance.success || !instance.usage || instance.staleUsage || instance.subscriptionExpired) continue;
+        instance.usageObservedAt ||= new Date().toISOString();
+        const summary = instance.usage.summary || {};
+        const key = codexDepletionKey(instance);
+        store.depletionAccounts[key] = appendCodexDepletionSnapshot(store.depletionAccounts[key] || [], {
+            observedAt: instance.usageObservedAt, resetAt: summary.resetAt, usedPercent: summary.usedPercent
+        });
+    }
+    writeCodexWeeklyEstimateStore(store);
+}
+
+function codexDepletionKey(instance) {
+    const summary = instance.usage?.summary || {};
+    return `${instance.uuid || instance.codexAccountId || 'unknown'}:${summary.windowKind || 'general'}:${summary.durationSeconds || ''}`;
+}
+
+export function enrichCodexDepletionForecasts(providerData, { now = Date.now(), timestamp = null, stale = false, snapshots } = {}) {
+    if (!providerData) return;
+    const history = snapshots || readCodexWeeklyEstimateStore().depletionAccounts || {};
+    for (const instance of providerData.instances || []) {
+        const summary = instance.usage?.summary || {};
+        instance.codexDepletion = estimateCodexDepletion(history[codexDepletionKey(instance)] || [], {
+            now, resetAt: summary.resetAt, usedPercent: summary.usedPercent,
+            observedAt: instance.usageObservedAt || providerData.probedAt || providerData.lastSuccessfulRefreshAt || timestamp,
+            staleUsage: stale || instance.staleUsage || instance.subscriptionExpired || !instance.success
+        });
+    }
 }
 
 function isUsageRefreshPending() {
@@ -802,6 +838,7 @@ async function getProviderTypeUsage(providerType, currentConfig, providerPoolMan
                 );
                 instanceResult.success = true;
                 instanceResult.usage = usage;
+                if (providerType === MODEL_PROVIDER.CODEX_API) instanceResult.usageObservedAt = new Date().toISOString();
                 instanceResult.codexQuotaHealth = deriveCodexQuotaHealthFromUsage(instanceResult.codexQuotaHealth, usage);
                 providerPoolManager?.syncCodexQuotaHealth?.(providerType, provider, instanceResult.codexQuotaHealth);
                 instanceResult.antigravityQuotaHealth = deriveAntigravityQuotaHealthFromUsage(instanceResult.antigravityQuotaHealth);
@@ -815,6 +852,7 @@ async function getProviderTypeUsage(providerType, currentConfig, providerPoolMan
         return instanceResult;
     });
 
+    if (providerType === MODEL_PROVIDER.CODEX_API) collectCodexDepletionSnapshots(result);
     result.successCount = result.instances.filter(instance => instance.success).length;
     result.errorCount = result.instances.filter(instance => !instance.success && !instance.skipped).length;
     if (result.errorCount === 0) {
@@ -1138,6 +1176,14 @@ export async function handleGetUsage(req, res, currentConfig, providerPoolManage
             serverTime: new Date().toISOString()
         };
         
+        const codex = finalResults.providers?.[MODEL_PROVIDER.CODEX_API];
+        if (codex) {
+            enrichCodexDepletionForecasts(codex, { timestamp: finalResults.timestamp, stale: finalResults.stale === true });
+            const { getOfficialKeyTodaySummary } = await import('../plugins/request-audit/api-routes.js');
+            finalResults.providers = { ...finalResults.providers, [MODEL_PROVIDER.CODEX_API]: {
+                ...codex, officialKeyToday: await getOfficialKeyTodaySummary(currentConfig)
+            } };
+        }
         sendUsageResponse(res, finalResults, timings, requestStartedAt);
         return true;
     } catch (error) {
@@ -1180,7 +1226,9 @@ export async function handleGetSingleInstanceUsage(req, res, currentConfig, prov
                 const usage = await usageService.getFormattedUsage(providerType, provider.uuid);
                 instanceResult.success = true;
                 instanceResult.usage = usage;
+                if (providerType === MODEL_PROVIDER.CODEX_API) instanceResult.usageObservedAt = new Date().toISOString();
                 if (providerType === MODEL_PROVIDER.CODEX_API) {
+                    collectCodexDepletionSnapshots({ instances: [instanceResult] });
                     const { getAccountUsageSummary } = await import('../plugins/api-potluck/key-manager.js');
                     const accountSummary = await getAccountUsageSummary(new Date(), { includeTimeline: true });
                     enrichCodexWeeklyEstimates({ providerType, instances: [instanceResult] }, accountSummary);
@@ -1206,6 +1254,7 @@ export async function handleGetSingleInstanceUsage(req, res, currentConfig, prov
             serverTime: new Date().toISOString()
         };
 
+        if (providerType === MODEL_PROVIDER.CODEX_API) enrichCodexDepletionForecasts({ instances: [finalResults] });
         sendJson(res, 200, finalResults);
         return true;
     } catch (error) {
@@ -1465,6 +1514,11 @@ export async function handleGetProviderUsage(req, res, currentConfig, providerPo
             serverTime: new Date().toISOString()
         };
         
+        if (providerType === MODEL_PROVIDER.CODEX_API) {
+            enrichCodexDepletionForecasts(finalResults);
+            const { getOfficialKeyTodaySummary } = await import('../plugins/request-audit/api-routes.js');
+            finalResults.officialKeyToday = await getOfficialKeyTodaySummary(currentConfig);
+        }
         res.writeHead(200, { 
             'Content-Type': 'application/json',
             'Cache-Control': 'no-cache, no-store, must-revalidate',

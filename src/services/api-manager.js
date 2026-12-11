@@ -1,3 +1,4 @@
+import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../providers/openai/codex-fingerprint.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import requestContext from '../utils/context.js';
@@ -13,6 +14,7 @@ import {
     MODEL_PROTOCOL_PREFIX,
     extractCodexCacheAffinityScope,
     resolveImageProviderRoutingStrategy,
+    extractInboundCodexFingerprintContext,
     createErrorResponse,
     getSafeUpstreamErrorDiagnostic
 } from '../utils/common.js';
@@ -575,6 +577,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG ?? currentConfig;
     let slotProviderType = null;
+    let requestRetryPolicy = 'legacy';
     let slotUuid = null;
     let slotCustomName = null;
     let slotAccountIdentity = null;
@@ -671,6 +674,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             allowExcludedProviderFallback: retryContext?.allowExcludedProviderFallback === true
         });
         const service = result.service;
+        requestRetryPolicy = result.serviceConfig?.retryPolicy || service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy || 'legacy';
 
         if (!service) {
             res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -692,6 +696,12 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         const toProvider = slotProviderType || CONFIG.MODEL_PROVIDER;
 
         const attemptOpenAIRequest = structuredClone(virtualOpenAIRequest);
+        if (finalProviderProtocol === MODEL_PROTOCOL_PREFIX.CODEX) {
+            const context = extractInboundCodexFingerprintContext(req, virtualOpenAIRequest);
+            context.callerKeyHash = createHash('sha256').update(String(CONFIG.potluckApiKey || CONFIG.potluckKeyHash || CONFIG.potluckKeyData?.id || 'anonymous')).digest('hex');
+            context.preserveToolFields = (result.serviceConfig?.identity || service?.codexApiService?.config?.identity || service?.config?.identity) === 'fixed';
+            attemptOpenAIRequest[CODEX_FINGERPRINT_CONTEXT_KEY] = context;
+        }
         promptConstraintApplied = enhanceCodexImagePrompt(
             attemptOpenAIRequest,
             prompt,
@@ -728,7 +738,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             const extracted = extractImagesFromServiceResponse(response, finalProviderProtocol, response_format);
             if (extracted.length === 0) {
                 const rejection = extractRejectionMessage([response], finalProviderProtocol);
-                if (rejection && providerPoolManager && slotUuid && currentRetry < maxRetries) {
+                if (rejection && requestRetryPolicy !== 'strict' && providerPoolManager && slotUuid && currentRetry < maxRetries) {
                     throw createImageRejectionRetryError('Image generation', rejection);
                 }
             }
@@ -739,6 +749,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             // 检查是否有拒绝消息
             const rejection = extractRejectionMessage(responses, finalProviderProtocol);
             if (rejection) {
+                if (requestRetryPolicy === 'strict') requestContext.get('runtimeRequest')?.setMetadata?.({ codexErrorClass: 'safety_refusal' });
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: { message: `Image generation rejected: ${rejection}`, type: 'invalid_request_error' } }));
             } else {
@@ -855,7 +866,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             credentialMarkedUnhealthy = true;
         }
 
-        const willRetry = credentialMarkedUnhealthy && currentRetry < maxRetries && providerPoolManager && CONFIG;
+        const willRetry = !(error.codexRetryPolicy === 'strict' && (!error.shouldSwitchCredential || error.skipRetry)) && credentialMarkedUnhealthy && currentRetry < (requestRetryPolicy === 'strict' ? Math.min(2, maxRetries) : maxRetries) && providerPoolManager && CONFIG;
         logger.warn(`[Image Generation Audit] ${JSON.stringify(buildImageGenerationErrorAudit({
             requestId: CONFIG._monitorRequestId,
             model,
@@ -1159,6 +1170,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
     const maxRetries = retryContext?.maxRetries ?? getImageRequestMaxRetries(CONFIG);
     const currentRetry = retryContext?.currentRetry ?? 0;
     let slotProviderType = null;
+    let requestRetryPolicy = 'legacy';
     let slotUuid = null;
     let slotCustomName = null;
     let slotAccountIdentity = null;
@@ -1298,6 +1310,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             allowExcludedProviderFallback: retryContext?.allowExcludedProviderFallback === true
         });
         const service = result.service;
+        requestRetryPolicy = result.serviceConfig?.retryPolicy || service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy || 'legacy';
 
         if (!service) {
             res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -1318,6 +1331,12 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         const toProvider = slotProviderType || currentConfig.MODEL_PROVIDER;
 
         const attemptOpenAIRequest = structuredClone(virtualOpenAIRequest);
+        if (finalProviderProtocol === MODEL_PROTOCOL_PREFIX.CODEX) {
+            const context = extractInboundCodexFingerprintContext(req, virtualOpenAIRequest);
+            context.callerKeyHash = createHash('sha256').update(String(CONFIG.potluckApiKey || CONFIG.potluckKeyHash || CONFIG.potluckKeyData?.id || 'anonymous')).digest('hex');
+            context.preserveToolFields = (result.serviceConfig?.identity || service?.codexApiService?.config?.identity || service?.config?.identity) === 'fixed';
+            attemptOpenAIRequest[CODEX_FINGERPRINT_CONTEXT_KEY] = context;
+        }
         const promptConstraintApplied = enhanceCodexImagePrompt(
             attemptOpenAIRequest,
             prompt,
@@ -1365,7 +1384,8 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             // 检查是否有拒绝消息
             const rejection = extractRejectionMessage(responses, finalProviderProtocol);
             if (rejection) {
-                if (!editState.seen520 && providerPoolManager && slotUuid && currentRetry < maxRetries) {
+                if (requestRetryPolicy === 'strict') requestContext.get('runtimeRequest')?.setMetadata?.({ codexErrorClass: 'safety_refusal' });
+                if (requestRetryPolicy !== 'strict' && !editState.seen520 && providerPoolManager && slotUuid && currentRetry < maxRetries) {
                     throw createImageRejectionRetryError('Image editing', rejection);
                 }
                 recordImageEditFailure({ imageEditUpstreamStatus: 400 }, editState.audit);
@@ -1484,7 +1504,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         }
         if (error.shouldSwitchCredential === true) credentialMarkedUnhealthy = true;
 
-        if (credentialMarkedUnhealthy && providerPoolManager && slotUuid && currentRetry < maxRetries) {
+        if (!(error.codexRetryPolicy === 'strict' && (!error.shouldSwitchCredential || error.skipRetry)) && credentialMarkedUnhealthy && providerPoolManager && slotUuid && currentRetry < (requestRetryPolicy === 'strict' ? Math.min(2, maxRetries) : maxRetries)) {
             const failedCredentialUuids = [
                 ...(retryContext?.failedCredentialUuids || []),
                 slotUuid

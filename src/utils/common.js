@@ -1,4 +1,7 @@
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
+import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
+import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
+import { getProvidedPromptCacheKey } from '../providers/openai/codex-session-utils.js';
 import { StringDecoder } from 'node:string_decoder';
 import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
 import { resolveClientNetwork } from './client-network.js';
@@ -83,8 +86,7 @@ function logGeminiCleanupDiagnostic({ mode, model, providerType, providerUuid, c
 // amplifier behind the CPU saturation and the 404 storm.
 const DEFAULT_MAX_UPSTREAM_ATTEMPTS_PER_REQUEST = 3;
 const DEFAULT_ANTIGRAVITY_CAPACITY_MAX_UPSTREAM_ATTEMPTS = 6;
-const DEFAULT_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS = 20;
-const DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES = 5;
+const DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES = 2;
 const GEMINI_MALFORMED_FUNCTION_CALL_MAX_RETRIES = 2;
 
 function accountSlotRelease(manager, providerType, uuid) {
@@ -125,13 +127,15 @@ function normalizeRetryBudgetModel(model) {
     return separator >= 0 ? normalized.slice(separator + 1) : normalized;
 }
 
-function isCodexHighRetryModel(model) {
-    const normalized = normalizeRetryBudgetModel(model);
-    return matchesModelFamily(normalized, 'gpt-5.6-sol') || matchesModelFamily(normalized, 'gpt-6-astra');
-}
-
 function resolveRetryBudgetModel(retryContext, model) {
     return retryContext?.clientRequestedModel || model;
+}
+
+function explicitCodexRetryOverride(config, model, key) {
+    const normalized = normalizeRetryBudgetModel(model);
+    if (!matchesModelFamily(normalized, 'gpt-5.6-sol') && !matchesModelFamily(normalized, 'gpt-6-astra')) return undefined;
+    // Retain explicitly configured legacy aliases, with no model-specific default.
+    return process.env[key] ?? config?.[key];
 }
 
 export function getMaxUpstreamAttempts(config, error = null, model = null) {
@@ -141,26 +145,16 @@ export function getMaxUpstreamAttempts(config, error = null, model = null) {
             ? configured
             : DEFAULT_ANTIGRAVITY_CAPACITY_MAX_UPSTREAM_ATTEMPTS;
     }
-    if (isCodexHighRetryModel(model)) {
-        const configured = Number(config?.CODEX_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS);
-        return Number.isInteger(configured) && configured >= 1
-            ? configured
-            : DEFAULT_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS;
-    }
-    const configured = Number(config?.MAX_UPSTREAM_ATTEMPTS_PER_REQUEST);
+    const configured = Number(process.env.MAX_UPSTREAM_ATTEMPTS_PER_REQUEST
+        ?? explicitCodexRetryOverride(config, model, 'CODEX_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS') ?? config?.MAX_UPSTREAM_ATTEMPTS_PER_REQUEST);
     return Number.isInteger(configured) && configured >= 1
         ? configured
         : DEFAULT_MAX_UPSTREAM_ATTEMPTS_PER_REQUEST;
 }
 
 export function getCredentialSwitchMaxRetries(config, model = null) {
-    if (isCodexHighRetryModel(model)) {
-        const configured = Number(config?.CODEX_HIGH_RETRY_CREDENTIAL_SWITCH_MAX_RETRIES);
-        return Number.isInteger(configured) && configured >= 0
-            ? configured
-            : DEFAULT_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS;
-    }
-    const configured = Number(config?.CREDENTIAL_SWITCH_MAX_RETRIES);
+    const configured = Number(process.env.CREDENTIAL_SWITCH_MAX_RETRIES
+        ?? explicitCodexRetryOverride(config, model, 'CODEX_HIGH_RETRY_CREDENTIAL_SWITCH_MAX_RETRIES') ?? config?.CREDENTIAL_SWITCH_MAX_RETRIES);
     return Number.isInteger(configured) && configured >= 0
         ? configured
         : DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES;
@@ -200,7 +194,7 @@ const CODEX_FINGERPRINT_HEADER_NAMES = Object.freeze([
     'user-agent',
     'originator',
     'version',
-    'x-codex-beta-features'
+    'x-codex-beta-features', 'x-codex-guardian', 'x-codex-exclude', 'x-codex-exclude-stream-fields'
 ]);
 
 export function extractInboundCodexFingerprintContext(req, requestBody = {}) {
@@ -212,6 +206,7 @@ export function extractInboundCodexFingerprintContext(req, requestBody = {}) {
     }
     return {
         inboundCodexHeaders,
+        originalPromptCacheKey: getProvidedPromptCacheKey(requestBody) || '',
         originalClientSessionId: extractOriginalCodexSessionId(inboundCodexHeaders, requestBody),
         originalTurnId: resolveOriginalCodexTurnId(inboundCodexHeaders, requestBody),
         originalRootTurnId: resolveOriginalCodexRootTurnId(inboundCodexHeaders, requestBody),
@@ -1352,12 +1347,13 @@ function logUpstreamResponse(error, scope, providerType = null, model = null, de
 }
 
 function getCodexRateLimitCooldownRecoveryTime(error, config = {}, now = Date.now()) {
+    const strict = error?.codexRetryPolicy === 'strict';
     const isPoolRateLimit = hasConfiguredCodexPoolWait(config) && isCodexUpstreamRateLimit(error, MODEL_PROVIDER.CODEX_API);
-    if ((!config?.RATE_LIMIT_COOLDOWN_ENABLED && !isPoolRateLimit) || Number(getErrorStatusCode(error)) !== 429) {
+    if ((!strict && !config?.RATE_LIMIT_COOLDOWN_ENABLED && !isPoolRateLimit) || Number(getErrorStatusCode(error)) !== 429) {
         return null;
     }
 
-    if (isPoolRateLimit) {
+    if (isPoolRateLimit && !strict) {
         // Pool waits use the operator's existing cooldown and jitter policy.
         const retryAfterMs = getRetryAfterMs(error, now);
         if (!(retryAfterMs > 0)) return getRateLimitCooldownRecoveryTime({ response: { status: 429 } }, {
@@ -1368,8 +1364,8 @@ function getCodexRateLimitCooldownRecoveryTime(error, config = {}, now = Date.no
     }
 
     const defaultCooldownMs = getPositiveInteger(config.CODEX_RATE_LIMIT_COOLDOWN_MS, 3000);
-    const maxCooldownMs = getPositiveInteger(config.CODEX_RATE_LIMIT_COOLDOWN_MAX_MS, 300000);
-    const retryAfterMs = getRetryAfterMs(error, now);
+    const maxCooldownMs = (strict ? 8 * 24 * 3600000 : getPositiveInteger(config.CODEX_RATE_LIMIT_COOLDOWN_MAX_MS, 300000));
+    const retryAfterMs = strict && Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : getRetryAfterMs(error, now);
     const baseCooldownMs = retryAfterMs === null ? defaultCooldownMs : retryAfterMs;
     const cappedCooldownMs = retryAfterMs === null
         ? Math.min(baseCooldownMs, Math.max(defaultCooldownMs, maxCooldownMs))
@@ -1390,7 +1386,7 @@ function isCodexUsageLimitReached(error) {
     const code = String(errorBody?.code || '').toLowerCase();
     const type = String(errorBody?.type || '').toLowerCase();
     const message = String(errorBody?.message || error?.message || '').toLowerCase();
-    return type === 'usage_limit_reached' ||
+    return error?.isCodexUsageLimit === true || type === 'usage_limit_reached' ||
         type === 'insufficient_quota' ||
         code === 'insufficient_quota' ||
         message.includes('usage limit has been reached');
@@ -2273,8 +2269,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     };
     
     // 重试上下文：包含 CONFIG 和重试计数
-    // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
-    const maxRetries = retryContext?.maxRetries ?? 5;
+    // maxRetries: 凭证切换最大次数（跨凭证），默认 2 次
+    const maxRetries = retryContext?.maxRetries ?? DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG;
     const streamCompletion = retryContext?.streamCompletion || { terminalSent: false };
@@ -2345,7 +2341,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerType: toProvider,
             stream: true
         });
-        recordUpstreamAttempt();
+        if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) recordUpstreamAttempt();
         if (isCodexProvider(toProvider) && requestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY]) {
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].downstreamCodexTurnState;
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel;
@@ -2589,6 +2585,15 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerUuid: pooluuid, requestedModel: model
         })) error.credentialMarkedUnhealthy = true;
 
+        // Strict account cooldown is independent of whether a client can still
+        // receive/retry the response. Native images may have applied it already.
+        if (isCodexProviderType(toProvider) && error.codexRetryPolicy === 'strict' && !error.credentialMarkedUnhealthy
+            && applyProviderRateLimitCooldown({ error, config: CONFIG, providerPoolManager,
+                providerType: toProvider, providerUuid: pooluuid, requestedModel: model })) {
+            error.credentialMarkedUnhealthy = true;
+        }
+
+
         // 如果已经发送了数据（包括 metadata），不进行重试（避免响应数据损坏或顺序错误）
         if (anyDataSent && !clientDisconnected.value && !abortSignal.aborted) {
             logger.info(`[Stream Retry] Cannot retry: data already sent to client`);
@@ -2710,15 +2715,19 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerPoolManager?.recordAntigravityRoutingEvent?.('retrySuppressed');
             logger.warn(`[Retry] Upstream attempt cap (${getMaxUpstreamAttempts(CONFIG, error, retryBudgetModel)}) reached for ${toProvider}/${model}; not switching credential again.`);
         }
-        const shouldSwitchNow = shouldAttemptCredentialSwitch({
+        const strictOAuthSwitches = Number(retryContext?.codexCredentialSwitches || 0);
+        const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
+        const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
+            && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
+        const shouldSwitchNow = strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,
             upstreamBudgetAvailable,
             retryContext,
             CONFIG,
-            currentRetry,
-            maxRetries: error.isGeminiMalformedFunctionCall
+            currentRetry: error.codexRetryPolicy === 'strict' ? Math.min(strictOAuthSwitches, 1) : currentRetry,
+            maxRetries: error.codexRetryPolicy === 'strict' ? Math.min(maxRetries, 2) : error.isGeminiMalformedFunctionCall
                 ? Math.min(maxRetries, GEMINI_MALFORMED_FUNCTION_CALL_MAX_RETRIES)
                 : maxRetries,
             providerPoolManager
@@ -2742,12 +2751,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 toProvider
             ].filter(Boolean);
             // Codex 上游容量/过载已由服务端进行受控轮转，避免额外等待；其他类型保留原有抖动。
-            const groupRateLimitWaitMs = isCodexUpstreamRateLimit(error, toProvider)
+            const groupRateLimitWaitMs = error.codexRetryPolicy !== 'strict' && isCodexUpstreamRateLimit(error, toProvider)
                 ? getCodexGroupRateLimitWaitMs(CONFIG, error)
                 : 0;
             const randomDelay = groupRateLimitWaitMs > 0
                 ? groupRateLimitWaitMs
-                : ((isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
+                : ((error.codexRetryPolicy === 'strict' || isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
             if (groupRateLimitWaitMs > 0) {
                 CONFIG._codexRouting = {
                     ...(CONFIG._codexRouting || {}),
@@ -2781,7 +2790,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     excludeProviderUuids: failedCredentialUuids,
                     retryableProviderUuids: rateLimitedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
-                    allowExcludedProviderFallback: isCodexTransient,
+                    allowExcludedProviderFallback: error.codexRetryPolicy !== 'strict' && isCodexTransient,
+                    ...(strictOfficialFallbackOnly ? { excludeProviderTypes: [MODEL_PROVIDER.CODEX_API, toProvider] } : {}),
                     ...(shouldForceCodexFamilyFallback(error, toProvider, model)
                         ? { forceCodexModelFallback: true, modelFallbackReason: 'UPSTREAM_429' }
                         : {}),
@@ -2827,6 +2837,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         ...retryContext,
                         CONFIG,
                         currentRetry: currentRetry + 1,
+                        codexCredentialSwitches: advanceCodexCredentialSwitches(retryContext?.codexCredentialSwitches, toProvider, result.actualProviderType || toProvider),
                         maxRetries,
                         failedCredentialUuids,
                         rateLimitedCredentialUuids,
@@ -3022,8 +3033,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 
 export async function handleUnaryRequest(res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext = null, accountIdentity = null, accountEmail = null) {
     // 重试上下文：包含 CONFIG 和重试计数
-    // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
-    const maxRetries = retryContext?.maxRetries ?? 5;
+    // maxRetries: 凭证切换最大次数（跨凭证），默认 2 次
+    const maxRetries = retryContext?.maxRetries ?? DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG;
     const ownsAbortController = !retryContext?.abortController;
@@ -3052,7 +3063,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerType: toProvider,
             stream: false
         });
-        recordUpstreamAttempt();
+        if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) recordUpstreamAttempt();
         if (isCodexProvider(toProvider) && requestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY]) {
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].downstreamCodexTurnState;
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel;
@@ -3261,15 +3272,19 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerPoolManager?.recordAntigravityRoutingEvent?.('retrySuppressed');
             logger.warn(`[Retry] Upstream attempt cap (${getMaxUpstreamAttempts(CONFIG, error, retryBudgetModel)}) reached for ${toProvider}/${model}; not switching credential again.`);
         }
-        const shouldSwitchNow = shouldAttemptCredentialSwitch({
+        const strictOAuthSwitches = Number(retryContext?.codexCredentialSwitches || 0);
+        const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
+        const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
+            && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
+        const shouldSwitchNow = strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,
             upstreamBudgetAvailable,
             retryContext,
             CONFIG,
-            currentRetry,
-            maxRetries: error.isGeminiMalformedFunctionCall
+            currentRetry: error.codexRetryPolicy === 'strict' ? Math.min(strictOAuthSwitches, 1) : currentRetry,
+            maxRetries: error.codexRetryPolicy === 'strict' ? Math.min(maxRetries, 2) : error.isGeminiMalformedFunctionCall
                 ? Math.min(maxRetries, GEMINI_MALFORMED_FUNCTION_CALL_MAX_RETRIES)
                 : maxRetries,
             providerPoolManager
@@ -3293,12 +3308,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 toProvider
             ].filter(Boolean);
             // Codex 上游容量/过载已由服务端进行受控轮转，避免额外等待；其他类型保留原有抖动。
-            const groupRateLimitWaitMs = isCodexUpstreamRateLimit(error, toProvider)
+            const groupRateLimitWaitMs = error.codexRetryPolicy !== 'strict' && isCodexUpstreamRateLimit(error, toProvider)
                 ? getCodexGroupRateLimitWaitMs(CONFIG, error)
                 : 0;
             const randomDelay = groupRateLimitWaitMs > 0
                 ? groupRateLimitWaitMs
-                : ((isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
+                : ((error.codexRetryPolicy === 'strict' || isProviderTransient || (hasConfiguredCodexPoolWait(CONFIG) && isCodexUpstreamRateLimit(error, toProvider))) ? 0 : Math.floor(Math.random() * 10000));
             if (groupRateLimitWaitMs > 0) {
                 CONFIG._codexRouting = {
                     ...(CONFIG._codexRouting || {}),
@@ -3332,7 +3347,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     excludeProviderUuids: failedCredentialUuids,
                     retryableProviderUuids: rateLimitedCredentialUuids,
                     deprioritizeProviderTypes: failedProviderTypes,
-                    allowExcludedProviderFallback: isCodexTransient,
+                    allowExcludedProviderFallback: error.codexRetryPolicy !== 'strict' && isCodexTransient,
+                    ...(strictOfficialFallbackOnly ? { excludeProviderTypes: [MODEL_PROVIDER.CODEX_API, toProvider] } : {}),
                     ...(shouldForceCodexFamilyFallback(error, toProvider, model)
                         ? { forceCodexModelFallback: true, modelFallbackReason: 'UPSTREAM_429' }
                         : {}),
@@ -3378,6 +3394,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         ...retryContext,
                         CONFIG,
                         currentRetry: currentRetry + 1,
+                        codexCredentialSwitches: advanceCodexCredentialSwitches(retryContext?.codexCredentialSwitches, toProvider, result.actualProviderType || toProvider),
                         maxRetries,
                         failedCredentialUuids,
                         rateLimitedCredentialUuids,
@@ -3822,6 +3839,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         processedRequestBody.model = model;
     }
     if (isCodexProvider(toProvider)) {
+        inboundCodexFingerprintContext.preserveToolFields = (service?.codexApiService?.config?.identity || service?.config?.identity) === 'fixed';
         processedRequestBody[CODEX_FINGERPRINT_CONTEXT_KEY] = inboundCodexFingerprintContext;
     }
 
@@ -3877,7 +3895,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     
     // 5. Call the appropriate stream or unary handler, passing the provider info.
     // 创建重试上下文，包含 CONFIG 以便在认证错误时切换凭证重试
-    // 凭证切换重试次数（默认 5），可在配置中自定义更大的值
+    // 凭证切换重试次数（默认 2），可在配置中自定义更大的值
     // 注意：这与底层的 429/5xx 重试（REQUEST_MAX_RETRIES）是不同层次的重试机制
     // - 底层重试：同一凭证遇到 429/5xx 时的重试
     // - 凭证切换重试：凭证被标记不健康后切换到其他凭证
@@ -3891,6 +3909,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         _startedAt: performance.now(),
         retryStartedAt: Date.now(),
         currentRetry: 0,
+        codexCredentialSwitches: 0,
         maxRetries: credentialSwitchMaxRetries,
         clientRequestedModel,
         abortSignal: selectionAbortController.signal,

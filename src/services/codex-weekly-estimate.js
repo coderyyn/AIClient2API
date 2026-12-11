@@ -275,3 +275,51 @@ export function appendQuotaSnapshot(existingSnapshots = [], snapshot = {}, limit
 }
 
 export { SNAPSHOT_LIMIT };
+
+// Display-only forecasting. Keep this independent from provider scheduling.
+export const CODEX_DEPLETION_MAX_AGE_MS = 60 * 60 * 1000;
+function depletionPoint(point = {}, now = Date.now()) {
+    if (!point || typeof point !== 'object') return null;
+    if (point.staleUsage || point.stale || point.expired || (point.expiresAt && Date.parse(point.expiresAt) <= now)) return null;
+    const observedMs = Date.parse(point.observedAt || '');
+    const resetMs = Date.parse(point.resetAt || '');
+    const percent = point.usedPercent === null || point.usedPercent === '' ? NaN : Number(point.usedPercent);
+    return Number.isFinite(observedMs) && Number.isFinite(resetMs) && Number.isFinite(percent) && percent >= 0 && percent <= 100
+        ? { observedAt: new Date(observedMs).toISOString(), observedMs, resetAt: new Date(resetMs).toISOString(), resetMs, usedPercent: percent } : null;
+}
+export function appendCodexDepletionSnapshot(existing = [], point = {}) {
+    existing = Array.isArray(existing) ? existing.filter(item => item && typeof item === 'object') : [];
+    const next = depletionPoint(point);
+    if (!next) return existing;
+    return [...existing.filter(item => Date.parse(item.observedAt) !== next.observedMs || Date.parse(item.resetAt) !== next.resetMs),
+        { observedAt: next.observedAt, resetAt: next.resetAt, usedPercent: next.usedPercent }]
+        .sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt)).slice(-60);
+}
+export function estimateCodexDepletion(snapshots = [], { now = Date.now(), resetAt, usedPercent, observedAt, staleUsage = false,
+    maxAgeMs = CODEX_DEPLETION_MAX_AGE_MS } = {}) {
+    const unavailable = { status: 'unavailable', exhaustAt: null };
+    const current = depletionPoint({ resetAt, usedPercent, observedAt, staleUsage }, now);
+    if (!current || current.usedPercent >= 100 || current.resetMs <= now || current.observedMs > now || now - current.observedMs > maxAgeMs) return unavailable;
+    const unique = new Map();
+    for (const item of [...(Array.isArray(snapshots) ? snapshots : []), current]) {
+        const point = depletionPoint(item, now);
+        if (point && point.resetMs === current.resetMs && point.observedMs >= now - 6 * 3600000 && point.observedMs <= current.observedMs) unique.set(point.observedMs, point);
+    }
+    let points = [];
+    for (const point of [...unique.values()].sort((a, b) => a.observedMs - b.observedMs)) {
+        // Discard the falling observation and the preceding segment. Require
+        // three clean observations afterwards instead of using the anomaly as a baseline.
+        if (points.length && point.usedPercent < points.at(-1).usedPercent) { points = []; continue; }
+        points.push(point);
+    }
+    if (points.length < 3) return unavailable;
+    const first = points[0], last = points.at(-1);
+    const span = last.observedMs - first.observedMs;
+    const delta = last.usedPercent - first.usedPercent;
+    if (span < 30 * 60000 || delta <= 0) return unavailable;
+    const exhaustMs = last.observedMs + (100 - last.usedPercent) * span / delta;
+    if (!Number.isFinite(exhaustMs) || exhaustMs > 8.64e15) return unavailable;
+    return { status: exhaustMs < current.resetMs ? 'before-reset' : 'until-reset', exhaustAt: new Date(exhaustMs).toISOString(),
+        resetAt: current.resetAt, observedAt: current.observedAt, validUntil: new Date(current.observedMs + maxAgeMs).toISOString(),
+        sampleCount: points.length, slopePercentPerHour: delta * 3600000 / span };
+}

@@ -89,7 +89,7 @@ test('adapter built from a plain spread with an empty node value inherits the li
     const previous = CONFIG.CODEX_IMAGE_HELPER_MODEL;
     try {
         CONFIG.CODEX_IMAGE_HELPER_MODEL = 'gpt-6.1-sol';
-        // Mirrors usage-api/prewarm/pool-manager: { ...CONFIG, ...provider } lets '' override the global value.
+        // Mirrors usage-api/pool-manager: { ...CONFIG, ...provider } lets '' override the global value.
         const instance = service({ ...CONFIG, CODEX_IMAGE_HELPER_MODEL: '' });
         expect((await instance.prepareRequestBody('gpt-image-2', request(), false)).model).toBe('gpt-6.1-sol');
         CONFIG.CODEX_IMAGE_HELPER_MODEL = 'gpt-6-sol';

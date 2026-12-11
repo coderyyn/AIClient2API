@@ -44,6 +44,53 @@ test('provider flag is strict boolean and changes the worker manifest', () => {
     expect(manifest(true)).not.toBe(manifest(false));
 });
 
+test.each(['concurrency', 'rpm'])('group %s capacity 429 falls back only for pool keys', async reason => {
+    await requestContext.run({}, async () => {
+        const cfg = config();
+        const m = manager([provider('Test-1', { nonLunaConcurrencyLimit: 1, nonLunaRpmLimit: 2 })], [provider('Test-2')]);
+        m.coordination.acquire.mockRejectedValueOnce(Object.assign(new Error('synthetic group full'), {
+            status: 429, code: reason === 'rpm' ? 'PROVIDER_RPM_LIMIT_EXCEEDED' : 'PROVIDER_CONCURRENCY_EXHAUSTED'
+        }));
+        prepareMixedRequest(cfg, model, {}, '/v1/responses');
+        expect((await selectMixedRoute(m, cfg, model)).selection.providerType).toBe(MIXED_KEY);
+        expect(m.coordination.acquire.mock.calls[0][0][0]).toMatchObject({ limitGroup: 'nonLuna', groupConcurrencyLimit: 1, groupRpmLimit: 2 });
+        for (const routingMode of ['fixed', 'restricted']) {
+            m.coordination.acquire.mockClear();
+            const scoped = { ...config(), potluckKeyData: { routingMode, fixedCredential: { uuid: 'Test-1' }, restrictedCredentialUuids: ['Test-1', 'Test-3'] } };
+            prepareMixedRequest(scoped, model, {}, '/v1/responses');
+            expect(await selectMixedRoute(m, scoped, model)).toBeNull();
+            expect(m.coordination.acquire).not.toHaveBeenCalled();
+        }
+    });
+});
+
+test.each(['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED'])(
+    'Luna candidate filtering retains %s without selecting an official Key', async code => requestContext.run({}, async () => {
+        const cfg = config();
+        const requested = 'gpt-6-luna';
+        const m = manager([provider('Test-1')], [provider('Test-2', { supportedModels: [requested] })]);
+        const full = Object.assign(new Error('synthetic group full'), { status: 429, code, filterReasons: { concurrency_capacity: 1 } });
+        m._getHealthyProvidersForType = jest.fn(async type => {
+            if (type === MIXED_CODEX) throw full;
+            return m.providerStatus[type];
+        });
+        prepareMixedRequest(cfg, requested, {}, '/v1/responses');
+        await expect(selectMixedRoute(m, cfg, requested)).rejects.toBe(full);
+        expect(m.coordination.acquire).not.toHaveBeenCalled();
+    })
+);
+
+test('a non-Luna local group RPM 429 can fall back even without quota filter diagnostics', async () => requestContext.run({}, async () => {
+    const cfg = config();
+    const m = manager([provider('Test-1')], [provider('Test-2')]);
+    m._getHealthyProvidersForType = async type => {
+        if (type === MIXED_CODEX) throw Object.assign(new Error('synthetic group RPM full'), { status: 429, code: 'PROVIDER_RPM_LIMIT_EXCEEDED' });
+        return m.providerStatus[type];
+    };
+    prepareMixedRequest(cfg, model, {}, '/v1/responses');
+    expect((await selectMixedRoute(m, cfg, model)).selection.providerType).toBe(MIXED_KEY);
+}));
+
 test('mixed selection combines eligible types, preserves restricted routes and observes send-time disablement', async () => requestContext.run({}, async () => {
     const cfg = config();const m = manager([provider('a')], [provider('b')]);
     prepareMixedRequest(cfg, model, {}, '/v1/responses');

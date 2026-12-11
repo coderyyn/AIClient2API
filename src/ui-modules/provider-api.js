@@ -1,3 +1,4 @@
+import { createCodexEgressPolicy, summarizeCodexPolicy } from '../providers/openai/codex-egress-policy.js';
 import { providerRpmState, CODEX_RPM_PROVIDER } from '../runtime/provider-rpm.js';
 import { assertCodexProxyBinding } from '../utils/proxy-pool-store.js';
 import { withCredentialLifecycleLock, buildArchiveUpdate } from '../utils/provider-archive.js';
@@ -247,10 +248,28 @@ async function runProviderHealthCheck(providerPoolManager, providerType, provide
  */
 async function getProviderRpmStatus(manager, type, provider) {
     if (type !== CODEX_RPM_PROVIDER) return {};
+    const codexPolicy = summarizeCodexPolicy(createCodexEgressPolicy({ ...provider, MODEL_PROVIDER: type }));
+    let codexGroups = { available: false, luna: { active: null, rpm: { used: null } }, nonLuna: { active: null, rpm: { used: null } } };
     try {
-        return { rpm: await providerRpmState(manager?.coordination, type, provider.uuid, provider.rpmLimit ?? 0) };
+        if (manager?.coordination?.getCodexGroupRuntime) codexGroups = await manager.coordination.getCodexGroupRuntime(provider);
+        else if (!manager?.coordination && manager?.localCodexRpm) {
+            const state = manager.providerStatus?.[type]?.find(item => (item.uuid || item.config?.uuid) === provider.uuid)?.state;
+            codexGroups = { available: true, source: 'single-process' };
+            for (const group of ['luna', 'nonLuna']) {
+                const rpm = manager.localCodexRpm.state(provider.uuid, Number(provider.rpmLimit) || 0,
+                    { group, limit: Number(provider[`${group}RpmLimit`]) || 0 });
+                codexGroups[group] = { active: state?.groupActiveCounts?.[group] || 0,
+                    rpm: { limit: rpm.groupLimit, used: rpm.groupUsed, available: true } };
+            }
+        }
+    } catch { /* Coordination failures must remain visibly unknown. */ }
+    try {
+        const rpm = !manager?.coordination && manager?.localCodexRpm
+            ? manager.localCodexRpm.state(provider.uuid, Number(provider.rpmLimit) || 0)
+            : await providerRpmState(manager?.coordination, type, provider.uuid, provider.rpmLimit ?? 0);
+        return { rpm, codexPolicy, codexGroups };
     } catch (error) {
-        return { rpm: { limit: provider.rpmLimit ?? 0, used: null, available: false,
+        return { codexPolicy, codexGroups, rpm: { limit: provider.rpmLimit ?? 0, used: null, available: false,
             error: error.code || 'COORDINATION_UNAVAILABLE', nextAvailableAt: null } };
     }
 }
@@ -501,6 +520,11 @@ export async function handleDetectProviderModels(req, res, currentConfig, provid
  * 添加新的提供商配置
  */
 export async function handleAddProvider(req, res, currentConfig, providerPoolManager) {
+    if (process.env.RUNTIME_WORKER_ROLE === 'execution') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'CONTROL_WORKER_REQUIRED', message: 'Provider configuration is written by the control worker' } }));
+        return true;
+    }
     try {
         const body = await getRequestBody(req);
         const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
@@ -612,6 +636,11 @@ async function _handleAddProvider(req, res, currentConfig, providerPoolManager, 
  * 更新特定提供商配置
  */
 export async function handleUpdateProvider(req, res, currentConfig, providerPoolManager, providerType, providerUuid) {
+    if (process.env.RUNTIME_WORKER_ROLE === 'execution') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'CONTROL_WORKER_REQUIRED', message: 'Provider configuration is written by the control worker' } }));
+        return true;
+    }
     try {
         const body = await getRequestBody(req);
         const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
@@ -663,7 +692,8 @@ async function _handleUpdateProvider(req, res, currentConfig, providerPoolManage
         // 过滤掉传入配置中的脱敏占位符，避免覆盖真实数据
         const filteredConfig = normalizeCodexFingerprintProviderConfig(
             providerType,
-            normalizeProviderConfigFields(filterMaskedData(providerConfig))
+            normalizeProviderConfigFields(filterMaskedData(providerConfig)),
+            existingProvider
         );
         // Merge independently verified models with the current catalog under the file lock.
         if (usesManagedModelList(providerType) && Array.isArray(body.addSupportedModels)) {

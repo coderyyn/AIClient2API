@@ -1,3 +1,5 @@
+import { startCodexRuntimePolling } from './codex-runtime-poll.js';
+import { CODEX_POLICY_FIELDS, CODEX_POLICY_SELECTS, CODEX_GROUP_FIELDS, parseCodexPolicyValue, renderCodexPolicyFields, formatCodexRuntime } from './codex-egress-ui.js';
 // 模态框管理模块
 
 import { escapeHtml, showToast, getFieldLabel, getProviderTypeFields } from './utils.js';
@@ -429,7 +431,9 @@ function collectDraftProviderConfig(providerDetail, providerType, uuid) {
     configInputs.forEach(input => {
         const key = input.dataset.configKey;
         let value = input.value;
-        if (key === 'concurrencyLimit' || key === 'queueLimit') {
+        if (providerType === 'openai-codex-oauth' && CODEX_GROUP_FIELDS.includes(key)) {
+            value = parseCodexPolicyValue(key, value);
+        } else if (key === 'concurrencyLimit' || key === 'queueLimit') {
             value = parseInt(value || '0', 10);
         } else if (key === 'rpmLimit') {
             value = value === '' ? 0 : Number(value);
@@ -450,7 +454,7 @@ function collectDraftProviderConfig(providerDetail, providerType, uuid) {
 
     configSelects.forEach(select => {
         const key = select.dataset.configKey;
-        providerConfig[key] = (key === 'PROXY_ID' || key === 'codexFingerprintMode' || key === 'codexGpt6OverrideModel' || key === 'CODEX_IMAGE_HELPER_MODEL')
+        providerConfig[key] = providerType === 'openai-codex-oauth' && CODEX_POLICY_SELECTS.includes(key) ? parseCodexPolicyValue(key, select.value) : (key === 'PROXY_ID' || key === 'codexFingerprintMode' || key === 'codexGpt6OverrideModel' || key === 'CODEX_IMAGE_HELPER_MODEL')
             ? select.value
             : select.value === 'true';
     });
@@ -1379,6 +1383,12 @@ function addModalEventListeners(modal) {
             modalContent.removeEventListener('click', handleUploadButtonClick);
         }
     };
+    const runtimeType = modal.getAttribute('data-provider-type');
+    if (runtimeType === 'openai-codex-oauth') startCodexRuntimePolling(modal, {
+        initialProviders: currentProviders,
+        fetchProviders: async () => (await window.apiClient.get(`/providers/${encodeURIComponent(runtimeType)}`)).providers || [],
+        render: provider => formatCodexRuntime(provider, t)
+    });
 }
 
 /**
@@ -1582,6 +1592,8 @@ function renderProviderConfig(provider) {
 
     // Codex 指纹配置之外的运行时状态只读展示；不渲染原始 ID/token。
     if (currentProviderType === 'openai-codex-oauth') {
+        html += renderCodexPolicyFields(provider, t, escapeHtml);
+        html += `<div class="config-item full-width codex-egress-runtime" data-codex-runtime-uuid="${escapeHtml(provider.uuid)}" title="${escapeHtml(t('modal.provider.egress.runtimeHelp'))}">${escapeHtml(formatCodexRuntime(provider, t))}</div>`;
         const mode = provider.codexFingerprintMode || 'off';
         const migrated = provider.codexFingerprintMigrated === true;
         const audit = provider.codexFingerprintAudit && typeof provider.codexFingerprintAudit === 'object'
@@ -1925,7 +1937,7 @@ function getFieldOrder(provider) {
 
     const orderedFields = getProviderBaseFields(providerType);
     const hiddenProviderConfigFields = [
-        'rpm',
+        'rpm', 'codexPolicy', 'codexGroups', ...(providerType === 'openai-codex-oauth' ? CODEX_POLICY_FIELDS : []),
         'codexMax5hTokens',
         'codexMaxWeeklyTokens',
         'codexMax5hPercent',
@@ -2133,7 +2145,9 @@ async function saveProvider(uuid, event) {
     const providerDetail = event.target.closest('.provider-item-detail, .provider-item-card');
     const providerType = providerDetail.closest('.provider-modal').getAttribute('data-provider-type');
     
-    const providerConfig = collectDraftProviderConfig(providerDetail, providerType, uuid);
+    let providerConfig;
+    try { providerConfig = collectDraftProviderConfig(providerDetail, providerType, uuid); }
+    catch { showToast(t('common.error'), t('modal.provider.egress.invalidGroup'), 'error'); return; }
     
     
     
@@ -2427,7 +2441,8 @@ function addDynamicConfigFields(form, providerType) {
                 fields += `
                     <div class="form-group">
                         <label>${field1.label}</label>
-                        <input type="${field1.type}" id="new${field1.id}" placeholder="${field1.placeholder || ''}" value="${field1.value || ''}">
+                        <input type="${field1.type}" id="new${field1.id}" placeholder="${field1.placeholder || ''}" value="${field1.value || ''}" ${field1.min !== undefined ? `min="${field1.min}" step="1"` : ''}>
+                            ${field1.help ? `<small class="form-text">${field1.help}</small>` : ''}
                     </div>
                 `;
             }
@@ -2502,7 +2517,8 @@ function addDynamicConfigFields(form, providerType) {
                     fields += `
                         <div class="form-group">
                             <label>${field2.label}</label>
-                            <input type="${field2.type}" id="new${field2.id}" placeholder="${field2.placeholder || ''}" value="${field2.value || ''}">
+                            <input type="${field2.type}" id="new${field2.id}" placeholder="${field2.placeholder || ''}" value="${field2.value || ''}" ${field2.min !== undefined ? `min="${field2.min}" step="1"` : ''}>
+                            ${field2.help ? `<small class="form-text">${field2.help}</small>` : ''}
                         </div>
                     `;
                 }
@@ -2565,10 +2581,17 @@ async function addProvider(providerType) {
     
     // 根据提供商类型动态收集配置字段（自动匹配 utils.js 中的定义）
     const allFields = getProviderTypeFields(providerType);
+    try {
+        for (const key of CODEX_GROUP_FIELDS) {
+            const element = document.getElementById(`new${key}`);
+            if (element) parseCodexPolicyValue(key, element.value);
+        }
+    } catch { showToast(t('common.error'), t('modal.provider.egress.invalidGroup'), 'error'); return; }
     allFields.forEach(field => {
         const element = document.getElementById(`new${field.id}`);
         if (element) {
-            if (CODEX_QUOTA_PERCENT_FIELDS.has(field.id)) {
+            if (CODEX_POLICY_FIELDS.includes(field.id)) providerConfig[field.id] = parseCodexPolicyValue(field.id, element.value);
+            else if (CODEX_QUOTA_PERCENT_FIELDS.has(field.id)) {
                 providerConfig[field.id] = Number(element.value || '0');
             } else if (field.id === 'PROXY_REQUIRED') {
                 providerConfig[field.id] = element.value === 'true';

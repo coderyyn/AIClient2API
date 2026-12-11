@@ -1,6 +1,8 @@
 import { ProviderWeightedQueue } from './provider-weighted-queue.js';
 import { weightedQueueScript } from './provider-weighted-queue-lua.js';
 import { PROVIDER_RPM_SCRIPT } from './provider-rpm.js';
+import { recordCodexGroupRejection } from '../providers/openai/codex-group-limits.js';
+import { CODEX_GROUP_STATUS_SCRIPT } from './codex-group-status.js';
 import requestContext from '../utils/context.js';
 import { createHash, randomUUID } from 'crypto';
 import { providerRpmState, createProviderRpmError } from './provider-rpm.js';
@@ -68,12 +70,13 @@ local cooling_count = 0
 local rpm_blocked_count = 0
 local rpm_retry = nil
 local nearest_cooldown_ttl = nil
+local blocked_groups = {}
 for _, candidate in ipairs(candidates) do
   local queued = candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
     and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0
   local rpm_blocked = false
-  if candidate.providerType == 'openai-codex-oauth' and tonumber(candidate.rpmLimit or 0) > 0 then
-    local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit),'peek',''}))
+  if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
+    local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)}))
     rpm_blocked = not state.allowed
     if rpm_blocked then
       rpm_blocked_count = rpm_blocked_count + 1
@@ -97,11 +100,22 @@ for _, candidate in ipairs(candidates) do
   redis.call('ZREMRANGEBYSCORE', active_key, '-inf', now_ms)
   local active = tonumber(redis.call('ZCARD', active_key) or '0')
   local limit = tonumber(candidate.concurrencyLimit or 0)
-  if not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
+  local group_limit = tonumber(candidate.groupConcurrencyLimit or 0)
+  local group_active = 0
+  if candidate.limitGroup and candidate.limitGroup ~= '' then
+    for _, group in ipairs({'luna', 'nonLuna'}) do
+      redis.call('ZREMRANGEBYSCORE', active_key .. ':' .. group, '-inf', now_ms)
+    end
+    local group_key = active_key .. ':' .. candidate.limitGroup
+    group_active = redis.call('ZCARD', group_key)
+  end
+  local group_allowed = group_limit <= 0 or group_active < group_limit
+  if not group_allowed then table.insert(blocked_groups, candidate) end
+  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
     affinity_active = active
   end
-  if not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
+  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
     local priority = tonumber(candidate.priority or 0)
     local preferred = candidate.preferred == true
     if mixed_scope ~= '' then
@@ -147,8 +161,17 @@ if routed_provider_key ~= '' then
       local routed_active = tonumber(redis.call('ZCARD', routed_active_key) or '0')
       local routed_limit = tonumber(candidate.concurrencyLimit or 0)
       local routed_rpm_allowed = true
-      if candidate.providerType == 'openai-codex-oauth' and tonumber(candidate.rpmLimit or 0) > 0 then routed_rpm_allowed = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit),'peek',''})).allowed end
-      if routed_rpm_allowed and (routed_limit <= 0 or routed_active < routed_limit) then
+      if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
+        routed_rpm_allowed = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)})).allowed
+      end
+      local routed_group_limit = tonumber(candidate.groupConcurrencyLimit or 0)
+      local routed_group_active = 0
+      if candidate.limitGroup and candidate.limitGroup ~= '' then
+        local group_key = routed_active_key .. ':' .. candidate.limitGroup
+        redis.call('ZREMRANGEBYSCORE', group_key, '-inf', routed_now_ms)
+        routed_group_active = redis.call('ZCARD', group_key)
+      end
+      if routed_rpm_allowed and (routed_limit <= 0 or routed_active < routed_limit) and (routed_group_limit <= 0 or routed_group_active < routed_group_limit) then
         best = candidate
       end
       break
@@ -161,7 +184,7 @@ if best == nil then
     return cjson.encode({ cooldownBlocked = true, retryAfterMs = nearest_cooldown_ttl or 1000 })
   end
   if probe_blocked then return cjson.encode({ probeRejected = true }) end
-  return cjson.encode({ capacityExhausted = true })
+  return cjson.encode({ capacityExhausted = true, blockedGroups = blocked_groups })
 end
 if mixed_scope ~= '' then
   local seq = redis.call('HINCRBY', mixed_key, '_sequence', 1)
@@ -176,8 +199,13 @@ end
 local active_key = KEYS[1] .. ':active:' .. best.key
 redis.call('ZADD', active_key, tonumber(ARGV[6]) + ttl_ms, lease_id)
 redis.call('PEXPIRE', active_key, ttl_ms * 2)
+if best.limitGroup and best.limitGroup ~= '' then
+  local group_key = active_key .. ':' .. best.limitGroup
+  redis.call('ZADD', group_key, tonumber(ARGV[6]) + ttl_ms, lease_id)
+  redis.call('PEXPIRE', group_key, ttl_ms * 2)
+end
 local lease_key = KEYS[1] .. ':lease:' .. lease_id
-redis.call('HSET', lease_key, 'epoch', epoch, 'providerKey', best.key, 'workerId', worker_id)
+redis.call('HSET', lease_key, 'epoch', epoch, 'providerKey', best.key, 'workerId', worker_id, 'limitGroup', best.limitGroup or '')
 local owner = cjson.decode(ARGV[13] or '{}')
 redis.call('HSET', lease_key, 'requestId', owner.requestId or '', 'keyRef', owner.keyRef or '', 'model', owner.model or '', 'createdAt', owner.createdAt or ARGV[6])
 if best.probeHash and best.probeHash ~= '' then
@@ -198,11 +226,13 @@ const RELEASE_SCRIPT = `
 local lease_key = KEYS[1] .. ':lease:' .. ARGV[1]
 local provider_key = redis.call('HGET', lease_key, 'providerKey')
 if not provider_key then return 0 end
+local limit_group = redis.call('HGET', lease_key, 'limitGroup')
 local probe_hash = redis.call('HGET', lease_key, 'probeHash')
 local probe_owner = redis.call('HGET', lease_key, 'probeOwner')
 if redis.call('DEL', lease_key) == 0 then return 0 end
 local active_key = KEYS[1] .. ':active:' .. provider_key
 redis.call('ZREM', active_key, ARGV[1])
+if limit_group and limit_group ~= '' then redis.call('ZREM', active_key .. ':' .. limit_group, ARGV[1]) end
 if probe_hash and probe_owner then
   local probe_key = KEYS[1] .. ':model-probe:' .. probe_hash
   if redis.call('GET', probe_key) == probe_owner then redis.call('DEL', probe_key) end
@@ -225,7 +255,7 @@ repeat
   pages = pages + 1
   for _, active_key in ipairs(page[2]) do
     local provider_key = string.sub(active_key, string.len(KEYS[1] .. ':active:') + 1)
-    local provider_type, uuid = string.match(provider_key, '^([^:]+):(.+)$')
+    local provider_type, uuid = string.match(provider_key, '^([^:]+):([^:]+)$')
     if provider_type and (ARGV[2] == '' or ARGV[2] == provider_type) and (ARGV[3] == '' or ARGV[3] == uuid) then
       local count = redis.call('ZCOUNT', active_key, '(' .. ARGV[1], '+inf')
       if count > 0 and not accounts[provider_key] then
@@ -443,6 +473,12 @@ if provider_key then
   local active_key = KEYS[1] .. ':active:' .. provider_key
   redis.call('ZADD', active_key, tonumber(ARGV[3]) + tonumber(ARGV[2]), ARGV[1])
   redis.call('PEXPIRE', active_key, tonumber(ARGV[2]) * 2)
+  local group = redis.call('HGET', lease_key, 'limitGroup')
+  if group and group ~= '' then
+    local group_key = active_key .. ':' .. group
+    redis.call('ZADD', group_key, tonumber(ARGV[3]) + tonumber(ARGV[2]), ARGV[1])
+    redis.call('PEXPIRE', group_key, tonumber(ARGV[2]) * 2)
+  end
 end
 local probe_hash = ARGV[4] or ''
 local probe_owner = ARGV[5] or ''
@@ -500,7 +536,7 @@ redis.call('SADD', worker_key, ARGV[1])
 local leases = cjson.decode(ARGV[6])
 for _, lease in ipairs(leases) do
   local lease_key = KEYS[1] .. ':lease:' .. lease.leaseId
-  redis.call('HSET', lease_key, 'epoch', lease.epoch or '', 'providerKey', lease.providerKey or '', 'workerId', ARGV[1])
+  redis.call('HSET', lease_key, 'epoch', lease.epoch or '', 'providerKey', lease.providerKey or '', 'workerId', ARGV[1], 'limitGroup', lease.limitGroup or '')
   redis.call('HSET', lease_key, 'requestId', lease.requestId or '', 'keyRef', lease.keyRef or '', 'model', lease.model or '', 'createdAt', lease.createdAt or '')
   if lease.probeHash and lease.probeHash ~= '' and lease.probeOwner and lease.probeOwner ~= '' then
     redis.call('HSET', lease_key, 'probeHash', lease.probeHash, 'probeOwner', lease.probeOwner)
@@ -510,6 +546,11 @@ for _, lease in ipairs(leases) do
   local active_key = KEYS[1] .. ':active:' .. lease.providerKey
   redis.call('ZADD', active_key, tonumber(ARGV[4]) + tonumber(redis.call('TIME')[1]) * 1000, lease.leaseId)
   redis.call('PEXPIRE', active_key, tonumber(ARGV[4]) * 2)
+  if lease.limitGroup and lease.limitGroup ~= '' then
+    local group_key = active_key .. ':' .. lease.limitGroup
+    redis.call('ZADD', group_key, tonumber(ARGV[4]) + tonumber(redis.call('TIME')[1]) * 1000, lease.leaseId)
+    redis.call('PEXPIRE', group_key, tonumber(ARGV[4]) * 2)
+  end
 end
 local count = redis.call('SCARD', worker_key)
 return cjson.encode({ bootId = boot_id, ready = count >= tonumber(ARGV[2]), readyWorkers = count })
@@ -713,6 +754,9 @@ function normalizeCandidate(candidate, priority) {
         key: `${providerType}:${uuid}`,
         rpmLimit: candidate.rpmLimit ?? 0,
         rpmHash: hashAffinityKey(`${providerType}:${uuid}`),
+        limitGroup: ['luna', 'nonLuna'].includes(candidate.limitGroup) ? candidate.limitGroup : '',
+        groupConcurrencyLimit: Number(candidate.groupConcurrencyLimit) || 0,
+        groupRpmLimit: Number(candidate.groupRpmLimit) || 0,
         concurrencyLimit: Number.isFinite(concurrencyLimit) && concurrencyLimit > 0 ? concurrencyLimit : 0,
         preferred: candidate.preferred === true,
         probeRequired: candidate.probeRequired === true,
@@ -738,6 +782,14 @@ function parseRedisInfo(value = '') {
 }
 
 export class RedisLeaseCoordinator {
+    async getCodexGroupRuntime(provider) {
+        const type = 'openai-codex-oauth';
+        const hash = createHash('sha256').update(`${type}:${provider.uuid}`).digest('hex');
+        const result = await this._eval('codex-group-status', CODEX_GROUP_STATUS_SCRIPT, [
+            `${type}:${provider.uuid}`, hash, String(provider.rpmLimit || 0), String(provider.lunaRpmLimit || 0), String(provider.nonLunaRpmLimit || 0)
+        ]);
+        return typeof result === 'string' ? JSON.parse(result) : result;
+    }
     constructor({ redis, epoch = 'default', providerRpmNamespace = process.env.PROVIDER_RPM_NAMESPACE || 'aiclient2api:provider-rpm-shared', workerId = `worker-${process.pid}`, leaseTtlMs = 120000, affinityTtlMs = 24 * 60 * 60 * 1000, expectedWorkers = 1 } = {}) {
         if (!redis?.evalScript) throw new TypeError('Redis executor with evalScript() is required');
         this.redis = redis;
@@ -837,8 +889,11 @@ export class RedisLeaseCoordinator {
         if (!this.ready || this.recovering) throw new CoordinationUnavailableError('Runtime coordination is recovering');
         let normalized = (candidates || []).map(normalizeCandidate).filter(item => item.providerType && item.uuid);
         const rpmStates = await Promise.all(normalized.map(candidate =>
-            providerRpmState(this, candidate.providerType, candidate.uuid, candidate.rpmLimit)));
+            providerRpmState(this, candidate.providerType, candidate.uuid, candidate.rpmLimit, false, { group: candidate.limitGroup, limit: candidate.groupRpmLimit })));
         const blocked = rpmStates.filter(state => !state.allowed);
+        rpmStates.forEach((state, index) => {
+            if (!state.allowed && state.blockedGroup) recordCodexGroupRejection(normalized[index], 'rpm');
+        });
         const audit = requestContext.get('requestAudit');
         if (audit) rpmStates.forEach((state, index) => {
             if (state.allowed) return;
@@ -885,6 +940,7 @@ export class RedisLeaseCoordinator {
         const lease = typeof result === 'string' ? JSON.parse(result) : result;
         if (lease.rpmBlocked) throw createProviderRpmError({retryAfterMs:lease.retryAfterMs});
         if (lease.capacityExhausted) {
+            for (const candidate of Array.isArray(lease.blockedGroups) ? lease.blockedGroups : []) recordCodexGroupRejection(candidate, 'concurrency');
             throw Object.assign(new Error('All eligible providers are at concurrency capacity'), {
                 status: 429, statusCode: 429, code: 'PROVIDER_CONCURRENCY_EXHAUSTED',
                 filterReasons: { concurrency_capacity: normalized.length },
@@ -921,6 +977,7 @@ export class RedisLeaseCoordinator {
         ));
         this.activeLeases.set(lease.leaseId, {
             ...owner,
+            limitGroup: selectedCandidate?.limitGroup || '',
             leaseId: lease.leaseId,
             epoch: this.epoch,
             providerKey: `${lease.providerType}:${lease.uuid}`,
@@ -956,7 +1013,7 @@ export class RedisLeaseCoordinator {
         const owner=args[12]?JSON.parse(args[12]):{};
         const normalized=args[4]?JSON.parse(args[4]):[];
         const candidate=normalized.find(c=>c.uuid===lease.uuid&&c.providerType===lease.providerType);
-        this.activeLeases.set(lease.leaseId,{...owner,leaseId:lease.leaseId,epoch:this.epoch,providerKey:`${lease.providerType}:${lease.uuid}`,
+        this.activeLeases.set(lease.leaseId,{...owner,limitGroup:candidate?.limitGroup || '',leaseId:lease.leaseId,epoch:this.epoch,providerKey:`${lease.providerType}:${lease.uuid}`,
             ...(lease.probe?{probeHash:candidate?.probeHash,probeOwner:args[10]}:{})});
         const timer=setInterval(()=>this.renew(lease.leaseId).catch(()=>{}),this.renewIntervalMs);timer.unref?.();
         this.renewTimers.set(lease.leaseId,timer);

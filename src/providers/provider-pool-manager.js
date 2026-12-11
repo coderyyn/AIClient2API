@@ -1,3 +1,5 @@
+import { codexGroupLimits, codexCapacityError, recordCodexGroupRejection } from './openai/codex-group-limits.js';
+import { LocalProviderRpmLimiter, createProviderRpmError } from '../runtime/provider-rpm.js';
 import { GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
 import { isLunaModel, isMixedTextModel } from '../services/gpt-mixed-routing.js';
 import * as fs from 'fs';
@@ -571,7 +573,8 @@ export class ProviderPoolManager {
         this.saveTimer = null;
         this.pendingSaves = new Set(); // 记录待保存的 providerType
         this.coordination = options.coordination || null;
-        this.persistenceEnabled = options.persistenceEnabled !== false;
+        this.persistenceEnabled = process.env.RUNTIME_WORKER_ROLE !== 'execution' && options.persistenceEnabled !== false;
+        this.localCodexRpm = new LocalProviderRpmLimiter();
         this.stateEventSink = options.stateEventSink || null;
         this.configEventSink = options.configEventSink || null;
         this.identityEventSink = options.identityEventSink || null;
@@ -1840,7 +1843,7 @@ export class ProviderPoolManager {
             );
         }
 
-        return candidates;
+        return this._filterLocalCodexCapacity(candidates, requestedModel);
     }
 
     _getAntigravityBaseCandidates(providerType, options = {}) {
@@ -2140,6 +2143,7 @@ export class ProviderPoolManager {
                 providerType: provider.type,
                 uuid: provider.uuid || provider.config?.uuid,
                 rpmLimit: provider.config?.rpmLimit ?? 0,
+                ...(isCodexProviderType(provider.type) ? codexGroupLimits(requestedModel, provider.config, this.globalConfig) : {}),
                 concurrencyLimit: parseInt(provider.config?.concurrencyLimit || 0),
                 queueLimit: parseInt(provider.config?.queueLimit || 0),
                 preferred: hasStickyAffinity && index === 0,
@@ -2177,7 +2181,7 @@ export class ProviderPoolManager {
             return null;
         }
 
-        const acquiredConfig = await this._acquireSelectedProviderSlot(selected, options);
+        const acquiredConfig = await this._acquireSelectedProviderSlot(selected, { ...options, requestedModel });
         if (!acquiredConfig) return null;
         this._log('info', `Mixed pool ${mixedPool.name} acquired ${selected.type}: ${this._getDisplayName(acquiredConfig)}${requestedModel ? ` for model: ${requestedModel}` : ''}`);
         return {
@@ -2192,16 +2196,19 @@ export class ProviderPoolManager {
         const config = provider.config;
         if (provider.config.isArchived || provider.config.isDisabled) return null;
         const state = provider.state;
+        this._assertLocalCodexCapacity(provider, options.requestedModel);
         const concurrencyLimit = parseInt(config.concurrencyLimit || 0);
         const queueLimit = parseInt(config.queueLimit || 0);
 
         if (concurrencyLimit <= 0) {
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, options.requestedModel);
             return config;
         }
 
         if (state.activeCount < concurrencyLimit) {
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, options.requestedModel);
             return config;
         }
 
@@ -2230,8 +2237,14 @@ export class ProviderPoolManager {
                 state.waitingCount--;
             }
             if (config.isArchived || config.isDisabled) return null;
+            this._assertLocalCodexCapacity(provider, options.requestedModel);
+            if (isCodexProviderType(provider.type)) {
+                const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
+                if (liveTotalLimit > 0 && state.activeCount >= liveTotalLimit) throw codexCapacityError();
+            }
 
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, options.requestedModel);
             return config;
         }
 
@@ -2605,6 +2618,54 @@ export class ProviderPoolManager {
         });
     }
 
+    getCodexLocalRpmState(config, model, consume = false, options = {}) {
+        const group = codexGroupLimits(model, config, this.globalConfig, options);
+        return this.localCodexRpm.state(config.uuid, Number(config.rpmLimit) || 0,
+            { group: group.limitGroup, limit: group.groupRpmLimit }, consume);
+    }
+
+    _assertLocalCodexCapacity(provider, model) {
+        if (this.coordination || !isCodexProviderType(provider.type)) return;
+        const group = codexGroupLimits(model, provider.config, this.globalConfig);
+        if (group.groupConcurrencyLimit > 0 && (provider.state.groupActiveCounts?.[group.limitGroup] || 0) >= group.groupConcurrencyLimit) {
+            recordCodexGroupRejection({ ...group, providerType: provider.type, uuid: provider.config.uuid }, 'concurrency');
+            throw codexCapacityError();
+        }
+        const rpm = this.getCodexLocalRpmState(provider.config, model);
+        if (!rpm.allowed) {
+            if (rpm.blockedGroup) recordCodexGroupRejection({ ...group, providerType: provider.type, uuid: provider.config.uuid }, 'rpm');
+            throw createProviderRpmError(rpm);
+        }
+    }
+
+    _filterLocalCodexCapacity(providers, model) {
+        if (this.coordination) return providers;
+        let failure;
+        const allowed = providers.filter(provider => {
+            try { this._assertLocalCodexCapacity(provider, model); return true; }
+            catch (error) { failure = error; return false; }
+        });
+        if (!allowed.length && failure) throw failure;
+        return allowed;
+    }
+
+    _recordLocalCodexGroup(provider, model) {
+        if (!isCodexProviderType(provider.type)) return;
+        const { limitGroup } = codexGroupLimits(model, provider.config, this.globalConfig);
+        const counts = provider.state.groupActiveCounts ||= {};
+        counts[limitGroup] = (counts[limitGroup] || 0) + 1;
+        if (!requestContext.storage.getStore()) {
+            (provider.state.unscopedCodexGroups ||= []).push(limitGroup);
+            return;
+        }
+        const groups = requestContext.get('localCodexGroups') || new Map();
+        const key = `${provider.type}:${provider.config.uuid}`;
+        const records = groups.get(key) || [];
+        records.push(limitGroup);
+        groups.set(key, records);
+        requestContext.set('localCodexGroups', groups);
+    }
+
     async acquireSlot(providerType, requestedModel = null, options = {}) {
         const leaseScope = getProviderLeaseScope();
         if (this.coordination) {
@@ -2630,6 +2691,7 @@ export class ProviderPoolManager {
                     providerType,
                     uuid: provider.uuid || provider.config?.uuid,
                     rpmLimit: provider.config?.rpmLimit ?? 0,
+                ...(isCodexProviderType(providerType) ? codexGroupLimits(requestedModel, provider.config, this.globalConfig) : {}),
                 concurrencyLimit: parseInt(provider.config?.concurrencyLimit || 0),
                     queueLimit: parseInt(provider.config?.queueLimit || 0),
                     preferred: hasStickyAffinity && index === 0,
@@ -2675,18 +2737,21 @@ export class ProviderPoolManager {
         const config = provider.config;
         if (provider.config.isArchived || provider.config.isDisabled) return null;
         const state = provider.state;
+        this._assertLocalCodexCapacity(provider, requestedModel);
         const concurrencyLimit = parseInt(config.concurrencyLimit || 0);
         const queueLimit = parseInt(config.queueLimit || 0);
 
         // 如果没有限制，直接增加活跃计数并返回
         if (concurrencyLimit <= 0) {
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, requestedModel);
             return config;
         }
 
         // 检查是否在并发限制内
         if (state.activeCount < concurrencyLimit) {
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, requestedModel);
             return config;
         }
 
@@ -2718,9 +2783,15 @@ export class ProviderPoolManager {
                 state.waitingCount--;
             }
             if (config.isArchived || config.isDisabled) return null;
+            this._assertLocalCodexCapacity(provider, requestedModel);
+            if (isCodexProviderType(provider.type)) {
+                const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
+                if (liveTotalLimit > 0 && state.activeCount >= liveTotalLimit) throw codexCapacityError();
+            }
 
             // 获得信号后，增加活跃计数
             state.activeCount++;
+            this._recordLocalCodexGroup(provider, requestedModel);
             return config;
         }
 
@@ -2749,6 +2820,9 @@ export class ProviderPoolManager {
         if (!provider) return;
 
         const state = provider.state;
+        const localGroups = requestContext.get('localCodexGroups');
+        const group = localGroups?.get(`${providerType}:${uuid}`)?.pop() || (!requestContext.storage.getStore() ? state.unscopedCodexGroups?.pop() : null);
+        if (group && state.groupActiveCounts?.[group] > 0) state.groupActiveCounts[group]--;
         if (state.activeCount > 0) {
             state.activeCount--;
         }
@@ -3017,6 +3091,7 @@ export class ProviderPoolManager {
             );
         }
 
+        availableAndHealthyProviders = this._filterLocalCodexCapacity(availableAndHealthyProviders, requestedModel);
         if (options.acquireSlot === true && !(this.coordination && providerType === 'openai-codex-oauth')) {
             const beforeConcurrencyFilter = availableAndHealthyProviders.length;
             availableAndHealthyProviders = availableAndHealthyProviders.filter(provider => this._hasAcquireCapacity(provider, options));
@@ -6869,6 +6944,9 @@ export class ProviderPoolManager {
     }
 
     publishProviderConfig(providerType, providers, options = {}) {
+        if (process.env.RUNTIME_WORKER_ROLE === 'execution') throw Object.assign(new Error('Provider configuration has a control-worker-only writer'), {
+            code: 'CONTROL_WORKER_REQUIRED', status: 403
+        });
         const revision = this.providerConfigRevision + 1;
         const event = createProviderConfigEvent(providerType, providers, { ...options, revision });
         const result = this.applyProviderConfigSync(event);

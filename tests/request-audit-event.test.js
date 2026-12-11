@@ -4,6 +4,24 @@ import { buildAuditSummary } from '../src/plugins/request-audit/api-routes.js';
 import { getPricingDiagnostics, resetPricingDiagnostics } from '../src/plugins/api-potluck/cost-estimator.js';
 
 describe('request audit event', () => {
+  test('persists bounded effective policy and group limit decisions, excluding runtime configuration', () => {
+    const event = buildRequestAuditEvent({ runtime: { metadata: {
+      codexPolicy: { identity: 'fixed', identityVersion: '0.175.0', retryPolicy: 'strict', session: 'mapped', timeContext: 'native', raw: 'must-not-persist' },
+      codexGroupLimit: { group: 'nonLuna', concurrencyLimit: 1, rpmLimit: 20, allowed: false, blockedGroup: 'nonLuna', raw: 'must-not-persist' },
+      codexErrorClass: 'safety_refusal'
+    } } });
+    expect(event.runtime.codexPolicy).toEqual({ identity: 'fixed', identityVersion: '0.175.0', retryPolicy: 'strict', session: 'mapped', timeContext: 'native' });
+    expect(event.runtime.codexGroupLimit).toMatchObject({ group: 'nonLuna', allowed: false, blockedGroup: 'nonLuna' });
+    expect(event.runtime.codexErrorClass).toBe('safety_refusal');
+    expect(JSON.stringify(event)).not.toContain('must-not-persist');
+  });
+  test('retains group selection rejections even when the final provider is an official Key', () => {
+    const event = buildRequestAuditEvent({ codexGroupRejections: [{ providerUuid: 'Test-1', group: 'nonLuna',
+      concurrencyLimit: 1, rpmLimit: 20, reason: 'concurrency', phase: 'selection', raw: 'must-not-persist' }] });
+    expect(event.codexGroupRejections[0]).toMatchObject({ group: 'nonLuna', concurrencyLimit: 1, rpmLimit: 20, reason: 'concurrency', phase: 'selection' });
+    expect(event.codexGroupRejections[0].providerUuidHash).toBe(hashSecret('Test-1'));
+    expect(JSON.stringify(event)).not.toContain('must-not-persist');
+  });
   test('rejected and authenticated requests use the same key fingerprint', () => {
     const key = 'maki_synthetic_fingerprint';
     const allowed = buildRequestAuditEvent({ potluckApiKey: key });
@@ -640,4 +658,12 @@ test('new audit events ignore retired route metadata from older callers', () => 
   });
   expect(event.request.plannedModel).toBe('gpt-5.4');
   expect(event.routing).not.toHaveProperty('temporaryModelRoute');
+});
+
+
+test.each(['claim_expired', 'timeout', 'coordination_lost', 'cancelled'])('preserves provider queue terminal %s', outcome => {
+  expect(buildRequestAuditEvent({ providerQueueOutcome: outcome }).routing.providerQueueOutcome).toBe(outcome);
+});
+test('unknown provider queue outcome remains excluded', () => {
+  expect(buildRequestAuditEvent({ providerQueueOutcome: 'untrusted' }).routing.providerQueueOutcome).toBeNull();
 });

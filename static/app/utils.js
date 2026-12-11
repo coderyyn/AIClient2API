@@ -1,3 +1,4 @@
+import { getCodexPolicyFields } from './codex-egress-ui.js';
 // 工具函数
 import { t, getCurrentLanguage } from './i18n.js';
 import { apiClient } from './auth.js';
@@ -480,6 +481,7 @@ function getProviderTypeFields(providerType) {
             }
         ],
         'openai-codex-oauth': [
+            ...getCodexPolicyFields(t),
             {
                 id: 'codexGpt6OverrideEnabled',
                 label: t('modal.provider.codexGpt6OverrideEnabled'),

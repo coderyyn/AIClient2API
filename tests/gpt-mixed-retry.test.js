@@ -20,7 +20,7 @@ afterEach(async () => {
 
 afterAll(() => {
     if (originalPromptFile === null) {
-        fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
+        if (fs.existsSync(FETCH_SYSTEM_PROMPT_FILE)) fs.rmSync(FETCH_SYSTEM_PROMPT_FILE);
     } else {
         fs.writeFileSync(FETCH_SYSTEM_PROMPT_FILE, originalPromptFile);
     }

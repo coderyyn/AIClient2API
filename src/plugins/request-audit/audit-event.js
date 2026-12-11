@@ -160,6 +160,22 @@ function normalizeRuntime(runtime = {}) {
     const outputBytes = Number.isFinite(Number(runtime.outputBytes)) && Number(runtime.outputBytes) >= 0 ? Number(runtime.outputBytes) : null;
     const backpressureMs = Number.isFinite(Number(runtime.backpressureMs)) && Number(runtime.backpressureMs) >= 0 ? Number(runtime.backpressureMs) : null;
     const metadata = runtime.metadata && typeof runtime.metadata === 'object' ? runtime.metadata : {};
+    const policy = metadata.codexPolicy;
+    const codexPolicy = policy && ['legacy', 'fixed'].includes(policy.identity) ? {
+        identity: policy.identity,
+        identityVersion: ['0.169.0', '0.175.0'].includes(policy.identityVersion) ? policy.identityVersion : null,
+        retryPolicy: policy.retryPolicy === 'strict' ? 'strict' : 'legacy',
+        session: ['off', 'device', 'session', 'mapped', 'full'].includes(policy.session) ? policy.session : 'off',
+        timeContext: policy.timeContext === 'native' ? 'native' : 'proxy'
+    } : null;
+    const group = metadata.codexGroupLimit;
+    const codexGroupLimit = group && ['luna', 'nonLuna'].includes(group.group) ? {
+        group: group.group, concurrencyLimit: Math.max(0, Number(group.concurrencyLimit) || 0),
+        rpmLimit: Math.max(0, Number(group.rpmLimit) || 0), allowed: group.allowed === true,
+        blockedGroup: ['luna', 'nonLuna'].includes(group.blockedGroup) ? group.blockedGroup : null
+    } : null;
+    const codexErrorClass = ['quota_exhausted', 'rate_limit', 'credential_invalid', 'overload', 'banned', 'verification_required', 'waf', 'safety_refusal', 'other'].includes(metadata.codexErrorClass)
+        ? metadata.codexErrorClass : null;
     const timeContext = metadata.proxyTimeContext;
     const proxyTimeContext = timeContext && ['added', 'replaced', 'disabled', 'unbound', 'rejected'].includes(timeContext.action)
         ? Object.fromEntries(['action', 'proxyId', 'timezone', 'date', 'code'].filter(key => typeof timeContext[key] === 'string' && timeContext[key].length <= 128).map(key => [key, timeContext[key]]))
@@ -171,8 +187,9 @@ function normalizeRuntime(runtime = {}) {
         complete: typeof metadata.requestBodyComplete === 'boolean' ? metadata.requestBodyComplete : null
     };
     const hasRequestBody = requestBody.contentLength !== null || requestBody.receivedBytes !== null || requestBody.complete !== null;
-    if (!workerId && !requestKind && outputBytes === null && backpressureMs === null && !Object.keys(stages).length && !hasRequestBody && !proxyTimeContext) return undefined;
-    return { workerId, requestKind, outputBytes, backpressureMs, stages, ...(hasRequestBody ? { requestBody } : {}), ...(proxyTimeContext ? { proxyTimeContext } : {}) };
+    if (!workerId && !requestKind && outputBytes === null && backpressureMs === null && !Object.keys(stages).length && !hasRequestBody && !proxyTimeContext && !codexPolicy && !codexGroupLimit && !codexErrorClass) return undefined;
+    return { workerId, requestKind, outputBytes, backpressureMs, stages, ...(hasRequestBody ? { requestBody } : {}), ...(proxyTimeContext ? { proxyTimeContext } : {}),
+        ...(codexPolicy ? { codexPolicy } : {}), ...(codexGroupLimit ? { codexGroupLimit } : {}), ...(codexErrorClass ? { codexErrorClass } : {}) };
 }
 
 function normalizeAttempts(context = {}) {
@@ -200,6 +217,8 @@ function normalizeAttempts(context = {}) {
             // turnStateSource: attempt.turnStateSource || null,
             // turnStateRequestLength: toNumber(attempt.turnStateRequestLength),
             // turnStateSkipReason: attempt.turnStateSkipReason || null,
+            ...(attempt.codexPolicy ? { codexPolicy: normalizeRuntime({ metadata: { codexPolicy: attempt.codexPolicy } })?.codexPolicy } : {}),
+            ...(attempt.codexGroupLimit ? { codexGroupLimit: normalizeRuntime({ metadata: { codexGroupLimit: attempt.codexGroupLimit } })?.codexGroupLimit } : {}),
             stream: attempt.stream === true,
             status: attempt.status || 'unknown',
             httpStatus: Number.isFinite(Number(attempt.httpStatus)) ? Number(attempt.httpStatus) : null,
@@ -386,7 +405,7 @@ export function buildRequestAuditEvent(context = {}) {
             affinitySource: context._codexRouting?.affinitySource || null,
             hotShardApplied: context._codexRouting?.hotShardApplied === true,
             providerQueueWaitMs: toNumber(context.providerQueueWaitMs),
-            providerQueueOutcome: ['direct','granted','timeout','cancelled','queue_full','coordination_lost'].includes(context.providerQueueOutcome) ? context.providerQueueOutcome : null,
+            providerQueueOutcome: ['direct','granted','timeout','cancelled','queue_full','claim_expired','coordination_lost'].includes(context.providerQueueOutcome) ? context.providerQueueOutcome : null,
             keyQueueWaitMs: toNumber(context._codexRouting?.keyQueueWaitMs),
             keyQueueOutcome: context._codexRouting?.keyQueueOutcome || null,
             keyCapacityExhausted: context._codexRouting?.keyCapacityExhausted === true,
@@ -449,6 +468,12 @@ export function buildRequestAuditEvent(context = {}) {
             priceMultiplier: Number.isFinite(Number(estimatedCost.priceMultiplier)) ? Number(estimatedCost.priceMultiplier) : 1
         },
         attempts,
+        ...(context.codexGroupRejections?.length ? { codexGroupRejections: context.codexGroupRejections.slice(0, 50)
+            .filter(item => ['luna', 'nonLuna'].includes(item.group)).map(item => ({
+                providerUuidHash: hashSecret(item.providerUuid), group: item.group,
+                concurrencyLimit: Math.max(0, Number(item.concurrencyLimit) || 0), rpmLimit: Math.max(0, Number(item.rpmLimit) || 0),
+                reason: item.reason === 'rpm' ? 'rpm' : 'concurrency', phase: item.phase === 'send' ? 'send' : 'selection'
+            })) } : {}),
         ...(context.providerRpmRejections?.length ? { providerRpmRejections: context.providerRpmRejections.map(item => ({
             providerType: item.providerType, providerUuidHash: hashSecret(item.providerUuid),
             code: item.code, phase: item.phase || 'send', limit: item.limit, used: item.used, retryAfterMs: item.retryAfterMs

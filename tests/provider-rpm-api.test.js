@@ -48,6 +48,18 @@ test('provider detail exposes independent live RPM status', async () => {
     expect(JSON.parse(res.end.mock.calls[0][0]).providers[0].rpm).toMatchObject({ limit: 180, used: 180, nextAvailableAt: 10000 });
 });
 
+test('provider detail exposes fixed version and group runtime through the existing read endpoint', async () => {
+    const provider = { uuid: 'Test-1', identity: 'fixed', identityVersion: '0.169.0', lunaRpmLimit: 20 };
+    const runtime = { available: true, luna: { active: 2, rpm: { used: 10, available: true } } };
+    const manager = { providerPools: { 'openai-codex-oauth': [provider] }, coordination: { getCodexGroupRuntime: jest.fn(async () => runtime) } };
+    const res = response();
+    await handleGetProviderType({}, res, {}, manager, 'openai-codex-oauth');
+    const found = JSON.parse(res.end.mock.calls[0][0]).providers.find(item => item.uuid === 'Test-1');
+    expect(found.codexPolicy).toMatchObject({ identity: 'fixed', identityVersion: '0.169.0', timeContext: 'proxy' });
+    expect(found.codexGroups).toMatchObject(runtime);
+    expect(atomicWriteFile).not.toHaveBeenCalled();
+});
+
 test('new Codex credentials default to Luna-only and edits publish the explicit flag', async () => {
     const manager = { publishProviderConfig: jest.fn() };
     await handleAddProvider(request({ providerType: 'openai-codex-oauth', providerConfig: { uuid: 'new' } }), response(), {}, manager);

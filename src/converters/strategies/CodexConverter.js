@@ -1,3 +1,4 @@
+import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { isGpt62Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
 /**
@@ -79,6 +80,14 @@ const CODEX_PASSTHROUGH_TOOL_TYPES = new Set([
 ]);
 // 客户端可额外请求、且 Codex 后端接受的 include 项（对齐 CPA）。
 const CODEX_PASSTHROUGH_INCLUDE = new Set(['web_search_call.action.sources']);
+
+function toolExtensions(...sources) {
+    const result = {};
+    for (const source of sources) for (const key of ['namespace', 'encrypted_function_args']) {
+        if (source && Object.hasOwn(source, key)) result[key] = source[key];
+    }
+    return result;
+}
 
 export class CodexConverter extends BaseConverter {
     constructor() {
@@ -256,6 +265,7 @@ export class CodexConverter extends BaseConverter {
      * OpenAI Responses → Codex 请求转换
      */
     toOpenAIResponsesToCodexRequest(responsesRequest, requestId) {
+        this._getReqState(requestId).preserveToolFields = responsesRequest[CODEX_FINGERPRINT_CONTEXT_KEY]?.preserveToolFields === true;
         let codexRequest = { ...responsesRequest };
         
         // 构建工具名称映射
@@ -369,6 +379,7 @@ export class CodexConverter extends BaseConverter {
      * OpenAI → Codex 请求转换
      */
     toOpenAIRequestToCodexRequest(data, requestId) {
+        this._getReqState(requestId).preserveToolFields = data[CODEX_FINGERPRINT_CONTEXT_KEY]?.preserveToolFields === true;
         if (isImage26(data.model)) {
             return { ...data, messages: data.messages, input: data.input };
         }
@@ -392,6 +403,12 @@ export class CodexConverter extends BaseConverter {
             include: ['reasoning.encrypted_content']
         };
 
+        if (data[CODEX_FINGERPRINT_CONTEXT_KEY]) codexRequest[CODEX_FINGERPRINT_CONTEXT_KEY] = data[CODEX_FINGERPRINT_CONTEXT_KEY];
+        if (this._getReqState(requestId).preserveToolFields) {
+            for (const key of ['request_country', 'guardian_credits_requested', 'prompt_cache_key', 'client_metadata']) {
+                if (Object.hasOwn(data, key)) codexRequest[key] = data[key];
+            }
+        }
         // 保留监控和图片相关字段
         if (data._monitorRequestId) {
             codexRequest._monitorRequestId = data._monitorRequestId;
@@ -530,6 +547,7 @@ export class CodexConverter extends BaseConverter {
                             input.push({
                                 type: 'function_call',
                                 call_id: toolCall.id,
+                                ...(state.preserveToolFields ? toolExtensions(func, toolCall) : {}),
                                 name: shortName,
                                 arguments: typeof func.arguments === 'string' ? func.arguments : JSON.stringify(func.arguments)
                             });
@@ -698,6 +716,7 @@ export class CodexConverter extends BaseConverter {
 
             const result = {
                 type: 'function',
+                ...(state.preserveToolFields ? toolExtensions(func, tool) : {}),
                 name: shortName,
                 description: func.description,
                 parameters: sanitizeCodexToolParameters(func.parameters || func.input_schema || { type: 'object', properties: {} }),
@@ -825,7 +844,7 @@ export class CodexConverter extends BaseConverter {
     /**
      * Codex → OpenAI 响应转换（非流式）
      */
-    toOpenAIResponse(rawJSON, model) {
+    toOpenAIResponse(rawJSON, model, requestId) {
         const root = typeof rawJSON === 'string' ? JSON.parse(rawJSON) : rawJSON;
         if (root.type !== 'response.completed') {
             return null;
@@ -889,6 +908,7 @@ export class CodexConverter extends BaseConverter {
                 case 'function_call':
                     toolCalls.push({
                         id: item.call_id || `call_${Date.now()}_${toolCalls.length}`,
+                        ...(this._getReqState(requestId).preserveToolFields ? toolExtensions(item) : {}),
                         type: 'function',
                         function: {
                             name: this.getOriginalToolName(item.name),
@@ -1217,6 +1237,7 @@ export class CodexConverter extends BaseConverter {
                 tool_calls: [{
                     index: currentIndex,
                     id: chunk.item.call_id,
+                    ...(this._getReqState(requestId).preserveToolFields ? toolExtensions(chunk.item) : {}),
                     type: 'function',
                     function: {
                         name: this.getOriginalToolName(chunk.item.name, requestId),

@@ -1121,3 +1121,10 @@
 [data-theme="dark"] .pagination-container { background: var(--bg-tertiary); }
 [data-theme="dark"] .page-btn { background: var(--bg-primary); border-color: var(--border-color); color: var(--text-primary); }
 [data-theme="dark"] .page-jump-input { background: var(--bg-primary); border-color: var(--border-color); color: var(--text-primary); }
+
+/* Codex forecast is a wrapping secondary row; it never pushes the percent off-screen. */
+.codex-usage-card .collapsed-summary-usage-row { flex-wrap: wrap; min-width: 0; }
+.codex-usage-card .collapsed-progress-bar { min-width: 3rem; }
+.codex-collapsed-timing { display: flex; flex-wrap: wrap; gap: .15rem .5rem; width: 100%; min-width: 0; font-size: .65rem; color: var(--text-tertiary); }
+.codex-collapsed-timing span, .codex-official-key-summary { max-width: 100%; overflow-wrap: anywhere; }
+.codex-official-key-summary { font-size: .75rem; color: var(--text-secondary); }

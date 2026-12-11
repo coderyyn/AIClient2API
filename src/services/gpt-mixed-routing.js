@@ -1,3 +1,4 @@
+import { codexGroupLimits } from '../providers/openai/codex-group-limits.js';
 import { createHash } from 'node:crypto';
 import { resolveCodexAffinityKey } from './codex-affinity.js';
 import requestContext from '../utils/context.js';
@@ -142,7 +143,10 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         try {
             healthy = await manager._getHealthyProvidersForType(type, model, candidateOptions);
         } catch (error) {
-            if (Number(error.status || error.statusCode) !== 429 || !error.filterReasons) throw error;
+            const capacity = ['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED', 'PROVIDER_QUEUE_EXHAUSTED'].includes(error.code)
+                || ['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED', 'PROVIDER_QUEUE_EXHAUSTED'].includes(error.details?.reason);
+            if (codexFirst && type === MIXED_CODEX && capacity) throw error;
+            if (Number(error.status || error.statusCode) !== 429 || (!error.filterReasons && !capacity)) throw error;
             // Exhaustion in one pool must not prevent considering the other pool.
             healthy = [];
         }
@@ -163,6 +167,7 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
                 providerType: type,
                 uuid: provider.uuid,
                 concurrencyLimit: provider.concurrencyLimit || 0,
+                ...(type === MIXED_CODEX ? codexGroupLimits(model, provider, config) : {}),
                 rpmLimit: type === MIXED_CODEX ? provider.rpmLimit || 0 : 0,
                 mixedResetAt: type === MIXED_KEY
                     ? getNextQuotaResetTime(provider.quotaResetDay, provider.quotaResetTimezone) || 0 : 0

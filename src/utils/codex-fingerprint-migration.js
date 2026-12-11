@@ -11,13 +11,14 @@ function safeMigrationLog(logger, message, details = {}) {
     logger?.warn?.(`[Codex Fingerprint] ${message}`, details);
 }
 
-export function normalizeCodexFingerprintProviderConfig(providerType, providerConfig = {}) {
+export function normalizeCodexFingerprintProviderConfig(providerType, providerConfig = {}, previousConfig = {}) {
     const normalized = { ...providerConfig };
     const isCodexOAuth = providerType === 'openai-codex-oauth'
         || String(providerType || '').startsWith('openai-codex-oauth-');
     if (!isCodexOAuth) return normalized;
 
-    const rawMode = String(normalized.codexFingerprintMode || '').trim().toLowerCase();
+    const rawMode = String((Object.hasOwn(normalized, 'codexFingerprintMode')
+        ? normalized.codexFingerprintMode : previousConfig.codexFingerprintMode) || '').trim().toLowerCase();
     normalized.codexFingerprintMode = CODEX_FINGERPRINT_MODES.includes(rawMode)
         ? rawMode
         : DEFAULT_CODEX_FINGERPRINT_MODE;

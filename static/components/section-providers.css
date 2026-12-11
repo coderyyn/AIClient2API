@@ -2121,3 +2121,7 @@
 .provider-modal .provider-item-card.archived .card-actions { opacity: 1; }
 .provider-modal .btn-archive-provider { background: var(--neutral-100); color: var(--text-secondary); }
 .provider-modal .btn-archive-provider:hover { background: var(--neutral-200); }
+
+.codex-egress-settings { min-width: 0; width: 100%; }
+.codex-egress-settings .config-item, .codex-egress-settings select, .codex-egress-settings input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.codex-egress-runtime { overflow-wrap: anywhere; font-size: .8rem; color: var(--text-secondary); }

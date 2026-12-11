@@ -179,6 +179,9 @@ suite('Codex weighted queue with real Redis', () => {
         for(let i=0;i<60;i++){const time=await clients[0].command(['TIME']);if(Number(time[0])*1000+Math.floor(Number(time[1])/1000)>until)break;await new Promise(r=>setTimeout(r,50));}
         await workers[0]._weightedQueueCall('pump',{ids:[],random:0.5});
         expect((await workers[0].listProviderLeases()).total).toBe(0);
+        // Cleanup retains a bounded reason until the owning worker consumes it.
+        const terminal=await workers[1]._weightedQueueCall('pump',{ids:[id],skipDispatch:true});
+        expect(terminal.terminals).toEqual([{id,outcome:'claim_expired'}]);
         expect(await clients[0].command(['KEYS',`${namespace}:weighted:*`])).toEqual([]);
     });
     test('Redis boot change rejects all pending work with existing 503',async()=>{

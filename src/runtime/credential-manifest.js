@@ -1,3 +1,4 @@
+import { CODEX_GROUP_LIMIT_FIELDS } from '../providers/openai/codex-egress-policy.js';
 import { createHash } from 'crypto';
 
 function normalizedList(value) {
@@ -28,7 +29,9 @@ export function createCredentialManifest(providerPools = {}) {
                 notSupportedModels: normalizedList(provider?.notSupportedModels),
                 concurrencyLimit: normalizedInteger(provider?.concurrencyLimit),
                 queueLimit: normalizedInteger(provider?.queueLimit),
-                ...(providerType === 'openai-codex-oauth' ? { rpmLimit: provider?.rpmLimit ?? 0, codexAllowNonLuna: provider?.codexAllowNonLuna !== false } : {}),
+                ...(providerType === 'openai-codex-oauth' ? { rpmLimit: provider?.rpmLimit ?? 0, codexAllowNonLuna: provider?.codexAllowNonLuna !== false,
+                    ...Object.fromEntries(['identity', 'identityVersion', 'retryPolicy', 'session', 'timeContext', ...CODEX_GROUP_LIMIT_FIELDS]
+                        .filter(key => provider?.[key] !== undefined).map(key => [key, provider[key]])) } : {}),
                 weight: Number.isFinite(Number(provider?.providerWeight)) && Number(provider.providerWeight) > 0
                     ? Number(provider.providerWeight)
                     : 1

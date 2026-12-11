@@ -204,7 +204,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         GPT_MIXED_ROUTING_ENABLED: false,
         MODEL_FALLBACK_ENABLED: true, // 模型不存在时是否自动 fallback 到默认/映射模型
         REQUEST_BODY_MAX_BYTES: DEFAULT_REQUEST_BODY_MAX_BYTES,
-        CREDENTIAL_SWITCH_MAX_RETRIES: 5, // 坏凭证切换最大重试次数（用于认证错误后切换凭证）
+        CREDENTIAL_SWITCH_MAX_RETRIES: 2, // 坏凭证切换最大重试次数（用于认证错误后切换凭证）
         RATE_LIMIT_COOLDOWN_ENABLED: false, // 429 限流后是否短暂冷却账号
         RATE_LIMIT_COOLDOWN_MS: 30000, // 429 限流默认冷却时间（毫秒）
         RATE_LIMIT_COOLDOWN_JITTER_MS: 5000, // 429 限流冷却随机抖动（毫秒）
@@ -222,14 +222,6 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         CODEX_STICKY_HOT_SHARD_MIN_REQUESTS: 100, // 窗口内达到多少次请求后开始分片
         CODEX_STICKY_HOT_SHARD_MAX_SHARDS: 5, // 单个热 key 最多拆到几个账号
         CODEX_PROVIDER_SELECTION_SLOW_WARN_MS: 50, // provider 选择耗时超过该阈值时记录 warn
-        CODEX_PREWARM_ENABLED: false, // 是否按固定时间对所有启用的 Codex 账号做轻量预热请求；默认关闭，需显式 opt-in
-        CODEX_PREWARM_TIMES: ['06:30', '11:30'], // Asia/Shanghai 每日预热时间
-        CODEX_PREWARM_ATTEMPTS: 2, // 每个账号在每个预热时间点触发次数
-        CODEX_PREWARM_TIMEZONE: 'Asia/Shanghai',
-        CODEX_PREWARM_DUE_WINDOW_MS: 600000,
-        CODEX_PREWARM_POLL_INTERVAL_MS: 60000,
-        CODEX_PREWARM_STATE_FILE: 'configs/codex-prewarm-state.json',
-        CODEX_PREWARM_MODEL: 'gpt-5-codex-mini',
         CRON_NEAR_MINUTES: 15,
         CRON_REFRESH_TOKEN: false,
         LOGIN_EXPIRY: 3600, // 登录过期时间（秒），默认1小时
@@ -297,7 +289,9 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
     try {
         const configData = fs.readFileSync(configFilePath, 'utf8');
         const loadedConfig = JSON.parse(configData);
-        Object.assign(currentConfig, ignoreRetiredRoutingConfig(loadedConfig));
+        Object.assign(currentConfig, Object.fromEntries(
+            Object.entries(ignoreRetiredRoutingConfig(loadedConfig)).filter(([key]) => !key.startsWith('CODEX_PREWARM_'))
+        ));
         if (
             loadedConfig.MODEL_USAGE_STATS_PERSIST_DEBOUNCE_MS === undefined
             && loadedConfig.MODEL_USAGE_STATS_PERSIST_INTERVAL !== undefined
@@ -345,14 +339,6 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         { flag: '--codex-sticky-hot-shard-max-shards', configKey: 'CODEX_STICKY_HOT_SHARD_MAX_SHARDS', type: 'int' },
         { flag: '--codex-provider-selection-slow-warn-ms', configKey: 'CODEX_PROVIDER_SELECTION_SLOW_WARN_MS', type: 'int' },
         { flag: '--codex-group-rate-limit-wait-ms', configKey: 'CODEX_GROUP_RATE_LIMIT_WAIT_MS', type: 'int' },
-        { flag: '--codex-prewarm-enabled', configKey: 'CODEX_PREWARM_ENABLED', type: 'bool' },
-        { flag: '--codex-prewarm-times', configKey: 'CODEX_PREWARM_TIMES', type: 'stringList' },
-        { flag: '--codex-prewarm-attempts', configKey: 'CODEX_PREWARM_ATTEMPTS', type: 'int' },
-        { flag: '--codex-prewarm-timezone', configKey: 'CODEX_PREWARM_TIMEZONE', type: 'string' },
-        { flag: '--codex-prewarm-due-window-ms', configKey: 'CODEX_PREWARM_DUE_WINDOW_MS', type: 'int' },
-        { flag: '--codex-prewarm-poll-interval-ms', configKey: 'CODEX_PREWARM_POLL_INTERVAL_MS', type: 'int' },
-        { flag: '--codex-prewarm-state-file', configKey: 'CODEX_PREWARM_STATE_FILE', type: 'string' },
-        { flag: '--codex-prewarm-model', configKey: 'CODEX_PREWARM_MODEL', type: 'string' },
         { flag: '--cron-near-minutes',    configKey: 'CRON_NEAR_MINUTES',      type: 'int' },
         { flag: '--cron-refresh-token',   configKey: 'CRON_REFRESH_TOKEN',     type: 'bool' },
         { flag: '--provider-pools-file',  configKey: 'PROVIDER_POOLS_FILE_PATH', type: 'string' },

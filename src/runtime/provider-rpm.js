@@ -19,7 +19,8 @@ export function createProviderRpmError(state) {
         status: 429, statusCode: 429, code: RPM_ERROR, origin: 'local_provider_rpm',
         skipErrorCount: true, shouldSwitchCredential: true,
         retryAfterMs, retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
-        details: { reason: RPM_ERROR, rpmLimit: state.limit, used: state.used }
+        details: { reason: RPM_ERROR, rpmLimit: state.limit, used: state.used,
+            ...(state.group ? { group: state.group, groupLimit: state.groupLimit, groupUsed: state.groupUsed, blockedGroup: state.blockedGroup || null } : {}) }
     });
 }
 
@@ -35,37 +36,47 @@ if not ready then
   ready = now + 60000
   redis.call('SET', epoch, ready)
 end
-local window = root .. ARGV[1] .. ':window'
-local meta = root .. ARGV[1] .. ':last-send'
-local limit = tonumber(ARGV[2])
-local last = tonumber(redis.call('GET', meta))
-if redis.call('EXISTS', window) == 0 and last and last > now - 60000 then
-  ready = math.max(ready, now + 60000)
-  redis.call('SET', epoch, ready)
-  redis.call('DEL', meta)
+local windows = {{key=root .. ARGV[1] .. ':window', meta=root .. ARGV[1] .. ':last-send', limit=tonumber(ARGV[2])}}
+local group = ARGV[5] or ''
+local group_limit = tonumber(ARGV[6] or '0')
+if group ~= '' then
+  table.insert(windows, {key=root .. ARGV[1] .. ':' .. group .. ':window', meta=root .. ARGV[1] .. ':' .. group .. ':last-send', limit=group_limit})
 end
-redis.call('ZREMRANGEBYSCORE', window, '-inf', now - 60000)
-local used = redis.call('ZCARD', window)
 local wait = math.max(0, ready - now)
-if used >= limit then
-  -- When lowering a limit, more than one existing entry may need to expire.
-  local entry = redis.call('ZRANGE', window, used - limit, used - limit, 'WITHSCORES')
-  wait = math.max(wait, tonumber(entry[2]) + 60000 - now)
+local blocked_group = ''
+for i, w in ipairs(windows) do
+  local last = tonumber(redis.call('GET', w.meta))
+  if redis.call('EXISTS', w.key) == 0 and last and last > now - 60000 then
+    ready = math.max(ready, now + 60000)
+    redis.call('SET', epoch, ready)
+    redis.call('DEL', w.meta)
+    wait = math.max(wait, ready - now)
+  end
+  redis.call('ZREMRANGEBYSCORE', w.key, '-inf', now - 60000)
+  w.used = redis.call('ZCARD', w.key)
+  if w.limit > 0 and w.used >= w.limit then
+    local entry = redis.call('ZRANGE', w.key, w.used - w.limit, w.used - w.limit, 'WITHSCORES')
+    wait = math.max(wait, tonumber(entry[2]) + 60000 - now)
+    if i == 2 then blocked_group = group end
+  end
 end
 local allowed = wait <= 0
 if allowed and ARGV[3] == 'consume' then
-  redis.call('ZADD', window, now, ARGV[4])
-  redis.call('PEXPIRE', window, 120000)
-  redis.call('SET', meta, now)
-  used = used + 1
+  for _, w in ipairs(windows) do
+    redis.call('ZADD', w.key, now, ARGV[4])
+    redis.call('PEXPIRE', w.key, 120000)
+    redis.call('SET', w.meta, now)
+    w.used = w.used + 1
+  end
 end
-return cjson.encode({allowed=allowed, limit=limit, used=used,
+return cjson.encode({allowed=allowed, limit=windows[1].limit, used=windows[1].used,
+  group=group, groupLimit=group_limit, groupUsed=windows[2] and windows[2].used or 0, blockedGroup=blocked_group,
   retryAfterMs=wait, nextAvailableAt=now+wait, recovering=ready>now})
 `;
 
-export async function providerRpmState(coordinator, providerType, uuid, limit, consume = false) {
+export async function providerRpmState(coordinator, providerType, uuid, limit, consume = false, group = {}) {
     limit = normalizeRpmLimit(limit);
-    if (providerType !== CODEX_RPM_PROVIDER || !limit) {
+    if (providerType !== CODEX_RPM_PROVIDER || (!limit && !group.limit)) {
         return { allowed: true, limit: 0, used: 0, retryAfterMs: 0, nextAvailableAt: null };
     }
     if (!uuid || !coordinator?._eval) {
@@ -77,11 +88,38 @@ export async function providerRpmState(coordinator, providerType, uuid, limit, c
     try {
         const hash = createHash('sha256').update(`${providerType}:${uuid}`).digest('hex');
         const value = await coordinator._eval('provider-rpm', PROVIDER_RPM_SCRIPT,
-            [hash, String(limit), consume ? 'consume' : 'peek', randomUUID()]);
+            [hash, String(limit), consume ? 'consume' : 'peek', randomUUID(), group.group || '', String(group.limit || 0)]);
         return typeof value === 'string' ? JSON.parse(value) : value;
     } catch (error) {
         error.origin = 'local_provider_rpm';
         error.skipErrorCount = true;
         throw error;
+    }
+}
+
+// One limiter per single-process pool manager; no cross-worker fallback here.
+export class LocalProviderRpmLimiter {
+    constructor() { this.windows = new Map(); }
+    state(uuid, limit, group = {}, consume = false, now = Date.now()) {
+        const keys = [uuid, ...(group.group ? [`${uuid}:${group.group}`] : [])];
+        const limits = [limit, group.limit || 0];
+        const windows = keys.map(key => {
+            const window = (this.windows.get(key) || []).filter(at => at > now - 60000);
+            this.windows.set(key, window);
+            return window;
+        });
+        let retryAfterMs = 0;
+        let blockedGroup = '';
+        windows.forEach((window, i) => {
+            if (limits[i] > 0 && window.length >= limits[i]) {
+                retryAfterMs = Math.max(retryAfterMs, window[window.length - limits[i]] + 60000 - now);
+                if (i === 1) blockedGroup = group.group;
+            }
+        });
+        const allowed = retryAfterMs <= 0;
+        if (allowed && consume) windows.forEach(window => window.push(now));
+        return { allowed, limit, used: windows[0].length, group: group.group || '',
+            groupLimit: group.limit || 0, groupUsed: windows[1]?.length || 0, blockedGroup,
+            retryAfterMs, nextAvailableAt: retryAfterMs ? now + retryAfterMs : null };
     }
 }

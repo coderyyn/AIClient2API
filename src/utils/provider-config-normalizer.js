@@ -1,5 +1,6 @@
 import { normalizeRpmLimit } from '../runtime/provider-rpm.js';
 import { normalizeCodexImageHelperModel } from '../providers/openai/codex-image-helper.js';
+import { normalizeCodexPolicyFields } from '../providers/openai/codex-egress-policy.js';
 
 const PROVIDER_STRING_ARRAY_CONFIG_FIELDS = [
     'DEFAULT_MODEL_PROVIDERS',
@@ -134,7 +135,7 @@ function normalizeNonNegativeNumberConfigValue(value, fallback = 0) {
 export function normalizeProviderConfigFields(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
 
-    const result = { ...data };
+    const result = normalizeCodexPolicyFields(data);
     if (Object.hasOwn(result, 'CODEX_IMAGE_HELPER_MODEL')) {
         result.CODEX_IMAGE_HELPER_MODEL = normalizeCodexImageHelperModel(result.CODEX_IMAGE_HELPER_MODEL);
     }

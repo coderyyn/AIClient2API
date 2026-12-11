@@ -21,6 +21,8 @@ import {
     captureSafeUpstreamErrorDiagnostic,
     formatExpiryLog,
     getSafeUpstreamErrorDiagnostic,
+    getMaxUpstreamAttempts,
+    applyProviderRateLimitCooldown,
     normalizeProviderErrorMessage
 } from '../../utils/common.js';
 import {isSupportedGptImageModel, resolveGptImageModelAlias} from '../../utils/constants.js';
@@ -42,14 +44,16 @@ import {
     resolveCodexFingerprintIds
 } from './codex-fingerprint.js';
 import { recordCodexFingerprintAudit } from './codex-fingerprint-audit.js';
+import { codexGroupLimits, recordCodexGroupRejection } from './codex-group-limits.js';
+import { createCodexEgressPolicy, summarizeCodexPolicy, CODEX_IDENTITY_PACKAGES, CODEX_REQUEST_POLICY_CACHE } from './codex-egress-policy.js';
 import { createUnsupportedCodexModelError } from './codex-model-routing.js';
 import { normalizeCodexImageHelperModel, resolveCodexImageHelperModel } from './codex-image-helper.js';
-// Live global config: adapters built by usage refresh/prewarm merge an empty node value over the global one.
+// Live global config: adapters built by usage refresh merge an empty node value over the global one.
 import { CONFIG } from '../../core/config-manager.js';
 import { codexPromptCacheObservability } from './codex-prompt-cache-observability.js';
 import requestContext from '../../utils/context.js';
 import { performance } from 'node:perf_hooks';
-import { getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
+import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
 import { getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
 import {
@@ -72,8 +76,8 @@ const CODEX_VERSION = '0.162.1';
 // x-oai-attestation，无法生成，故不冒充 Desktop）。2026-10-14 起由 codex_cli_rs 改回 tui。
 const CODEX_DEFAULT_ORIGINATOR = 'codex-tui';
 const CODEX_DEFAULT_BETA_FEATURES = 'remote_compaction_v2';
-function defaultCodexUserAgent(version) {
-    return `${CODEX_DEFAULT_ORIGINATOR}/${version} (Windows 10.0.26100; x86_64) WindowsTerminal (${CODEX_DEFAULT_ORIGINATOR}; ${version})`;
+function defaultCodexUserAgent(version, originator = CODEX_DEFAULT_ORIGINATOR) {
+    return `${originator}/${version} (Windows 10.0.26100; x86_64) WindowsTerminal (${originator}; ${version})`;
 }
 const CODEX_CLIENT_UA_PATTERN = /^(codex_cli_rs|codex-tui|codex_vscode|codex_exec|Codex Desktop)\/(\d+\.\d+\.\d+\S*)\s/;
 function codexVersionForModel(model, version) {
@@ -360,7 +364,7 @@ function editResponseFields(response) {
     };
 }
 
-async function sendCodexImageEdit(config, options, attempt) {
+async function sendCodexImageEdit(config, options, attempt, beforeSend) {
     options.signal.throwIfAborted();
     if (options.isReplay && options.responseStarted()) throw new Error('Image edit response has started');
     if (options.isReplay && options.deadline - Date.now() < options.minRemainingMs) {
@@ -370,6 +374,7 @@ async function sendCodexImageEdit(config, options, attempt) {
     if (options.isReplay) config.timeout = Math.min(config.timeout, options.deadline - Date.now());
     const proxyRoute = config.headers?.['X-Proxy-Url'] ?? config.httpsAgent?.proxy?.href ?? config.httpsAgent ?? null;
     options.onSend(attempt, proxyRoute);
+    beforeSend?.();
     try {
         const response = await sendCapturedRequest(axios, config);
         Object.assign(attempt || {}, editResponseFields(response));
@@ -410,14 +415,14 @@ function removeRejectedResponsesField(body, error) {
         delete body.max_output_tokens;
         return true;
     }
-    const namespaceMatch = param.match(/^input\[(\d+)\]\.namespace$/);
+    const namespaceMatch = param.match(/^input\[(\d+)\]\.(namespace|encrypted_function_args)$/);
     if (!namespaceMatch || !Array.isArray(body.input)) return false;
     const item = body.input[Number(namespaceMatch[1])];
     if (!item || typeof item !== 'object' || !['function_call', 'tool_call', 'custom_tool_call', 'mcp_tool_call'].includes(item.type)) {
         return false;
     }
-    if (!Object.prototype.hasOwnProperty.call(item, 'namespace')) return false;
-    delete item.namespace;
+    if (!Object.prototype.hasOwnProperty.call(item, namespaceMatch[2])) return false;
+    delete item[namespaceMatch[2]];
     return true;
 }
 
@@ -450,15 +455,24 @@ export class CodexApiService {
         this.timeContextProxyStates = new WeakMap();
     }
 
-    async consumeProviderRpm() {
+    async consumeProviderRpm(model = '', policy = null) {
         await validateMixedSend(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.config.uuid);
         const manager = getProviderPoolManager();
         const type = this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API;
         // Read live config even for an in-flight retry using an older adapter.
         const live = manager?.providerStatus?.[type]?.find(p => p.config?.uuid === this.config.uuid)?.config;
-        const state = await providerRpmState(manager?.coordination, type, this.config.uuid,
-            live?.rpmLimit ?? this.config.rpmLimit ?? 0, true);
+        const config = policy?.config || live || this.config;
+        const group = codexGroupLimits(model, config, CONFIG, { finalModel: true });
+        const state = !manager?.coordination && manager?.getCodexLocalRpmState
+            ? manager.getCodexLocalRpmState({ ...config, rpmLimit: live?.rpmLimit ?? config.rpmLimit ?? 0 }, model, true, { finalModel: true })
+            : await providerRpmState(manager?.coordination, type, this.config.uuid,
+                live?.rpmLimit ?? config.rpmLimit ?? 0, true, { group: group.limitGroup, limit: group.groupRpmLimit });
+        requestContext.get('runtimeRequest')?.setMetadata?.({ codexGroupLimit: {
+            group: group.limitGroup, concurrencyLimit: group.groupConcurrencyLimit, rpmLimit: group.groupRpmLimit,
+            allowed: state.allowed, blockedGroup: state.blockedGroup || null
+        } });
         if (!state.allowed) {
+            if (state.blockedGroup) recordCodexGroupRejection({ ...group, providerType: type, uuid: this.config.uuid }, 'rpm', 'send');
             requestContext.get('runtimeRequest')?.setMetadata?.({
                 providerRpmLimit: state.limit, providerRpmUsed: state.used,
                 providerRpmRetryAfterMs: state.retryAfterMs, providerRpmReason: 'PROVIDER_RPM_LIMIT_EXCEEDED'
@@ -468,7 +482,8 @@ export class CodexApiService {
     }
 
     _applySidecar(axiosConfig) {
-        const snapshot = this.timeContextProxyStates.get(axiosConfig.data);
+        const snapshot = this.timeContextProxyStates.get(axiosConfig.data)
+            || (this.config.PROXY_ID ? assertVerifiedCodexProxy(this.config) : null);
         const config = snapshot ? { ...this.config, [CODEX_PROXY_SNAPSHOT]: snapshot } : this.config;
         return configureTLSSidecar(axiosConfig, config, config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.baseUrl);
     }
@@ -481,26 +496,99 @@ export class CodexApiService {
         if (cached) return cached;
 
         const context = requestBody[CODEX_FINGERPRINT_CONTEXT_KEY];
+        const shared = context?.[CODEX_REQUEST_POLICY_CACHE]?.get(this);
+        if (shared) return shared;
         const inboundHeaders = context?.inboundCodexHeaders && typeof context.inboundCodexHeaders === 'object'
             ? { ...context.inboundCodexHeaders }
             : {};
         const originalClientSessionId = String(
             context?.originalClientSessionId || extractOriginalCodexSessionId(inboundHeaders, requestBody) || ''
         ).trim();
+        const policy = createCodexEgressPolicy(this.config, CONFIG);
         const state = {
+            policy,
+            startedAt: Date.now(),
             inboundHeaders,
             context: context || {},
             ids: resolveCodexFingerprintIds({
-                providerConfig: this.config,
-                originalClientSessionId,
+                providerConfig: { ...policy.config, identity: policy.identity, identityVersion: policy.identityVersion, session: policy.session },
+                originalClientSessionId: originalClientSessionId || (policy.session === 'mapped' ? context?.originalPromptCacheKey || getProvidedPromptCacheKey(requestBody) || '' : ''),
+                businessKeyHash: context?.callerKeyHash || context?.businessKeyHash || crypto.createHash('sha256').update(String(policy.config.potluckKeyData?.id || policy.config.potluckApiKey || 'anonymous')).digest('hex'),
                 originalTurnId: context?.originalTurnId || '',
                 originalRootTurnId: context?.originalRootTurnId || '',
                 windowNumber: context?.windowNumber ?? extractOriginalCodexWindowNumber(inboundHeaders, requestBody)
             })
         };
-        recordCodexFingerprintAudit(this.config, state.ids, state.ids?.mode || 'off');
+        requestContext.get('runtimeRequest')?.setMetadata?.({ codexPolicy: summarizeCodexPolicy(policy) });
+        recordCodexFingerprintAudit(this.config, state.ids, policy.session, policy);
+        if (context && typeof context === 'object' && Object.isExtensible(context)) {
+            if (!context[CODEX_REQUEST_POLICY_CACHE]) Object.defineProperty(context, CODEX_REQUEST_POLICY_CACHE, { value: new WeakMap() });
+            context[CODEX_REQUEST_POLICY_CACHE].set(this, state);
+        }
         this.fingerprintRequestState.set(requestBody, state);
         return state;
+    }
+
+    requestAttemptPolicy(state, finalModel) {
+        const group = codexGroupLimits(finalModel, state.policy.config, {}, { finalModel: true });
+        return { codexPolicy: summarizeCodexPolicy(state.policy), codexGroupLimit: {
+            group: group.limitGroup, concurrencyLimit: group.groupConcurrencyLimit, rpmLimit: group.groupRpmLimit, allowed: true
+        } };
+    }
+
+    reserveStrictAttempt(state, model) {
+        if (state.policy.retryPolicy !== 'strict') return { commit() {}, release() {}, reject() {} };
+        // Synchronous admission is shared across adapters before any asynchronous RPM debit.
+        const owner = requestContext.storage.getStore() || state;
+        const count = Number(owner.upstreamAttempts ?? state.dispatchedAttempts ?? 0);
+        const reserved = Number(owner.upstreamAttemptReservations || 0);
+        const limit = getMaxUpstreamAttempts(state.policy.config, null, model);
+        if (count + reserved >= limit) throw Object.assign(new Error('Total upstream attempt limit reached'), {
+            status: 503, code: 'UPSTREAM_ATTEMPT_LIMIT_EXCEEDED', origin: 'local_outbound_budget',
+            codexRetryPolicy: 'strict', skipRetry: true, shouldSwitchCredential: false, skipErrorCount: true
+        });
+        owner.upstreamAttemptReservations = reserved + 1;
+        let active = true;
+        const release = () => {
+            if (!active) return false;
+            active = false;
+            owner.upstreamAttemptReservations -= 1;
+            return true;
+        };
+        return {
+            commit() {
+                if (!release()) return;
+                owner.upstreamAttempts = Number(owner.upstreamAttempts ?? state.dispatchedAttempts ?? 0) + 1;
+                state.dispatchedAttempts = owner.upstreamAttempts;
+            },
+            release,
+            reject(error) {
+                // Failed admission/edit gates are terminal; an uncommitted slot cannot replay.
+                if (active && error && typeof error === 'object') {
+                    error.skipRetry = true;
+                    error.shouldSwitchCredential = false;
+                }
+            }
+        };
+    }
+
+    strictOverloadHasBudget(error, state) {
+        if (state.policy.retryPolicy !== 'strict') return true;
+        const budget = Number(state.policy.config.CODEX_RETRY_MAX_DURATION_MS ?? 120000);
+        const delayMs = getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(state.policy.config) });
+        return budget === 0 || delayMs < Math.max(0, budget - (Date.now() - state.startedAt));
+    }
+
+    applyRequestRetryPolicy(error, policy, hasVisibleOutput = false) {
+        if (policy?.retryPolicy !== 'strict') return;
+        if (error.origin === 'local_provider_rpm' || error.origin === 'local_provider_policy') return;
+        const category = applyStrictCodexError(error, { hasVisibleOutput, diagnostic: getSafeUpstreamErrorDiagnostic(error) });
+        requestContext.get('runtimeRequest')?.setMetadata?.({ codexErrorClass: category });
+        if (['banned', 'verification_required'].includes(category)) {
+            getProviderPoolManager()?.markProviderUnhealthyImmediately?.(
+                this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, { uuid: this.config.uuid }, `Codex ${category}`);
+            error.credentialMarkedUnhealthy = true;
+        }
     }
 
     /**
@@ -660,7 +748,7 @@ export class CodexApiService {
         const fingerprintState = this.resolveFingerprintState(requestBody);
         const body = await this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids);
         if (body.service_tier === 'ultrafast' && (isGpt62Model(selectedModel) || isGpt62Model(body.model))
-            && !(await this.getCodex62UltrafastModels()).has(body.model)) {
+            && !(await this.getCodex62UltrafastModels(fingerprintState.policy)).has(body.model)) {
             throw codex62UltrafastUnavailable(selectedModel);
         }
         codexPromptCacheObservability.recordPresence({
@@ -680,150 +768,164 @@ export class CodexApiService {
         while (true) {
             throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
-            await this.consumeProviderRpm();
-            throwIfRequestAborted(requestAbortSignal);
-            imageEdit?.signal.throwIfAborted();
-            const attempt = beginRequestAttempt(requestBody, {
-                providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-                providerUuid: this.config.uuid || null,
-                plannedModel: selectedModel,
-                outboundModel: body.model || selectedModel,
-                modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
-                reasoningEffort: body.reasoning?.effort || null,
-                serviceTier: body.service_tier || null,
-                // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
-                // turnStateSource: fingerprintState.turnState?.source || 'none',
-                // turnStateRequestLength: fingerprintState.turnState?.length || 0,
-                // turnStateSkipReason: fingerprintState.turnState?.skipReason || null,
-                stream: false,
-                ...(imageEdit ? { imageEditSent: false } : {})
-            });
+            const reservation = this.reserveStrictAttempt(fingerprintState, selectedModel);
             try {
-                const config = {
-                    headers,
-                    responseType: 'text', // 确保以文本形式接收 SSE 流
-                    signal: requestAbortSignal,
-                    timeout: 300000 // 5 分钟超时，适应慢速模型
-                };
-
-                const axiosRequestConfig = {
-                    method: 'post',
-                    url,
-                    data: body,
-                    ...config
-                };
-                this._applySidecar(axiosRequestConfig);
-
-                const upstreamStartedAt = performance.now();
-                const response = imageEdit
-                    ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt)
-                    : await sendCapturedRequest(axios, axiosRequestConfig);
-                this.observeTurnStateFromResponse(response?.headers, fingerprintState);
-                const upstreamReceivedAt = performance.now();
-                const runtimeRequest = requestContext.get('runtimeRequest');
-                runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
-                const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
-                // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
-                const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
-                if (upstreamResponseModel) {
-                    requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel });
-                    fingerprintState.context.upstreamResponseModel = upstreamResponseModel;
-                }
-                runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
-                finishRequestAttempt(attempt, {
-                    status: 'success',
-                    httpStatus: Number(response?.status || 200),
-                    upstreamResponseModel
-                });
-                return parsed;
-            } catch (error) {
-                if (requestAbortSignal?.aborted) {
-                    finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
-                    const aborted = requestAbortedError(requestAbortSignal);
-                    if (error.response?.status) {
-                        error.origin ||= 'upstream_codex';
-                        if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
-                        aborted.providerFailure = error;
-                    }
-                    throw aborted;
-                }
-                if (imageEdit) {
-                    finishRequestAttempt(attempt, {
-                        status: imageEdit.signal.aborted ? 'client_aborted' : 'error',
-                        httpStatus: error.imageEditUpstreamStatus
-                    });
-                    if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
-                }
-                const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
-                finishRequestAttempt(attempt, {
-                    status: 'error',
-                    ...requestAttemptErrorFields(error, diagnostic),
-                    ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
-                });
-                error.origin = error.origin || 'upstream_codex';
-                codexPromptCacheObservability.recordUpstreamError({
+                await this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy);
+                throwIfRequestAborted(requestAbortSignal);
+                imageEdit?.signal.throwIfAborted();
+                const attempt = beginRequestAttempt(requestBody, {
+                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel),
                     providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-                    promptCacheOptions: body.prompt_cache_options,
-                    httpStatus: error.response?.status,
-                    errorClass: diagnostic?.type || diagnostic?.code
+                    providerUuid: this.config.uuid || null,
+                    plannedModel: selectedModel,
+                    outboundModel: body.model || selectedModel,
+                    modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
+                    reasoningEffort: body.reasoning?.effort || null,
+                    serviceTier: body.service_tier || null,
+                    // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
+                    // turnStateSource: fingerprintState.turnState?.source || 'none',
+                    // turnStateRequestLength: fingerprintState.turnState?.length || 0,
+                    // turnStateSkipReason: fingerprintState.turnState?.skipReason || null,
+                    stream: false,
+                    ...(imageEdit ? { imageEditSent: false } : {})
                 });
-                if (!imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
-                    rejectedFieldRetryCount += 1;
-                    logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
-                    continue;
-                }
-                if (error.isCodexOverload && !error.responseModel) {
-                    error.responseModel = selectedModel;
-                }
-                const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(this.config);
-                if (!imageEdit?.hasSeen520() && error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts) {
-                    overloadRetryCount += 1;
-                    const delayMs = getCodexOverloadRetryDelayMs(this.config);
-                    logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
-                    if (delayMs > 0) {
-                        await waitWithAbort(delayMs, requestAbortSignal);
+                try {
+                    const config = {
+                        headers,
+                        responseType: 'text', // 确保以文本形式接收 SSE 流
+                        signal: requestAbortSignal,
+                        timeout: 300000 // 5 分钟超时，适应慢速模型
+                    };
+
+                    const axiosRequestConfig = {
+                        method: 'post',
+                        url,
+                        data: body,
+                        ...config
+                    };
+                    this._applySidecar(axiosRequestConfig);
+
+                    const upstreamStartedAt = performance.now();
+                    const response = imageEdit
+                        ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt, () => reservation.commit())
+                        : await (reservation.commit(), sendCapturedRequest(axios, axiosRequestConfig));
+                    this.observeTurnStateFromResponse(response?.headers, fingerprintState);
+                    const upstreamReceivedAt = performance.now();
+                    const runtimeRequest = requestContext.get('runtimeRequest');
+                    runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
+                    const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
+                    // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
+                    const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
+                    if (upstreamResponseModel) {
+                        requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel });
+                        fingerprintState.context.upstreamResponseModel = upstreamResponseModel;
                     }
-                    if (imageEdit?.hasSeen520()) throw error;
-                    continue;
-                }
-
-                if (!imageEdit?.hasSeen520() && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
-                    rateLimitRetryCount += 1;
-                    const delayMs = getCodexRetryDelayMs(error, {
-                        fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
-                        maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
+                    runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
+                    finishRequestAttempt(attempt, {
+                        status: 'success',
+                        httpStatus: Number(response?.status || 200),
+                        upstreamResponseModel
                     });
-                    logger.warn(`[Codex] Upstream rate limited; retrying same credential once after ${delayMs}ms`);
-                    if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
-                    if (imageEdit?.hasSeen520()) throw error;
-                    continue;
-                }
+                    return parsed;
+                } catch (error) {
+                    if (requestAbortSignal?.aborted) {
+                        // Preserve a known upstream failure for account cooldown while
+                        // keeping cancellation terminal for the client and all retries.
+                        if (error.response?.status) {
+                            await captureSafeUpstreamErrorDiagnostic(error);
+                            this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                        }
+                        finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
+                        const aborted = requestAbortedError(requestAbortSignal);
+                        if (error.response?.status) {
+                            error.origin ||= 'upstream_codex';
+                            if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                            aborted.providerFailure = error;
+                        }
+                        throw aborted;
+                    }
+                    if (imageEdit) {
+                        finishRequestAttempt(attempt, {
+                            status: imageEdit.signal.aborted ? 'client_aborted' : 'error',
+                            httpStatus: error.imageEditUpstreamStatus
+                        });
+                        if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
+                    }
+                    const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+                    finishRequestAttempt(attempt, {
+                        status: 'error',
+                        ...requestAttemptErrorFields(error, diagnostic),
+                        ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
+                    });
+                    error.origin = error.origin || 'upstream_codex';
+                    this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                    codexPromptCacheObservability.recordUpstreamError({
+                        providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                        promptCacheOptions: body.prompt_cache_options,
+                        httpStatus: error.response?.status,
+                        errorClass: diagnostic?.type || diagnostic?.code
+                    });
+                    if (!imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                        rejectedFieldRetryCount += 1;
+                        logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
+                        continue;
+                    }
+                    if (error.isCodexOverload && !error.responseModel) {
+                        error.responseModel = selectedModel;
+                    }
+                    const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    if (!error.skipRetry && !imageEdit?.hasSeen520() && error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts
+                        && this.strictOverloadHasBudget(error, fingerprintState)) {
+                        overloadRetryCount += 1;
+                        const delayMs = (fingerprintState.policy.retryPolicy === 'strict' ? getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(fingerprintState.policy.config) }) : getCodexOverloadRetryDelayMs(fingerprintState.policy.config));
+                        logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
+                        if (delayMs > 0) {
+                            await waitWithAbort(delayMs, requestAbortSignal);
+                        }
+                        if (imageEdit?.hasSeen520()) throw error;
+                        continue;
+                    }
 
-                if (error.response?.status === 429) {
-                    error.isCodexRateLimit = true;
-                    error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
-                }
+                    if (!imageEdit?.hasSeen520() && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                        rateLimitRetryCount += 1;
+                        const delayMs = getCodexRetryDelayMs(error, {
+                            fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
+                            maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
+                        });
+                        logger.warn(`[Codex] Upstream rate limited; retrying same credential once after ${delayMs}ms`);
+                        if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
+                        if (imageEdit?.hasSeen520()) throw error;
+                        continue;
+                    }
 
-                if (error.response?.status === 401) {
-                    logger.info('[Codex] Received 401. Triggering background refresh...');
-                    await normalizeProviderErrorMessage(error, { status: 401, context: 'non-stream' });
+                    if (error.response?.status === 429) {
+                        error.isCodexRateLimit = true;
+                        error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                    }
 
-                    // 触发后台异步刷新
-                    this.triggerBackgroundRefresh();
-                    error.credentialMarkedUnhealthy = true;
+                    if (error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) { error.skipRetry = true; throw error; }
+                    if (error.response?.status === 401) {
+                        logger.info('[Codex] Received 401. Triggering background refresh...');
+                        await normalizeProviderErrorMessage(error, { status: 401, context: 'non-stream' });
 
-                    // Mark error for credential switch without recording error count
-                    error.shouldSwitchCredential = true;
-                    error.skipErrorCount = true;
+                        // 触发后台异步刷新
+                        this.triggerBackgroundRefresh();
+                        error.credentialMarkedUnhealthy = true;
+
+                        // Mark error for credential switch without recording error count
+                        error.shouldSwitchCredential = true;
+                        error.skipErrorCount = true;
+                        throw error;
+                    }
+
+                    if (error.response?.status) {
+                        await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'non-stream' });
+                    }
+                    if (!imageEdit) logger.error(`[Codex] Error calling non-stream API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}): ${error.message}`);
                     throw error;
                 }
-
-                if (error.response?.status) {
-                    await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'non-stream' });
-                }
-                if (!imageEdit) logger.error(`[Codex] Error calling non-stream API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}): ${error.message}`);
-                throw error;
-            }
+            } catch (error) { reservation.reject(error); throw error; }
+            finally { reservation.release(); }
         }
     }
 
@@ -858,7 +960,7 @@ export class CodexApiService {
         const fingerprintState = this.resolveFingerprintState(requestBody);
         const body = await this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids);
         if (body.service_tier === 'ultrafast' && (isGpt62Model(selectedModel) || isGpt62Model(body.model))
-            && !(await this.getCodex62UltrafastModels()).has(body.model)) {
+            && !(await this.getCodex62UltrafastModels(fingerprintState.policy)).has(body.model)) {
             throw codex62UltrafastUnavailable(selectedModel);
         }
         codexPromptCacheObservability.recordPresence({
@@ -877,184 +979,199 @@ export class CodexApiService {
         const requestAbortSignal = getRequestAbortSignal(requestBody);
         while (true) {
             throwIfRequestAborted(requestAbortSignal);
-            await this.consumeProviderRpm();
-            throwIfRequestAborted(requestAbortSignal);
-            const attempt = beginRequestAttempt(requestBody, {
-                providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-                providerUuid: this.config.uuid || null,
-                plannedModel: selectedModel,
-                outboundModel: body.model || selectedModel,
-                modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
-                reasoningEffort: body.reasoning?.effort || null,
-                serviceTier: body.service_tier || null,
-                // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
-                // turnStateSource: fingerprintState.turnState?.source || 'none',
-                // turnStateRequestLength: fingerprintState.turnState?.length || 0,
-                // turnStateSkipReason: fingerprintState.turnState?.skipReason || null,
-                stream: true
-            });
-            const bufferedPrelude = [];
-            let bufferedPreludeBytes = 0;
-            let responseId = null;
-            let responseSnapshot = null;
-            let hasVisibleOutput = false;
-            let sawCompleted = false;
+            const reservation = this.reserveStrictAttempt(fingerprintState, selectedModel);
             try {
-                const config = {
-                    headers,
-                    responseType: 'stream',
-                    signal: requestAbortSignal,
-                    timeout: 300000 // 5 分钟超时
-                };
+                await this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy);
+                throwIfRequestAborted(requestAbortSignal);
+                const attempt = beginRequestAttempt(requestBody, {
+                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel),
+                    providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                    providerUuid: this.config.uuid || null,
+                    plannedModel: selectedModel,
+                    outboundModel: body.model || selectedModel,
+                    modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
+                    reasoningEffort: body.reasoning?.effort || null,
+                    serviceTier: body.service_tier || null,
+                    // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
+                    // turnStateSource: fingerprintState.turnState?.source || 'none',
+                    // turnStateRequestLength: fingerprintState.turnState?.length || 0,
+                    // turnStateSkipReason: fingerprintState.turnState?.skipReason || null,
+                    stream: true
+                });
+                const bufferedPrelude = [];
+                let bufferedPreludeBytes = 0;
+                let responseId = null;
+                let responseSnapshot = null;
+                let hasVisibleOutput = false;
+                let sawCompleted = false;
+                try {
+                    const config = {
+                        headers,
+                        responseType: 'stream',
+                        signal: requestAbortSignal,
+                        timeout: 300000 // 5 分钟超时
+                    };
 
-                const axiosRequestConfig = {
-                    method: 'post',
-                    url,
-                    data: body,
-                    ...config
-                };
-                this._applySidecar(axiosRequestConfig);
+                    const axiosRequestConfig = {
+                        method: 'post',
+                        url,
+                        data: body,
+                        ...config
+                    };
+                    this._applySidecar(axiosRequestConfig);
 
-                const upstreamStartedAt = performance.now();
-                const response = await sendCapturedRequest(axios, axiosRequestConfig);
-                this.observeTurnStateFromResponse(response?.headers, fingerprintState);
-                const runtimeRequest = requestContext.get('runtimeRequest');
-                runtimeRequest?.recordStage?.('upstreamFirstByteMs', performance.now() - upstreamStartedAt);
+                    const upstreamStartedAt = performance.now();
+                    reservation.commit();
+                    const response = await sendCapturedRequest(axios, axiosRequestConfig);
+                    this.observeTurnStateFromResponse(response?.headers, fingerprintState);
+                    const runtimeRequest = requestContext.get('runtimeRequest');
+                    runtimeRequest?.recordStage?.('upstreamFirstByteMs', performance.now() - upstreamStartedAt);
 
-                for await (const event of this.parseSSEStream(response.data)) {
-                    if (event?.response?.id) {
-                        responseId = event.response.id;
-                    }
-                    if (event?.response && typeof event.response === 'object') {
-                        responseSnapshot = { ...event.response };
-                        if (event.response.model) {
-                            requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
-                            fingerprintState.context.upstreamResponseModel = event.response.model;
+                    for await (const event of this.parseSSEStream(response.data)) {
+                        if (event?.response?.id) {
+                            responseId = event.response.id;
                         }
-                    }
-                    if (event?.type === 'response.completed') sawCompleted = true;
-                    if (isCodexPreludeEvent(event)) {
-                        bufferedPreludeBytes += Buffer.byteLength(JSON.stringify(event));
-                        if (bufferedPrelude.length >= 256 || bufferedPreludeBytes > 1024 * 1024) {
-                            const error = new Error('Codex metadata prelude exceeded its limit');
-                            error.status = 502;
-                            throw error;
+                        if (event?.response && typeof event.response === 'object') {
+                            responseSnapshot = { ...event.response };
+                            if (event.response.model) {
+                                requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
+                                fingerprintState.context.upstreamResponseModel = event.response.model;
+                            }
                         }
-                        bufferedPrelude.push(event);
-                        continue;
+                        if (event?.type === 'response.completed') sawCompleted = true;
+                        if (isCodexPreludeEvent(event)) {
+                            bufferedPreludeBytes += Buffer.byteLength(JSON.stringify(event));
+                            if (bufferedPrelude.length >= 256 || bufferedPreludeBytes > 1024 * 1024) {
+                                const error = new Error('Codex metadata prelude exceeded its limit');
+                                error.status = 502;
+                                throw error;
+                            }
+                            bufferedPrelude.push(event);
+                            continue;
+                        }
+
+                        while (bufferedPrelude.length > 0) {
+                            yield bufferedPrelude.shift();
+                        }
+                        hasVisibleOutput = true;
+                        yield event;
                     }
 
+                    if (!hasVisibleOutput && !sawCompleted) {
+                        const error = new Error('Codex stream ended before model output');
+                        error.status = 502;
+                        throw error;
+                    }
                     while (bufferedPrelude.length > 0) {
                         yield bufferedPrelude.shift();
                     }
-                    hasVisibleOutput = true;
-                    yield event;
-                }
-
-                if (!hasVisibleOutput && !sawCompleted) {
-                    const error = new Error('Codex stream ended before model output');
-                    error.status = 502;
-                    throw error;
-                }
-                while (bufferedPrelude.length > 0) {
-                    yield bufferedPrelude.shift();
-                }
-                // [turn-state-disabled 2026-09-23] if (sawCompleted) this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
-                runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
-                finishRequestAttempt(attempt, {
-                    status: 'success',
-                    httpStatus: Number(response?.status || 200),
-                    upstreamResponseModel: responseSnapshot?.model || null
-                });
-                return;
-            } catch (error) {
-                if (requestAbortSignal?.aborted) {
-                    finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
-                    const aborted = requestAbortedError(requestAbortSignal);
-                    if (error.response?.status) {
-                        error.origin ||= 'upstream_codex';
-                        if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
-                        aborted.providerFailure = error;
-                    }
-                    throw aborted;
-                }
-                const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
-                finishRequestAttempt(attempt, {
-                    status: 'error',
-                    ...requestAttemptErrorFields(error, diagnostic),
-                    upstreamResponseModel: responseSnapshot?.model || null
-                });
-                error.origin = error.origin || 'upstream_codex';
-                codexPromptCacheObservability.recordUpstreamError({
-                    providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-                    promptCacheOptions: body.prompt_cache_options,
-                    httpStatus: error.response?.status,
-                    errorClass: diagnostic?.type || diagnostic?.code
-                });
-                if (!hasVisibleOutput && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
-                    rejectedFieldRetryCount += 1;
-                    logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying stream once with that field removed');
-                    continue;
-                }
-                if (responseSnapshot) {
-                    error.responseSnapshot = {
-                        ...responseSnapshot,
-                        ...(error.responseSnapshot || {})
-                    };
-                }
-                if (responseId && !error.responseId) {
-                    error.responseId = responseId;
-                }
-                if (error.isCodexOverload && !error.responseModel) {
-                    error.responseModel = selectedModel;
-                }
-                const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(this.config);
-                if (error.isCodexOverload && !hasVisibleOutput && overloadRetryCount < overloadRetryMaxAttempts) {
-                    overloadRetryCount += 1;
-                    const delayMs = getCodexOverloadRetryDelayMs(this.config);
-                    logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
-                    if (delayMs > 0) {
-                        await waitWithAbort(delayMs, requestAbortSignal);
-                    }
-                    continue;
-                }
-
-                if (!hasVisibleOutput && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
-                    rateLimitRetryCount += 1;
-                    const delayMs = getCodexRetryDelayMs(error, {
-                        fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
-                        maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
+                    // [turn-state-disabled 2026-09-23] if (sawCompleted) this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
+                    runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
+                    finishRequestAttempt(attempt, {
+                        status: 'success',
+                        httpStatus: Number(response?.status || 200),
+                        upstreamResponseModel: responseSnapshot?.model || null
                     });
-                    logger.warn(`[Codex] Upstream rate limited stream; retrying same credential once after ${delayMs}ms`);
-                    if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
-                    continue;
-                }
+                    return;
+                } catch (error) {
+                    if (requestAbortSignal?.aborted) {
+                        // Preserve a known upstream failure for account cooldown while
+                        // keeping cancellation terminal for the client and all retries.
+                        if (error.response?.status) {
+                            await captureSafeUpstreamErrorDiagnostic(error);
+                            this.applyRequestRetryPolicy(error, fingerprintState.policy, hasVisibleOutput);
+                        }
+                        finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
+                        const aborted = requestAbortedError(requestAbortSignal);
+                        if (error.response?.status) {
+                            error.origin ||= 'upstream_codex';
+                            if (error.response.status === 429) error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                            aborted.providerFailure = error;
+                        }
+                        throw aborted;
+                    }
+                    const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+                    finishRequestAttempt(attempt, {
+                        status: 'error',
+                        ...requestAttemptErrorFields(error, diagnostic),
+                        upstreamResponseModel: responseSnapshot?.model || null
+                    });
+                    error.origin = error.origin || 'upstream_codex';
+                    this.applyRequestRetryPolicy(error, fingerprintState.policy, hasVisibleOutput);
+                    codexPromptCacheObservability.recordUpstreamError({
+                        providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                        promptCacheOptions: body.prompt_cache_options,
+                        httpStatus: error.response?.status,
+                        errorClass: diagnostic?.type || diagnostic?.code
+                    });
+                    if (!hasVisibleOutput && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                        rejectedFieldRetryCount += 1;
+                        logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying stream once with that field removed');
+                        continue;
+                    }
+                    if (responseSnapshot) {
+                        error.responseSnapshot = {
+                            ...responseSnapshot,
+                            ...(error.responseSnapshot || {})
+                        };
+                    }
+                    if (responseId && !error.responseId) {
+                        error.responseId = responseId;
+                    }
+                    if (error.isCodexOverload && !error.responseModel) {
+                        error.responseModel = selectedModel;
+                    }
+                    const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    if (!error.skipRetry && error.isCodexOverload && !hasVisibleOutput && overloadRetryCount < overloadRetryMaxAttempts
+                        && this.strictOverloadHasBudget(error, fingerprintState)) {
+                        overloadRetryCount += 1;
+                        const delayMs = (fingerprintState.policy.retryPolicy === 'strict' ? getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(fingerprintState.policy.config) }) : getCodexOverloadRetryDelayMs(fingerprintState.policy.config));
+                        logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
+                        if (delayMs > 0) {
+                            await waitWithAbort(delayMs, requestAbortSignal);
+                        }
+                        continue;
+                    }
 
-                if (error.response?.status === 429) {
-                    error.isCodexRateLimit = true;
-                    error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
-                }
+                    if (!hasVisibleOutput && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                        rateLimitRetryCount += 1;
+                        const delayMs = getCodexRetryDelayMs(error, {
+                            fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
+                            maxDelayMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS ?? 30000)
+                        });
+                        logger.warn(`[Codex] Upstream rate limited stream; retrying same credential once after ${delayMs}ms`);
+                        if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
+                        continue;
+                    }
 
-                if (error.response?.status === 401) {
-                    logger.info('[Codex] Received 401 during stream. Triggering background refresh...');
-                    await normalizeProviderErrorMessage(error, { status: 401, context: 'stream' });
+                    if (error.response?.status === 429) {
+                        error.isCodexRateLimit = true;
+                        error.details = { ...(error.details || {}), reason: 'UPSTREAM_RATE_LIMIT' };
+                    }
 
-                    // 触发后台异步刷新
-                    this.triggerBackgroundRefresh();
-                    error.credentialMarkedUnhealthy = true;
+                    if (error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) { error.skipRetry = true; throw error; }
+                    if (error.response?.status === 401) {
+                        logger.info('[Codex] Received 401 during stream. Triggering background refresh...');
+                        await normalizeProviderErrorMessage(error, { status: 401, context: 'stream' });
 
-                    // Mark error for credential switch without recording error count
-                    error.shouldSwitchCredential = true;
-                    error.skipErrorCount = true;
+                        // 触发后台异步刷新
+                        this.triggerBackgroundRefresh();
+                        error.credentialMarkedUnhealthy = true;
+
+                        // Mark error for credential switch without recording error count
+                        error.shouldSwitchCredential = true;
+                        error.skipErrorCount = true;
+                        throw error;
+                    }
+
+                    if (error.response?.status) {
+                        await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'stream' });
+                    }
+                    logger.error(`[Codex] Error calling streaming API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}):`, error.message);
                     throw error;
                 }
-
-                if (error.response?.status) {
-                    await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'stream' });
-                }
-                logger.error(`[Codex] Error calling streaming API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}):`, error.message);
-                throw error;
-            }
+            } catch (error) { reservation.reject(error); throw error; }
+            finally { reservation.release(); }
         }
     }
 
@@ -1066,12 +1183,17 @@ export class CodexApiService {
      * - CODEX_CLOAKING_ENABLED（默认开）：统一使用默认身份或显式配置值；
      * - 关闭时：入站 UA 可识别为 Codex 客户端才整组透传，否则回落默认身份。
      */
-    resolveClientIdentity(model, getInboundHeader) {
-        const configuredVersion = String(this.config.CODEX_VERSION || '').trim();
-        const configuredBeta = String(this.config.CODEX_BETA_FEATURES || '').trim();
-        const configuredUserAgent = String(this.config.CODEX_USER_AGENT || '').trim();
-        const configuredOriginator = String(this.config.CODEX_ORIGINATOR || '').trim();
-        const cloaking = this.config.CODEX_CLOAKING_ENABLED !== false && this.config.CODEX_CLOAKING_ENABLED !== 'false';
+    resolveClientIdentity(model, getInboundHeader = () => undefined, policy = createCodexEgressPolicy(this.config, CONFIG)) {
+        if (policy.identity === 'fixed') {
+            const version = policy.identityVersion;
+            const originator = ['codex-tui', 'codex_cli_rs', 'codex_exec'].includes(policy.config.CODEX_ORIGINATOR) ? policy.config.CODEX_ORIGINATOR : 'codex-tui';
+            return { version, originator, userAgent: defaultCodexUserAgent(version, originator), betaFeatures: CODEX_IDENTITY_PACKAGES[version].betaFeatures };
+        }
+        const configuredVersion = String(policy.config.CODEX_VERSION || '').trim();
+        const configuredBeta = String(policy.config.CODEX_BETA_FEATURES || '').trim();
+        const configuredUserAgent = String(policy.config.CODEX_USER_AGENT || '').trim();
+        const configuredOriginator = String(policy.config.CODEX_ORIGINATOR || '').trim();
+        const cloaking = policy.config.CODEX_CLOAKING_ENABLED !== false && policy.config.CODEX_CLOAKING_ENABLED !== 'false';
 
         if (!cloaking) {
             const inboundUserAgent = String(getInboundHeader('user-agent') || '').trim();
@@ -1099,11 +1221,11 @@ export class CodexApiService {
         };
     }
 
-    buildHeaders(cacheId, stream = true, fingerprintState = null, model = '', serviceTier = '') {
+    buildHeaders(cacheId, stream = true, fingerprintState = null, model = '', serviceTier = '', responsesRequest = true) {
         const inboundHeaders = fingerprintState?.inboundHeaders || {};
         const getInboundHeader = (name) => Object.entries(inboundHeaders)
             .find(([key, value]) => key.toLowerCase() === name.toLowerCase() && value !== undefined && value !== null && String(value).trim())?.[1];
-        const identity = this.resolveClientIdentity(model, getInboundHeader);
+        const identity = this.resolveClientIdentity(model, getInboundHeader, fingerprintState?.policy);
         // 头集合对齐本机原生 Codex 抓包：无 host/Connection/Conversation_id/x-oai-web-search-eligible，
         // x-codex-installation-id 只放在 body client_metadata。
         const headers = {
@@ -1121,7 +1243,8 @@ export class CodexApiService {
         }
 
         for (const name of [
-            'x-codex-turn-metadata', 'x-codex-window-id', 'x-client-request-id', 'thread-id'
+            'x-codex-turn-metadata', 'x-codex-window-id', 'x-client-request-id', 'thread-id',
+            'x-codex-guardian', 'x-codex-exclude', 'x-codex-exclude-stream-fields'
         ]) {
             const value = getInboundHeader(name);
             if (value !== undefined && value !== null && String(value).trim()) {
@@ -1159,6 +1282,13 @@ export class CodexApiService {
         const inboundTurnState = resolveInboundCodexTurnState(fingerprintState?.context?.inboundCodexHeaders || {});
         if (inboundTurnState) headers[CODEX_TURN_STATE_HEADER] = inboundTurnState;
 
+        const policy = fingerprintState?.policy || createCodexEgressPolicy(this.config, CONFIG);
+        // SSE parsing and both conversion directions dispatch by event type/item, not
+        // delta.sequence_number; reasoning ciphertext is read from the finished item.
+        if (policy.identity === 'fixed' && policy.identityVersion === '0.175.0' && responsesRequest && stream &&
+            !headers['x-codex-exclude-stream-fields']) {
+            headers['x-codex-exclude-stream-fields'] = CODEX_IDENTITY_PACKAGES[policy.identityVersion].excludeStreamFields;
+        }
         // 根据是否流式设置 Accept 头
         if (stream) {
             headers['accept'] = 'text/event-stream';
@@ -1210,7 +1340,8 @@ export class CodexApiService {
     /**
      * 构建 Codex 管理类接口请求头
      */
-    buildManagementHeaders() {
+    buildManagementHeaders(policy = createCodexEgressPolicy(this.config, CONFIG)) {
+        if (policy.identity === 'fixed') return this.buildUsageHeaders(policy);
         return {
             'authorization': `Bearer ${this.accessToken}`,
             'chatgpt-account-id': this.accountId,
@@ -1230,82 +1361,129 @@ export class CodexApiService {
     async* generateNativeImageStream(model, requestBody) {
         const signal = getRequestAbortSignal(requestBody, requestBody.signal);
         throwIfRequestAborted(signal);
+        const fingerprintState = this.resolveFingerprintState(requestBody);
+        const unified = fingerprintState.policy.identity === 'fixed' || (fingerprintState.policy.config.session !== undefined && fingerprintState.policy.config.session !== null && fingerprintState.policy.config.session !== '');
+        const nativeHeaderState = unified ? fingerprintState : { policy: fingerprintState.policy };
         const prepared = prepareNativeImageRequest(model, requestBody);
-        await this.consumeProviderRpm();
-        throwIfRequestAborted(signal);
-        const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
-            headers: this.buildHeaders(undefined, true), timeout: 300000, signal };
-        this._applySidecar(config);
-        const attempt = beginRequestAttempt(requestBody, { providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: true });
-        let outcome = { status: 'error', errorCode: 'IMAGE_STREAM_INTERRUPTED' };
+        if (unified) applyCodexFingerprintClientMetadata(prepared.body, fingerprintState.ids);
+        const reservation = this.reserveStrictAttempt(fingerprintState, model);
         try {
-            for await (const event of streamNativeImages(axios, config, model)) {
-                if (event.type === 'response.completed') {
-                    outcome = { status: 'success', upstreamResponseModel: event.response.model };
-                    requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
+            await this.consumeProviderRpm(model, fingerprintState.policy);
+            throwIfRequestAborted(signal);
+            const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
+                headers: this.buildHeaders(undefined, true, nativeHeaderState, unified ? model : '', '', false), timeout: 300000, signal };
+            this._applySidecar(config);
+            const attempt = beginRequestAttempt(requestBody, {
+                ...this.requestAttemptPolicy(fingerprintState, model), providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: true });
+            let hasVisibleOutput = false;
+            let outcome = { status: 'error', errorCode: 'IMAGE_STREAM_INTERRUPTED' };
+            try {
+                reservation.commit();
+                for await (const event of streamNativeImages(axios, config, model, {
+                    preserveStructuredErrors: fingerprintState.policy.retryPolicy === 'strict'
+                })) {
+                    if (event.type === 'response.completed') {
+                        outcome = { status: 'success', upstreamResponseModel: event.response.model };
+                        requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
+                    }
+                    hasVisibleOutput = true;
+                    yield event;
                 }
-                yield event;
-            }
-        } catch (error) {
-            error.skipRetry = true;
-            error.shouldSwitchCredential = false;
-            outcome = { status: 'error', httpStatus: error.response?.status, errorCode: error.code };
-            if (error.response?.status) {
-                error.origin = error.origin || 'upstream_codex';
-                const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
-                outcome = { status: 'error', ...requestAttemptErrorFields(error, diagnostic) };
-                applyNativeImageUpstreamCode(error, diagnostic);
-                await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image-stream' });
-            }
-            throw error;
-        } finally { finishRequestAttempt(attempt, outcome); }
+            } catch (error) {
+                await captureSafeUpstreamErrorDiagnostic(error);
+                this.applyRequestRetryPolicy(error, fingerprintState.policy, hasVisibleOutput);
+                // The outer stream handler exits early after visible output. Persist
+                // account cooldown here even when a partial image prevents replay.
+                if (fingerprintState.policy.retryPolicy === 'strict' && Number(error.response?.status) === 429
+                    && applyProviderRateLimitCooldown({ error, config: fingerprintState.policy.config,
+                        providerPoolManager: getProviderPoolManager(), providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                        providerUuid: this.config.uuid, requestedModel: model })) error.credentialMarkedUnhealthy = true;
+                if (fingerprintState.policy.retryPolicy !== 'strict') { error.skipRetry = true; error.shouldSwitchCredential = false; }
+                outcome = { status: 'error', httpStatus: error.response?.status, errorCode: error.code };
+                if (error.response?.status) {
+                    error.origin = error.origin || 'upstream_codex';
+                    const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+                    outcome = { status: 'error', ...requestAttemptErrorFields(error, diagnostic) };
+                    applyNativeImageUpstreamCode(error, diagnostic);
+                    await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image-stream' });
+                }
+                throw error;
+            } finally { finishRequestAttempt(attempt, outcome); }
+        } catch (error) { reservation.reject(error); throw error; }
+        finally { reservation.release(); }
     }
 
     async generateNativeImage(model, requestBody, imageEdit) {
         const signal = getRequestAbortSignal(requestBody, imageEdit?.signal || requestBody.signal);
         throwIfRequestAborted(signal);
+        const fingerprintState = this.resolveFingerprintState(requestBody);
+        const unified = fingerprintState.policy.identity === 'fixed' || (fingerprintState.policy.config.session !== undefined && fingerprintState.policy.config.session !== null && fingerprintState.policy.config.session !== '');
+        const nativeHeaderState = unified ? fingerprintState : { policy: fingerprintState.policy };
         const prepared = prepareNativeImageRequest(model, requestBody);
-        await this.consumeProviderRpm();
-        throwIfRequestAborted(signal);
-        const attempt = beginRequestAttempt(requestBody, {
-            providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
-            providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false,
-            ...(imageEdit ? { imageEditSent: false } : {})
-        });
+        if (unified) applyCodexFingerprintClientMetadata(prepared.body, fingerprintState.ids);
+        const reservation = this.reserveStrictAttempt(fingerprintState, model);
         try {
-            const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
-                headers: this.buildHeaders(undefined, false), timeout: 300000, signal };
-            this._applySidecar(config);
-            const result = imageEdit
-                ? await sendCodexImageEdit(config, imageEdit, attempt)
-                : await sendCapturedRequest(axios, config);
-            const response = nativeImageResponse(result.data, model);
-            requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: response.model });
-            finishRequestAttempt(attempt, { status: 'success', httpStatus: result.status, upstreamResponseModel: response.model });
-            return { type: 'response.completed', response };
-        } catch (error) {
-            error.shouldSwitchCredential = false;
-            error.skipRetry = true;
-            if (imageEdit?.signal.aborted || !error.response?.status) {
-                finishRequestAttempt(attempt, { status: imageEdit?.signal.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status });
+            await this.consumeProviderRpm(model, fingerprintState.policy);
+            throwIfRequestAborted(signal);
+            const attempt = beginRequestAttempt(requestBody, {
+                ...this.requestAttemptPolicy(fingerprintState, model),
+                providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                providerUuid: this.config.uuid || null, plannedModel: model, outboundModel: model, stream: false,
+                ...(imageEdit ? { imageEditSent: false } : {})
+            });
+            try {
+                const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
+                    headers: this.buildHeaders(undefined, false, nativeHeaderState, unified ? model : '', '', false), timeout: 300000, signal };
+                this._applySidecar(config);
+                const result = imageEdit
+                    ? await sendCodexImageEdit(config, imageEdit, attempt, () => reservation.commit())
+                    : await (reservation.commit(), sendCapturedRequest(axios, config));
+                const response = nativeImageResponse(result.data, model);
+                requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: response.model });
+                finishRequestAttempt(attempt, { status: 'success', httpStatus: result.status, upstreamResponseModel: response.model });
+                return { type: 'response.completed', response };
+            } catch (error) {
+                // Apply the no-replay decision before every early exit, including transport failures.
+                await captureSafeUpstreamErrorDiagnostic(error);
+                this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                if (fingerprintState.policy.retryPolicy !== 'strict') { error.shouldSwitchCredential = false; error.skipRetry = true; }
+                const cancelled = signal?.aborted || error.name === 'CanceledError' || error.name === 'AbortError' || error.code === 'ERR_CANCELED';
+                if (cancelled) {
+                    finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.response?.status });
+                    const aborted = requestAbortedError(signal);
+                    aborted.shouldSwitchCredential = false;
+                    if (error.response?.status) {
+                        error.origin ||= 'upstream_codex';
+                        // A known provider failure may update account state, never replay a cancelled request.
+                        error.skipRetry = true; error.shouldSwitchCredential = false;
+                        aborted.providerFailure = error;
+                    }
+                    throw aborted;
+                }
+                if (!error.response?.status) {
+                    finishRequestAttempt(attempt, { status: 'error' });
+                    throw error;
+                }
+                // 上游 HTTP 错误：标记来源并读取脱敏后的上游错误，避免对外兜底成“2API 内部”。
+                error.origin = error.origin || 'upstream_codex';
+                const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+                finishRequestAttempt(attempt, {
+                    status: 'error',
+                    ...requestAttemptErrorFields(error, diagnostic),
+                    ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
+                });
+                applyNativeImageUpstreamCode(error, diagnostic);
+                await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image' });
                 throw error;
             }
-            // 上游 HTTP 错误：标记来源并读取脱敏后的上游错误，避免对外兜底成“2API 内部”。
-            error.origin = error.origin || 'upstream_codex';
-            const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
-            finishRequestAttempt(attempt, {
-                status: 'error',
-                ...requestAttemptErrorFields(error, diagnostic),
-                ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
-            });
-            applyNativeImageUpstreamCode(error, diagnostic);
-            await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image' });
-            throw error;
-        }
+        } catch (error) { reservation.reject(error); throw error; }
+        finally { reservation.release(); }
     }
 
     async prepareRequestBody(model, requestBody, stream, fingerprintIds = null) {
+        const policy = this.resolveFingerprintState(requestBody).policy || createCodexEgressPolicy(this.config, CONFIG);
+        const policyConfig = policy.config;
         requestBody = normalizeCodexPageContext(requestBody);
         // 明确会话维度：优先 OpenAI metadata，其次 Codex CLI client_metadata
         const sessionId = resolveCodexSessionId(requestBody);
@@ -1324,20 +1502,22 @@ export class CodexApiService {
         // 图片模型通过独立配置的辅助主模型调用 image_generation 工具。
         const isImageModel = isSupportedGptImageModel(upstreamModel) && upstreamModel !== 'gpt-image-2.5';
         const effectiveUpstreamModel = isImageModel
-            ? normalizeCodexImageHelperModel(resolveCodexImageHelperModel(CONFIG, this.config))
-            : resolveCodexOutboundModel(upstreamModel, this.config);
+            ? normalizeCodexImageHelperModel(resolveCodexImageHelperModel(policy.globalConfig, policyConfig))
+            : resolveCodexOutboundModel(upstreamModel, policyConfig);
 
         // 凭据级改写到 5.6 系列时，5.6 无 max 档位，降为 xhigh
-        const remapApplied = !isImageModel && resolveCodexModelRemap(upstreamModel, this.config) !== null;
+        const remapApplied = !isImageModel && resolveCodexModelRemap(upstreamModel, policyConfig) !== null;
         let cleanedBody = sanitizeCodexModelParameters(effectiveUpstreamModel, {...requestBody});
         let timeProxy = null;
         let timeAudit = { action: 'unbound' };
-        if (this.config.PROXY_ID) {
+        if (policyConfig.PROXY_ID) {
             try {
-                timeProxy = assertVerifiedCodexProxy(this.config);
-                const rewritten = rewriteProxyTimeContext(cleanedBody, timeProxy.geo.timezone);
-                cleanedBody = rewritten.body;
-                timeAudit = { ...rewritten.audit, proxyId: timeProxy.id };
+                timeProxy = assertVerifiedCodexProxy(policyConfig);
+                if (policy.timeContext === 'proxy') {
+                    const rewritten = rewriteProxyTimeContext(cleanedBody, timeProxy.geo.timezone);
+                    cleanedBody = rewritten.body;
+                    timeAudit = { ...rewritten.audit, proxyId: timeProxy.id };
+                } else timeAudit = { action: 'disabled', proxyId: timeProxy.id };
             } catch (error) {
                 requestContext.get('runtimeRequest')?.setMetadata?.({ proxyTimeContext: { action: 'rejected', code: error.code || 'PROXY_TIME_CONTEXT_FAILED' } });
                 throw error;
@@ -1408,9 +1588,9 @@ export class CodexApiService {
 
         const providedPromptCacheKey = getProvidedPromptCacheKey(requestBody);
         const explicitSessionScope = resolveCodexSessionScope(requestBody);
-        const providerScope = String(this.config.uuid || this.uuid || this.config.MODEL_PROVIDER || 'unknown-provider');
+        const providerScope = String(policyConfig.uuid || this.uuid || policyConfig.MODEL_PROVIDER || 'unknown-provider');
         const templateFingerprint = explicitSessionScope ? null : buildCodexTemplateFingerprint({
-            potluckApiKey: this.config.potluckApiKey || '',
+            potluckApiKey: policyConfig.potluckApiKey || '',
             model: effectiveUpstreamModel,
             upstreamBody: cleanedBody
         });
@@ -1474,7 +1654,7 @@ export class CodexApiService {
         // 指纹在缓存键确定后再落到 body，避免改写后的 client_metadata 影响模板缓存指纹；
         // 非 device 模式下 prompt_cache_key 与 session-id 取同一 ID（原生根会话不变量）。
         if (fingerprintIds) {
-            bindCodexFingerprintConversation(fingerprintIds, this.config, cache.id);
+            bindCodexFingerprintConversation(fingerprintIds, policyConfig, cache.id);
             if (fingerprintIds.sessionId) result.prompt_cache_key = fingerprintIds.sessionId;
             applyCodexFingerprintClientMetadata(result, fingerprintIds);
         }
@@ -1517,7 +1697,7 @@ export class CodexApiService {
                     await pluginManager.executeHook('onUpstreamRequestPrepared', {
                         requestId,
                         captureKeyHash: requestContext.get('captureKeyHash') || null,
-                        providerUuid: this.config.uuid || null,
+                        providerUuid: policyConfig.uuid || null,
                         workerId: process.env.RUNTIME_WORKER_ID || null,
                         model: effectiveUpstreamModel,
                         clientPromptCacheKey: providedPromptCacheKey || null,
@@ -1951,7 +2131,7 @@ export class CodexApiService {
     /**
      * 列出可用模型
      */
-    async getCodex62UltrafastModels() {
+    async getCodex62UltrafastModels(policy = createCodexEgressPolicy(this.config, CONFIG)) {
         try {
             await this.initialize();
         } catch {
@@ -1959,21 +2139,22 @@ export class CodexApiService {
         }
         if (!this.accessToken) return new Set();
         const cache = this.codex62Catalog;
-        if (cache?.token === this.accessToken && cache.accountId === this.accountId && cache.expires > Date.now()) {
+        const identityKey = policy.identity === 'fixed' ? policy.identityVersion : 'legacy';
+        if (cache?.token === this.accessToken && cache.accountId === this.accountId && cache.identityKey === identityKey && cache.expires > Date.now()) {
             return cache.result;
         }
 
-        const catalog = { token: this.accessToken, accountId: this.accountId, expires: Infinity };
+        const catalog = { token: this.accessToken, accountId: this.accountId, identityKey, expires: Infinity };
         this.codex62Catalog = catalog;
         catalog.result = (async () => {
             try {
-                const version = codexVersionForModel('gpt-6.2-astra', this.config.CODEX_VERSION || CODEX_VERSION);
+                const version = policy.identity === 'fixed' ? policy.identityVersion : codexVersionForModel('gpt-6.2-astra', policy.config.CODEX_VERSION || CODEX_VERSION);
                 const request = {
                     method: 'get',
                     url: `${this.baseUrl}/models`,
                     params: { client_version: version },
-                    headers: { ...this.buildUsageHeaders(), accept: 'application/json',
-                        'user-agent': defaultCodexUserAgent(version) },
+                    headers: { ...this.buildUsageHeaders(policy), accept: 'application/json',
+                        ...(policy.identity === 'fixed' ? {} : { 'user-agent': defaultCodexUserAgent(version) }) },
                     timeout: 5000
                 };
                 this._applySidecar(request);
@@ -2042,7 +2223,12 @@ export class CodexApiService {
         return `aic2a-${crypto.createHash('sha256').update(value).digest('hex').slice(0, 32)}`;
     }
 
-    buildUsageHeaders() {
+    buildUsageHeaders(policy = createCodexEgressPolicy(this.config, CONFIG)) {
+        if (policy.identity === 'fixed') {
+            const identity = this.resolveClientIdentity('', () => undefined, policy);
+            return { authorization: `Bearer ${this.accessToken}`, 'chatgpt-account-id': this.accountId,
+                'user-agent': identity.userAgent, originator: identity.originator, version: identity.version, accept: 'application/json' };
+        }
         return {
             'user-agent': String(this.config.CODEX_USER_AGENT || '').trim() || defaultCodexUserAgent(CODEX_VERSION),
             'originator': String(this.config.CODEX_ORIGINATOR || '').trim() || CODEX_DEFAULT_ORIGINATOR,

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 
-export const CODEX_FINGERPRINT_MODES = Object.freeze(['off', 'device', 'session', 'full']);
+export const CODEX_FINGERPRINT_MODES = Object.freeze(['off', 'device', 'session', 'mapped', 'full']);
 // 默认不改写；需要收敛的凭据显式选择模式（对齐 sub2api #5668 的 opt-in 结论）。
 export const DEFAULT_CODEX_FINGERPRINT_MODE = 'off';
 export const CODEX_FINGERPRINT_VERSION = 1;
@@ -67,12 +67,12 @@ function accountSeed(providerConfig = {}) {
     ).trim();
 }
 
-function rewriteJsonString(value, fields) {
+function rewriteJsonString(value, fields, replaceInvalid = false) {
     if (typeof value !== 'string' || !value.trim()) return value;
     try {
         return JSON.stringify({ ...JSON.parse(value), ...fields });
     } catch {
-        return value;
+        return replaceInvalid ? JSON.stringify(fields) : value;
     }
 }
 
@@ -85,7 +85,7 @@ function deleteHeaderCaseInsensitive(headers, name) {
 
 export function resolveCodexFingerprintMode(providerConfig = {}) {
     if (!isCodexOAuthProvider(providerConfig)) return 'off';
-    const configured = String(providerConfig.codexFingerprintMode || '').trim().toLowerCase();
+    const configured = String(providerConfig.session ?? providerConfig.codexFingerprintMode ?? '').trim().toLowerCase();
     return CODEX_FINGERPRINT_MODES.includes(configured) ? configured : DEFAULT_CODEX_FINGERPRINT_MODE;
 }
 
@@ -112,6 +112,13 @@ export function extractOriginalCodexWindowNumber(headers = {}, requestBody = {})
 
 function bindConversation(ids, seed, conversationKey) {
     const key = String(conversationKey || '').trim();
+    if (ids.mode === 'mapped') {
+        const sources = ids.mappedTurnSources;
+        const deriveTurn = source => stableUuidV7(
+            `aiclient2api:codex-turn:v${CODEX_FINGERPRINT_VERSION}:${seed}:${key}:${source}`, source);
+        if (sources.turn) ids.turnId = deriveTurn(sources.turn);
+        ids.rootTurnId = sources.root && sources.root !== sources.turn ? deriveTurn(sources.root) : ids.turnId;
+    }
     // 原生根会话 session_id == thread_id；full 模式整个账号只用一个会话。
     const threadId = ids.mode === 'full' || !key
         ? stableUuidV7(`aiclient2api:codex-session:v${CODEX_FINGERPRINT_VERSION}:${seed}`)
@@ -128,16 +135,24 @@ export function resolveCodexFingerprintIds({
     originalClientSessionId = '',
     originalTurnId = '',
     originalRootTurnId = '',
-    windowNumber = 0
+    windowNumber = 0,
+    businessKeyHash = ''
 } = {}) {
-    const mode = resolveCodexFingerprintMode(providerConfig);
-    if (mode === 'off') return null;
-    const seed = accountSeed(providerConfig);
-    if (!seed) return null;
+    const configuredMode = resolveCodexFingerprintMode(providerConfig);
+    const fixed = providerConfig.identity === 'fixed';
+    if (configuredMode === 'off' && !fixed) return null;
+    const mode = configuredMode === 'off' ? 'device' : configuredMode;
+    const account = accountSeed(providerConfig);
+    const seed = mode === 'mapped' ? `${account}:mapped:${businessKeyHash || 'anonymous'}` : account;
+    if (!account) {
+        if (fixed) throw Object.assign(new Error('Fixed Codex identity requires account identity'), { code: 'CODEX_IDENTITY_UNAVAILABLE', status: 503 });
+        return null;
+    }
 
-    const installationId = stableUuidV4(`aiclient2api:codex-installation:v${CODEX_FINGERPRINT_VERSION}:${seed}`);
+    const installationId = stableUuidV4(`aiclient2api:codex-installation:v${CODEX_FINGERPRINT_VERSION}:${account}`);
+    const identityVersion = fixed ? (providerConfig.identityVersion || '0.175.0') : null;
     if (mode === 'device') {
-        return { mode, version: CODEX_FINGERPRINT_VERSION, installationId, sessionId: null, threadId: null, turnId: null, windowId: null };
+        return { mode, identityVersion, version: CODEX_FINGERPRINT_VERSION, installationId, sessionId: null, threadId: null, turnId: null, windowId: null };
     }
 
     const deriveTurn = (sourceTurnId) => stableUuidV7(
@@ -151,6 +166,9 @@ export function resolveCodexFingerprintIds({
     const rootTurnId = sourceRootTurnId && sourceRootTurnId !== sourceTurnId ? deriveTurn(sourceRootTurnId) : turnId;
     const ids = {
         mode,
+        identityVersion,
+        mappedSeed: mode === 'mapped' ? seed : null,
+        ...(mode === 'mapped' ? { mappedTurnSources: { turn: sourceTurnId, root: sourceRootTurnId } } : {}),
         version: CODEX_FINGERPRINT_VERSION,
         installationId,
         turnId,
@@ -166,7 +184,7 @@ export function resolveCodexFingerprintIds({
 export function bindCodexFingerprintConversation(ids, providerConfig = {}, conversationKey = '') {
     if (!ids || ids.mode === 'device') return ids;
     if (!ids.conversationBound) {
-        bindConversation(ids, accountSeed(providerConfig), conversationKey);
+        bindConversation(ids, ids.mappedSeed || accountSeed(providerConfig), conversationKey);
     }
     return ids;
 }
@@ -182,7 +200,8 @@ export function applyCodexFingerprintHeaders(headers = {}, ids) {
     for (const name of rewrittenHeaderNames) {
         deleteHeaderCaseInsensitive(headers, name);
     }
-    // 原生 Codex 不以请求头发送 installation id，只放在 client_metadata 与 turn-metadata 中。
+    // 0.169 uses metadata only; 0.175 also sends the account installation ID on authenticated Responses.
+    if (ids.identityVersion === '0.175.0') headers['x-codex-installation-id'] = ids.installationId;
 
     const metadataFields = { installation_id: ids.installationId };
     if (ids.mode !== 'device') {
@@ -200,7 +219,7 @@ export function applyCodexFingerprintHeaders(headers = {}, ids) {
         });
     }
     if (Object.prototype.hasOwnProperty.call(headers, 'x-codex-turn-metadata')) {
-        headers['x-codex-turn-metadata'] = rewriteJsonString(headers['x-codex-turn-metadata'], metadataFields);
+        headers['x-codex-turn-metadata'] = rewriteJsonString(headers['x-codex-turn-metadata'], metadataFields, Boolean(ids.identityVersion));
     }
     return true;
 }
@@ -215,6 +234,10 @@ export function applyCodexFingerprintClientMetadata(requestBody = {}, ids) {
 
     const metadataFields = { installation_id: ids.installationId };
     if (ids.mode !== 'device') {
+        for (const [key, value] of Object.entries({ session_id: ids.sessionId, thread_id: ids.threadId,
+            turn_id: ids.turnId, root_turn_id: ids.rootTurnId, window_id: ids.windowId })) {
+            if (ids.mode === 'mapped' && Object.hasOwn(requestBody, key)) requestBody[key] = value;
+        }
         Object.assign(clientMetadata, {
             session_id: ids.sessionId,
             thread_id: ids.threadId,
@@ -232,7 +255,7 @@ export function applyCodexFingerprintClientMetadata(requestBody = {}, ids) {
         });
     }
     if (Object.prototype.hasOwnProperty.call(clientMetadata, 'x-codex-turn-metadata')) {
-        clientMetadata['x-codex-turn-metadata'] = rewriteJsonString(clientMetadata['x-codex-turn-metadata'], metadataFields);
+        clientMetadata['x-codex-turn-metadata'] = rewriteJsonString(clientMetadata['x-codex-turn-metadata'], metadataFields, Boolean(ids.identityVersion));
     }
     requestBody.client_metadata = clientMetadata;
     return true;

@@ -1,3 +1,4 @@
+import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary } from './codex-egress-ui.js';
 // 用量管理模块
 
 import { showToast, escapeHtml, getBaseProviderConfigs } from './utils.js';
@@ -1095,6 +1096,7 @@ function createProviderGroup(providerType, providerData) {
                 <span class="provider-name">${getProviderDisplayName(providerType)}</span>
                 <span class="instance-count">${t('usage.group.instances', { count: instances.length })}</span>
                 ${providerQuotaStack}
+                ${providerType === 'openai-codex-oauth' ? `<span class="codex-official-key-summary" title="${escapeHtml(t('usage.codex.officialKeyHelp'))}">${escapeHtml(formatOfficialKeySummary(providerData.officialKeyToday, t))}</span>` : ''}
                 <span class="success-count ${successCount === successTotal ? 'all-success' : ''}">${t('usage.group.success', { count: successCount, total: successTotal })}</span>
             </div>
             <div class="usage-group-actions">
@@ -1145,6 +1147,7 @@ function createInstanceUsageCard(instance, providerType) {
     const hasVisibleUsage = Boolean(instance.usage);
     card.className = `usage-instance-card ${instance.success || hasVisibleUsage ? 'success' : 'error'} collapsed`;
     card.setAttribute('data-uuid', instance.uuid);
+    if (providerType === 'openai-codex-oauth') card.classList.add('codex-usage-card');
 
     const usage = instance.usage || {};
     const accountUsageSummary = getAccountUsageSummary(providerType, instance);
@@ -1163,6 +1166,12 @@ function createInstanceUsageCard(instance, providerType) {
     const showCodexReset = providerType === 'openai-codex-oauth' && rateLimitResetCredits;
     const resetAvailableCount = getCodexResetAvailableCount(rateLimitResetCredits);
 
+    const resetTime = formatCodexDateTime(summary.resetAt);
+    const depletionLabel = providerType === 'openai-codex-oauth' ? chooseCodexDepletionLabel(instance.codexDepletion, t) : '';
+    const codexTiming = providerType === 'openai-codex-oauth' ? `<div class="codex-collapsed-timing">
+        ${resetTime !== '—' ? `<span>${escapeHtml(t('usage.codex.reset', { time: resetTime }))}</span>` : ''}
+        ${depletionLabel ? `<span title="${escapeHtml(t('usage.codex.forecastHelp'))}">${escapeHtml(depletionLabel)}</span>` : ''}
+    </div>` : '';
     // 使用后端返回的 planClass，如果缺失则兜底
     const planClass = summary.planClass || 'plan-default';
 
@@ -1184,6 +1193,7 @@ function createInstanceUsageCard(instance, providerType) {
                         : `${formatNumber(summary.totalUsed || 0)} / ${formatNumber(summary.totalLimit || 0)}`
                     }
                 </span>
+                ${codexTiming}
             </div>
             ` : (instance.error ? `<div class="collapsed-summary-row collapsed-summary-usage-row"><span class="collapsed-error">${t('common.error')}</span></div>` : '')}
         </div>

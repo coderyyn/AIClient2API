@@ -82,3 +82,19 @@ test.each([false, true])('disabled RPM leaves actual model sending unchanged (st
     expect(axios.request).toHaveBeenCalledTimes(1);
     expect(coordination._eval).not.toHaveBeenCalled();
 });
+
+test.each([
+    ['gpt-6-sol', 'gpt-6-luna', 'luna'],
+    ['gpt-image-2', 'gpt-6-luna', 'luna'],
+    ['gpt-image-2.6', 'gpt-image-2.6', 'nonLuna']
+])('send-time group uses the actual outbound model for %s', async (requested, outbound, group) => {
+    const { service, coordination } = setup(10);
+    Object.assign(service.config, { codexModelRemap: { 'gpt-6-sol': 'gpt-6-luna', 'gpt-6-luna': 'gpt-6-astra' },
+        CODEX_IMAGE_HELPER_MODEL: 'gpt-6-luna', lunaRpmLimit: 2, nonLunaRpmLimit: 1 });
+    axios.request.mockResolvedValue({ status: 200, data: requested === 'gpt-image-2.6'
+        ? { data: [{ b64_json: 'AA==' }] }
+        : 'data: {"type":"response.completed","response":{"output":[]}}\n\n' });
+    await service.generateContent(requested, { input: 'synthetic' });
+    expect(axios.request.mock.calls[0][0].data.model).toBe(outbound);
+    expect(coordination._eval.mock.calls[0][2].slice(4)).toEqual([group, String(group === 'luna' ? 2 : 1)]);
+});

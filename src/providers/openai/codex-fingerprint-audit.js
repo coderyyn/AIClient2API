@@ -24,11 +24,13 @@ function forwardAuditToControl(uuid, summary) {
     }
 }
 
-export function recordCodexFingerprintAudit(providerConfig = {}, ids = null, mode = 'off') {
+export function recordCodexFingerprintAudit(providerConfig = {}, ids = null, mode = 'off', policy = null) {
     const uuid = String(providerConfig.uuid || '').trim();
     if (!uuid) return null;
 
     const summary = {
+        ...(policy ? { identity: policy.identity, identityVersion: policy.identityVersion,
+            retryPolicy: policy.retryPolicy, session: policy.session } : {}),
         mode,
         version: ids?.version || providerConfig.codexFingerprintVersion || 1,
         rewritten: Boolean(ids),

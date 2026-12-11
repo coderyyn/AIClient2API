@@ -33,6 +33,8 @@ export function prepareNativeImageRequest(model, request) {
         if (typeof content === 'string') text.push(content);
         else if (Array.isArray(content)) content.forEach(visit);
     }
+    // Native /images/* has no prompt_cache_key field. The mapped policy applies
+    // its session/thread IDs to headers without inventing a body cache field.
     const body = { model, n: request._nativeImageCount || request.n || 1, prompt: request.prompt || text.join('\n\n') };
     if (!body.prompt) throw invalid('Image generation requires a prompt');
     for (const field of ['size', 'quality', 'complexity', 'background', 'output_format', 'output_compression', 'moderation', 'input_fidelity', 'partial_images', 'mask', 'style', 'svg', 'markup', 'frame_count', 'frame_duration_ms']) {
@@ -68,7 +70,18 @@ export function nativeImageChatResponse(response) {
     return { id: response.id, object: 'chat.completion', created: response.created_at, model: response.model,
         choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: response.usage };
 }
-export async function* streamNativeImages(client, config, model) {
+function structuredNativeImageError(event) {
+    if (!event || (!event.error && !['error', 'response.failed'].includes(event.type))) return null;
+    const source = (event.error && typeof event.error === 'object' ? event.error : null)
+        || event.response?.error || event;
+    const error = Object.fromEntries(['code', 'type', 'resets_at', 'resets_in_seconds']
+        .filter(key => source[key] !== undefined).map(key => [key, source[key]]));
+    error.message = source.message || event.message || 'Native image stream failed';
+    return Object.assign(new Error(error.message), { origin: 'upstream_codex', code: error.code,
+        response: { status: 502, data: { error } } });
+}
+
+export async function* streamNativeImages(client, config, model, { preserveStructuredErrors = false } = {}) {
     const response = await sendCapturedRequest(client, { ...config, data: { ...config.data, stream: true }, responseType: 'stream' });
     let buffer = '';
     const decoder = new StringDecoder('utf8');
@@ -90,6 +103,10 @@ export async function* streamNativeImages(client, config, model) {
             for (const line of lines) {
                 const event = parse(line.trim());
                 if (!event) continue;
+                if (preserveStructuredErrors) {
+                    const error = structuredNativeImageError(event);
+                    if (error) throw error;
+                }
                 if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502, origin: 'upstream_codex' });
                 if (event.type?.endsWith('.partial_image')) {
                     yield { type: 'response.image_generation_call.partial_image', partial_image_b64: event.b64_json || event.partial_image_b64, partial_image_index: event.partial_image_index, output_index: event.output_index || 0 };
@@ -104,6 +121,10 @@ export async function* streamNativeImages(client, config, model) {
         }
         if (buffer.trim()) {
             const event = parse(buffer.trim());
+            if (preserveStructuredErrors) {
+                const error = structuredNativeImageError(event);
+                if (error) throw error;
+            }
             if (event?.type?.endsWith('.completed')) {
                 completed = true;
                 if (event.b64_json || event.url) images.push(event);

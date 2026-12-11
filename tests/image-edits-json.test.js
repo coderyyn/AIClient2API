@@ -80,6 +80,26 @@ function succeed(model) {
 }
 
 describe('JSON edits through the public request handler and real Codex transport', () => {
+    test('strict policy refusal is returned without switching credentials', async () => {
+        service.config.retryPolicy = 'strict';
+        transport.mockResolvedValue({ status: 200, data: 'data: ' + JSON.stringify({ type: 'response.completed', response: {
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Synthetic safety refusal' }] }]
+        } }) + '\n\n' });
+        const { res } = await request(body());
+        expect(res.statusCode).toBe(400);
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+    });
+
+    test.each(['gpt-image-2', 'gpt-image-2.6'])('strict keeps the single 520 replay for %s', async model => {
+        service.config.retryPolicy = 'strict';
+        succeed(model);
+        transport.mockRejectedValueOnce(Object.assign(new Error('synthetic upstream'), { response: { status: 520 } }));
+        const { res } = await request(body(model));
+        expect(res.statusCode).toBe(200);
+        expect(transport).toHaveBeenCalledTimes(2);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+    });
     test.each(['/v1/images/edits', '/openai-codex-oauth/v1/images/edits'].flatMap(path =>
         ['gpt-image-2', 'gpt-image-2.6'].flatMap(model => [1, 2].map(count => [path, model, count]))
     ))('%s preserves %s reference order (%i images)', async (path, model, count) => {

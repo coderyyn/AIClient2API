@@ -11,7 +11,6 @@ import { createRequestHandler } from '../handlers/request-handler.js';
 import { discoverPlugins, getPluginManager } from '../core/plugin-manager.js';
 import { getTLSSidecar } from '../utils/tls-sidecar.js';
 import { HEALTH_CHECK } from '../utils/constants.js';
-import { startCodexPrewarmService } from './codex-prewarm-service.js';
 import { startUsageCacheAutoRefreshService } from './usage-cache-auto-refresh-service.js';
 import { startProviderRefreshRecoveryService } from './provider-refresh-recovery-service.js';
 import { AntigravityCooldownProbeService } from './antigravity-cooldown-probe-service.js';
@@ -157,7 +156,6 @@ const runtimeCoordination = createRuntimeCoordination();
 
 // 存储服务器实例，用于优雅关闭
 let serverInstance = null;
-let codexPrewarmService = null;
 let usageCacheAutoRefreshService = null;
 let providerRefreshRecoveryService = null;
 let antigravityCooldownProbeService = null;
@@ -419,12 +417,6 @@ async function stopBackgroundServices() {
             failures.push(failure);
         }
     };
-
-    await stopOne('Codex prewarm', async () => {
-        const service = codexPrewarmService;
-        codexPrewarmService = null;
-        await service?.stop();
-    });
 
     await stopOne('usage cache auto refresh', async () => {
         const service = usageCacheAutoRefreshService;
@@ -710,8 +702,6 @@ async function startServer() {
             ? event => process.send(event)
             : null
     });
-    if (startupShutdownGate.shouldAbort('Codex prewarm service startup')) return null;
-    codexPrewarmService = IS_EXECUTION_WORKER ? null : startCodexPrewarmService(CONFIG, getProviderPoolManager());
     if (startupShutdownGate.shouldAbort('usage cache auto refresh startup')) return null;
     usageCacheAutoRefreshService = IS_EXECUTION_WORKER ? null : startUsageCacheAutoRefreshService(CONFIG, getProviderPoolManager());
     if (startupShutdownGate.shouldAbort('UI management initialization')) return null;

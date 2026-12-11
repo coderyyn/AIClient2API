@@ -5,6 +5,8 @@ import { getRequestBody } from '../../utils/common.js';
 import { atomicWriteFile, withFileLock } from '../../utils/file-lock.js';
 import { captureStatus } from './capture-status.js';
 import { handleCaptureSessionRoute } from './capture-api.js';
+import { setOfficialKeyRequestStore } from '../../services/codex-official-key-scan.js';
+export { getOfficialKeyTodaySummary } from '../../services/codex-official-key-scan.js';
 export { setCaptureSessionController } from './capture-api.js';
 
 let auditStore = null;
@@ -86,6 +88,7 @@ export function setRawCaptureController(controller) {
 
 export function setGptRequestStore(store) {
     gptRequestStore = store;
+    setOfficialKeyRequestStore(store);
 }
 
 export function setGptDiagnosticsRunner(runner) {

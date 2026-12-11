@@ -101,9 +101,17 @@ export class ProviderWeightedQueue {
             if(entries.length){
                 const result=await this.call('pump',{ids:entries.map(w=>w.id),bootId:entries[0].bootId,random:Math.random(),skipDispatch:Date.now()<this.dispatchAfterAt});
                 if(result.retryAfterMs) this.dispatchAfterAt=Date.now()+result.retryAfterMs;
+                const terminals = Array.isArray(result.terminals) ? result.terminals : [];
+                const explicitIds = new Set(terminals.map(t => t.id));
+                for(const terminal of terminals) {
+                    const w=this.waiters.get(terminal.id);
+                    const outcome=['timeout','claim_expired','coordination_lost'].includes(terminal.outcome) ? terminal.outcome : 'coordination_lost';
+                    if(w) await w.finish(providerQueueError(outcome));
+                }
+                // Compatibility with an older coordinator result, which only distinguished expired IDs.
                 for(const id of Array.isArray(result.expiredIds) ? result.expiredIds : []) {
                     const w=this.waiters.get(id);
-                    if(w) await w.finish(providerQueueError('claim_expired'));
+                    if(w && !explicitIds.has(id)) await w.finish(providerQueueError('claim_expired'));
                 }
                 for(const grant of Array.isArray(result.grants) ? result.grants : []){
                     const w=this.waiters.get(grant.id);

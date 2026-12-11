@@ -1,0 +1,149 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
+import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
+import { providerRpmState } from '../src/runtime/provider-rpm.js';
+import requestContext from '../src/utils/context.js';
+import { closeProviderLeaseScope } from '../src/runtime/provider-lease-scope.js';
+import { initApiService, getProviderPoolManager, getApiServiceWithFallback } from '../src/services/service-manager.js';
+import { prepareMixedRequest } from '../src/services/gpt-mixed-routing.js';
+import { getServiceAdapter } from '../src/providers/adapter.js';
+import { ProviderWeightedQueue } from '../src/runtime/provider-weighted-queue.js';
+
+jest.mock('../src/providers/adapter.js', () => ({ getServiceAdapter: jest.fn(() => ({})),
+    getRegisteredProviders: () => ['openai-codex-oauth', 'openaiResponses-custom'], invalidateServiceAdapter: jest.fn(), serviceInstances: {} }));
+jest.mock('../src/utils/proxy-utils.js', () => ({ configureTLSSidecar: c => c, configureAxiosProxy: c => c, isTLSSidecarEnabledForProvider: () => false }));
+
+const type = 'openai-codex-oauth', official = 'openaiResponses-custom';
+const suite = process.env.RPM_TEST_REDIS_PORT ? describe : describe.skip;
+const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+suite('F group queue destinations on isolated Redis', () => {
+    let clients, workers, manager, config, stores;
+    const candidate = (group = 'luna', extra = {}) => ({ providerType: type, uuid: 'Test-1', concurrencyLimit: 3,
+        limitGroup: group, groupConcurrencyLimit: 1, ...extra });
+    beforeEach(async () => {
+        const epoch = 'group-queue-' + randomUUID();
+        clients = [0, 1].map(() => new RedisRespClient({ port: Number(process.env.RPM_TEST_REDIS_PORT) }));
+        workers = clients.map((redis, i) => new RedisLeaseCoordinator({ redis, epoch, providerRpmNamespace: `aiclient2api:${epoch}:rpm-shared`, workerId: `Test-${i}` }));
+        await Promise.all(workers.map(w => w.synchronize()));
+        await clients[0].command(['SET', workers[0].providerRpmNamespace + ':epoch', '0']);
+        stores = [];
+        config = { MODEL_PROVIDER: type, GPT_MIXED_ROUTING_ENABLED: true, providerFallbackChain: { [type]: [official] },
+            potluckKeyData: { id: 'Test-Key', routingMode: 'pool', queueTimeoutMs: 180 },
+            providerPools: { [type]: [{ uuid: 'Test-1', isHealthy: true, lastKnownCodexPlan: 'pro', codexAllowNonLuna: true,
+                concurrencyLimit: 3, lunaConcurrencyLimit: 1, nonLunaConcurrencyLimit: 1, lunaRpmLimit: 1, nonLunaRpmLimit: 1 },
+                { uuid: 'Test-2', isHealthy: true, isDisabled: true, lastKnownCodexPlan: 'pro' }],
+            [official]: [{ uuid: 'Test-Official', isHealthy: true, supportedModels: ['gpt-6-luna', 'gpt-6-sol'] }] } };
+        await initApiService(config, false, { persistenceEnabled: false });
+        manager = getProviderPoolManager(); manager.coordination = workers[0];
+        jest.spyOn(manager, '_filterCodexProvidersByTokenQuota').mockImplementation((_type, providers) => providers);
+        getServiceAdapter.mockClear();
+    });
+    afterEach(async () => {
+        await Promise.all(stores.map(store => closeProviderLeaseScope(store)));
+        clearTimeout(manager?.saveTimer); manager?.pendingSaves?.clear();
+        for (const w of workers) { w.providerQueue?.close(); for (const timer of w.renewTimers.values()) clearInterval(timer); }
+        const keys = await clients[0].command(['KEYS', workers[0].namespace + ':*']);
+        if (keys.length) await clients[0].command(['DEL', ...keys]);
+        await Promise.all(clients.map(client => client.close()));
+        jest.restoreAllMocks();
+    });
+    const route = async (routingMode, model) => {
+        config.potluckKeyData.routingMode = routingMode;
+        if (routingMode === 'fixed') config.potluckKeyData.fixedCredential = { providerType: type, uuid: 'Test-1' };
+        if (routingMode === 'restricted') config.potluckKeyData.restrictedCredentialUuids = ['Test-1', 'Test-2'];
+        const store = {}; stores.push(store);
+        return requestContext.run(store, async () => {
+            prepareMixedRequest(config, model, {}, '/v1/responses');
+            return getApiServiceWithFallback(config, model, { acquireSlot: true });
+        });
+    };
+    const controlledQueue = worker => {
+        worker.providerQueue = new ProviderWeightedQueue(worker);
+        jest.spyOn(worker.providerQueue, 'wake').mockImplementation(() => {});
+        return worker.providerQueue;
+    };
+    const enqueued = async queue => {
+        for (let i = 0; i < 100 && ![...queue.waiters.values()].some(w => w.enqueued); i++) await pause();
+        expect([...queue.waiters.values()].some(w => w.enqueued)).toBe(true);
+    };
+    test.each(['pool', 'fixed', 'restricted'].flatMap(mode => ['concurrency', 'rpm'].map(reason => [mode, reason])))
+    ('%s queues a full group (%s), times out without official Key fallback', async (mode, reason) => {
+        const group = mode === 'pool' ? 'luna' : 'nonLuna';
+        if (reason === 'concurrency') await workers[1].acquire([candidate(group)]);
+        else await providerRpmState(workers[1], type, 'Test-1', 0, true, { group, limit: 1 });
+        const queue = jest.spyOn(workers[0], 'acquireWeighted');
+        await expect(route(mode, group === 'luna' ? 'gpt-6-luna' : 'gpt-6-sol')).rejects.toMatchObject({
+            status: 429, code: 'PROVIDER_CONCURRENCY_EXHAUSTED', terminalProviderQueue: true, providerQueueOutcome: 'timeout' });
+        expect(queue).toHaveBeenCalledTimes(1);
+        expect(getServiceAdapter).not.toHaveBeenCalled();
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+    });
+    test.each(['concurrency', 'rpm'])('pool non-Luna group full (%s) selects official Key immediately without queueing', async reason => {
+        if (reason === 'concurrency') await workers[1].acquire([candidate('nonLuna')]);
+        else await providerRpmState(workers[1], type, 'Test-1', 0, true, { group: 'nonLuna', limit: 1 });
+        const queue = jest.spyOn(workers[0], 'acquireWeighted');
+        expect((await route('pool', 'gpt-6-sol')).actualProviderType).toBe(official);
+        expect(queue).not.toHaveBeenCalled();
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+    });
+    test('a wake rechecks both group and total capacity across workers', async () => {
+        const hold = await workers[0].acquire([candidate('luna', { concurrencyLimit: 1 })]);
+        const queue = controlledQueue(workers[1]);
+        const store = {}; stores.push(store);
+        const queued = requestContext.run(store, () => workers[1].acquireWeighted([candidate('nonLuna', { concurrencyLimit: 1 })], {}, { deadlineAt: Date.now() + 5000 }));
+        await enqueued(queue);
+        // Another worker occupies the waiting group while its total slot remains blocked.
+        const total = `${workers[0].namespace}:active:${type}:Test-1`;
+        await clients[0].command(['ZADD', total + ':nonLuna', String(Date.now() + 100000), 'synthetic-group-hold']);
+        await workers[0].release(hold.leaseId);
+        await queue.pump(); clearTimeout(queue.timer);
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(1);
+        expect((await workers[0].listProviderLeases({ providerUuid: 'Test-1' })).total).toBe(0);
+        await clients[0].command(['ZREM', total + ':nonLuna', 'synthetic-group-hold']);
+        await queue.pump();
+        const lease = await queued;
+        expect(await clients[0].command(['ZSCORE', total, lease.leaseId])).toBe(await clients[0].command(['ZSCORE', total + ':nonLuna', lease.leaseId]));
+        await workers[1].synchronize();
+        expect(workers[1].activeLeases.get(lease.leaseId).limitGroup).toBe('nonLuna');
+        expect(await clients[0].command(['ZSCORE', total, lease.leaseId])).toBe(await clients[0].command(['ZSCORE', total + ':nonLuna', lease.leaseId]));
+        await workers[1].release(lease.leaseId);
+    });
+    test('group RPM is rechecked by each pump, without consuming another permit', async () => {
+        const group = { group: 'luna', limit: 1 };
+        await providerRpmState(workers[0], type, 'Test-1', 0, true, group);
+        const queue = controlledQueue(workers[1]);
+        const store = {}; stores.push(store);
+        const queued = requestContext.run(store, () => workers[1].acquireWeighted([candidate('luna', { rpmLimit: 0, groupRpmLimit: 1 })], {}, { deadlineAt: Date.now() + 5000 }));
+        await enqueued(queue);
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(1);
+        const hash = createHash('sha256').update(type + ':Test-1').digest('hex');
+        await clients[0].command(['ZREMRANGEBYRANK', `${workers[0].providerRpmNamespace}:${hash}:luna:window`, '0', '-1']);
+        await clients[0].command(['SET', `${workers[0].providerRpmNamespace}:${hash}:luna:last-send`, '0']);
+        await queue.pump();
+        const lease = await queued;
+        expect((await providerRpmState(workers[0], type, 'Test-1', 0, false, group)).groupUsed).toBe(0);
+        await workers[1].release(lease.leaseId);
+    });
+    test('expired unclaimed grant removes the group member even after its lease hash expires', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        const id = 'synthetic-dead-grant';
+        const args = workers[1]._providerAcquireArgs([candidate()], {}, id);
+        await workers[1]._weightedQueueCall('enqueue', { id, keyId: 'Test-Dead', weight: 1, deadlineAt: Date.now() + 5000, maxWaiters: 1000, args });
+        await workers[0].release(hold.leaseId);
+        await workers[0]._weightedQueueCall('pump', { ids: [], random: 0.5 });
+        const root = `${workers[0].namespace}:weighted:${workers[0].bootId}:${type}`;
+        const total = `${workers[0].namespace}:active:${type}:Test-1`;
+        const item = JSON.parse(await clients[0].command(['HGET', root + ':meta', id]));
+        expect(await clients[0].command(['ZSCORE', total, id])).toBe(await clients[0].command(['ZSCORE', total + ':luna', id]));
+        item.claimUntil = 1;
+        await clients[0].command(['HSET', root + ':meta', id, JSON.stringify(item)]);
+        await clients[0].command(['ZADD', root + ':grants', '1', id]);
+        await clients[0].command(['DEL', workers[0].namespace + ':lease:' + id]);
+        await workers[0]._weightedQueueCall('pump', { ids: [], random: 0.5 });
+        expect(Number(await clients[0].command(['ZCARD', total]))).toBe(0);
+        expect(Number(await clients[0].command(['ZCARD', total + ':luna']))).toBe(0);
+        const terminal = await workers[1]._weightedQueueCall('pump', { ids: [id], skipDispatch: true });
+        expect(terminal.terminals).toEqual([{ id, outcome: 'claim_expired' }]);
+        expect(await clients[0].command(['KEYS', root + ':*'])).toEqual([]);
+    });
+});
