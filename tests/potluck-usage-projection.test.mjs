@@ -1,0 +1,321 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import Database from 'better-sqlite3';
+import { ProjectionMutationQueue } from '../src/runtime/projection-mutation-queue.js';
+
+const file = fileURLToPath(import.meta.url);
+const root = path.dirname(path.dirname(file));
+
+async function scenario(name, dir) {
+    process.chdir(dir);
+    mkdirSync('configs', { recursive: true });
+    Object.assign(process.env, {
+        USAGE_EVENT_DB_PATH: path.join(dir, 'usage.sqlite'), USAGE_PROJECTION_ENABLED: 'true',
+        USAGE_PROJECTION_PRODUCER_EPOCH: 'synthetic-stable-epoch', RUNTIME_WORKER_ROLE: 'control',
+        RUNTIME_MULTI_WORKER_ENABLED: 'true', RUNTIME_WORKER_ID: 'synthetic-control',
+        RUNTIME_DEPLOYMENT_EPOCH: `synthetic:${path.basename(dir)}`
+    });
+    const { initializeUsageProjectionCompatibility, usageProjectionDigest } = await import('../src/runtime/usage-projection-migration.js');
+    if (!existsSync(process.env.USAGE_EVENT_DB_PATH)) {
+        if (name === 'existing-baseline') writeFileSync('configs/api-potluck-keys.json', JSON.stringify({ keys: {
+            'synthetic-existing-key': { id: 'synthetic-existing-key', name: 'synthetic-existing', enabled: true,
+                dailyLimit: 100, monthlyUsdLimit: 0, totalTokens: 100, totalUsage: 7 }
+        } }));
+        const initial = new Database(process.env.USAGE_EVENT_DB_PATH);
+        const baselineHash = usageProjectionDigest({ synthetic: true });
+        let manifest = null;
+        if (name === 'quota-history' || name === 'existing-baseline') {
+            const cutoff = Date.now() - (name === 'quota-history' ? 3 * 24 * 60 * 60 * 1000 : 0);
+            manifest = {
+                producerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH, previousEpoch: 'synthetic-old',
+                cutoff: new Date(cutoff).toISOString(), baselineHash,
+                sourceFence: { streamHash: baselineHash, spoolHash: baselineHash, bridgeHash: baselineHash, admissionStopped: true, oldProducersStopped: true },
+                samples: [2, 1].map(seconds => ({ at: new Date(cutoff - seconds * 1000).toISOString(),
+                    baselineHash, writerStopped: true, flushComplete: true, inFlight: 0, pendingProjections: 0,
+                    durablePending: 0, spooled: 0, unacked: 0, redisPending: 0, persistenceBacklog: 0, runtimeSpooled: 0
+                }))
+            };
+        }
+        initializeUsageProjectionCompatibility(initial, {
+            producerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH, baselineHash, manifest, hasLegacyState: name === 'existing-baseline'
+        });
+        initial.close();
+    }
+    const { createRuntimeCoordination } = await import('../src/runtime/runtime-coordination.js');
+    const coordination = createRuntimeCoordination();
+    const { initApiService, getProviderPoolManager } = await import('../src/services/service-manager.js');
+    await initApiService({ providerPools: {}, MODEL_PROVIDER: 'openai-codex-oauth' }, false, { coordination, persistenceEnabled: false });
+    const { default: plugin } = await import('../src/plugins/api-potluck/index.js');
+    const keys = await import('../src/plugins/api-potluck/key-manager.js');
+    const { PluginManager } = await import('../src/core/plugin-manager.js');
+    await plugin.init({ API_POTLUCK_PERSIST_INTERVAL: 60_000, API_POTLUCK_MAX_DIRTY_AGE: 60_000 });
+    const existing = JSON.parse(readFileSync('configs/api-potluck-keys.json', 'utf8')).keys;
+    const id = Object.keys(existing)[0] || (await keys.createKey('synthetic-isolated', 100, { monthlyUsdLimit: 0 })).id;
+    const manager = new PluginManager();
+    plugin._enabled = true;
+    manager.plugins.set(plugin.name, plugin);
+    const db = plugin.usageProjection.store.db;
+    const day = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const reserve = request => coordination.reservePotluckDailyQuota(id, 100, day, request);
+    const makeEvent = (eventId, request, total, reservationId, hookName = 'onContentGenerated') => ({
+        eventId, hookName, usageProducerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH,
+        sourceWorkerId: 'synthetic-worker', createdAt: new Date().toISOString(), args: [{
+            requestId: request, _monitorRequestId: request, potluckApiKey: id,
+            potluckQuotaReservationId: reservationId, potluckQuotaMode: 'distributed-strict',
+            toProvider: 'openai-codex-oauth', model: 'synthetic-model',
+            _runtimeUsage: { prompt_tokens: total - 1, completion_tokens: 1, total_tokens: total },
+            response: { httpStatus: 200 }
+        }]
+    });
+    const project = (events, signal) => manager.executeUsageProjectionBatch(plugin.name, events, { signal });
+    const tokens = async () => (await keys.getKey(id)).totalTokens;
+    const quota = () => coordination.getPotluckDailyQuota(id, day);
+    let report;
+    try {
+        if (name === 'existing-baseline') {
+            assert.equal(await tokens(), 100);
+            const reservation = await reserve('synthetic-first-new-epoch');
+            assert.equal((await project([makeEvent('synthetic-first-new', 'synthetic-first-new-epoch', 3, reservation.reservationId)])).failed.length, 0);
+            assert.equal(await tokens(), 103);
+            assert.equal((await keys.getKey(id)).totalUsage, 8);
+            assert.equal((await project([makeEvent('synthetic-next-new', 'synthetic-first-new-epoch', 5, reservation.reservationId)])).failed.length, 0);
+            assert.equal(await tokens(), 105);
+            assert.equal((await keys.getKey(id)).totalUsage, 8);
+            report = { baseline: 100, firstNew: 103, maxDelta: 105, totalRequests: 8 };
+        } else if (name === 'fault-and-delta') {
+            const reservation = await reserve('synthetic-request');
+            const event = makeEvent('synthetic-first', 'synthetic-request', 3, reservation.reservationId);
+            const nativePrepare = db.prepare.bind(db);
+            let injected;
+            db.prepare = sql => {
+                if (sql.includes('INSERT INTO potluck_usage_counters')) {
+                    try { nativePrepare('SELECT * FROM synthetic_absent_table').get(); } catch (error) { injected = error; throw error; }
+                }
+                return nativePrepare(sql);
+            };
+            const failed = await project([event]);
+            assert.equal(failed.error, injected);
+            assert.equal(failed.error.code, 'SQLITE_ERROR');
+            assert.equal(failed.requiresRestart, true);
+            assert.equal(await tokens(), 0);
+            for (const table of ['potluck_usage_history', 'potluck_applied_events', 'potluck_usage_counters', 'potluck_request_watermarks', 'potluck_quota_receipts']) {
+                assert.equal(nativePrepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
+            }
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            db.prepare = nativePrepare;
+            assert.equal((await project([event])).failed.length, 0);
+            assert.equal(await tokens(), 3);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            assert.equal((await project([event, event])).failed.length, 0);
+            assert.equal(await tokens(), 3);
+            const completed = makeEvent('synthetic-completed', 'synthetic-request', 5, reservation.reservationId, 'onRequestCompleted');
+            assert.equal((await project([completed])).failed.length, 0);
+            assert.equal(await tokens(), 5);
+            assert.equal((await keys.getKey(id)).totalUsage, 1);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            assert.equal(JSON.parse(db.prepare('SELECT usage_json FROM potluck_request_watermarks').get().usage_json).totalTokens, 5);
+            report = { rollbackTokens: 0, replayTokens: 3, completedTokens: 5, admitted: 1 };
+        } else if (['fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize'].includes(name)) {
+            const reservation = await reserve('synthetic-phase-request');
+            const event = makeEvent('synthetic-phase', 'synthetic-phase-request', 3, reservation.reservationId);
+            const original = Object.assign(new Error(`synthetic ${name}`), { code: 'SYNTHETIC_PHASE' });
+            const nativeExec = db.exec.bind(db);
+            const publish = plugin.usageProjection.publish;
+            const finalize = plugin.usageProjection.finalize;
+            if (name.includes('commit')) db.exec = sql => {
+                if (sql === 'COMMIT') {
+                    if (name === 'fault-after-commit') nativeExec(sql);
+                    throw original;
+                }
+                return nativeExec(sql);
+            };
+            if (name === 'fault-publish') plugin.usageProjection.publish = () => { throw original; };
+            if (name === 'fault-finalize') plugin.usageProjection.finalize = async () => { throw original; };
+            const result = await project([event]);
+            assert.equal(result.error, original);
+            assert.equal(result.requiresRestart, true);
+            const committed = name !== 'fault-before-commit';
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, committed ? 1 : 0);
+            assert.equal(await tokens(), name === 'fault-finalize' ? 3 : 0);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            db.exec = nativeExec;
+            plugin.usageProjection.publish = publish;
+            plugin.usageProjection.finalize = finalize;
+            // Reconstructing a fatal worker is required in service. For this
+            // local assertion the next draft reloads the last committed counters.
+            assert.equal((await project([event])).failed.length, 0);
+            assert.equal(await tokens(), 3);
+            await keys.resetKeyTokenStats(id); // finish must have released the mutation lease.
+            assert.equal(await tokens(), 0);
+            report = { phase: name, committed, admitted: 1, replayTokens: 3, resetAfterFailure: 0 };
+        } else if (name === 'fault-ledger') {
+            const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
+            const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
+            const store = new UsageEventStore({ dbPath: process.env.USAGE_EVENT_DB_PATH });
+            const reservation = await reserve('synthetic-ledger-request');
+            const event = makeEvent('synthetic-ledger', 'synthetic-ledger-request', 3, reservation.reservationId);
+            let projector;
+            try {
+                await store.appendBatch([event]);
+                const originalComplete = store.completeProjections.bind(store);
+                const original = new Error('synthetic ledger ACK lost');
+                store.completeProjections = async () => { throw original; };
+                let fatals = 0;
+                projector = new RuntimeUsageProjector({ store,
+                    executeProjectionBatch: (...args) => manager.executeUsageProjectionBatch(...args),
+                    onFatalProjectionError(error) { fatals++; assert.equal(error, original); }
+                });
+                await projector.schedule();
+                assert.equal(fatals, 1);
+                assert.equal(await tokens(), 3);
+                assert.equal((await store.snapshot()).pending, 1);
+                await projector.close({ drain: false });
+                store.completeProjections = originalComplete;
+                projector = new RuntimeUsageProjector({ store,
+                    executeProjectionBatch: (...args) => manager.executeUsageProjectionBatch(...args)
+                });
+                await projector.schedule();
+                assert.equal(await tokens(), 3);
+                assert.equal((await store.snapshot()).pending, 0);
+                report = { fatalCalls: fatals, pendingBeforeReplay: 1, pendingAfterReplay: 0, tokens: 3 };
+            } finally { await projector?.close({ drain: false }); await store.close(); }
+        } else if (name === 'crash-before-publish') {
+            const reservation = await reserve('synthetic-crash-request');
+            const event = makeEvent('synthetic-crash', 'synthetic-crash-request', 3, reservation.reservationId);
+            // Only synthetic files inside the test tmpdir, never a real key.
+            writeFileSync(path.join(dir, 'synthetic-event.json'), JSON.stringify(event));
+            plugin.usageProjection.publish = () => process.exit(73);
+            await project([event]);
+            assert.fail('must exit after real SQL commit');
+        } else if (name === 'recover-before-publish') {
+            const event = JSON.parse(readFileSync(path.join(dir, 'synthetic-event.json'), 'utf8'));
+            assert.equal(await tokens(), 3, 'durable counters must restore stale JSON before replay');
+            // Durable receipt proves the already committed settlement even if Redis disappears.
+            coordination.settlePotluckDailyQuota = () => { assert.fail('committed quota receipt must avoid another settlement'); };
+            assert.equal((await project([event])).failed.length, 0);
+            const next = makeEvent('synthetic-crash-next', 'synthetic-crash-request', 5, event.args[0].potluckQuotaReservationId);
+            assert.equal((await project([next])).failed.length, 0);
+            assert.equal(await tokens(), 5);
+            assert.equal((await keys.getKey(id)).totalUsage, 1);
+            report = { restoredBeforeReplay: 3, nextEventTokens: 5, requests: 1 };
+        } else if (name === 'quota-history') {
+            const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+            const yesterdayDay = new Date(yesterday.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const historical = makeEvent('synthetic-history', 'synthetic-history-request', 3, `${yesterdayDay}:synthetic-expired`);
+            historical.createdAt = yesterday.toISOString();
+            assert.equal((await project([historical])).failed.length, 0);
+            assert.equal((await project([historical])).failed.length, 0);
+            assert.equal(await tokens(), 3);
+            assert.equal((await keys.getKey(id)).todayUsage, 0);
+            assert.equal((await keys.getKey(id)).todayTotalTokens, 0);
+            assert.deepEqual(await quota(), { admitted: 0, reserved: 0 });
+            assert.equal(db.prepare('SELECT status FROM potluck_quota_receipts').get().status, 'expired-history');
+            const unknown = makeEvent('synthetic-old-format-missing', 'synthetic-unknown-request', 5, 'synthetic-old-opaque-reservation');
+            unknown.createdAt = yesterday.toISOString();
+            assert.equal((await project([unknown])).error.code, 'POTLUCK_QUOTA_RESERVATION_MISSING');
+            const reservation = await reserve('synthetic-legacy-request');
+            const oldId = 'synthetic-legacy-opaque';
+            await coordination.redis.command(['RENAME', `${coordination.namespace}:potluck:reservation:${reservation.reservationId}`, `${coordination.namespace}:potluck:reservation:${oldId}`]);
+            assert.equal((await project([makeEvent('synthetic-legacy-present', 'synthetic-legacy-request', 2, oldId)])).failed.length, 0);
+            assert.equal(await tokens(), 5);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            report = { historicalTodayUsage: 0, historicalTodayTokens: 0, expired: 'expired-history', unknownLegacy: 'pending', liveLegacy: 'settled' };
+        } else if (name === 'cancel-prepare') {
+            const reservation = await reserve('synthetic-cancel-request');
+            const event = makeEvent('synthetic-cancel', 'synthetic-cancel-request', 3, reservation.reservationId);
+            const controller = new AbortController();
+            await coordination.redis.command(['CLIENT', 'PAUSE', '250', 'ALL']);
+            const projecting = project([event], controller.signal);
+            setTimeout(() => controller.abort(new Error('synthetic prepare cancelled')), 20);
+            const result = await projecting;
+            assert.equal(result.error, controller.signal.reason);
+            assert.equal(result.retryable, true);
+            assert.equal(await tokens(), 0);
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, 0);
+            await keys.resetKeyTokenStats(id);
+            assert.equal((await project([event])).failed.length, 0);
+            assert.equal(await tokens(), 3);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            report = { cancelledBeforeSql: true, successorReset: true, replayTokens: 3, admitted: 1 };
+        } else if (name === 'reset-and-missing') {
+            const reservation = await reserve('synthetic-reset-request');
+            const event = makeEvent('synthetic-reset-first', 'synthetic-reset-request', 3, reservation.reservationId);
+            await coordination.redis.command(['CLIENT', 'PAUSE', '250', 'ALL']);
+            const start = performance.now();
+            const phases = [];
+            const nativeExec = db.exec.bind(db);
+            db.exec = sql => { phases.push({ sql, ms: performance.now() - start }); return nativeExec(sql); };
+            const projection = project([event]);
+            await new Promise(resolve => setTimeout(resolve, 20));
+            let resetReturned = false;
+            const resetting = keys.resetKeyTokenStats(id).then(() => { resetReturned = true; });
+            await new Promise(resolve => setTimeout(resolve, 20));
+            assert.equal(resetReturned, false);
+            assert.equal((await projection).failed.length, 0);
+            await resetting;
+            assert.equal(await tokens(), 0);
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_request_watermarks').get().n, 1);
+            assert.ok(db.prepare('SELECT 1 FROM potluck_applied_events WHERE event_id=?').get(event.eventId));
+            assert.equal((await project([makeEvent('synthetic-reset-next', 'synthetic-reset-request', 5, reservation.reservationId)])).failed.length, 0);
+            assert.equal(await tokens(), 2, 'reset retains max watermark; only new delta applies');
+            const missing = makeEvent('synthetic-missing', 'synthetic-missing-request', 7, `${day}:synthetic-absent`);
+            const result = await project([missing]);
+            assert.equal(result.error.code, 'POTLUCK_QUOTA_RESERVATION_MISSING');
+            assert.equal(await tokens(), 2);
+            assert.equal(db.prepare('SELECT 1 FROM potluck_applied_events WHERE event_id=?').get(missing.eventId), undefined);
+            report = { phases, resetTokens: 0, deltaAfterReset: 2, missing: result.error.code };
+        } else throw new Error('Unknown scenario');
+    } finally {
+        await plugin.destroy();
+        getProviderPoolManager()?.shutdownRefreshQueue();
+        await coordination.redis.close();
+    }
+    console.log(`RESULT ${JSON.stringify(report)}`);
+}
+
+if (process.argv[2] === '--scenario') {
+    await scenario(process.argv[3], process.argv[4]);
+} else {
+    const available = Boolean(process.env.REDIS_URL);
+    function run(name, dir, expected = 0) {
+        const result = spawnSync(process.execPath, [file, '--scenario', name, dir], {
+            cwd: root, env: process.env, encoding: 'utf8', timeout: 20_000
+        });
+        assert.equal(result.status, expected, `${name}: ${result.stderr}\n${result.stdout}`);
+        const line = result.stdout.split('\n').find(value => value.startsWith('RESULT '));
+        return line ? JSON.parse(line.slice(7)) : null;
+    }
+    test('cancelled queue waiter cannot let its successor overtake the active lease', async () => {
+        const queue = new ProjectionMutationQueue();
+        const first = await queue.acquire();
+        const abort = new AbortController();
+        const second = queue.acquire(abort.signal);
+        abort.abort(new Error('synthetic queued cancellation'));
+        await assert.rejects(second, error => error === abort.signal.reason);
+        let thirdRan = false;
+        const third = queue.run(() => { thirdRan = true; });
+        await Promise.resolve(); await Promise.resolve();
+        assert.equal(thirdRan, false);
+        first(); first();
+        await third;
+        assert.equal(thirdRan, true);
+    });
+    for (const name of ['existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
+        test(`real Potluck + SQLite + Redis: ${name}`, { skip: !available }, t => {
+            const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
+            t.after(() => rmSync(dir, { recursive: true }));
+            assert.ok(run(name, dir));
+        });
+    }
+    test('real process crash after SQL commit restores counters and request max before JSON/publish', { skip: !available }, t => {
+        const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
+        t.after(() => rmSync(dir, { recursive: true }));
+        run('crash-before-publish', dir, 73);
+        assert.deepEqual(run('recover-before-publish', dir), { restoredBeforeReplay: 3, nextEventTokens: 5, requests: 1 });
+    });
+}

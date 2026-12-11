@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { ProjectionWriteStore } from '../../runtime/projection-write-store.js';
+import { assertUsageProjectionCompatibility, USAGE_COUNTER_FIELDS } from '../../runtime/usage-projection-migration.js';
 
 let database = null;
 let databasePath = null;
@@ -20,6 +22,11 @@ function getDatabase() {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     database = new Database(target);
     databasePath = target;
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        try { assertUsageProjectionCompatibility(database, process.env.USAGE_PROJECTION_PRODUCER_EPOCH); }
+        catch (error) { database.close(); database = null; databasePath = null; throw error; }
+    }
+    try {
     database.pragma('journal_mode = WAL');
     database.pragma('synchronous = NORMAL');
     database.pragma('busy_timeout = 5000');
@@ -74,8 +81,72 @@ function getDatabase() {
         CREATE INDEX IF NOT EXISTS potluck_request_rate_bucket_idx
             ON potluck_request_rate_buckets (key_ref, bucket_start);
         INSERT OR IGNORE INTO potluck_usage_write_metrics (singleton) VALUES (1);
+        CREATE TABLE IF NOT EXISTS potluck_usage_counters (
+            key_ref TEXT PRIMARY KEY, counters_json TEXT NOT NULL, revision INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS potluck_request_watermarks (
+            key_ref TEXT NOT NULL, request_ref TEXT NOT NULL, usage_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL, PRIMARY KEY(key_ref,request_ref)
+        );
+        CREATE TABLE IF NOT EXISTS potluck_quota_receipts (
+            reservation_ref TEXT PRIMARY KEY, event_id TEXT NOT NULL,
+            status TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
     `);
+    } catch (error) {
+        database.close(); database = null; databasePath = null; throw error;
+    }
     return database;
+}
+
+export function getPotluckProjectionStore() {
+    return new ProjectionWriteStore(getDatabase(), { initialized: true });
+}
+
+export function loadPotluckCounters(apiKey) {
+    const row = getDatabase().prepare('SELECT counters_json,revision FROM potluck_usage_counters WHERE key_ref=?').get(keyRef(apiKey));
+    return row ? { counters: JSON.parse(row.counters_json), revision: row.revision } : null;
+}
+
+export function savePotluckCounters(apiKey, keyData, revision) {
+    const counters = Object.fromEntries(USAGE_COUNTER_FIELDS.filter(field => Object.hasOwn(keyData, field)).map(field => [field, keyData[field]]));
+    getDatabase().prepare(`INSERT INTO potluck_usage_counters(key_ref,counters_json,revision) VALUES (?,?,?)
+        ON CONFLICT(key_ref) DO UPDATE SET counters_json=excluded.counters_json,revision=excluded.revision`
+    ).run(keyRef(apiKey), JSON.stringify(counters), revision);
+}
+
+function requestRef(requestId) {
+    return crypto.createHash('sha256').update(`${process.env.USAGE_PROJECTION_PRODUCER_EPOCH}\0${requestId}`).digest('hex');
+}
+
+export function loadPotluckWatermark(apiKey, requestId) {
+    const row = getDatabase().prepare('SELECT usage_json FROM potluck_request_watermarks WHERE key_ref=? AND request_ref=?')
+        .get(keyRef(apiKey), requestRef(requestId));
+    return row ? JSON.parse(row.usage_json) : null;
+}
+
+export function savePotluckWatermark(apiKey, requestId, usage, timestamp) {
+    getDatabase().prepare(`INSERT INTO potluck_request_watermarks(key_ref,request_ref,usage_json,updated_at) VALUES (?,?,?,?)
+        ON CONFLICT(key_ref,request_ref) DO UPDATE SET usage_json=excluded.usage_json,updated_at=excluded.updated_at`
+    ).run(keyRef(apiKey), requestRef(requestId), JSON.stringify(usage), timestamp);
+}
+
+export function recordPotluckProjectionMarker(apiKey, eventId) {
+    getDatabase().prepare('INSERT INTO potluck_applied_events(event_id,key_ref) VALUES (?,?)').run(eventId, keyRef(apiKey));
+}
+
+function reservationRef(reservationId) {
+    return crypto.createHash('sha256').update(String(reservationId)).digest('hex');
+}
+
+export function loadPotluckQuotaReceipt(reservationId) {
+    return getDatabase().prepare('SELECT status FROM potluck_quota_receipts WHERE reservation_ref=?').get(reservationRef(reservationId));
+}
+
+export function savePotluckQuotaReceipt(reservationId, eventId, status, timestamp) {
+    getDatabase().prepare(`INSERT INTO potluck_quota_receipts(reservation_ref,event_id,status,updated_at) VALUES (?,?,?,?)
+        ON CONFLICT(reservation_ref) DO UPDATE SET event_id=excluded.event_id,status=excluded.status,updated_at=excluded.updated_at`
+    ).run(reservationRef(reservationId), eventId, status === 'already-settled' ? 'settled' : status, timestamp);
 }
 
 function getUsageEventStatements() {

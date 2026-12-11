@@ -1,7 +1,6 @@
-# Usage projection 专用协议（第一阶段，禁止据此发布）
+# Usage projection 专用协议（本地接入阶段，禁止据此发布）
 
-本阶段仅提供可选协议、同步事务 runner 和 projector 生命周期基础。
-`api-potluck`、`model-usage-stats`、`request-audit` 仍走旧 hook；没有修复完整业务链的互锁或计量一致性，不满足发布条件。
+协议基础与 `api-potluck` 本地接入由 `USAGE_PROJECTION_ENABLED=true` 门控；需要预先初始化兼容 metadata 和稳定业务 epoch（见 usage-projection-migration.md）。`model-usage-stats`、`request-audit` 仍走旧 hook。单插件接入与小链路不能证明完整业务一致性，不满足发布条件。
 
 ## 下一阶段接入契约
 
@@ -39,6 +38,8 @@ drain 的超时仅结束调用方等待，底层任务直到实际退出仍被�
 
 ## 未完成项
 
-下一阶段须实现 potluck/modelstats 的草稿、幂等 prepare、durable counters/watermarks、reset/persist 语义；再处理 maintenance 并发与完整 Linux 多 worker 验收。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
+Potluck 已有隔离草稿、幂等 quota prepare/receipt、durable counters/request watermark 与 reset/persist 插件队列。Modelstats 的草稿、reset/persist 原子性仍待接入；maintenance 并发、完整 Linux 多 worker、最终回滚导出工具也未完成。request-audit 的物理幂等仍是既有边界，本阶段未新增 JSONL intent 或重构 audit 持久化。
+
+Potluck 的 BEGIN 到 COMMIT/publish 同步完成，Redis settle/release 在 prepare，月金额发布在 finalize；quota missing 当日/旧格式不视为已结算，保留 pending 和明确错误。带日期 reservation 的已过期历史事件仅在事件账期与 reservation 日期相同且早于今天时分类 expired-history，不补今天 quota。旧 UUID reservation 在 Redis 尚留存时兼容，过期且无法核实则保留 pending。重复 event marker 仍从 durable counters 恢复并继续 finalize；同 request 的多个事件使用持久 max watermark 补差额。token reset 保留 request watermark，只计后续新增差额，不承诺清除已接受未投影事件。
 
 协议单测：`node --test tests/usage-projection-protocol.test.mjs`，需要真实 `better-sqlite3` binding。synthetic 插件只证明协议反例，不是完整 Linux hooks 验收。

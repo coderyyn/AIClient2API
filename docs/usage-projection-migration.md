@@ -1,6 +1,6 @@
 # Usage projection 首升级与回滚契约（准备阶段，禁止据此发布）
 
-本提交仅增加离线迁移门禁和 bridge producer epoch。两个业务插件尚未接入新 projection，工具不执行生产迁移，也不代表计量修复完成。
+本地实现包含离线迁移门禁、bridge producer epoch 与受门控的 Potluck 接入；modelstats 尚未接入新 projection，工具不执行生产迁移，也不代表整体计量修复完成。
 
 ## 首升级边界
 
@@ -10,7 +10,7 @@
 
 业务 epoch 的权威是计量库 compatibility manifest，环境变量只是启动分发载体，必须匹配持久值。普通 worker/master 重启与普通发布均复用同一持久值；只有受控迁移才切换。`RUNTIME_DEPLOYMENT_EPOCH` 仍用于 Redis coordination/stream namespace 与原 stable eventId，每次发布可以变化，绝不能当作业务 epoch。
 
-当前启动校验由 `USAGE_PROJECTION_ENABLED=true` 门控：master 在创建 single/multi worker 前只读持久 epoch 并通过 child env 传播，api-server 在任何配置/插件迁移前再次校验。缺环境变量时只允许从既有持久权威读取；显式错配、未初始化库、exported 库均拒绝。此门控尚不启用业务插件，不能据此发布。首次新库 compatibility 初始化须显式完成，不能因普通进程启动自动更换业务 epoch。
+当前启动校验由 `USAGE_PROJECTION_ENABLED=true` 门控：master 在创建 single/multi worker 前只读持久 epoch 并通过 child env 传播，api-server 在任何配置/插件迁移前再次校验。缺环境变量时只允许从既有持久权威读取；显式错配、未初始化库、exported 库均拒绝。此门控启用 control/standalone Potluck 新协议，但 modelstats 仍是旧 hook，不能据此发布。首次新库 compatibility 初始化须显式完成，不能因普通进程启动自动更换业务 epoch。
 
 `RuntimeHookBridge` 在新生成 envelope 上写显式 `usageProducerEpoch`；没有环境 epoch 时写 null。原有 durable replay/spool 的 envelope 不被迁移工具重写。
 
@@ -39,4 +39,8 @@ baseline 只包含按 key hash 索引的计量标量白名单和 model 全局 su
 
 ## 验证范围
 
-`node --test tests/usage-projection-migration.test.mjs` 使用真实 SQLite，验证迁移门禁与 bridge 身份。其简化旧表 fixture 仅验证触发器，不是完整插件计量、真实旧版管理 reset 或跨连接 overlap 验收。完整 hooks + Redis、首次 delta、同 epoch 持久水位、管理 reset、崩溃恢复、最终导出均仍待接入后验证。
+`node --test tests/usage-projection-migration.test.mjs` 使用真实 SQLite，验证迁移门禁与 bridge 身份。其简化旧表 fixture 仅验证触发器，尚未做真实旧版插件的返升验收。
+
+`REDIS_URL=<专用Redis> node --test tests/potluck-usage-projection.test.mjs` 使用真实 Potluck、SQLite binding、Redis/Lua 和短时子进程，覆盖已有累计基准、同 request delta、部分 SQL/COMMIT 前后/publish/finalize/ledger ACK 故障、COMMIT 后实际进程退出恢复、reset 保留水位、prepare 取消、quota missing/历史/旧 reservation 格式。没有 REDIS_URL 时这些集成样本明确 skip。完整三个插件的单事件管理路由 overlap 另有本轮隔离证据；modelstats 尚未事务改造，不能视为整体通过。
+
+最终计量导出、真实旧版增量/reset 返升拒绝、全部 reset 的规模上界、双插件完整崩溃恢复和多 worker/maintenance 验收仍未完成。新库显式初始化 API 可首次生成并持久保存随机业务 epoch；普通启动只读既有值，不自动初始化未迁移库。

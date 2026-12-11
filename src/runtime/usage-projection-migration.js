@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const COMPAT_TABLE = 'usage_projection_compat';
 const LEGACY_TABLES = [
@@ -135,13 +135,17 @@ function assertLedgerDrained(db) {
 
 /** Offline import only. This does not reconstruct historical request watermarks. */
 export function initializeUsageProjectionCompatibility(db, { producerEpoch, manifest = null, baselineHash, hasLegacyState = false }) {
-    if (!EPOCH.test(producerEpoch || '') || !DIGEST.test(baselineHash || '')) throw migrationError('epoch or baseline invalid');
     const existing = readUsageProjectionCompatibility(db);
-    if (existing) return assertUsageProjectionCompatibility(db, producerEpoch);
-    const legacy = hasLegacyState || [...LEGACY_TABLES, 'runtime_usage_event_dedupe', 'runtime_usage_events'].some(table => tableExists(db, table)
+    if (existing) return assertUsageProjectionCompatibility(db, producerEpoch || existing.producer_epoch);
+    const legacy = hasLegacyState || [...LEGACY_TABLES, 'runtime_usage_event_dedupe', 'runtime_usage_events',
+        'potluck_usage_counters', 'potluck_request_watermarks', 'potluck_quota_receipts'].some(table => tableExists(db, table)
         && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
     const accepted = manifest ? prepareUsageProjectionManifest(manifest) : null;
     if (legacy && !accepted) throw migrationError('existing usage requires a drained epoch-fence manifest');
+    // Only an explicit fresh initialization can generate an epoch. Ordinary
+    // authority lookups never initialize, and existing metadata always wins.
+    producerEpoch ||= accepted?.producerEpoch || `usage-${randomUUID()}`;
+    if (!EPOCH.test(producerEpoch) || !DIGEST.test(baselineHash || '')) throw migrationError('epoch or baseline invalid');
     if (accepted && (accepted.producerEpoch !== producerEpoch || accepted.baselineHash !== baselineHash)) {
         throw migrationError('manifest does not match input baseline or producer epoch');
     }

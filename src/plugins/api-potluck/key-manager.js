@@ -13,6 +13,14 @@ import {
     loadUsageTotals,
     persistUsageHistory,
     persistUsageHistoryEvent,
+    loadPotluckCounters,
+    savePotluckCounters,
+    loadPotluckWatermark,
+    savePotluckWatermark,
+    recordPotluckProjectionMarker,
+    recordRequestRateEvent,
+    getPotluckProjectionStore,
+    savePotluckQuotaReceipt,
     deleteUsageHistory
 } from './usage-history-store.js';
 import { promises as fs } from 'fs';
@@ -21,6 +29,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { RateManager } from '../../utils/rate-tracker.js';
+import { ProjectionMutationQueue } from '../../runtime/projection-mutation-queue.js';
 import { loadRequestRateSnapshot } from './usage-history-store.js';
 import { getBeijingDateString } from '../../utils/common.js';
 import { hashSecret, sanitizeProviderName } from '../request-audit/audit-event.js';
@@ -114,7 +123,8 @@ let lastPersistedKeyConfigSnapshot = { version: 0, records: [] };
 let persistPromise = null;
 let retryNotBefore = 0;
 
-const rateManager = new RateManager(60);
+let rateManager = new RateManager(60);
+export const potluckMutationQueue = new ProjectionMutationQueue();
 
 export function setKeyStoreSyncPublisher(publisher, options = {}) {
     keyStoreSyncPublisher = typeof publisher === 'function' ? publisher : null;
@@ -1702,6 +1712,7 @@ function ensureLoaded() {
                 try {
                     return loadUsageHistory(apiKey);
                 } catch (error) {
+                    if (process.env.USAGE_PROJECTION_ENABLED === 'true') throw error;
                     if (!usageStoreUnavailable) {
                         usageStoreUnavailable = true;
                         logger.warn('[API Potluck] Usage history store unavailable; using embedded key history:', error.message);
@@ -1713,6 +1724,7 @@ function ensureLoaded() {
                 try {
                     return loadUsageTotals(apiKey);
                 } catch (error) {
+                    if (process.env.USAGE_PROJECTION_ENABLED === 'true') throw error;
                     if (!usageStoreUnavailable) {
                         usageStoreUnavailable = true;
                         logger.warn('[API Potluck] Usage totals store unavailable; using embedded key totals:', error.message);
@@ -1761,12 +1773,17 @@ function ensureLoaded() {
                 } else if (Object.keys(keyData.totalModels || {}).length === 0) {
                     keyData.totalModels = collectModelsFromUsageHistory(keyData.usageHistory || {});
                 }
+                if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+                    const durable = loadPotluckCounters(apiKey);
+                    if (durable) { Object.assign(keyData, durable.counters); markDirty(); }
+                }
             }
         } else {
             keyStore = { keys: {} };
             syncWriteToFile();
         }
     } catch (error) {
+        if (process.env.USAGE_PROJECTION_ENABLED === 'true') { keyStore = null; throw error; }
         logger.error('[API Potluck] Failed to load key store:', error.message);
         keyStore = { keys: {} };
     }
@@ -1866,6 +1883,11 @@ function syncWriteToFile() {
  * 异步持久化。每次调度最多写一个快照，避免持续流量下形成无界全量写循环。
  */
 async function persistIfDirty() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return potluckMutationQueue.run(() => persistIfDirtyUnlocked());
+    return persistIfDirtyUnlocked();
+}
+
+async function persistIfDirtyUnlocked() {
     if (persistPromise) return persistPromise;
     if (!isDirty || keyStore === null) return true;
 
@@ -2242,6 +2264,7 @@ export async function updateKeyLimit(keyId, newLimit, { monthlyUsdLimit } = {}) 
  * 重置 Key 的当天调用次数
  */
 export async function resetKeyUsage(keyId) {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return resetPotluckProjectionUsage('daily', keyId);
     ensureLoaded();
     if (!keyStore.keys[keyId]) return null;
     keyStore.keys[keyId].todayUsage = 0;
@@ -2263,6 +2286,7 @@ export async function resetKeyUsage(keyId) {
  * 重置单个 Key 的 Token 统计（保留调用次数）
  */
 export async function resetKeyTokenStats(keyId) {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return resetPotluckProjectionUsage('tokens', keyId);
     ensureLoaded();
     const keyData = keyStore.keys[keyId];
     if (!keyData) return null;
@@ -2295,6 +2319,7 @@ export async function resetKeyTokenStats(keyId) {
  * 重置所有 Key 的 Token 统计（保留调用次数）
  */
 export async function resetAllTokenStats() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return resetPotluckProjectionUsage('all');
     ensureLoaded();
     let updated = 0;
 
@@ -2504,80 +2529,8 @@ function hasBillableUsage(usage = {}) {
         || toNumber(usage.totalTokens) > 0;
 }
 
-/**
- * 增加 API Key 的使用量
- * @param {string} apiKey - API Key ID
- * @param {string} pName - 提供商名称
- * @param {string} mName - 模型名称
- * @param {Object} usage - 用量数据
- * @param {string} [requestId] - 请求 ID，用于防止重复统计速率
- */
-export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown', usage = {}, requestId = null, context = {}) {
-    ensureLoaded();
-    const storedKeyData = keyStore.keys[apiKey];
-    if (!storedKeyData) return { usageRecordingStatus: 'missing-key', persistencePending: false };
-    const runtimeEventId = context.runtimeEventId || null;
-    if (runtimeEventId && hasAppliedUsageEvent(runtimeEventId)) {
-        return {
-            ...storedKeyData,
-            usedBonus: false,
-            usageRecordingStatus: 'deduplicated-event',
-            persistencePending: isDirty
-        };
-    }
-    const today = getTodayDateString();
-    const keyData = runtimeEventId
-        ? {
-            ...storedKeyData,
-            usageHistory: {
-                ...(storedKeyData.usageHistory || {}),
-                ...(storedKeyData.usageHistory?.[today]
-                    ? { [today]: structuredClone(storedKeyData.usageHistory[today]) }
-                    : {})
-            },
-            totalModels: structuredClone(storedKeyData.totalModels || {})
-        }
-        : storedKeyData;
-    const previousResetDate = keyData.lastResetDate;
-    checkAndResetDailyCount(keyData);
-    const dailyCountReset = previousResetDate !== keyData.lastResetDate;
-
-    let usageToApply = usage;
-    let shouldRecordRate = true;
-    let usageRecordingStatus = 'recorded';
-    if (requestId) {
-        cleanupRecordedRequests();
-        const recordKey = `${apiKey}:${requestId}`;
-        const nextUsage = normalizeRecordedUsage(usage);
-        const previous = recordedRequests.get(recordKey)?.usage;
-        if (previous) {
-            const maxUsage = maxRecordedUsage(previous, nextUsage);
-            usageToApply = subtractRecordedUsage(maxUsage, previous, { includeRequestCount: false });
-            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: maxUsage });
-            shouldRecordRate = hasBillableUsage(usageToApply);
-            usageRecordingStatus = shouldRecordRate ? 'updated-by-delta' : 'deduplicated';
-        } else {
-            usageToApply = nextUsage;
-            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: nextUsage });
-        }
-    }
-
-    if (!hasBillableUsage(usageToApply)) {
-        if (dailyCountReset) markDirty();
-        return {
-            ...keyData,
-            usedBonus: false,
-            usageRecordingStatus,
-            persistencePending: isDirty
-        };
-    }
-
-    // 记录速率统计
-    if (shouldRecordRate) {
-        rateManager.record(`key:${apiKey}`, usageToApply.totalTokens);
-    }
-
-    const rates = rateManager.getGlobalStats();
+/** Apply normalized usage only to a caller-owned isolated key draft. */
+export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates, today }) {
     const updatePeaks = (target) => {
         target.maxQps = Math.max(target.maxQps || 0, rates.qps);
         target.maxRpm = Math.max(target.maxRpm || 0, rates.rpm);
@@ -2674,6 +2627,230 @@ export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown
 
     // 清理该 Key 的过期历史。
     trimUsageHistory(keyData.usageHistory, USAGE_HISTORY_RETENTION_DAYS);
+    return keyData;
+}
+
+/** Synchronous read/reduce phase; callers hold the plugin mutation lease. */
+export function buildPotluckProjectionDraft(entries) {
+    ensureLoaded();
+    const draft = { keys: new Map(), entries: [], cleanupEntries: entries, watermarks: new Map(), rates: rateManager.clone() };
+    const seenEvents = new Set();
+    for (const entry of entries) {
+        if (seenEvents.has(entry.eventId)) continue;
+        seenEvents.add(entry.eventId);
+        const live = keyStore.keys[entry.apiKey];
+        if (!live) throw new Error('Potluck projection key no longer exists');
+        if (!draft.keys.has(entry.apiKey)) {
+            const persisted = loadPotluckCounters(entry.apiKey);
+            const key = structuredClone(live);
+            if (persisted) Object.assign(key, persisted.counters);
+            checkAndResetDailyCount(key);
+            draft.keys.set(entry.apiKey, { key, revision: (persisted?.revision || 0) + 1 });
+        }
+        const key = draft.keys.get(entry.apiKey).key;
+        const duplicate = hasAppliedUsageEvent(entry.eventId);
+        if (duplicate) {
+            if (!loadPotluckCounters(entry.apiKey)) throw new Error('Potluck applied marker lacks durable counters');
+            continue;
+        }
+        const change = { ...entry };
+        if (entry.content || ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cachedTokens'].some(field => toNumber(entry.usage?.[field]) > 0)) {
+            if (!entry.requestId) throw new Error('Potluck projection request identity missing');
+            const watermarkKey = `${entry.apiKey}\0${entry.requestId}`;
+            const previous = draft.watermarks.get(watermarkKey)?.usage || loadPotluckWatermark(entry.apiKey, entry.requestId);
+            if (!entry.content && !entry.successful && !previous) {
+                draft.entries.push(change);
+                continue;
+            }
+            const normalized = normalizeRecordedUsage(entry.usage);
+            const next = previous ? maxRecordedUsage(previous, normalized) : normalized;
+            const delta = previous ? subtractRecordedUsage(next, previous, { includeRequestCount: false }) : next;
+            draft.watermarks.set(watermarkKey, { apiKey: entry.apiKey, requestId: entry.requestId, usage: next, timestamp: entry.timestamp });
+            if (hasBillableUsage(delta)) {
+                draft.rates.record(`key:${entry.apiKey}`, delta.totalTokens);
+                // Historical events keep their billing day and never add today's quota.
+                const billingDate = new Date(Date.parse(entry.timestamp) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+                const currentDaily = Object.fromEntries(Object.entries(key).filter(([field]) => field.startsWith('today')));
+                reducePotluckUsage(key, entry.pName, entry.mName, delta, entry.usage,
+                    { ...entry.context, timestamp: entry.timestamp }, { rates: draft.rates.getGlobalStats(), today: billingDate });
+                if (billingDate !== getTodayDateString()) Object.assign(key, currentDaily);
+                change.day = key.usageHistory[billingDate];
+                change.usageDate = billingDate;
+                change.modelUsage = key.totalModels[entry.mName];
+            }
+        }
+        draft.entries.push(change);
+    }
+    return draft;
+}
+
+export function applyPotluckProjectionSql(draft) {
+    for (const entry of draft.entries) {
+        if (entry.reservationId) savePotluckQuotaReceipt(entry.reservationId, entry.eventId, entry.quotaStatus, entry.timestamp);
+        if (entry.day) {
+            persistUsageHistoryEvent(entry.apiKey, {
+                usageDate: entry.usageDate, day: entry.day, modelName: entry.mName,
+                modelUsage: entry.modelUsage, retentionDays: USAGE_HISTORY_RETENTION_DAYS
+            }, entry.eventId);
+        } else recordPotluckProjectionMarker(entry.apiKey, entry.eventId);
+        if (!entry.content) recordRequestRateEvent(entry.apiKey, {
+            timestamp: entry.timestamp, successful: entry.successful, totalTokens: entry.usage?.totalTokens || 0
+        }, entry.eventId);
+    }
+    for (const watermark of draft.watermarks.values()) {
+        savePotluckWatermark(watermark.apiKey, watermark.requestId, watermark.usage, watermark.timestamp);
+    }
+    for (const [apiKey, { key, revision }] of draft.keys) savePotluckCounters(apiKey, key, revision);
+}
+
+export function publishPotluckProjection(draft) {
+    for (const [apiKey, { key }] of draft.keys) {
+        keyStore.keys[apiKey] = key;
+        dirtyUsageKeys.add(apiKey);
+        monthlyUsdCache.delete(apiKey);
+    }
+    for (const watermark of draft.watermarks.values()) {
+        recordedRequests.set(`${watermark.apiKey}:${watermark.requestId}`, { timestamp: Date.now(), usage: watermark.usage });
+    }
+    rateManager = draft.rates;
+    if (draft.keys.size) markDirty();
+}
+
+export async function finalizePotluckProjection(draft) {
+    if (!monthlyUsdPublisher) return;
+    for (const apiKey of draft.keys.keys()) {
+        const key = keyStore.keys[apiKey];
+        if (normalizeMonthlyUsdLimit(key?.monthlyUsdLimit) > 0) {
+            const month = getBeijingMonthKey();
+            await monthlyUsdPublisher(apiKey, month, getKeyMonthlyUsd(apiKey, { monthKey: month }));
+        }
+    }
+}
+
+async function resetPotluckProjectionUsage(kind, keyId) {
+    const result = await potluckMutationQueue.run(async () => {
+        ensureLoaded();
+        if (kind !== 'all' && !keyStore.keys[keyId]) return null;
+        const ids = kind === 'all' ? Object.keys(keyStore.keys) : [keyId];
+        let targetVersion;
+        const draft = getPotluckProjectionStore().runProjectionWrite({
+            buildDraft() {
+                const keys = new Map();
+                for (const id of ids) {
+                    const key = structuredClone(keyStore.keys[id]);
+                    const durable = loadPotluckCounters(id);
+                    if (durable) Object.assign(key, durable.counters);
+                    for (const field of ['todayPromptTokens', 'todayCompletionTokens', 'todayReasoningTokens', 'todayTotalTokens', 'todayCachedTokens']) key[field] = 0;
+                    if (kind === 'daily') {
+                        key.todayUsage = 0;
+                        key.lastResetDate = getTodayDateString();
+                        key.usageHistory[getTodayDateString()] = normalizeUsageHistoryDay();
+                    } else {
+                        for (const field of ['totalPromptTokens', 'totalCompletionTokens', 'totalReasoningTokens', 'totalTokens', 'totalCachedTokens']) key[field] = 0;
+                        key.totalModels = {};
+                        resetUsageHistoryTokens(key.usageHistory);
+                    }
+                    keys.set(id, { key, revision: (durable?.revision || 0) + 1 });
+                }
+                return { keys };
+            },
+            applySql(draft) {
+                for (const [id, { key, revision }] of draft.keys) {
+                    persistUsageHistory(id, key.usageHistory, key.totalModels);
+                    savePotluckCounters(id, key, revision);
+                }
+            },
+            publish(draft) {
+                for (const [id, { key }] of draft.keys) {
+                    keyStore.keys[id] = key;
+                    dirtyUsageKeys.add(id);
+                    monthlyUsdCache.delete(id);
+                    if (kind !== 'daily') rateManager.remove(`key:${id}`);
+                }
+                if (kind === 'all') rateManager.clear();
+                targetVersion = markDirty();
+            }
+        });
+        await finalizePotluckProjection(draft);
+        return { value: kind === 'all' ? { total: ids.length, updated: ids.length } : keyStore.keys[keyId], targetVersion };
+    });
+    return result ? buildManagementMutationResult(result.targetVersion, result.value) : null;
+}
+
+/**
+ * 增加 API Key 的使用量
+ * @param {string} apiKey - API Key ID
+ * @param {string} pName - 提供商名称
+ * @param {string} mName - 模型名称
+ * @param {Object} usage - 用量数据
+ * @param {string} [requestId] - 请求 ID，用于防止重复统计速率
+ */
+export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown', usage = {}, requestId = null, context = {}) {
+    ensureLoaded();
+    const storedKeyData = keyStore.keys[apiKey];
+    if (!storedKeyData) return { usageRecordingStatus: 'missing-key', persistencePending: false };
+    const runtimeEventId = context.runtimeEventId || null;
+    if (runtimeEventId && hasAppliedUsageEvent(runtimeEventId)) {
+        return {
+            ...storedKeyData,
+            usedBonus: false,
+            usageRecordingStatus: 'deduplicated-event',
+            persistencePending: isDirty
+        };
+    }
+    const today = getTodayDateString();
+    const keyData = runtimeEventId
+        ? {
+            ...storedKeyData,
+            usageHistory: {
+                ...(storedKeyData.usageHistory || {}),
+                ...(storedKeyData.usageHistory?.[today]
+                    ? { [today]: structuredClone(storedKeyData.usageHistory[today]) }
+                    : {})
+            },
+            totalModels: structuredClone(storedKeyData.totalModels || {})
+        }
+        : storedKeyData;
+    const previousResetDate = keyData.lastResetDate;
+    checkAndResetDailyCount(keyData);
+    const dailyCountReset = previousResetDate !== keyData.lastResetDate;
+
+    let usageToApply = usage;
+    let shouldRecordRate = true;
+    let usageRecordingStatus = 'recorded';
+    if (requestId) {
+        cleanupRecordedRequests();
+        const recordKey = `${apiKey}:${requestId}`;
+        const nextUsage = normalizeRecordedUsage(usage);
+        const previous = recordedRequests.get(recordKey)?.usage;
+        if (previous) {
+            const maxUsage = maxRecordedUsage(previous, nextUsage);
+            usageToApply = subtractRecordedUsage(maxUsage, previous, { includeRequestCount: false });
+            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: maxUsage });
+            shouldRecordRate = hasBillableUsage(usageToApply);
+            usageRecordingStatus = shouldRecordRate ? 'updated-by-delta' : 'deduplicated';
+        } else {
+            usageToApply = nextUsage;
+            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: nextUsage });
+        }
+    }
+
+    if (!hasBillableUsage(usageToApply)) {
+        if (dailyCountReset) markDirty();
+        return {
+            ...keyData,
+            usedBonus: false,
+            usageRecordingStatus,
+            persistencePending: isDirty
+        };
+    }
+
+    // 记录速率统计
+    if (shouldRecordRate) {
+        rateManager.record(`key:${apiKey}`, usageToApply.totalTokens);
+    }
+
+    reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates: rateManager.getGlobalStats(), today });
     if (runtimeEventId) {
         const persistedEvent = persistUsageHistoryEvent(
             apiKey,

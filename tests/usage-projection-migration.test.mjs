@@ -53,6 +53,16 @@ test('fresh initializes once; same epoch restart keeps manifest; changed epoch r
     } finally { reopened.close(); }
 });
 
+test('explicit fresh initialization generates one persisted epoch; missing env never regenerates it', t => {
+    const { db, file } = fixture(t);
+    const first = initializeUsageProjectionCompatibility(db, { baselineHash: digest });
+    assert.match(first.producer_epoch, /^usage-[0-9a-f-]+$/);
+    const second = initializeUsageProjectionCompatibility(db, { baselineHash: digest });
+    assert.equal(second.producer_epoch, first.producer_epoch);
+    assert.equal(usageProjectionChildEnvironment({ USAGE_PROJECTION_ENABLED: 'true', USAGE_EVENT_DB_PATH: file })
+        .USAGE_PROJECTION_PRODUCER_EPOCH, first.producer_epoch);
+});
+
 test('existing SQL and JSON state require manifest before any schema mutation', t => {
     const { db } = fixture(t);
     db.exec('CREATE TABLE potluck_usage_history (key_ref TEXT, n INTEGER); INSERT INTO potluck_usage_history VALUES (\'synthetic\',3)');

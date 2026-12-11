@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { assertUsageProjectionCompatibility } from './usage-projection-migration.js';
 
 const startupStartedAt = performance.now();
 const maintenanceAbort = new AbortController();
@@ -17,6 +18,9 @@ const PROJECTION_NAMES = ['api-potluck', 'model-usage-stats', 'request-audit'];
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 const db = new Database(dbPath);
+if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+    assertUsageProjectionCompatibility(db, process.env.USAGE_PROJECTION_PRODUCER_EPOCH);
+}
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = FULL');
 db.pragma('foreign_keys = ON');
