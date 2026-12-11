@@ -56,7 +56,7 @@ TEST_CACHE_DIR=${RELEASE_BUILD_DIR:-$TMP_DIR/test-results}
 mkdir -p "$TEST_CACHE_DIR"
 TEST_KEY=$(printf '%s\n' "$COMMIT" "$(node --version)" "$(node -p 'process.platform + process.arch')" \
   "$(git hash-object --path=package-lock.json package-lock.json)" "$(sha256sum node_modules/.package-lock.json | cut -d' ' -f1)" \
-  'provider-pool-,antigravity-,runtime-;runInBand;exclude-runtime-usage-event-store;v2' | sha256sum | cut -d' ' -f1)
+  'provider-pool-,antigravity-,runtime-;runInBand;exclude-runtime-usage-event-store;v3-physical-sqlite-worker-deps' | sha256sum | cut -d' ' -f1)
 
 # Commit cec016f shipped two failing suites straight to production, so routing
 # and runtime regressions now gate the build. Set SKIP_TEST_GATE=1 only for an
@@ -73,6 +73,29 @@ if [ "${SKIP_TEST_GATE:-0}" != "1" ]; then
   # must match the export; Jest/Babel resolve them through the explicit module path.
   [ "$(git hash-object --path=package-lock.json package-lock.json)" = "$(git rev-parse "$COMMIT:package-lock.json")" ] || { echo "install dependencies matching the requested commit first" >&2; exit 1; }
   MODULE_PATH=$(node -p "process.cwd() + '/node_modules'")
+  # Native ESM workers do not use Jest's modulePaths or NODE_PATH. Give only
+  # the test export physical runtime dependencies; never link the host tree
+  # into the temporary directory that the EXIT trap recursively removes.
+  node --input-type=commonjs - "$ROOT" "$TEST_DIR" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const [root, testDir] = process.argv.slice(2);
+const destination = path.join(testDir, 'node_modules');
+fs.mkdirSync(destination);
+const resolveRoot = (name, from) => fs.realpathSync(path.dirname(require.resolve(`${name}/package.json`, { paths: [from] })));
+const sqliteRoot = resolveRoot('better-sqlite3', root);
+const bindingsRoot = resolveRoot('bindings', sqliteRoot);
+const uriRoot = resolveRoot('file-uri-to-path', bindingsRoot);
+// prebuild-install is install-time only; the loaded native driver uses bindings
+// and bindings uses file-uri-to-path. Copy their resolved runtime closure.
+for (const [name, packageRoot] of [['better-sqlite3', sqliteRoot], ['bindings', bindingsRoot], ['file-uri-to-path', uriRoot]]) {
+  const manifest = fs.readFileSync(path.join(packageRoot, 'package.json'));
+  const version = JSON.parse(manifest).version;
+  fs.cpSync(packageRoot, path.join(destination, name), { recursive: true, dereference: true, errorOnExist: true, force: false });
+  console.log(`test-worker-dependency name=${name} version=${version} manifest-sha256=${crypto.createHash('sha256').update(manifest).digest('hex')}`);
+}
+NODE
   (cd "$TEST_DIR" && NODE_PATH="$MODULE_PATH" node "$ROOT/node_modules/jest/bin/jest.js" \
     tests/provider-pool- tests/antigravity- tests/runtime- --runInBand \
     --modulePaths "$MODULE_PATH" --testPathIgnorePatterns 'tests/runtime-usage-event-store.test.js' --silent) || {
