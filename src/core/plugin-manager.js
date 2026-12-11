@@ -686,9 +686,13 @@ class PluginManager {
         if (plugin.usageProjection) {
             const protocol = plugin.usageProjection;
             let phase = 'prepare';
+            let prepared;
+            let prepareReturned = false;
+            let result;
             try {
                 signal?.throwIfAborted();
-                const prepared = await protocol.prepare?.(items, { signal });
+                prepared = await protocol.prepare?.(items, { signal });
+                prepareReturned = true;
                 signal?.throwIfAborted();
                 phase = 'transaction';
                 if (protocol.store.runProjectionWrite?.constructor?.name === 'AsyncFunction') {
@@ -703,7 +707,7 @@ class PluginManager {
                 // Once committed, finish finalization and its ledger ACK even
                 // when shutdown cancels pre-transaction preparation.
                 await protocol.finalize?.(draft, prepared);
-                return { completed: items, failed: [] };
+                result = { completed: items, failed: [] };
             } catch (caught) {
                 const error = projectionError(caught, { projectionName: pluginName });
                 error.phase ||= phase;
@@ -711,12 +715,35 @@ class PluginManager {
                 // plugin-specific idempotency contract. Default to fail-closed.
                 const cancelled = phase === 'prepare' && signal?.aborted && caught === signal.reason;
                 const retryable = cancelled || (phase === 'transaction' && error.safeToRetry === true);
-                return {
+                result = {
                     completed: [], failed: items.map(item => ({ ...item, error: error.message })),
                     error, retryable, requiresRestart: !retryable,
                     attemptDurationMs: error.attemptDurationMs || 0
                 };
+            } finally {
+                // prepare owns cleanup until it returns, including a return of
+                // undefined. Afterwards exactly one finish owns the lease.
+                if (prepareReturned && protocol.finish) {
+                    try {
+                        if (protocol.finish.constructor?.name === 'AsyncFunction') {
+                            throw new TypeError('Projection finish must be synchronous');
+                        }
+                        requireSynchronousProjectionResult(protocol.finish(prepared), 'Projection finish must be synchronous');
+                    } catch (caught) {
+                        const cleanup = projectionError(caught, { projectionName: pluginName, phase: 'finish' });
+                        const error = result?.error || cleanup;
+                        if (error !== cleanup) error.cleanupError = cleanup;
+                        error.safeToRetry = false;
+                        error.requiresRestart = true;
+                        result = {
+                            completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                            error, retryable: false, requiresRestart: true,
+                            attemptDurationMs: error.attemptDurationMs || 0
+                        };
+                    }
+                }
             }
+            return result;
         }
         const completed = [];
         const failed = [];

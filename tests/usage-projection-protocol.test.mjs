@@ -27,6 +27,130 @@ function manager(protocol) {
     return pm;
 }
 
+test('finish runs exactly once after finalize, including undefined prepare result', async () => {
+    let finishCalls = 0;
+    let unblock;
+    const finalizing = new Promise(resolve => { unblock = resolve; });
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const pm = manager({
+        async prepare() { return undefined; },
+        store: { runProjectionWrite() { return {}; } },
+        buildDraft() {}, applySql() {}, publish() {},
+        async finalize() { entered(); await finalizing; },
+        finish(prepared) { assert.equal(prepared, undefined); finishCalls++; }
+    });
+    const running = pm.executeUsageProjectionBatch('synthetic', [item]);
+    await started;
+    assert.equal(finishCalls, 0);
+    unblock();
+    assert.deepEqual((await running).completed, [item]);
+    assert.equal(finishCalls, 1);
+});
+
+test('finish releases a queued management successor on abort between prepare and transaction', async () => {
+    const abort = new AbortController();
+    let release;
+    let finishes = 0;
+    const queueLease = new Promise(resolve => { release = resolve; });
+    let resetRan = false;
+    const reset = queueLease.then(() => { resetRan = true; });
+    const pm = manager({
+        prepare() { abort.abort(new Error('synthetic stop')); return { release }; },
+        store: { runProjectionWrite() { assert.fail('cancelled prepare must not write'); } },
+        finish(prepared) { finishes++; prepared.release(); }
+    });
+    const result = await pm.executeUsageProjectionBatch('synthetic', [item], { signal: abort.signal });
+    await reset;
+    assert.equal(resetRan, true);
+    assert.equal(finishes, 1);
+    assert.equal(result.retryable, true);
+    assert.equal(result.error, abort.signal.reason);
+});
+
+for (const fault of ['safe-begin', 'fatal-begin', 'buildDraft', 'applySql', 'commit', 'publish', 'finalize']) {
+    test(`finish releases once after ${fault} while keeping original error`, async t => {
+        const { writer } = fixture(t);
+        const original = Object.assign(new Error(`synthetic ${fault}`), { code: 'SYNTHETIC' });
+        let finishes = 0;
+        const protocol = {
+            prepare() { return { lease: true }; }, store: writer,
+            buildDraft() { if (fault === 'buildDraft') throw original; return {}; },
+            applySql() { if (fault === 'applySql') throw original; },
+            publish() { if (fault === 'publish') throw original; },
+            async finalize() { if (fault === 'finalize') throw original; },
+            finish(prepared) { assert.equal(prepared.lease, true); finishes++; }
+        };
+        if (fault.endsWith('begin') || fault === 'commit') {
+            protocol.store = { runProjectionWrite() {
+                if (fault === 'safe-begin') original.safeToRetry = true;
+                throw original;
+            } };
+        }
+        const result = await manager(protocol).executeUsageProjectionBatch('synthetic', [item]);
+        assert.equal(result.error, original);
+        assert.equal(result.retryable, fault === 'safe-begin');
+        assert.equal(finishes, 1);
+    });
+}
+
+test('prepare throw owns its cleanup; manager never calls finish for an unreturned lease', async () => {
+    let released = 0;
+    const original = new Error('synthetic prepare fault');
+    const pm = manager({
+        async prepare() { try { throw original; } finally { released++; } },
+        finish() { assert.fail('prepare did not return'); }
+    });
+    assert.equal((await pm.executeUsageProjectionBatch('synthetic', [item])).error, original);
+    assert.equal(released, 1);
+});
+
+for (const kind of ['throw', 'thenable', 'async']) {
+    test(`finish ${kind} is fatal, preserves original error and prevents safe retry`, async () => {
+        const original = Object.assign(new Error('synthetic BEGIN'), { safeToRetry: true });
+        const cleanup = new Error('synthetic cleanup');
+        let thenCalls = 0;
+        let finishCalls = 0;
+        const pm = manager({
+            prepare() { return {}; },
+            store: { runProjectionWrite() { throw original; } },
+            buildDraft() {}, applySql() {}, publish() {},
+            finish: kind === 'async' ? async function () { assert.fail('async finish must not start'); }
+                : function () { finishCalls++; if (kind === 'throw') throw cleanup; return { then() { thenCalls++; } }; }
+        });
+        const result = await pm.executeUsageProjectionBatch('synthetic', [item]);
+        assert.equal(result.error, original);
+        assert.equal(result.retryable, false);
+        assert.equal(result.requiresRestart, true);
+        assert.equal(original.safeToRetry, false);
+        assert.equal(original.cleanupError, kind === 'throw' ? cleanup : original.cleanupError);
+        assert.equal(original.cleanupError.phase, 'finish');
+        assert.equal(thenCalls, 0);
+        assert.equal(finishCalls, kind === 'async' ? 0 : 1);
+        assert.ok(projectionErrorDiagnostics(original).cleanupError);
+    });
+}
+
+test('cleanup failure after commit is fatal and emits one callback even if ledger ACK fails', async () => {
+    const cleanup = new Error('synthetic cleanup after commit');
+    const pm = manager({
+        prepare() { return {}; }, store: { runProjectionWrite() { return {}; } },
+        buildDraft() {}, applySql() {}, publish() {},
+        finish() { throw cleanup; }
+    });
+    let fatalCalls = 0;
+    const projector = new RuntimeUsageProjector({
+        store: {
+            async listPendingProjections() { return [item]; },
+            async failProjections() { throw new Error('synthetic ledger fail'); }
+        }, executeProjectionBatch: (...args) => pm.executeUsageProjectionBatch(...args),
+        onFatalProjectionError(error) { fatalCalls++; assert.equal(error, cleanup); }
+    });
+    await projector.schedule();
+    assert.equal(fatalCalls, 1);
+    await projector.close({ drain: false });
+});
+
 test('prepare has no writer; draft through publish stays in one synchronous stack', async t => {
     const { db, writer } = fixture(t);
     const order = [];

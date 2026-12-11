@@ -12,7 +12,7 @@ export function projectionErrorDiagnostics(error, depth = 0) {
     for (const field of ['name', 'message', 'code', 'stack', 'phase', 'projectionName']) {
         if (typeof error[field] === 'string') result[field] = error[field];
     }
-    for (const field of ['cause', 'rollbackError', 'ledgerError']) {
+    for (const field of ['cause', 'rollbackError', 'ledgerError', 'cleanupError']) {
         if (error[field]) result[field] = projectionErrorDiagnostics(error[field], depth + 1);
     }
     return result;

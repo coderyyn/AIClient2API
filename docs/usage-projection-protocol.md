@@ -14,7 +14,8 @@ usageProjection: {
     buildDraft(items, prepared) { /* 同步，读取数据库，构造隔离草稿 */ },
     applySql(draft) { /* 同步，计数与 event marker/watermark 同事务 */ },
     publish(draft) { /* 同步，COMMIT 后一次发布内存状态 */ },
-    async finalize(draft, prepared) { /* 无 writer 的异步收尾，提交后等待完成 */ }
+    async finalize(draft, prepared) { /* 无 writer 的异步收尾，提交后等待完成 */ },
+    finish(prepared) { /* 可选，同步释放 prepare 返回的插件队列 lease */ }
 }
 ```
 
@@ -25,6 +26,7 @@ usageProjection: {
 - buildDraft/applySql 不可提前修改 live 内存；publish 失败属于不可恢复状态，即使数据库已经提交。finalize 失败也默认 fatal，不能盲目回放。
 - 仅初始化完成、BEGIN 前后 `inTransaction=false`、精确 `SQLITE_BUSY`、且任何 draft/SQL/publish 未开始时，runner 标记安全重试。扩展 busy、已有事务、SQL/COMMIT/rollback/publish 失败均 fatal，原始 Error/cause 保留，rollback 错误附加。
 - 插件依次 prepare/write/publish/finalize，不能持一个连接的 writer 等另一连接或 Redis。普通 hook 不使用本协议。
+- prepare 成功返回（包括 undefined）后，每次尝试所有出口恰好调用一次同步 `finish(prepared)`，在 finalize 完成/失败后释放资源，再进行 ledger ACK。prepare 自身抛错时未返回的资源由 prepare 自行 try/finally 释放。finish 禁止 async/Promise/thenable；cleanup 失败取消安全 retry 并 fatal，原错误保留，附加 cleanupError。安全 BEGIN 重试前已 finish 上次 lease。finish 不能调网络或启动异步写入。
 - 新协议整批成功或整批失败，fatal 后不再执行后续插件。ledger ACK 出错同样 fatal；原 fatal 不被 ACK 错误覆盖。日志只导出 code/name/message/stack/cause/phase/projectionName 与附加故障，不导出任意属性。
 
 ## 重试与关闭
