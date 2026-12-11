@@ -20,6 +20,7 @@ usageProjection: {
 
 - `ProjectionWriteStore` 持有专用连接；初始化/schema 必须在置 `initialized=true` 前完成。已有事务不可嵌套。
 - BEGIN、buildDraft、applySql、COMMIT、publish 在同一同步调用栈内；禁止回调返回 Promise、安排稍后写入或网络调用。已知 async 回调在调用前拒绝；普通函数返回 thenable 同样拒绝，但插件仍须遵守纯同步约束。
+- 拒绝 thenable 时不做 Promise assimilation，不调用自定义 `then`；自定义 `then` getter 最多读取一次，读取本身的副作用无法撤销。对品牌检查确认的 Promise（含跨 realm，排除 Proxy），使用内建 `Promise.prototype.then` 观察 rejection，不读取覆写的 `then`。这不是异步取消机制：普通函数在返回前自行启动的任务仍可能继续，Proxy 包裹的 Promise 也不能安全地替其观察内部 rejection，插件不得返回这类值或启动后台写入。
 - prepare 可取消且不能变更已发布内存；网络副作用必须按 event ID 幂等。安全 BEGIN 重试会重新 prepare，成功 SQL 后 ledger ACK 丢失也可能在进程恢复后重放。不能依赖进程内缓存证明幂等。
 - buildDraft/applySql 不可提前修改 live 内存；publish 失败属于不可恢复状态，即使数据库已经提交。finalize 失败也默认 fatal，不能盲目回放。
 - 仅初始化完成、BEGIN 前后 `inTransaction=false`、精确 `SQLITE_BUSY`、且任何 draft/SQL/publish 未开始时，runner 标记安全重试。扩展 busy、已有事务、SQL/COMMIT/rollback/publish 失败均 fatal，原始 Error/cause 保留，rollback 错误附加。
@@ -31,6 +32,8 @@ usageProjection: {
 安全 BEGIN 失败经 ledger 保存 pending/attempt 后，单个 timer 自动唤醒。同步 SQLite busy 等待耗时计入预算；默认最多 6 次或 30 秒预算，指数退避上限 30 秒，超预算后保留 pending、每 60 秒低频恢复。`snapshot()` 显示 backoff/recovery/fatal/closed 状态。旧 hook 失败不会新增自动重放。
 
 `drain()` 检查 durable pending（包括尚未到期的 retry），未排空则超时失败。`close()` 默认 drain；`close({drain:false})` 用于停机取消 prepare，清除 timer，并等待正在运行的事务/prepare/ledger ACK。prepare 必须遵守 AbortSignal。关闭超时不代表关闭成功，不得据此关闭数据库。成功关闭后拒绝 schedule；shutdown helper 在 projector 关闭成功后才 checkpoint/close ledger。
+
+drain 的超时仅结束调用方等待，底层任务直到实际退出仍被跟踪。延迟 snapshot 返回后先检查关闭、fatal 与 deadline，再考虑后续读取或 pause。close 必须等待该任务及所有未完成 ACK；超时保留数据库所有权，不能以超时 wrapper 已结束作为成功关闭的依据。
 
 ## 未完成项
 

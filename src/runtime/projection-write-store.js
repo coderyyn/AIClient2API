@@ -1,16 +1,27 @@
 import { projectionError } from './projection-error.js';
+import { isPromise } from 'node:util/types';
+
+const promiseThen = Promise.prototype.then;
+
+export function requireSynchronousProjectionResult(value, message = 'Projection transaction callbacks must be synchronous') {
+    // Brand-check first: includes cross-realm promises, excludes proxies. Never
+    // assimilate arbitrary thenables or invoke an overridden Promise.then.
+    if (isPromise(value)) {
+        // Consume both outcomes: forwarding a fulfilled object could assimilate
+        // a then property added to that object after the original resolution.
+        try { promiseThen.call(value, () => {}, () => {}); } catch {}
+        throw new TypeError(message);
+    }
+    // Read a custom getter only once. Detecting it cannot undo its side effects.
+    if (value && typeof value.then === 'function') throw new TypeError(message);
+    return value;
+}
 
 function synchronous(fn, ...args) {
     if (fn?.constructor?.name === 'AsyncFunction') {
         throw new TypeError('Projection transaction callbacks must be synchronous');
     }
-    const value = fn(...args);
-    if (value && typeof value.then === 'function') {
-        // Observe rejection, but never await while owning the writer.
-        Promise.resolve(value).catch(() => {});
-        throw new TypeError('Projection transaction callbacks must be synchronous');
-    }
-    return value;
+    return requireSynchronousProjectionResult(fn(...args));
 }
 
 /** A dedicated, initialized connection; no network or async hook may run here. */

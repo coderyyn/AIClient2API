@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { ProjectionWriteStore } from '../src/runtime/projection-write-store.js';
 import { PluginManager } from '../src/core/plugin-manager.js';
 import { RuntimeUsageProjector } from '../src/runtime/runtime-usage-projector.js';
@@ -83,6 +84,81 @@ test('rollback failure supplements original error and async transaction callback
     assert.throws(() => writer.runProjectionWrite({ buildDraft() { throw root; } }), e => e === root && e.rollbackError === rollback);
     db.exec = exec; db.exec('ROLLBACK');
     assert.throws(() => writer.runProjectionWrite({ buildDraft: async () => 1 }), /must be synchronous/);
+});
+
+for (const phase of ['buildDraft', 'applySql', 'publish']) {
+    test(`${phase} rejects lazy thenable without starting post-rollback SQL`, async t => {
+        const { db, writer } = fixture(t);
+        let thenCalls = 0; let gets = 0;
+        const lazy = { get then() {
+            gets++;
+            return () => { thenCalls++; db.exec('UPDATE counter SET n=2'); };
+        } };
+        const protocol = {
+            buildDraft() { if (phase === 'buildDraft') { db.exec('UPDATE counter SET n=1'); return lazy; } return 1; },
+            applySql() { db.exec('UPDATE counter SET n=1'); if (phase === 'applySql') return lazy; },
+            publish() { if (phase === 'publish') return lazy; }
+        };
+        const result = await manager({ store: writer, ...protocol }).executeUsageProjectionBatch('synthetic', [item]);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(result.requiresRestart, true); assert.equal(result.retryable, false);
+        assert.equal(result.error.phase, phase); assert.deepEqual(result.completed, []);
+        assert.equal(thenCalls, 0); assert.equal(gets, 1);
+        assert.equal(db.inTransaction, false);
+        assert.equal(db.prepare('SELECT n FROM counter').get().n, phase === 'publish' ? 1 : 0);
+    });
+}
+
+test('manager rejects lazy store runner result without assimilation or finalize', async () => {
+    let calls = 0; let gets = 0; let finalized = false;
+    const pm = manager({ store: { runProjectionWrite() { return { get then() { gets++; return () => { calls++; }; } }; } },
+        buildDraft() {}, applySql() {}, publish() {}, finalize() { finalized = true; } });
+    const result = await pm.executeUsageProjectionBatch('synthetic', [item]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(result.requiresRestart, true); assert.equal(result.retryable, false);
+    assert.equal(result.error.phase, 'transaction'); assert.equal(finalized, false);
+    assert.equal(calls, 0); assert.equal(gets, 1);
+});
+
+test('native and cross-realm rejected promises are observed without reading overridden then', async t => {
+    const { writer } = fixture(t);
+    let gets = 0;
+    for (const foreign of [false, true]) {
+        const makePromise = () => {
+            const promise = foreign ? vm.runInNewContext('Promise.reject(new Error("already started"))') : Promise.reject(new Error('already started'));
+            Object.defineProperty(promise, 'then', { get() { gets++; throw new Error('must not read overridden then'); } });
+            return promise;
+        };
+        assert.throws(() => writer.runProjectionWrite({ buildDraft: makePromise }), /must be synchronous/);
+        const pm = manager({ store: { runProjectionWrite: makePromise }, buildDraft() {}, applySql() {}, publish() {} });
+        const result = await pm.executeUsageProjectionBatch('synthetic', [item]);
+        assert.equal(result.requiresRestart, true); assert.match(result.error.message, /must be synchronous/);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(gets, 0); // node:test also fails on any unhandled rejection.
+});
+
+test('promise proxy is rejected without invoking its custom then', async t => {
+    const { writer } = fixture(t); let calls = 0; let gets = 0;
+    const proxy = new Proxy(Promise.resolve(), { get(target, key, receiver) {
+        if (key === 'then') { gets++; return () => { calls++; }; }
+        return Reflect.get(target, key, receiver);
+    } });
+    assert.throws(() => writer.runProjectionWrite({ buildDraft: () => proxy }), /must be synchronous/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 0); assert.equal(gets, 1);
+});
+
+test('observing a fulfilled native promise does not assimilate its mutated fulfillment value', async t => {
+    const { writer } = fixture(t); let calls = 0;
+    const value = {};
+    const started = Promise.resolve(value);
+    value.then = () => { calls++; };
+    assert.throws(() => writer.runProjectionWrite({ buildDraft: () => started }), /must be synchronous/);
+    const pm = manager({ store: { runProjectionWrite() { return started; } }, buildDraft() {}, applySql() {}, publish() {} });
+    assert.equal((await pm.executeUsageProjectionBatch('synthetic', [item])).requiresRestart, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 0);
 });
 
 test('new protocol never completes a partial batch; manager preserves error', async t => {
@@ -267,6 +343,38 @@ test('close racing a drain cancels its wait and leaves no timers or DB calls aft
     assert.equal(projector.pauseWaiters.size, 0); assert.equal(projector.draining, null);
     assert.equal(projector.ledgerOperations.size, 0); assert.equal(projector.retryTimer, null);
     await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(reads, readsAtClose);
+});
+
+test('timed-out drain remains tracked through delayed snapshot and close cannot leave a pause behind', async t => {
+    let release; let entered; let reads = 0; let snapshots = 0;
+    const delayed = new Promise(resolve => { release = resolve; });
+    const ready = new Promise(resolve => { entered = resolve; });
+    const projector = new RuntimeUsageProjector({ store: {
+        async listPendingProjections() { reads++; return []; },
+        snapshot() { snapshots++; entered(); return delayed; }
+    } });
+    t.after(() => { release({ pending: 1 }); for (const done of projector.pauseWaiters) done(); });
+    const draining = projector.drain({ timeoutMs: 20 });
+    const rejected = assert.rejects(draining, /timed out/);
+    await ready; await rejected;
+    const remainedTracked = projector.draining !== null;
+    await assert.rejects(projector.close({ drain: false, timeoutMs: 10 }), /timed out/);
+    assert.equal(projector.closed, false);
+    const closing = projector.close({ drain: false, timeoutMs: 500 });
+    assert.equal(projector.close({ drain: false }), closing);
+    release({ pending: 1 }); await closing;
+    assert.equal(projector.pauseWaiters.size, 0);
+    assert.equal(remainedTracked, true);
+    assert.equal(projector.draining, null); assert.equal(projector.drainTask, null);
+    assert.equal(projector.ledgerOperations.size, 0); assert.equal(projector.retryTimer, null);
+    assert.equal(projector.running, null); assert.equal(projector.closed, true);
+    const counts = [reads, snapshots];
+    await projector.close(); projector._notifyFatal(new Error('late fatal'));
+    await assert.rejects(projector.schedule(), /closed/);
+    await assert.rejects(projector.drain(), /closed/);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual([reads, snapshots], counts);
+    assert.equal(projector.retryState, 'closed');
 });
 
 test('close waits for post-commit finalize and ledger ACK, rather than cancelling them', async t => {

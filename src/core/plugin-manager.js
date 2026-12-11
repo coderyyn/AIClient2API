@@ -10,6 +10,7 @@
 
 import { atomicWriteFile } from '../utils/file-lock.js';
 import { projectionError } from '../runtime/projection-error.js';
+import { requireSynchronousProjectionResult } from '../runtime/projection-write-store.js';
 import { promises as fs } from 'fs';
 import logger from '../utils/logger.js';
 import { existsSync } from 'fs';
@@ -690,15 +691,14 @@ class PluginManager {
                 const prepared = await protocol.prepare?.(items, { signal });
                 signal?.throwIfAborted();
                 phase = 'transaction';
-                const draft = protocol.store.runProjectionWrite({
+                if (protocol.store.runProjectionWrite?.constructor?.name === 'AsyncFunction') {
+                    throw new TypeError('Projection store runner must be synchronous');
+                }
+                const draft = requireSynchronousProjectionResult(protocol.store.runProjectionWrite({
                     buildDraft: protocol.buildDraft.bind(protocol, items, prepared),
                     applySql: protocol.applySql.bind(protocol),
                     publish: protocol.publish.bind(protocol)
-                });
-                if (draft && typeof draft.then === 'function') {
-                    Promise.resolve(draft).catch(() => {});
-                    throw new TypeError('Projection store runner must be synchronous');
-                }
+                }), 'Projection store runner must be synchronous');
                 phase = 'finalize';
                 // Once committed, finish finalization and its ledger ACK even
                 // when shutdown cancels pre-transaction preparation.

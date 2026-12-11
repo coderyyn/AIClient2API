@@ -32,6 +32,7 @@ export class RuntimeUsageProjector {
         this.ledgerOperations = new Set();
         this.pauseWaiters = new Set();
         this.draining = null;
+        this.drainTask = null;
     }
 
     snapshot() {
@@ -41,7 +42,7 @@ export class RuntimeUsageProjector {
     }
 
     _notifyFatal(error) {
-        if (this.fatalError) return;
+        if (this.closed || this.fatalError) return;
         this.fatalError = error;
         this.retryState = 'fatal';
         this._clearRetry();
@@ -194,6 +195,7 @@ export class RuntimeUsageProjector {
     }
 
     _pause(ms) {
+        if (this.closing || this.closed) return Promise.resolve();
         return new Promise(resolve => {
             const done = () => { clearTimeout(timer); this.pauseWaiters.delete(done); resolve(); };
             const timer = setTimeout(done, ms);
@@ -202,20 +204,35 @@ export class RuntimeUsageProjector {
     }
 
     drain({ timeoutMs = this.drainTimeoutMs } = {}) {
+        if (this.closing || this.closed) return Promise.reject(new Error('Usage projector is closed'));
         if (this.draining) return this.draining;
         const deadline = Date.now() + timeoutMs;
-        this.draining = this._bounded((async () => {
+        const checkActive = () => {
+            if (this.closing || this.closed) throw new Error('Usage projector is closed');
+            if (this.fatalError) throw this.fatalError;
+            if (Date.now() >= deadline) throw new Error(`Usage projection drain timed out after ${timeoutMs}ms`);
+        };
+        const task = (async () => {
             do {
-                if (this.fatalError) throw this.fatalError;
+                checkActive();
                 await this.schedule();
-                if (this.fatalError) throw this.fatalError;
+                checkActive();
                 const snapshot = this.store.snapshot ? await this._storeCall('snapshot') : null;
+                // A bounded caller may already have timed out or close may have
+                // cancelled the drain while the underlying snapshot was pending.
+                checkActive();
                 if (!this.retryDueAt && !(snapshot?.pending > 0)) return;
                 const wait = Math.max(1, Math.min(100, this.retryDueAt ? this.retryDueAt - Date.now() : 100));
                 await this._pause(wait);
             } while (Date.now() < deadline);
             throw new Error(`Usage projection drain timed out after ${timeoutMs}ms`);
-        })(), timeoutMs).finally(() => { this.draining = null; });
+        })();
+        this.drainTask = task;
+        this.draining = this._bounded(task, timeoutMs);
+        // Track the actual work, not just the timeout race. Close must wait for
+        // its continuation to finish before relinquishing database ownership.
+        const finished = () => { this.drainTask = null; this.draining = null; };
+        task.then(finished, finished);
         return this.draining;
     }
 
@@ -232,7 +249,7 @@ export class RuntimeUsageProjector {
             // ACK remains active. A timeout leaves the DB owned by the caller.
             await this._bounded((async () => {
                 await this.running;
-                await Promise.allSettled([this.draining]);
+                await Promise.allSettled([this.drainTask]);
                 await Promise.allSettled([...this.ledgerOperations]);
             })(), timeoutMs);
             this.closed = true;
