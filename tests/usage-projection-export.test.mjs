@@ -96,7 +96,13 @@ async function old(dir,id,unused){
  if(unused){assert.equal((await keys.getKey(unused)).totalTokens,0);assert.equal((await keys.getKey(unused)).totalUsage,0);}
  await keys.incrementUsage(id,'synthetic','synthetic',{promptTokens:3,totalTokens:3,requestCount:1},'old-increment');
  assert.equal((await keys.getKey(id)).totalTokens,10);
+ assert.equal((await stats.getStats()).summary.totalTokens,7);
+ const context={requestId:'old-model-increment',_monitorRequestId:'old-model-increment',model:'synthetic',toProvider:'synthetic',providerUuid:'synthetic',isStream:false};
+ await mod.hooks.onUnaryResponse({...context,nativeResponse:{usage:{prompt_tokens:3,total_tokens:3}}});
+ await mod.hooks.onContentGenerated(context);
+ assert.equal((await stats.getStats()).summary.totalTokens,10,'fixed f1 modelstats real hook must increment exported baseline');
  await keys.resetAllTokenStats();await stats.resetTokenStats();assert.equal((await keys.getKey(id)).totalTokens,0);
+ assert.equal((await stats.getStats()).summary.totalTokens,0,'fixed f1 modelstats reset must zero incremented state');
  await mod.destroy();await pot.destroy();
 }
 if(process.argv[2]==='scenario')await scenario(process.argv[3],process.argv[4]);
