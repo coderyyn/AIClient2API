@@ -90,12 +90,17 @@ export class UsageEventStore {
         return this._call('prune', { before });
     }
 
-    async close() {
-        if (this.closed) return;
+    close() {
+        if (this.closePromise) return this.closePromise;
+        const exited = new Promise(resolve => this.worker.once('exit', resolve));
         const closing = this._call('close');
         this.closed = true;
-        await closing;
-        await this.worker.terminate();
+        this.closePromise = (async () => {
+            await closing;
+            const code = await exited;
+            if (code !== 0) throw new Error(`Usage event store worker exited with code ${code}`);
+        })();
+        return this.closePromise;
     }
 }
 

@@ -140,6 +140,8 @@ const deletePotluckMarker = db.prepare('DELETE FROM potluck_applied_events WHERE
 const deleteModelMarker = db.prepare('DELETE FROM model_usage_applied_events WHERE event_id = ?');
 const deleteProjectedEvent = db.prepare('DELETE FROM runtime_usage_events WHERE event_id = ? AND projected_at IS NOT NULL');
 let closing = false;
+let closeJob = null;
+let portCloseScheduled = false;
 let compactScheduled = null;
 const maintenanceMetrics = {compactBatches:0, compactRows:0, maxCompactBatchMs:0, maxCompactBatchRows:0, pruneBatches:0, maxPruneBatchMs:0, maxPruneBatchRows:0};
 const compactBatch = db.transaction(() => {
@@ -368,6 +370,7 @@ const pruneBatch = db.transaction((before, cursor, high) => {
 });
 async function prune(before) {
     await drainCompact();
+    if (closing) return { deleted: 0, interrupted: true };
     let deleted = 0;
     let cursor = Number.MIN_SAFE_INTEGER;
     const high = dedupeHighRowId.get().high;
@@ -385,7 +388,26 @@ async function prune(before) {
         cursor = last.row_id;
         await yieldToMessages();
     }
-    return {deleted};
+    return closing ? { deleted, interrupted: true } : { deleted };
+}
+
+function closeStore() {
+    if (closeJob) return closeJob;
+    // Message handlers can overlap while prune yields. Stop maintenance and
+    // admission before awaiting those jobs, leaving the DB open for their last
+    // complete batch and response. Synchronous accepted writes already committed.
+    closing = true;
+    if (compactScheduled) {
+        clearImmediate(compactScheduled);
+        compactScheduled = null;
+    }
+    closeJob = (async () => {
+        await Promise.all(pruneJobs);
+        db.pragma('wal_checkpoint(TRUNCATE)');
+        db.close();
+        return true;
+    })();
+    return closeJob;
 }
 
 function refreshProjectedAt(eventId) {
@@ -395,6 +417,7 @@ function refreshProjectedAt(eventId) {
 parentPort.on('message', async message => {
     const { id, action, payload } = message || {};
     try {
+        if (closing && action !== 'close') throw new Error('Usage event store is closing');
         let result;
         if (action === 'appendBatch') result = appendBatch(payload?.events);
         else if (action === 'listPendingProjections') {
@@ -450,17 +473,17 @@ parentPort.on('message', async message => {
             db.pragma('wal_checkpoint(TRUNCATE)');
             result = snapshot();
         } else if (action === 'close') {
-            await Promise.all(pruneJobs);
-            closing = true;
-            if (compactScheduled) clearImmediate(compactScheduled);
-            db.pragma('wal_checkpoint(TRUNCATE)');
-            db.close();
-            result = true;
+            result = await closeStore();
         } else {
             throw new Error(`Unknown usage event store action: ${action}`);
         }
         parentPort.postMessage({ id, result });
-        if (action === 'close') process.nextTick(() => process.exit(0));
+        if (action === 'close' && !portCloseScheduled) {
+            portCloseScheduled = true;
+            // Flush all accepted handlers (including repeated close ACKs), then
+            // let the worker exit naturally instead of forcing pending replies out.
+            setImmediate(() => parentPort.close());
+        }
     } catch (error) {
         parentPort.postMessage({ id, error: { message: error.message, stack: error.stack } });
     }
