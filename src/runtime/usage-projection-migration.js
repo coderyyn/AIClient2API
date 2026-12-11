@@ -134,7 +134,7 @@ function assertLedgerDrained(db) {
 }
 
 /** Offline import only. This does not reconstruct historical request watermarks. */
-export function initializeUsageProjectionCompatibility(db, { producerEpoch, manifest = null, baselineHash, hasLegacyState = false }) {
+export function initializeUsageProjectionCompatibility(db, { producerEpoch, manifest = null, baselineHash, baseline = null, hasLegacyState = false }) {
     const existing = readUsageProjectionCompatibility(db);
     if (existing) return assertUsageProjectionCompatibility(db, producerEpoch || existing.producer_epoch);
     const legacy = hasLegacyState || [...LEGACY_TABLES, 'runtime_usage_event_dedupe', 'runtime_usage_events',
@@ -149,6 +149,9 @@ export function initializeUsageProjectionCompatibility(db, { producerEpoch, mani
     if (accepted && (accepted.producerEpoch !== producerEpoch || accepted.baselineHash !== baselineHash)) {
         throw migrationError('manifest does not match input baseline or producer epoch');
     }
+    if (baseline && (!accepted || usageProjectionDigest(baseline) !== baselineHash)) {
+        throw migrationError('counter baseline requires matching approved first-import manifest');
+    }
     const record = accepted || { version: 1, kind: 'fresh', producerEpoch, baselineHash, cutoff: new Date().toISOString() };
     db.transaction(() => {
         assertLedgerDrained(db);
@@ -161,6 +164,23 @@ export function initializeUsageProjectionCompatibility(db, { producerEpoch, mani
         db.prepare(`INSERT INTO ${COMPAT_TABLE}
             (singleton,mode,producer_epoch,manifest_json,manifest_hash) VALUES (1,'active',?,?,?)`
         ).run(producerEpoch, JSON.stringify(record), usageProjectionDigest(record));
+        if (baseline) {
+            db.exec(`CREATE TABLE IF NOT EXISTS potluck_usage_counters (
+                key_ref TEXT PRIMARY KEY, counters_json TEXT NOT NULL, revision INTEGER NOT NULL
+            ); CREATE TABLE IF NOT EXISTS potluck_counter_baselines (
+                key_ref TEXT PRIMARY KEY, producer_epoch TEXT NOT NULL, revision INTEGER NOT NULL,
+                origin TEXT NOT NULL, baseline_hash TEXT NOT NULL
+            )`);
+            const insert = db.prepare('INSERT INTO potluck_usage_counters(key_ref,counters_json,revision) VALUES (?,?,0)');
+            const proof = db.prepare('INSERT INTO potluck_counter_baselines(key_ref,producer_epoch,revision,origin,baseline_hash) VALUES (?,?,0,?,?)');
+            for (const [ref, counters] of Object.entries(baseline.potluck || {})) {
+                if (!/^sha256:[a-f0-9]{16}$/.test(ref)) throw migrationError('invalid counter key reference');
+                const clean = Object.values(usageCounterBaseline({ synthetic: counters }))[0];
+                if (Object.keys(clean).length !== Object.keys(counters).length) throw migrationError('unknown baseline counter field');
+                insert.run(ref, JSON.stringify(clean));
+                proof.run(ref, producerEpoch, 'manifest', usageProjectionDigest(clean));
+            }
+        }
     })();
     return assertUsageProjectionCompatibility(db, producerEpoch);
 }

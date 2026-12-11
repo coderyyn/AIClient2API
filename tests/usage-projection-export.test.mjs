@@ -21,6 +21,7 @@ async function scenario(name,dir) {
  const sql=await import('../src/plugins/api-potluck/usage-history-store.js');
  const modelSql=await import('../src/plugins/model-usage-stats/sqlite-store.js');
  await pot.init({});await mod.init({});const key=await keys.createKey('synthetic-export',100);await stats.getStats();
+ const unused=name==='new-key' ? await keys.createKey('synthetic-unused',100) : null;
  const ledger=new (await import('../src/runtime/usage-event-store.js')).UsageEventStore({dbPath:options.db});await ledger.snapshot();await ledger.close();
  sql.savePotluckCounters(key.id,{totalTokens:7,totalUsage:1,todayUsage:1},1);
  sql.persistUsageHistory(key.id,{'2026-12-12':{totalTokens:7}},{synthetic:{totalTokens:7}});
@@ -66,6 +67,7 @@ async function scenario(name,dir) {
    if(name==='tmp-symlink')assert.ok(fs.lstatSync(hostileTmp).isSymbolicLink());
   }
   const output=JSON.parse(fs.readFileSync(options.keys));assert.equal(output.keys[key.id].totalTokens,7);
+  if(unused){assert.equal(output.keys[unused.id].totalTokens,0);assert.equal(output.keys[unused.id].totalUsage,0);}
   const modelOutput=JSON.parse(fs.readFileSync(options.model));assert.equal(modelOutput.summary.totalTokens,7);
   assert.equal(modelOutput.accountUsageEvents['synthetic:account'].reduce((n,e)=>n+e.totalTokens,0),7);
   assert.equal(db.prepare('SELECT count(*) n FROM potluck_request_watermarks').get().n,1);
@@ -73,8 +75,8 @@ async function scenario(name,dir) {
   assert.equal(db.prepare('SELECT count(*) n FROM model_usage_applied_events').get().n,1);
   assert.throws(()=>assertUsageProjectionCompatibility(db,'synthetic-export'),/explicit import/);
   assert.equal(JSON.parse(db.prepare('SELECT state_json FROM model_usage_state').get().state_json).summary.totalTokens,7);
-  if(name==='old-writer'){
-   const child=spawnSync(process.execPath,[file,'old',dir,key.id],{encoding:'utf8',timeout:20000});
+  if(name==='old-writer'||unused){
+   const child=spawnSync(process.execPath,[file,'old',dir,key.id,unused?.id||''],{encoding:'utf8',timeout:20000});
    assert.equal(child.status,0,child.stderr+child.stdout);
    const before=fs.readFileSync(options.keys,'utf8');
    assert.throws(()=>assertUsageProjectionCompatibility(db,'synthetic-export'),/explicit import/);
@@ -85,12 +87,13 @@ async function scenario(name,dir) {
  }
  db.close();console.log('RESULT '+JSON.stringify({name,passed:true}));
 }
-async function old(dir,id){
+async function old(dir,id,unused){
  process.chdir(dir);Object.assign(process.env,{USAGE_EVENT_DB_PATH:path.join(dir,'usage.sqlite'),USAGE_PROJECTION_ENABLED:'false',RUNTIME_WORKER_ROLE:'control'});
  const root=process.env.OLD_USAGE_SOURCE;assert.ok(root,'OLD_USAGE_SOURCE must point to fixed old source');
  const pot=(await import(root+'/plugins/api-potluck/index.js')).default,mod=(await import(root+'/plugins/model-usage-stats/index.js')).default;
  const keys=await import(root+'/plugins/api-potluck/key-manager.js');const stats=await import(root+'/plugins/model-usage-stats/stats-manager.js');
  await pot.init({});await mod.init({});assert.equal((await keys.getKey(id)).totalTokens,7);
+ if(unused){assert.equal((await keys.getKey(unused)).totalTokens,0);assert.equal((await keys.getKey(unused)).totalUsage,0);}
  await keys.incrementUsage(id,'synthetic','synthetic',{promptTokens:3,totalTokens:3,requestCount:1},'old-increment');
  assert.equal((await keys.getKey(id)).totalTokens,10);
  await keys.resetAllTokenStats();await stats.resetTokenStats();assert.equal((await keys.getKey(id)).totalTokens,0);
@@ -98,8 +101,8 @@ async function old(dir,id){
 }
 if(process.argv[2]==='scenario')await scenario(process.argv[3],process.argv[4]);
 else if(process.argv[2]==='export-child')await exportRollback(JSON.parse(process.argv[3]),{afterPhase(p){if(p===process.argv[4])process.exit(73);}});
-else if(process.argv[2]==='old')await old(process.argv[3],process.argv[4]);
-else for(const name of ['drain','schema','pending','tmp-public','tmp-symlink','tmp-hardlink','after-json','before-commit','after-commit','old-writer'])test(`rollback export ${name}`,()=>{
+else if(process.argv[2]==='old')await old(process.argv[3],process.argv[4],process.argv[5]);
+else for(const name of ['drain','schema','pending','tmp-public','tmp-symlink','tmp-hardlink','after-json','before-commit','after-commit','old-writer','new-key'])test(`rollback export ${name}`,()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rollback-export-'));
  try{const child=spawnSync(process.execPath,[file,'scenario',name,dir],{encoding:'utf8',timeout:30000});assert.equal(child.status,0,child.stderr+child.stdout);assert.match(child.stdout,/RESULT/);}finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

@@ -15,6 +15,7 @@ import {
     persistUsageHistoryEvent,
     loadPotluckCounters,
     savePotluckCounters,
+    initializePotluckKeyCounters,
     loadPotluckWatermark,
     savePotluckWatermark,
     recordPotluckProjectionMarker,
@@ -1775,7 +1776,8 @@ function ensureLoaded() {
                 }
                 if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
                     const durable = loadPotluckCounters(apiKey);
-                    if (durable) { Object.assign(keyData, durable.counters); markDirty(); }
+                    if (!durable) throw new Error('Potluck key lacks durable counters; explicit migration required');
+                    Object.assign(keyData, durable.counters); markDirty();
                 }
             }
         } else {
@@ -2144,8 +2146,13 @@ async function createKeyUnlocked(name, dailyLimit, options) {
         usageHistory: {}
     };
 
-    keyStore.keys[apiKey] = keyData;
-    const targetVersion = markDirty();
+    const publish = () => {
+        if (process.env.USAGE_PROJECTION_ENABLED === 'true') initializePotluckKeyCounters(apiKey, keyData);
+        keyStore.keys[apiKey] = keyData;
+        return markDirty();
+    };
+    const targetVersion = process.env.USAGE_PROJECTION_ENABLED === 'true'
+        ? await potluckMutationQueue.run(publish) : publish();
     const result = await buildManagementMutationResult(targetVersion, keyData);
     publishPersistedKeyConfig(result, 'key-created', targetVersion);
 
@@ -2688,6 +2695,9 @@ export function buildPotluckProjectionDraft(entries) {
 
 function committedPotluckKeyDraft(apiKey, live) {
     const persisted = loadPotluckCounters(apiKey);
+    if (!persisted && process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        throw new Error('Potluck key lacks durable counters; explicit migration required');
+    }
     const key = structuredClone(live);
     if (persisted) {
         Object.assign(key, persisted.counters);
@@ -3340,8 +3350,20 @@ export function getLedgerKeyIdentities() {
  * @returns {Promise<{oldKey: string, newKey: string, keyData: Object}|null>}
  */
 export async function regenerateKey(oldKeyId) {
+    const targetVersion = process.env.USAGE_PROJECTION_ENABLED === 'true'
+        ? await potluckMutationQueue.run(() => regenerateKeyDraft(oldKeyId)) : regenerateKeyDraft(oldKeyId);
+    if (!targetVersion) return null;
+    const { version, newKeyId, newKeyData } = targetVersion;
+    const persistence = await buildManagementMutationResult(version, {});
+    publishPersistedKeyConfig(persistence, 'key-regenerated', version);
+    return attachPersistenceStatus({ oldKey: oldKeyId, newKey: newKeyId, keyData: newKeyData }, persistence.persistencePending);
+}
+
+function regenerateKeyDraft(oldKeyId) {
     ensureLoaded();
-    const oldKeyData = keyStore.keys[oldKeyId];
+    const live = keyStore.keys[oldKeyId];
+    const oldKeyData = live && process.env.USAGE_PROJECTION_ENABLED === 'true'
+        ? committedPotluckKeyDraft(oldKeyId, live).key : live;
     if (!oldKeyData) return null;
     
     // 生成新的唯一 Key
@@ -3360,6 +3382,9 @@ export async function regenerateKey(oldKeyId) {
     };
     
     // 删除旧 Key，添加新 Key
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        initializePotluckKeyCounters(newKeyId, newKeyData, { origin: 'regenerated', revision: loadPotluckCounters(oldKeyId).revision });
+    }
     delete keyStore.keys[oldKeyId];
     keyStore.keys[newKeyId] = newKeyData;
     dirtyUsageKeys.add(oldKeyId);
@@ -3368,15 +3393,7 @@ export async function regenerateKey(oldKeyId) {
     // 清理旧 Key 的速率追踪器
     rateManager.remove(`key:${oldKeyId}`);
 
-    const targetVersion = markDirty();
-    const persistence = await buildManagementMutationResult(targetVersion, {});
-    publishPersistedKeyConfig(persistence, 'key-regenerated', targetVersion);
-    
-    return attachPersistenceStatus({
-        oldKey: oldKeyId,
-        newKey: newKeyId,
-        keyData: newKeyData
-    }, persistence.persistencePending);
+    return { version: markDirty(), newKeyId, newKeyData };
 }
 
 // 导出常量

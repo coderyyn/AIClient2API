@@ -20,14 +20,17 @@ async function scenario(name, dir) {
         RUNTIME_MULTI_WORKER_ENABLED: 'true', RUNTIME_WORKER_ID: 'synthetic-control',
         RUNTIME_DEPLOYMENT_EPOCH: `synthetic:${path.basename(dir)}`
     });
-    const { initializeUsageProjectionCompatibility, usageProjectionDigest } = await import('../src/runtime/usage-projection-migration.js');
+    const { initializeUsageProjectionCompatibility, usageProjectionDigest, usageCounterBaseline } = await import('../src/runtime/usage-projection-migration.js');
     if (!existsSync(process.env.USAGE_EVENT_DB_PATH)) {
         if (name === 'existing-baseline') writeFileSync('configs/api-potluck-keys.json', JSON.stringify({ keys: {
             'synthetic-existing-key': { id: 'synthetic-existing-key', name: 'synthetic-existing', enabled: true,
                 dailyLimit: 100, monthlyUsdLimit: 0, totalTokens: 100, totalUsage: 7 }
         } }));
         const initial = new Database(process.env.USAGE_EVENT_DB_PATH);
-        const baselineHash = usageProjectionDigest({ synthetic: true });
+        const baseline = name === 'existing-baseline' ? {
+            potluck: usageCounterBaseline(JSON.parse(readFileSync('configs/api-potluck-keys.json', 'utf8')).keys), modelSummary: {}
+        } : null;
+        const baselineHash = usageProjectionDigest(baseline || { synthetic: true });
         let manifest = null;
         if (name === 'quota-history' || name === 'existing-baseline') {
             const cutoff = Date.now() - (name === 'quota-history' ? 3 * 24 * 60 * 60 * 1000 : 0);
@@ -42,7 +45,7 @@ async function scenario(name, dir) {
             };
         }
         initializeUsageProjectionCompatibility(initial, {
-            producerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH, baselineHash, manifest, hasLegacyState: name === 'existing-baseline'
+            producerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH, baselineHash, baseline, manifest, hasLegacyState: name === 'existing-baseline'
         });
         initial.close();
     }
@@ -105,7 +108,7 @@ async function scenario(name, dir) {
             assert.equal(failed.requiresRestart, true);
             assert.equal(await tokens(), 0);
             for (const table of ['potluck_usage_history', 'potluck_applied_events', 'potluck_usage_counters', 'potluck_request_watermarks', 'potluck_quota_receipts']) {
-                assert.equal(nativePrepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
+                assert.equal(nativePrepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, table === 'potluck_usage_counters' ? 1 : 0, table);
             }
             assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
             db.prepare = nativePrepare;
@@ -141,7 +144,8 @@ async function scenario(name, dir) {
             assert.equal(result.error, original);
             assert.equal(result.requiresRestart, true);
             const committed = name !== 'fault-before-commit';
-            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, committed ? 1 : 0);
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, 1);
+            assert.equal(db.prepare('SELECT revision FROM potluck_usage_counters').get().revision, committed ? 1 : 0);
             assert.equal(await tokens(), name === 'fault-finalize' ? 3 : 0);
             assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
             db.exec = nativeExec;
@@ -285,7 +289,8 @@ async function scenario(name, dir) {
             assert.equal(result.error, controller.signal.reason);
             assert.equal(result.retryable, true);
             assert.equal(await tokens(), 0);
-            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, 0);
+            assert.equal(db.prepare('SELECT COUNT(*) AS n FROM potluck_usage_counters').get().n, 1);
+            assert.equal(db.prepare('SELECT revision FROM potluck_usage_counters').get().revision, 0);
             await keys.resetKeyTokenStats(id);
             assert.equal((await project([event])).failed.length, 0);
             assert.equal(await tokens(), 3);

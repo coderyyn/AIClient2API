@@ -23,11 +23,15 @@
 1. `baseline --db <DB> --keys <keys.json>`：只读输出累计标量摘要 hash。
 2. 人工收集至少两个时间严格递增、相同 baseline hash 的最终样本。每个样本中 `inFlight`、`pendingProjections`、`durablePending`、`spooled`、`unacked`、`redisPending`（所有旧 stream consumer group PEL）、`persistenceBacklog`、`runtimeSpooled` 必须数值 0，`writerStopped`、`flushComplete` 必须 true。不能以瞬时 health 代替来源排空证据。
 3. `prepare --db <DB> --keys <keys.json> --evidence <evidence.json> --out <manifest.json>`：只读 DB，校验后以独占创建方式写白名单 manifest，不覆盖已有文件。
-4. `import --db <DB> --keys <keys.json> --manifest <manifest.json>`：重新核对 baseline，检查 SQLite durable pending 为零，单事务建立 compatibility record。工具只能核验提供的外部排空证据形状；操作者仍须独立核实真实来源。当前工具只导入门禁，不启用插件或重建历史水位。
+4. `import --db <DB> --keys <keys.json> --manifest <manifest.json>`：重新核对 baseline，检查 SQLite durable pending 为零，单事务建立 compatibility record 和 manifest 批准的 Key 计量白名单基准。工具只能核验提供的外部排空证据形状；操作者仍须独立核实真实来源。工具不启用插件或重建历史水位。已有 compatibility 的重复 import 不补写 counter；缺基准的既有 active 库必须单独制定受控迁移，禁止把当前 JSON 当作补基准来源。
 
 evidence 字段白名单：`producerEpoch`、`previousEpoch`、ISO `cutoff`、64 位 SHA256 `baselineHash`、`sourceFence`、`samples`。`sourceFence` 包含来源配置标识的 `streamHash`、`spoolHash`、`bridgeHash` 和 `admissionStopped=true`、`oldProducersStopped=true`。samples 包含上一段的数值、布尔字段和 ISO `at`、相同 `baselineHash`。所有样本时间必须不晚于 cutoff。额外输入字段被剔除，禁止把账号、密钥、Cookie、配置正文放进这些标识。
 
 baseline 只包含按 key hash 索引的计量标量白名单和 model 全局 summary 计量字段；不保存完整 key、secret、配置或原始请求。schema 使用附加 `usage_projection_compat` 表。新库可首次初始化；既有 SQL/JSON 计量或已接受事件缺 manifest 时拒绝初始化。相同 epoch 重启保留 compatibility record，不重新设 cutoff。
+
+新协议下，`createKey` 在现有 Potluck mutation 队列中先以 SQLite 事务写入构造时真实初始化的 counters（revision 0），提交后才发布到 live store 并标记 JSON 待持久化；flush 在释放队列后执行，API 仍为原异步接口。SQL 失败不发布 Key，不产生空基准或 dirty Key。`potluck_counter_baselines` 仅记录 key hash、业务 epoch、初始 revision、来源和白名单摘要；后续 projection/reset 更新 counter revision，后台 flush 不改基准或 counter。正常未使用的新 Key 因此可以回滚，无需导出时猜零。实际新增入口为 createKey；重新生成 Key 的入口 regenerateKey 同样串行捕获旧 Key 已提交计量、历史和模型累计，原子建立新 Key 基准后再切换 live 身份。路由没有另一个 Key import/clone 写入口；离线既有 Key 只走上述首迁移 manifest。
+
+回滚 JSON/intent 更新使用同目录随机临时名、`O_EXCL|O_NOFOLLOW` 独占 0600 普通文件，验证单链接后 fsync 文件、rename 并 fsync 目录。固定旧 `.export-tmp` 文件或链接不会复用或清理；恢复依赖持久 intent 和输出摘要，不依赖随机临时名。Linux 真实 fixture 覆盖预置 0644、软链接、硬链接与中断恢复。最终仍需独立窄复验；本轮实现测试不等于发布放行。
 
 ## 回滚与返升
 

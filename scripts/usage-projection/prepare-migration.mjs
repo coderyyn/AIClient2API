@@ -21,8 +21,10 @@ function inputBaseline(db, keysFile) {
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error(`Invalid model summary scalar ${field}`);
         modelSummary[field] = value;
     }
+    const values = { potluck: usageCounterBaseline(keys), modelSummary };
     return {
-        hash: usageProjectionDigest({ potluck: usageCounterBaseline(keys), modelSummary }),
+        values,
+        hash: usageProjectionDigest(values),
         hasLegacyState: Object.keys(keys).length > 0 || Object.keys(modelSummary).length > 0
     };
 }
@@ -55,6 +57,7 @@ export function migrationCommand(argv) {
         const manifest = prepareUsageProjectionManifest(JSON.parse(readFileSync(options.manifest, 'utf8')));
         const result = initializeUsageProjectionCompatibility(db, {
             producerEpoch: manifest.producerEpoch, manifest, baselineHash: baseline.hash,
+            baseline: baseline.values,
             hasLegacyState: baseline.hasLegacyState
         });
         return { imported: true, manifestHash: result.manifest_hash, producerEpoch: result.producer_epoch };

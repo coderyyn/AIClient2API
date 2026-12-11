@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { ProjectionWriteStore } from '../../runtime/projection-write-store.js';
-import { assertUsageProjectionCompatibility, USAGE_COUNTER_FIELDS } from '../../runtime/usage-projection-migration.js';
+import { assertUsageProjectionCompatibility, USAGE_COUNTER_FIELDS, usageCounterBaseline, usageProjectionDigest } from '../../runtime/usage-projection-migration.js';
 
 let database = null;
 let databasePath = null;
@@ -84,6 +84,10 @@ function getDatabase() {
         CREATE TABLE IF NOT EXISTS potluck_usage_counters (
             key_ref TEXT PRIMARY KEY, counters_json TEXT NOT NULL, revision INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS potluck_counter_baselines (
+            key_ref TEXT PRIMARY KEY, producer_epoch TEXT NOT NULL, revision INTEGER NOT NULL,
+            origin TEXT NOT NULL, baseline_hash TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS potluck_request_watermarks (
             key_ref TEXT NOT NULL, request_ref TEXT NOT NULL, usage_json TEXT NOT NULL,
             updated_at TEXT NOT NULL, PRIMARY KEY(key_ref,request_ref)
@@ -113,6 +117,20 @@ export function savePotluckCounters(apiKey, keyData, revision) {
     getDatabase().prepare(`INSERT INTO potluck_usage_counters(key_ref,counters_json,revision) VALUES (?,?,?)
         ON CONFLICT(key_ref) DO UPDATE SET counters_json=excluded.counters_json,revision=excluded.revision`
     ).run(keyRef(apiKey), JSON.stringify(counters), revision);
+}
+
+/** Trusted creation/rotation only: run before the key can enter live routing. */
+export function initializePotluckKeyCounters(apiKey, keyData, { origin = 'created', revision = 0 } = {}) {
+    const db = getDatabase();
+    db.transaction(() => {
+        const compat = assertUsageProjectionCompatibility(db, process.env.USAGE_PROJECTION_PRODUCER_EPOCH);
+        const counters = Object.values(usageCounterBaseline({ [apiKey]: keyData }))[0];
+        db.prepare('INSERT INTO potluck_usage_counters(key_ref,counters_json,revision) VALUES (?,?,?)')
+            .run(keyRef(apiKey), JSON.stringify(counters), revision);
+        db.prepare('INSERT INTO potluck_counter_baselines(key_ref,producer_epoch,revision,origin,baseline_hash) VALUES (?,?,?,?,?)')
+            .run(keyRef(apiKey), compat.producer_epoch, revision, origin, usageProjectionDigest(counters));
+        if (origin === 'regenerated') persistUsageHistory(apiKey, keyData.usageHistory, keyData.totalModels);
+    }).immediate();
 }
 
 function requestRef(requestId) {

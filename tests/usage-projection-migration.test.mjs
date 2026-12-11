@@ -219,6 +219,13 @@ test('offline prepare/import works on synthetic files and refuses changed cumula
     writeFileSync(keys, JSON.stringify({ keys: { 'synthetic-key': { totalTokens: 3 } } }));
     assert.equal(migrationCommand(['import', '--db', file, '--keys', keys, '--manifest', output]).imported, true);
     assert.equal(assertUsageProjectionCompatibility(db, epoch).manifest.baselineHash, baselineHash);
+    assert.deepEqual(JSON.parse(db.prepare('SELECT counters_json FROM potluck_usage_counters').get().counters_json), {totalTokens:3});
+    assert.deepEqual(db.prepare('SELECT producer_epoch,revision,origin FROM potluck_counter_baselines').get(),
+        {producer_epoch:epoch,revision:0,origin:'manifest'});
+    // Retrying import never patches a missing counter from later JSON.
+    db.exec('DELETE FROM potluck_usage_counters');
+    assert.equal(migrationCommand(['import', '--db', file, '--keys', keys, '--manifest', output]).imported, true);
+    assert.equal(db.prepare('SELECT count(*) n FROM potluck_usage_counters').get().n,0);
 });
 
 test('master/worker authority survives deployment changes and refuses explicit mismatched epoch', t => {

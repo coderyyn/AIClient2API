@@ -36,6 +36,7 @@ function schema(db) {
 }
 const expected = {
     potluck_usage_counters: 'key_ref,counters_json,revision',
+    potluck_counter_baselines: 'key_ref,producer_epoch,revision,origin,baseline_hash',
     potluck_usage_history: 'key_ref,usage_date,day_json,updated_at',
     potluck_usage_totals: 'key_ref,total_models_json,updated_at',
     potluck_usage_model_totals: 'key_ref,model_name,usage_json,updated_at',
