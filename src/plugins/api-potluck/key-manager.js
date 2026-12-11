@@ -1797,12 +1797,16 @@ function buildMetadataSnapshot() {
         ...keyStore,
         keys: Object.fromEntries(Object.entries(keyStore?.keys || {}).map(([apiKey, keyData]) => {
             const { usageHistory, totalModels, ...metadata } = keyData;
-            return [apiKey, metadata];
+            const committed = process.env.USAGE_PROJECTION_ENABLED === 'true' ? loadPotluckCounters(apiKey) : null;
+            return [apiKey, committed ? { ...metadata, ...committed.counters } : metadata];
         }))
     };
 }
 
 function persistDirtyUsageHistories() {
+    // Projection SQL is authoritative. A committed-but-unpublished draft can
+    // leave live memory behind it; background snapshots must never rewind SQL.
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') return [];
     const keysToPersist = [...dirtyUsageKeys];
     for (const apiKey of keysToPersist) {
         const keyData = keyStore?.keys?.[apiKey];
@@ -2641,9 +2645,7 @@ export function buildPotluckProjectionDraft(entries) {
         const live = keyStore.keys[entry.apiKey];
         if (!live) throw new Error('Potluck projection key no longer exists');
         if (!draft.keys.has(entry.apiKey)) {
-            const persisted = loadPotluckCounters(entry.apiKey);
-            const key = structuredClone(live);
-            if (persisted) Object.assign(key, persisted.counters);
+            const { persisted, key } = committedPotluckKeyDraft(entry.apiKey, live);
             checkAndResetDailyCount(key);
             draft.keys.set(entry.apiKey, { key, revision: (persisted?.revision || 0) + 1 });
         }
@@ -2682,6 +2684,17 @@ export function buildPotluckProjectionDraft(entries) {
         draft.entries.push(change);
     }
     return draft;
+}
+
+function committedPotluckKeyDraft(apiKey, live) {
+    const persisted = loadPotluckCounters(apiKey);
+    const key = structuredClone(live);
+    if (persisted) {
+        Object.assign(key, persisted.counters);
+        key.usageHistory = loadUsageHistory(apiKey);
+        key.totalModels = loadUsageTotals(apiKey);
+    }
+    return { persisted, key };
 }
 
 export function applyPotluckProjectionSql(draft) {
@@ -2737,9 +2750,7 @@ async function resetPotluckProjectionUsage(kind, keyId) {
             buildDraft() {
                 const keys = new Map();
                 for (const id of ids) {
-                    const key = structuredClone(keyStore.keys[id]);
-                    const durable = loadPotluckCounters(id);
-                    if (durable) Object.assign(key, durable.counters);
+                    const { key, persisted: durable } = committedPotluckKeyDraft(id, keyStore.keys[id]);
                     for (const field of ['todayPromptTokens', 'todayCompletionTokens', 'todayReasoningTokens', 'todayTotalTokens', 'todayCachedTokens']) key[field] = 0;
                     if (kind === 'daily') {
                         key.todayUsage = 0;

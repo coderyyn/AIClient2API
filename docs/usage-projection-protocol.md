@@ -42,4 +42,6 @@ Potluck 已有隔离草稿、幂等 quota prepare/receipt、durable counters/req
 
 Potluck 的 BEGIN 到 COMMIT/publish 同步完成，Redis settle/release 在 prepare，月金额发布在 finalize；quota missing 当日/旧格式不视为已结算，保留 pending 和明确错误。带日期 reservation 的已过期历史事件仅在事件账期与 reservation 日期相同且早于今天时分类 expired-history，不补今天 quota。旧 UUID reservation 在 Redis 尚留存时兼容，过期且无法核实则保留 pending。重复 event marker 仍从 durable counters 恢复并继续 finalize；同 request 的多个事件使用持久 max watermark 补差额。token reset 保留 request watermark，只计后续新增差额，不承诺清除已接受未投影事件。
 
+Projection 模式的后台 persist 禁止把 live history/model totals 写回 SQL；其 JSON 标量来自已提交 counters。后续 draft/reset 同时从 SQL 恢复 history/model totals，而不是将可能滞后的 live history 与新 counters 混合。COMMIT 后 publish 失败、fatal ledger ACK 尚未返回的窗口内，真实后台 timer 仍不能倒写事务权威。非 projection 模式保留旧持久化行为。
+
 协议单测：`node --test tests/usage-projection-protocol.test.mjs`，需要真实 `better-sqlite3` binding。synthetic 插件只证明协议反例，不是完整 Linux hooks 验收。

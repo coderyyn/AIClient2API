@@ -53,7 +53,7 @@ async function scenario(name, dir) {
     const { default: plugin } = await import('../src/plugins/api-potluck/index.js');
     const keys = await import('../src/plugins/api-potluck/key-manager.js');
     const { PluginManager } = await import('../src/core/plugin-manager.js');
-    await plugin.init({ API_POTLUCK_PERSIST_INTERVAL: 60_000, API_POTLUCK_MAX_DIRTY_AGE: 60_000 });
+    await plugin.init({ API_POTLUCK_PERSIST_INTERVAL: name === 'timer-after-publish-fault' ? 15 : 60_000, API_POTLUCK_MAX_DIRTY_AGE: 60_000 });
     const existing = JSON.parse(readFileSync('configs/api-potluck-keys.json', 'utf8')).keys;
     const id = Object.keys(existing)[0] || (await keys.createKey('synthetic-isolated', 100, { monthlyUsdLimit: 0 })).id;
     const manager = new PluginManager();
@@ -153,6 +153,52 @@ async function scenario(name, dir) {
             await keys.resetKeyTokenStats(id); // finish must have released the mutation lease.
             assert.equal(await tokens(), 0);
             report = { phase: name, committed, admitted: 1, replayTokens: 3, resetAfterFailure: 0 };
+        } else if (name === 'timer-after-publish-fault') {
+            const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
+            const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
+            const store = new UsageEventStore({ dbPath: process.env.USAGE_EVENT_DB_PATH });
+            await store.snapshot();
+            const first = await reserve('synthetic-stale-first');
+            const second = await reserve('synthetic-stale-second');
+            const event = makeEvent('synthetic-stale-second', 'synthetic-stale-second', 5, second.reservationId);
+            writeFileSync(path.join(dir, 'synthetic-event.json'), JSON.stringify(event));
+            const read = () => ({
+                counter: JSON.parse(db.prepare('SELECT counters_json FROM potluck_usage_counters').get().counters_json).totalTokens,
+                history: JSON.parse(db.prepare('SELECT day_json FROM potluck_usage_history').get().day_json).summary.totalTokens,
+                models: JSON.parse(db.prepare('SELECT usage_json FROM potluck_usage_model_totals').get().usage_json).totalTokens,
+                watermarks: db.prepare('SELECT usage_json FROM potluck_request_watermarks').all().reduce((n, row) => n + JSON.parse(row.usage_json).totalTokens, 0)
+            });
+            assert.equal((await project([makeEvent('synthetic-stale-first', 'synthetic-stale-first', 3, first.reservationId)])).failed.length, 0);
+            await store.appendBatch([event]);
+            plugin.usageProjection.publish = () => { throw new Error('synthetic committed publish failure'); };
+            const nativeFail = store.failProjections.bind(store);
+            let before;
+            store.failProjections = async items => {
+                before = read();
+                await new Promise(resolve => setTimeout(resolve, 150));
+                return nativeFail(items);
+            };
+            let fatalCalls = 0;
+            const projector = new RuntimeUsageProjector({ store,
+                executeProjectionBatch: (...args) => manager.executeUsageProjectionBatch(...args),
+                onFatalProjectionError() { fatalCalls++; }
+            });
+            await projector.schedule();
+            assert.equal(fatalCalls, 1);
+            assert.equal(await tokens(), 3, 'injected publish intentionally leaves live behind');
+            assert.deepEqual(before, { counter: 8, history: 8, models: 8, watermarks: 8 });
+            assert.deepEqual(read(), before, 'real timer must never rewind committed SQL');
+            assert.equal(JSON.parse(readFileSync('configs/api-potluck-keys.json', 'utf8')).keys[id].totalTokens, 8);
+            console.log(`RESULT ${JSON.stringify({ before, after: read(), staleLive: 3, durableJson: 8, fatalCalls })}`);
+            process.exit(74);
+        } else if (name === 'recover-stale-publish') {
+            const event = JSON.parse(readFileSync(path.join(dir, 'synthetic-event.json'), 'utf8'));
+            assert.equal(await tokens(), 8);
+            assert.equal((await project([event])).failed.length, 0);
+            assert.equal(await tokens(), 8);
+            assert.equal(JSON.parse(db.prepare('SELECT day_json FROM potluck_usage_history').get().day_json).summary.totalTokens, 8);
+            assert.equal(JSON.parse(db.prepare('SELECT usage_json FROM potluck_usage_model_totals').get().usage_json).totalTokens, 8);
+            report = { restartedTokens: 8, history: 8, modelTotals: 8 };
         } else if (name === 'fault-ledger') {
             const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
             const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
@@ -317,5 +363,12 @@ if (process.argv[2] === '--scenario') {
         t.after(() => rmSync(dir, { recursive: true }));
         run('crash-before-publish', dir, 73);
         assert.deepEqual(run('recover-before-publish', dir), { restoredBeforeReplay: 3, nextEventTokens: 5, requests: 1 });
+    });
+    test('real timer during delayed fatal ledger ACK cannot overwrite newer SQL after publish failure', { skip: !available }, t => {
+        const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
+        t.after(() => rmSync(dir, { recursive: true }));
+        const first = run('timer-after-publish-fault', dir, 74);
+        assert.deepEqual(first.after, { counter: 8, history: 8, models: 8, watermarks: 8 });
+        assert.deepEqual(run('recover-stale-publish', dir), { restartedTokens: 8, history: 8, modelTotals: 8 });
     });
 }
