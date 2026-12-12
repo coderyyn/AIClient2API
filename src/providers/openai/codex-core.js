@@ -2119,6 +2119,7 @@ export class CodexApiService {
 
         let completedEvent = null;
         let completedTerminalSeen = false;
+        let explicitFinalOutput = false;
 
         for (const line of lines) {
             const trimmedLine = line.trim();
@@ -2131,6 +2132,8 @@ export class CodexApiService {
 
             try {
                 let parsed = JSON.parse(jsonData);
+                // Freeze the material for delivery at the first terminal, but still surface later failures.
+                if (completedEvent && !['error', 'response.failed', 'response.incomplete'].includes(parsed.type)) continue;
                 switch (parsed.type) {
                     case 'error':
                     case 'response.failed':
@@ -2140,7 +2143,7 @@ export class CodexApiService {
                             if (!redactError) logger.error('[Codex] Non-stream terminal response rejected');
                             throw error;
                         }
-                        if (parsed.type === 'response.incomplete') {
+                        if (!completedEvent && parsed.type === 'response.incomplete') {
                             completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
                         }
                         break;
@@ -2162,6 +2165,7 @@ export class CodexApiService {
                         break;
                     case 'response.completed':
                         completedTerminalSeen = true;
+                        explicitFinalOutput = Array.isArray(parsed.response?.output) && parsed.response.output.length > 0;
                         completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
                         break;
                 }
@@ -2207,14 +2211,22 @@ export class CodexApiService {
             }
         }
 
-        // Only a completed terminal may recover fragment-only output. Incomplete/error
-        // and transport handling retain their existing delivery/retry decisions.
-        if (completedTerminalSeen && completedEvent.type === 'response.completed' && completedEvent.response) {
+        // Incomplete responses may repair matching text slots only when the terminal
+        // already contains deliverable text. Never manufacture success from an empty failure.
+        const partial = completedEvent.type === 'response.incomplete' && completedEvent.response?.status === 'incomplete'
+            && Array.isArray(completedEvent.response.output) && completedEvent.response.output.some(item =>
+                item?.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)
+                && item.content.some(p => p?.type === 'output_text' && typeof p.text === 'string' && p.text.length > 0));
+        if ((completedTerminalSeen || partial) && completedEvent.response) {
             const output = Array.isArray(completedEvent.response.output) ? completedEvent.response.output : [];
             const finalOutputHasEntries = output.length > 0;
             if (output.length === 0 && outputItems.size > 0) output.push(...outputItems.values());
-            const entries = output.map((item, index) => ({ item,
-                index: finalOutputHasEntries ? index : (fragmentItems.find(record => record.id && record.id === item?.id)?.index ?? index), order: index }));
+            const doneIndices = new Map([...outputItemsByIndex].map(([index, item]) => [item, index]));
+            const entries = output.map((item, order) => {
+                const index = explicitFinalOutput || partial ? order
+                    : doneIndices.get(item) ?? fragmentItems.find(record => record.id && record.id === item?.id)?.index ?? order;
+                return { item, index, order };
+            });
             for (const record of fragmentItems) {
                 const parts = [...record.parts.values()].filter(part => part.text.length > 0)
                     .sort((a, b) => a.index - b.index || a.order - b.order);
@@ -2224,20 +2236,26 @@ export class CodexApiService {
                 if (!entry && record.index === null && fragmentItems.length === 1) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant' && !value.item.id);
                 if (!entry && !record.id && record.index === null) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant');
                 if (!entry) {
-                    // Unidentified fragments cannot displace authoritative final tools/data.
-                    if (finalOutputHasEntries) continue;
+                    // An explicit terminal outranks fragments. If output came only from
+                    // item.done, independent messages can still be missing from that list.
+                    if (partial || explicitFinalOutput) continue;
+                    if (finalOutputHasEntries && (!record.id || record.index === null || outputItemsFallback.length
+                        || outputItemsByIndex.has(record.index) || entries.some(e => e.item?.type !== 'message'))) continue;
                     const item = { type: 'message', role: 'assistant', content: [] };
                     if (record.id) item.id = record.id;
                     entry = { item, index: record.index ?? entries.length, order: entries.length };
                     entries.push(entry);
                 }
                 if (entry.item.type !== 'message' || entry.item.role !== 'assistant') continue;
+                if (partial && (!record.id || record.id !== entry.item.id
+                    || (record.index !== null && record.index !== entry.index))) continue;
                 const content = Array.isArray(entry.item.content) ? [...entry.item.content] : [];
                 const nonempty = part => part && ((typeof part.text === 'string' && part.text.length > 0)
                     || (typeof part.refusal === 'string' && part.refusal.length > 0)
                     || !['output_text', 'refusal'].includes(part.type));
                 for (const part of parts) {
                     const existing = content[part.index];
+                    if (partial && (existing?.type !== 'output_text' || part.kind !== 'output_text')) continue;
                     if (nonempty(existing)) continue;
                     if (!part.explicitIndex && content.some(nonempty)) continue;
                     const recovered = part.kind === 'refusal' ? { type: 'refusal', refusal: part.text }

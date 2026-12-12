@@ -89,6 +89,49 @@ const fragment=(kind,value,extra={})=>({type:`response.${kind}`, ...extra,
 const message=(id,content)=>({id,type:'message',role:'assistant',content});
 const textPart=text=>({type:'output_text',text});
 const refusalPart=refusal=>({type:'refusal',refusal});
+test.each(deliveryPaths.flatMap(path=>['late','late-error','late-empty','partial','wrong-id','done-and-delta','delta-and-done'].map(kind=>[path,kind])))
+ ('unary terminal boundary %s %s',async(path,kind)=>{
+ const delta=(id,index,value,slot=0)=>fragment('output_text.delta',value,{item_id:id,output_index:index,content_index:slot});
+ const f=await fixture({timeout:1500,upstream:({res})=>{
+  const end=completed('',{input_tokens:7,output_tokens:2,total_tokens:9});
+  const a=message('a',[textPart('A')]), events=[delta('a',0,'A')];
+  if(kind==='late-empty'){
+   events.length=0;
+   end.response.usage={input_tokens:0,output_tokens:0,total_tokens:0};
+  }else if(kind==='done-and-delta'){
+   events.push({type:'response.output_item.done',output_index:0,item:a},delta('b',1,'B'));
+  }else if(kind==='delta-and-done'){
+   events.push({type:'response.output_item.done',output_index:1,item:message('b',[textPart('B')])});
+  }else if(kind==='partial'||kind==='wrong-id'){
+   events.push(delta('b',1,'B'));
+   end.type='response.incomplete';end.response.status='incomplete';
+   end.response.incomplete_details={reason:'max_output_tokens'};
+   end.response.output=[a,message(kind==='partial'?'b':'different',[textPart('')])];
+  }else end.response.output=[a];
+  events.push(end);
+  if(kind.startsWith('late')) events.push(delta('a',0,'LATE',1),fragment('refusal.done','LATE',{item_id:'a',content_index:2}));
+  if(kind==='late-error') events.push(overload());
+  res.writeHead(200,{'content-type':'text/event-stream'});res.end(events.map(frame).join(''));
+ }});
+ try{
+  const r=await post(f,path,source(path));const body=await r.json();
+  expect(f.wires).toHaveLength(1);
+  if(kind==='late-error'){expect(r.status).toBe(503);return;}
+  if(kind==='late-empty'){
+   expect(r.status).toBe(504);
+   expect(mockHooks.filter(([name])=>name==='onUnaryResponse'||name==='onContentGenerated')).toHaveLength(0);
+   return;
+  }
+  expect(r.status).toBe(200);expect(body.usage.total_tokens).toBe(9);
+  expect(JSON.stringify(body)).not.toContain('LATE');
+  const text=path.includes('/chat/')?body.choices[0].message.content:body.output.flatMap(item=>item.content).map(p=>p.text).join('');
+  expect(text).toBe(['partial','done-and-delta','delta-and-done'].includes(kind)?'AB':'A');
+  if(kind==='partial'||kind==='wrong-id'){
+   if(path.includes('/chat/'))expect(body.choices[0].finish_reason).toBe('length');
+   else expect(body).toMatchObject({status:'incomplete',incomplete_details:{reason:'max_output_tokens'}});
+  }
+ }finally{await f.close();}
+});
 const cases=[
  {name:'refusal delta without item_id after two active frames',events:[{type:'response.created',response:{status:'in_progress',output:[]}},{type:'response.in_progress',response:{status:'in_progress',output:[]}},fragment('refusal.delta','declined')],refusal:'declined'},
  {name:'refusal done without item_id',events:[fragment('refusal.done','declined')],refusal:'declined'},

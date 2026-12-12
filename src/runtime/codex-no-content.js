@@ -351,6 +351,12 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         try { event = JSON.parse(raw); } catch { disableReplay('malformed_event'); return; }
         if (!event || typeof event !== 'object' || Array.isArray(event)) { disableReplay('malformed_event'); return; }
         const type = event.type || '';
+        // The delivery parser ignores post-completion fragments. They cannot
+        // turn an empty result into success or make the interrupted turn replayable.
+        if (terminal && !['error', 'response.failed', 'response.incomplete'].includes(type)) {
+            disableReplay('unknown_terminal_field');
+            return;
+        }
         const observingSafety = !valid && !unsafe;
         const projection = observingSafety ? echoGuard.observe(event) : null;
         if (!valid && hasRetryVeto(event)) policy.retryVeto = true;
