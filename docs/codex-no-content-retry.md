@@ -16,7 +16,9 @@
 
 预输出过载仅识别明确 `code=server_is_overloaded` 的 `error.error` 或 `response.failed.response.error`（保留原顶层 error 兼容），输出必须缺省或为 `[]`，输出 token 缺省或为 0。error 中只承认已知标量及 `headers` 内 `retry-after`、`retry-after-ms` 的非负数字字符串；这些提示只用于证明载荷形状，不改变重试次数、等待时间、状态或严格策略。终态中的未知头、否决头、`NO_MORE_RETRY`、工具字段/值及未知嵌套均关闭重放。
 
-仅容许一次 `error → response.failed` 相同过载镜像对；两帧错误语义及已提供的响应身份必须一致，已提供的序号必须递增。反向、第三条、任意重复终态、顶层/嵌套错误冲突、失败后 completed 或重新 created 均关闭重放。聚合器仍由第一帧抛出原错误，观察器不以后帧覆盖其语义。完整失败 response 按字段及嵌套类型校验；官方 schema 的 `conversation`、`prompt` 仅承认空值，`output_text` 仅承认空字符串；`output:null` 不被视作空输出。
+外层 `response.headers` 还可包含匹配响应模型的 `openai-model` 或数值型 `x-processing-ms`，均接受单个字符串和非空字符串数组。该兼容规则不会传递到 `error.headers`。
+
+仅容许一次 `error → response.failed` 相同过载镜像对。两帧错误语义及已提供的响应身份必须一致，已提供的序号必须递增。反向、第三条、任意重复终态、顶层/嵌套错误冲突、失败后 completed 或重新 created 均关闭重放。聚合器仍由第一帧抛出原错误，观察器不以后帧覆盖其语义。完整失败 response 按字段及嵌套类型校验。官方 schema 的 `conversation`、`prompt` 仅承认空值，`output_text` 仅承认空字符串。`output:null` 不被视作空输出。
 
 最小诊断保持现有 `noContentReplaySafety` 契约：终态拒绝仍为 `unknown_terminal_field`。服务端只额外输出固定原因 `top_level_field`、`response_field`、`error`、`headers`、`identity_conflict`、`duplicate_conflict`、`output_usage`，每进程每 10 秒最多一条；不输出任意上游键值、请求头、ID 或原文。
 

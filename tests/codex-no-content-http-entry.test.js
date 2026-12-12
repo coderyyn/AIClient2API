@@ -99,6 +99,34 @@ test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirro
 });
 
 test.each([
+ ['prior-envelope',true],['combined',true],['different-model',false],['unknown-header',false],
+ ['veto',false],['error-layer',false],['hidden-action',false],['non-numeric',false],
+])('HTTP overload keeps response diagnostics separate from nested retry hints: %s',async(kind,allowed)=>{
+ const path='/v1/responses';
+ const f=await fixture({timeout:1000,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload(),r=failed.response;
+  r.headers={'openai-model':[wire.body.model],'x-processing-ms':['1']};
+  if(kind==='prior-envelope')delete r.error.headers;
+  if(kind==='different-model')r.headers['openai-model'].push('different-model');
+  if(kind==='unknown-header')r.headers['future']='value';
+  if(kind==='veto')r.headers['x-retry-metadata']='NO_MORE_RETRY';
+  if(kind==='error-layer')r.error.headers['openai-model']=[wire.body.model];
+  if(kind==='hidden-action')r.headers['x-processing-ms'].push({type:'function_call'});
+  if(kind==='non-numeric')r.headers['x-processing-ms']=['NO_MORE_RETRY'];
+  wire.res.end(metadataFrames().map(frame).join('')+frame(failed));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try {
+  const res=await post(f,path,source(path));await res.text();
+  expect(res.status).toBe(allowed?200:503);
+  expect(f.wires.map(w=>w.account)).toEqual(allowed?['a','b']:['a']);
+  expect(f.stores[0].requestAudit.attempts[0].replayDisabled).toBe(!allowed);
+ } finally {await f.close();}
+});
+
+test.each([
  ['json_object',true],['json_schema',true],['search-declaration',true],['search-defaults',true],['search-default-location',true],['nullable',true],
  ['schema-changed',false],['schema-extra',false],['search-call',false],['search-action',false],
  ['extra-tool',false],['changed-tool',false],['unknown-default',false],['search-location-extra',false],['active-program',false],

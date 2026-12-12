@@ -66,9 +66,23 @@ const terminalResponseFields = ['id', 'object', 'model', 'status', 'created_at',
 const nullableString = value => value == null || typeof value === 'string';
 const nonnegative = value => value == null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
 // These are shape hints, never retry instructions. Unknown/veto headers fail closed.
+const numericHint = v => typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v));
 function knownRetryHints(headers) {
     return headers === undefined || (onlyFields(headers, ['retry-after', 'retry-after-ms'])
-        && Object.values(headers).every(v => typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v))));
+        && Object.values(headers).every(numericHint));
+}
+// Only the response envelope carries these diagnostics. The error object's
+// retry hints still have to be individual numeric strings.
+function knownResponseHeaders(headers, model) {
+    if (headers === undefined) return true;
+    return onlyFields(headers, ['retry-after', 'retry-after-ms', 'openai-model', 'x-processing-ms'])
+        && Object.entries(headers).every(([name, value]) => {
+            if (name === 'retry-after' || name === 'retry-after-ms') return numericHint(value);
+            const values = Array.isArray(value) ? value : [value];
+            return values.length > 0 && values.every(v => name === 'openai-model'
+                ? typeof model === 'string' && model.length > 0 && v === model
+                : numericHint(v));
+        });
 }
 function sameError(a, b) {
     return !!a && !!b && ['code', 'type', 'message', 'param'].every(k => a[k] === b[k])
@@ -116,7 +130,7 @@ function knownToolDeclaration(r, wire) {
 }
 function knownFailedResponse(r, wire) {
     if (!onlyFields(r, terminalResponseFields)) return 'response_field';
-    if (!knownRetryHints(r.headers)) return 'headers';
+    if (!knownResponseHeaders(r.headers, r.model)) return 'headers';
     if (r.output !== undefined && (!Array.isArray(r.output) || r.output.length)) return 'output_usage';
     if (r.output_text !== undefined && r.output_text !== '') return 'output_usage';
     if (r.usage != null && (!onlyFields(r.usage, ['input_tokens', 'output_tokens', 'total_tokens', 'input_tokens_details', 'output_tokens_details'])
