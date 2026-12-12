@@ -30,7 +30,7 @@ import {
     extractOriginalCodexWindowNumber
 } from '../providers/openai/codex-fingerprint.js';
 import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../providers/openai/codex-turn-state.js';
-import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel } from './request-attempts.js';
+import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, tieredCodexBillingModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
@@ -2231,9 +2231,9 @@ function getUsageTrackingModel(model, requestBody, toProvider) {
     const normalizedModel = String(model || requestBody?.model || '').trim();
     if (!normalizedModel) return model;
 
-    const attempt = [...getRequestAttempts(requestBody)].reverse().find(item => item.status === 'success');
-    if (/^gpt-6\.3-astra$/.test(attempt?.outboundModel)) {
-        return attempt.outboundModel + (['priority', 'fast'].includes(attempt.serviceTier) ? '-fast' : '');
+    const attempt = getRequestAttempts(requestBody).findLast(item => item.status === 'success');
+    if (attempt?.outboundModel === 'gpt-6.3-astra') {
+        return tieredCodexBillingModel(attempt.outboundModel, attempt.serviceTier);
     }
     if (!isCodexProvider(toProvider) && !/^gpt-6\.3-astra(?:-fast)?$/.test(normalizedModel)) return normalizedModel;
 
@@ -4046,8 +4046,11 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         || finalUsageModel;
     // A credential retry may switch from Gemini to Codex. Use successful
     // outbound evidence regardless of the provider selected at request entry.
-    const usagePricingModel = /^gpt-6\.3-astra(?:-fast)?$/.test(finalUsageModel) ? finalUsageModel
-        : getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true }) || finalUsageModelForAudit;
+    const successfulAttempt = getRequestAttempts(processedRequestBody).findLast(attempt => attempt.status === 'success');
+    const tieredModel = /^gpt-6\.3-astra(?:-fast)?$/.test(finalUsageModel)
+        && tieredCodexBillingModel(successfulAttempt?.outboundModel, successfulAttempt?.serviceTier);
+    const usagePricingModel = tieredModel
+        || getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true }) || finalUsageModelForAudit;
     const finalUsageAccount = resolveFinalUsageAccountContext(finalRouteResult, {
         providerUuid: actualUuid,
         providerName: actualCustomName,

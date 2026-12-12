@@ -719,6 +719,11 @@ function auditEventToRows(event, options = {}) {
   const date = event.beijingDate || String(event.timestamp || '').slice(0, 10);
   const hour = event.beijingHour || '00';
   const provider = resolveAuditProvider(event, options.providerByEmail);
+  const actualModel = event.request?.actualModel || event.request?.model || 'unknown';
+  const billingModel = event.request?.billingModel;
+  // A credential can remap a 6.3 request to a different model family.
+  const useBillingModel = billingModel && (/^gpt-6\.3-astra(?:-fast)?$/.test(actualModel)
+    || /^gpt-6\.(?:2-(?:astra|sol)|3-astra)(?:-|$)/.test(billingModel));
   const accountRecord = {
     provider,
     providerUuid: event.account?.providerUuidHash || event.account?.providerUuid || event.account?.accountEmail || null,
@@ -727,8 +732,7 @@ function auditEventToRows(event, options = {}) {
     providerName: event.account?.providerNameDisplay || null,
     providerUuids: [event.account?.providerUuidHash || event.account?.providerUuid].filter(Boolean),
     models: {
-      [/^gpt-6\.(?:2-(?:astra|sol)|3-astra)(?:-|$)/.test(event.request?.billingModel)
-        ? event.request.billingModel : event.request?.actualModel || event.request?.model || 'unknown']: {
+      [useBillingModel ? billingModel : actualModel]: {
         ...normalizeUsage(event.usage || {}),
         requestCount: 1,
       },

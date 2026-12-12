@@ -11,6 +11,18 @@ const event = (input, cached, index = 0, suffix = '') => ({
     account: { providerUuidHash: 'synthetic' },
     usage: { promptTokens: input, cachedTokens: cached, completionTokens: 1000, totalTokens: input + 1000 }
 });
+test('daily and hourly audit rows honor the billed model after a 6.3 remap', () => {
+    for (const actualModel of [model, model + '-fast']) {
+        const entry = event(1000, 200);
+        entry.request.actualModel = actualModel;
+        entry.request.billingModel = 'gpt-5.6-sol';
+        const { dailyRows, hourlyRows } = aggregateAuditEvents([entry]);
+        for (const row of [dailyRows[0], hourlyRows[0]]) {
+            assert.equal(row.model, 'gpt-5.6-sol');
+            assert.ok(Math.abs(row.cost.actualUsd - (800 * 4 + 200 * 0.4 + 1000 * 20) / 1e6) < 1e-12);
+        }
+    }
+});
 for (const suffix of ['', '-fast']) {
     test(`ledger and estimator share exact boundary/cache rates ${suffix}`, () => {
         for (const input of [272000, 272001]) {

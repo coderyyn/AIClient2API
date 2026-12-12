@@ -35,6 +35,12 @@ export function getRequestAttempts(requestBody = {}) {
     return Array.isArray(requestBody?.[ATTEMPTS_KEY]) ? requestBody[ATTEMPTS_KEY] : [];
 }
 
+export function tieredCodexBillingModel(outboundModel, tier) {
+    if (!/^gpt-6\.(?:2-(?:astra|sol)|3-astra)$/.test(outboundModel)) return null;
+    if (tier === 'ultrafast') return `${outboundModel}-ultrafast`;
+    return ['priority', 'fast'].includes(tier) ? `${outboundModel}-fast` : outboundModel;
+}
+
 export function getSuccessfulOutboundModel(requestBody = {}, { requireOverride = false } = {}) {
     const attempt = [...getRequestAttempts(requestBody)]
         .reverse()

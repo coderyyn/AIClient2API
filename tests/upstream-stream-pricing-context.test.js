@@ -31,17 +31,29 @@ import '../src/converters/register-converters.js';
 
 const codex = 'openai-codex-oauth';
 const usage = { promptTokens: 10, completionTokens: 10, totalTokens: 20, cachedTokens: 2, reasoningTokens: 3 };
+const remaps = {
+    'from-63': { request: 'gpt-6.3-astra', target: 'gpt-5.6-sol' },
+    'from-63-fast': { request: 'gpt-6.3-astra-fast', target: 'gpt-5.6-sol', tier: 'default' },
+    'from-63-fast-to-62': { request: 'gpt-6.3-astra-fast', target: 'gpt-6.2-sol', tier: 'priority', bill: 'gpt-6.2-sol-fast' },
+    'into-63': { request: 'gpt-6-astra', target: 'gpt-6.3-astra' },
+    'into-63-fast': { request: 'gpt-6-astra-fast', target: 'gpt-6.3-astra', tier: 'priority', bill: 'gpt-6.3-astra-fast' },
+    'into-63-downgraded': { request: 'gpt-6-astra-fast', target: 'gpt-6.3-astra', tier: 'default' },
+};
 
-test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-codex-fallback', 'all-failed']
-    .map(scenario => [mode, scenario])))('%s %s preserves baseline pricing through real content and Codex handlers', async (mode, scenario) => {
-    const requestId = `pricing-${mode}-${scenario}`;
-    const requestedModel = 'gpt-6-astra';
-    const outboundModel = scenario === 'remap' ? 'gpt-5.6-sol' : 'gpt-6-luna';
+test.each(['local', 'runtime'].flatMap(mode => [
+    ...['override', 'remap', 'gemini-codex-fallback', 'all-failed'].map(scenario => [mode, scenario, true]),
+    ...Object.keys(remaps).flatMap(scenario => [false, true].map(stream => [mode, scenario, stream])),
+]))('%s %s stream=%s preserves pricing through real content and Codex handlers', async (mode, scenario, stream) => {
+    const requestId = `pricing-${mode}-${scenario}-${stream}`;
+    const mapping = remaps[scenario];
+    const requestedModel = mapping?.request || 'gpt-6-astra';
+    const outboundModel = mapping?.target || (scenario === 'remap' ? 'gpt-5.6-sol' : 'gpt-6-luna');
     const fallback = scenario === 'gemini-codex-fallback';
     const failed = scenario === 'all-failed';
-    const baselinePricingModel = failed ? requestedModel : outboundModel;
+    const expectedBillingModel = mapping?.bill || outboundModel;
+    const baselinePricingModel = failed ? requestedModel : expectedBillingModel;
     const service = new CodexApiService({ MODEL_PROVIDER: codex, uuid: 'pricing-codex',
-        ...(scenario === 'remap' ? { codexModelRemap: { [requestedModel]: outboundModel } }
+        ...(scenario === 'remap' || mapping ? { codexModelRemap: { [requestedModel.replace(/-fast$/, '')]: outboundModel } }
             : { codexGpt6OverrideEnabled: true, codexGpt6OverrideModel: outboundModel }) });
     Object.assign(service, { isInitialized: true, accessToken: 'synthetic-test-token', accountId: 'synthetic-account',
         expiresAt: new Date(Date.now() + 3600000) });
@@ -49,16 +61,17 @@ test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-cod
         { type: 'response.output_text.delta', delta: 'synthetic output', output_index: 0, content_index: 0 },
         { type: failed ? 'response.incomplete' : 'response.completed', response: {
             id: 'synthetic-response', status: failed ? 'incomplete' : 'completed', model: outboundModel,
+            ...(mapping?.tier ? { service_tier: mapping.tier } : {}),
             usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20,
                 input_tokens_details: { cached_tokens: 2 }, output_tokens_details: { reasoning_tokens: 3 } },
             ...(failed ? { incomplete_details: { reason: 'max_output_tokens' } } : {})
         } }
     ];
     axios.request.mockReset();
-    axios.request.mockResolvedValue({ status: 200, data: Readable.from((async function* () {
+    axios.request.mockResolvedValue({ status: 200, data: stream ? Readable.from((async function* () {
         for (const event of events) yield `data: ${JSON.stringify(event)}\n\n`;
         if (failed) throw Object.assign(new Error('synthetic connection reset'), { code: 'ECONNRESET' });
-    })()) });
+    })()) : events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') });
     incrementUsage.mockClear();
     mockHook.mockClear();
     mockRoute.mockReset();
@@ -93,7 +106,7 @@ test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-cod
     const pool = fallback ? { releaseSlot: jest.fn(), markProviderHealthy: jest.fn(), markProviderUnhealthy: jest.fn() } : null;
     try {
         queueMicrotask(() => {
-            req.emit('data', Buffer.from(JSON.stringify({ model: requestedModel, stream: true, input: [] })));
+            req.emit('data', Buffer.from(JSON.stringify({ model: requestedModel, stream, input: [] })));
             req.emit('end');
         });
         await requestContext.run({ requestAudit: audit }, () => handleContentGenerationRequest(req, res,
@@ -129,8 +142,8 @@ test.each(['local', 'runtime'].flatMap(mode => ['override', 'remap', 'gemini-cod
         expect(record.account.accountEmail).toBe('pricing@example.invalid');
         expect(record.request.model).toBe(generated.model);
         // Audit has its own existing override pricing rule, including incomplete responses.
-        expect(record.request.billingModel).toBe(outboundModel);
-        expect(record.cost.usd).toBeCloseTo(estimateUsageCost(usage, outboundModel).usd, 12);
+        expect(record.request.billingModel).toBe(expectedBillingModel);
+        expect(record.cost.usd).toBeCloseTo(estimateUsageCost(usage, expectedBillingModel).usd, 12);
         if (fallback) expect(mockRoute).toHaveBeenCalledTimes(2);
     } finally {
         service.stopCacheCleanup();

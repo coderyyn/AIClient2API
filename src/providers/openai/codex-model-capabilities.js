@@ -140,7 +140,9 @@ export function isGpt6AstraModel(model) {
 export function resolveCodexModelRemap(model, config = {}) {
     const remap = config.codexModelRemap;
     if (!remap || typeof remap !== 'object' || Array.isArray(remap)) return null;
-    const normalized = String(model || '').trim().toLowerCase();
+    // The adapter resolves a Fast alias against its base before sending.
+    const name = String(model || '').trim().toLowerCase();
+    const normalized = name === `${GPT63_ASTRA_MODEL}-fast` ? GPT63_ASTRA_MODEL : name;
     const entry = Object.entries(remap).find(([source]) => String(source).trim().toLowerCase() === normalized);
     if (!entry) return null;
     const target = String(entry[1] || '').trim().toLowerCase();

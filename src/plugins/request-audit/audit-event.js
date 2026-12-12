@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
 import { compactAntigravitySourceAvailability } from '../../utils/gemini-diagnostics.js';
-import { getRequestAttempts } from '../../utils/request-attempts.js';
+import { getRequestAttempts, tieredCodexBillingModel } from '../../utils/request-attempts.js';
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { estimateUsageCost } from '../api-potluck/cost-estimator.js';
 import { captureStatus } from './capture-status.js';
@@ -314,11 +314,8 @@ export function buildRequestAuditEvent(context = {}) {
     const plannedModel = context._modelRouting?.actualModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
-    const tieredCodex = /^gpt-6\.(?:2-(?:astra|sol)|3-astra)$/.test(outboundModel);
-    const tier = lastAttempt?.serviceTier;
-    const billingModel = tieredCodex
-        ? outboundModel + (tier === 'ultrafast' ? '-ultrafast' : ['priority', 'fast'].includes(tier) ? '-fast' : '')
-        : lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel;
+    const billingModel = tieredCodexBillingModel(outboundModel, lastAttempt?.serviceTier)
+        || (lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel);
     const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });
     const hasExtendedRouting = [
         'spilloverCause', 'groupWaitMs', 'groupRetryCount', 'fallbackAttemptCount',
