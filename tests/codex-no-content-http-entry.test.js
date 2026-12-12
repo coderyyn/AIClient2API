@@ -127,17 +127,27 @@ test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown
 test.each([
  ['no-overload-code',false], ['unknown-terminal',false], ['unknown-reasoning',false],
  ['hidden-tool',false], ['buffering',true], ['nested-headers',true], ['reasoning-summary',true],
+ ['unknown-output',false], ['object-delta',false], ['summary-tool',false], ['object-text',false],
+ ['nested-header-array',true], ['malformed-header-array',false], ['known-reasoning',true],
 ])('HTTP metadata safety %s with an available alternate account',async(kind,canRetry)=>{
  const f=await fixture({timeout:1000,upstream:(wire,n)=>{
   const terminal=overload();
   if(kind==='no-overload-code'||kind==='unknown-terminal')delete terminal.response.error.code;
   if(kind==='unknown-terminal')terminal.response.future_output={type:'function_call',arguments:'{}'};
+  const tool={type:'function_call',name:'synthetic',arguments:'{}'};
   const extra={
    'unknown-reasoning':{type:'response.reasoning_future_tool_call',item:{type:'function_call',arguments:'{}'}},
    'hidden-tool':{type:'response.reasoning_text.delta',delta:'',item:{type:'function_call',arguments:'{}'}},
    'buffering':{type:'response.metadata',safety_buffering:{use_cases:['synthetic'],reasons:[],show_buffering_ui:true}},
    'nested-headers':{type:'response.metadata',response:{id:'synthetic',headers:{'openai-model':model}}},
    'reasoning-summary':{type:'response.reasoning_summary_part.added',part:{type:'summary_text',text:''}},
+   'unknown-output':{type:'response.reasoning_text.delta',delta:'',future_output:tool},
+   'object-delta':{type:'response.reasoning_text.delta',delta:tool},
+   'summary-tool':{type:'response.reasoning_summary_part.added',part:{type:'summary_text',text:'',item:tool}},
+   'object-text':{type:'response.reasoning_summary_text.done',text:tool},
+   'nested-header-array':{type:'response.metadata',response:{id:'synthetic',headers:{'openai-model':[model]}}},
+   'malformed-header-array':{type:'response.metadata',headers:{'openai-model':[model,tool]}},
+   'known-reasoning':{type:'response.reasoning_summary_text.delta',delta:'synthetic',item_id:'r1',output_index:0,summary_index:0,sequence_number:2},
   }[kind];
   wire.res.writeHead(200,{'content-type':'text/event-stream'});
   wire.res.end(n===1?[...metadataFrames(),...(extra?[extra]:[]),terminal].map(frame).join(''):frame(completed()));

@@ -14,13 +14,30 @@ const REASONING_EVENTS = new Set([
 const onlyFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).every(key => fields.includes(key));
 const isHeaderMap = value => value == null || (typeof value === 'object' && !Array.isArray(value)
-    && Object.values(value).every(item => typeof item === 'string'));
+    && Object.values(value).every(item => typeof item === 'string'
+        || (Array.isArray(item) && item.length > 0 && item.every(v => typeof v === 'string'))));
 function knownBuffering(value) {
     if (value == null || typeof value === 'boolean') return true;
     return onlyFields(value, ['use_cases', 'reasons', 'retry_model', 'show_buffering_ui'])
         && ['use_cases', 'reasons'].every(k => value[k] == null || (Array.isArray(value[k]) && value[k].every(v => typeof v === 'string')))
         && (value.retry_model == null || typeof value.retry_model === 'string')
         && (value.show_buffering_ui == null || typeof value.show_buffering_ui === 'boolean');
+}
+
+// Reasoning progress can precede a rejection. Accept only the expected payload
+// for the named event, with no additional output or tool-bearing fields.
+const reasoningIndexes = ['sequence_number', 'output_index', 'summary_index', 'content_index'];
+const reasoningStrings = ['item_id', 'response_id', 'obfuscation'];
+function isReasoningProgress(event) {
+    if (!REASONING_EVENTS.has(event.type)) return false;
+    const field = event.type.includes('_part.') ? 'part' : event.type.endsWith('.delta') ? 'delta' : 'text';
+    if (!onlyFields(event, ['type', field, 'safety_buffering', ...reasoningIndexes, ...reasoningStrings])
+        || !knownBuffering(event.safety_buffering)
+        || !reasoningIndexes.every(k => event[k] === undefined || (Number.isSafeInteger(event[k]) && event[k] >= 0))
+        || !reasoningStrings.every(k => event[k] === undefined || typeof event[k] === 'string')) return false;
+    if (field !== 'part') return typeof event[field] === 'string';
+    return onlyFields(event.part, ['type', 'text']) && event.part.type === 'summary_text'
+        && typeof event.part.text === 'string';
 }
 // Shapes: openai/codex rust-v0.177.3 codex-api/src/{rate_limits.rs,sse/responses.rs}.
 // Metadata/headers are opaque protocol diagnostics, never output items. They
@@ -213,11 +230,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
         else if (type === 'response.output_text.done') { if (event.text) effective(); }
         else if (type === 'response.refusal.done') { if (event.refusal) effective(); }
-        else if (REASONING_EVENTS.has(type)) {
-            if (event.item != null || event.output != null || event.response != null ||
-                (event.part != null && event.part.type !== 'summary_text')) disableReplay('unknown_event');
-            else attempt.reasoningProgress = true;
-        }
+        else if (isReasoningProgress(event)) attempt.reasoningProgress = true;
         else if (['response.output_item.added', 'response.output_item.done'].includes(type)) inspectItem(event.item);
         else if (['response.content_part.added', 'response.content_part.done'].includes(type)) inspectPart(event.part);
         else if (['response.created', 'response.in_progress', 'response.queued', 'response.completed', 'response.failed', 'response.incomplete', 'error'].includes(type)) {
