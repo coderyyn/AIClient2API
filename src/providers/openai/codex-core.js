@@ -921,6 +921,13 @@ export class CodexApiService {
                         error.responseModel = selectedModel;
                     }
                     const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    // A mapped SSE error can also reach the generic credential switch.
+                    // Close both paths together. Transport HTTP failures keep their own policy.
+                    if (noContentPolicy && error.isCodexOverload && (overloadRetryMaxAttempts === 0 ||
+                        (noContentPolicy.failedTerminal && !noContentPolicy.preOutputOverload))) {
+                        error.skipRetry = true;
+                        error.shouldSwitchCredential = false;
+                    }
                     // An eligible unary pool has one remaining send: prefer a different
                     // canonical account through the existing immediate-only selector.
                     // Strict and non-pool requests retain their own retry contracts.

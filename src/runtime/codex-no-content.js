@@ -6,8 +6,22 @@ export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
 const BUDGET_MS = 110000;
 const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
 const METADATA_EVENTS = new Set(['codex.rate_limits', 'response.metadata', 'codex.response.metadata', 'keepalive', 'responsesapi.websocket_timing']);
+const REASONING_EVENTS = new Set([
+    'response.reasoning_text.delta', 'response.reasoning_text.done',
+    'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done',
+    'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done'
+]);
 const onlyFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).every(key => fields.includes(key));
+const isHeaderMap = value => value == null || (typeof value === 'object' && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === 'string'));
+function knownBuffering(value) {
+    if (value == null || typeof value === 'boolean') return true;
+    return onlyFields(value, ['use_cases', 'reasons', 'retry_model', 'show_buffering_ui'])
+        && ['use_cases', 'reasons'].every(k => value[k] == null || (Array.isArray(value[k]) && value[k].every(v => typeof v === 'string')))
+        && (value.retry_model == null || typeof value.retry_model === 'string')
+        && (value.show_buffering_ui == null || typeof value.show_buffering_ui === 'boolean');
+}
 // Shapes: openai/codex rust-v0.177.3 codex-api/src/{rate_limits.rs,sse/responses.rs}.
 // Metadata/headers are opaque protocol diagnostics, never output items. They
 // are inspected in memory only and are never copied to attempt diagnostics.
@@ -15,23 +29,25 @@ const onlyFields = (value, fields) => value && typeof value === 'object' && !Arr
 function isBoundedMetadata(event) {
     const fields = event.type === 'responsesapi.websocket_timing' ? ['type', 'sequence_number', 'response_id', 'timing_metrics'] : event.type === 'codex.rate_limits'
         ? ['type', 'sequence_number', 'response', 'plan_type', 'rate_limits', 'credits', 'metered_limit_name', 'limit_name']
-        : ['type', 'sequence_number', 'response', 'response_id', 'headers', 'metadata'];
+        : ['type', 'sequence_number', 'response', 'response_id', 'headers', 'metadata', 'safety_buffering'];
     return onlyFields(event, fields)
-        && (event.response === undefined || (onlyFields(event.response, ['id', 'object', 'model', 'status', 'created_at'])
-            && Object.values(event.response).every(value => ['string', 'number'].includes(typeof value))))
-        && ['headers', 'metadata', 'rate_limits', 'credits', 'timing_metrics'].every(key => event[key] == null
+        && knownBuffering(event.safety_buffering) && isHeaderMap(event.headers)
+        && (event.response === undefined || (onlyFields(event.response, ['id', 'object', 'model', 'status', 'created_at', 'headers'])
+            && Object.entries(event.response).every(([key, value]) => key === 'headers' ? isHeaderMap(value) : ['string', 'number'].includes(typeof value))))
+        && ['metadata', 'rate_limits', 'credits', 'timing_metrics'].every(key => event[key] == null
             || (typeof event[key] === 'object' && !Array.isArray(event[key])));
 }
 function isExplicitPreOutputOverload(event) {
     if (!['error', 'response.failed'].includes(event.type)
-        || !onlyFields(event, ['type', 'sequence_number', 'response', 'error'])) return false;
+        || !onlyFields(event, ['type', 'sequence_number', 'response', 'error', 'headers', 'safety_buffering'])
+        || !knownBuffering(event.safety_buffering) || !isHeaderMap(event.headers)) return false;
     const response = event.response;
-    if (response !== undefined && (!onlyFields(response, ['id', 'object', 'model', 'status', 'created_at', 'output', 'error', 'usage',
+    if (response !== undefined && (!onlyFields(response, ['id', 'object', 'model', 'status', 'created_at', 'output', 'error', 'usage', 'headers',
         'background', 'completed_at', 'incomplete_details', 'instructions', 'max_output_tokens', 'max_tool_calls',
         'metadata', 'parallel_tool_calls', 'previous_response_id', 'prompt_cache_key', 'prompt_cache_retention',
         'reasoning', 'safety_identifier', 'service_tier', 'store', 'temperature', 'text', 'tool_choice', 'tools',
         'top_logprobs', 'top_p', 'truncation', 'user'])
-        || (response.status !== undefined && response.status !== 'failed')
+        || !isHeaderMap(response.headers) || (response.status !== undefined && response.status !== 'failed')
         || (response.output !== undefined && (!Array.isArray(response.output) || response.output.length)))) return false;
     const error = response?.error || event.error;
     return onlyFields(error, ['code', 'type', 'message', 'param']) && error.code === 'server_is_overloaded'
@@ -197,15 +213,22 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
         else if (type === 'response.output_text.done') { if (event.text) effective(); }
         else if (type === 'response.refusal.done') { if (event.refusal) effective(); }
-        else if (type.startsWith('response.reasoning')) attempt.reasoningProgress = true;
+        else if (REASONING_EVENTS.has(type)) {
+            if (event.item != null || event.output != null || event.response != null ||
+                (event.part != null && event.part.type !== 'summary_text')) disableReplay('unknown_event');
+            else attempt.reasoningProgress = true;
+        }
         else if (['response.output_item.added', 'response.output_item.done'].includes(type)) inspectItem(event.item);
         else if (['response.content_part.added', 'response.content_part.done'].includes(type)) inspectPart(event.part);
         else if (['response.created', 'response.in_progress', 'response.queued', 'response.completed', 'response.failed', 'response.incomplete', 'error'].includes(type)) {
             (event.response?.output || []).forEach(inspectItem);
             if (type === 'response.completed') terminal = true;
-            if (['response.failed','response.incomplete','error'].includes(type)) failedTerminal = true;
-            if (isExplicitPreOutputOverload(event)) explicitOverload = true;
-            else if ((event.response?.error || event.error)?.code === 'server_is_overloaded') disableReplay('unknown_terminal_field');
+            if (['response.failed','response.incomplete','error'].includes(type)) {
+                if (failedTerminal || terminal) disableReplay('unknown_terminal_field');
+                failedTerminal = true;
+                explicitOverload = isExplicitPreOutputOverload(event);
+                if (!explicitOverload && (event.response?.error || event.error)?.code === 'server_is_overloaded') disableReplay('unknown_terminal_field');
+            }
         } else { disableReplay('unknown_event'); }
     };
     timer = setTimeout(() => {
@@ -256,6 +279,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         attempt.noContentReplaySafety = unsafeReason || (valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
             : explicitOverload ? 'pre_output_overload' : 'no_output');
         policy.hasContent = valid; policy.replayDisabled = unsafe;
+        policy.failedTerminal = failedTerminal;
         policy.preOutputOverload = explicitOverload && !valid && !unsafe;
     }
 }

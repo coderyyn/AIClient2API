@@ -114,13 +114,40 @@ test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown
  f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:boundary==='disabled'?0:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0,
   ...(boundary==='attempt-cap'?{MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:1}:{}),...(boundary==='budget'?{CODEX_NO_CONTENT_TIMEOUT_MS:45000}:{})}));
  if(boundary==='attempt-cap')f.config.MAX_UPSTREAM_ATTEMPTS_PER_REQUEST=1;
- if(boundary==='no-alternative'||boundary==='deadline'||boundary==='disabled')getCodexNoContentAlternative.mockRejectedValue(Object.assign(new Error('synthetic unavailable'),{noContentReason:boundary==='deadline'?'queue_deadline':'no_immediate_account',status:504}));
+ if(boundary==='no-alternative'||boundary==='deadline')getCodexNoContentAlternative.mockRejectedValue(Object.assign(new Error('synthetic unavailable'),{noContentReason:boundary==='deadline'?'queue_deadline':'no_immediate_account',status:504}));
  try{
   const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(503);await response.text();
   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
   expect(f.wires).toHaveLength(1);expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
-  if(['attempt-cap','budget','unknown','unknown-field','tool','text'].includes(boundary))expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  if(['attempt-cap','budget','unknown','unknown-field','tool','text','disabled'].includes(boundary))expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
   if(!['unknown','unknown-field','tool','text'].includes(boundary))expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
+ }finally{await f.close();}
+});
+
+test.each([
+ ['no-overload-code',false], ['unknown-terminal',false], ['unknown-reasoning',false],
+ ['hidden-tool',false], ['buffering',true], ['nested-headers',true], ['reasoning-summary',true],
+])('HTTP metadata safety %s with an available alternate account',async(kind,canRetry)=>{
+ const f=await fixture({timeout:1000,upstream:(wire,n)=>{
+  const terminal=overload();
+  if(kind==='no-overload-code'||kind==='unknown-terminal')delete terminal.response.error.code;
+  if(kind==='unknown-terminal')terminal.response.future_output={type:'function_call',arguments:'{}'};
+  const extra={
+   'unknown-reasoning':{type:'response.reasoning_future_tool_call',item:{type:'function_call',arguments:'{}'}},
+   'hidden-tool':{type:'response.reasoning_text.delta',delta:'',item:{type:'function_call',arguments:'{}'}},
+   'buffering':{type:'response.metadata',safety_buffering:{use_cases:['synthetic'],reasons:[],show_buffering_ui:true}},
+   'nested-headers':{type:'response.metadata',response:{id:'synthetic',headers:{'openai-model':model}}},
+   'reasoning-summary':{type:'response.reasoning_summary_part.added',part:{type:'summary_text',text:''}},
+  }[kind];
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  wire.res.end(n===1?[...metadataFrames(),...(extra?[extra]:[]),terminal].map(frame).join(''):frame(completed()));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:1,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));await response.text();
+  expect(f.wires.map(w=>w.account)).toEqual(canRetry?['a','b']:['a']);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(canRetry?1:0);
+  expect(response.status).toBe(canRetry?200:503);
  }finally{await f.close();}
 });
 
