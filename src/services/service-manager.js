@@ -28,7 +28,7 @@ import {
 } from '../utils/provider-utils.js';
 import { readCodexCredentialDisplayName, readCodexCredentialIdentity } from '../utils/codex-utils.js';
 import { withFileLock, atomicWriteFile } from '../utils/file-lock.js';
-import { GPT62_MODELS, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
+import { codex63ConfigRejection, assertGpt63Speed, GPT62_MODELS, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
 import { getProviderModels, getConfiguredSupportedModels } from '../providers/provider-models.js';
 import { codexOverloadFailoverStore } from '../providers/openai/codex-overload-failover.js';
@@ -263,6 +263,7 @@ function isFixedCredentialModelSupported(providerType, uuid, requestedModel) {
     const providerStatus = getProviderStatusByUuid(providerType, uuid);
     const providerConfig = providerStatus?.config || providerStatus;
     if (!providerConfig) return false;
+    if (providerType.startsWith('openai-codex-oauth') && codex63ConfigRejection(requestedModel, providerConfig, providerPoolManager?.globalConfig)) return false;
 
     const supportedModels = Array.isArray(providerConfig.supportedModels)
         ? providerConfig.supportedModels.filter(Boolean)
@@ -1536,6 +1537,39 @@ export async function listCodex62UltrafastModels(config, pool, service) {
     return lists.flat();
 }
 
+export async function listCodex63Models(config, pool, service) {
+    const providerType = config.MODEL_PROVIDER;
+    const types = providerType === MODEL_PROVIDER.AUTO
+        ? Object.keys(pool?.providerStatus || {}).filter(isCodexProviderType)
+        : isCodexProviderType(providerType) ? [providerType] : [];
+    const lists = await Promise.all(types.map(async type => {
+        const providers = pool?.providerStatus?.[type];
+        const ids = ['gpt-6.3-astra', 'gpt-6.3-astra-fast'];
+        if (!providers) {
+            if (config.codexAllowNonLuna === false || !service?.codexApiService) return [];
+            return ids.filter(model => !codex63ConfigRejection(model, config) &&
+                service.codexApiService.supportsConfiguredModel?.(model) !== false);
+        }
+        const route = routeKeyToCredentialCandidates({
+            keyRouting: resolveKeyRoutingAssignment(config.potluckKeyData || {}),
+            credentials: getProviderCredentialCatalog(type, pool)
+        });
+        const allowed = new Set(route.candidateProviderUuids);
+        const candidates = providers.filter(provider => allowed.has(provider.uuid || provider.config.uuid) &&
+            provider.config.codexAllowNonLuna !== false && !provider.config.isArchived);
+        const available = await Promise.all(ids.map(async model => {
+            const eligible = candidates.filter(({ config: credential }) => !credential.notSupportedModels?.includes(model) &&
+                !credential.notSupportedModels?.includes('gpt-6.3-astra') &&
+                (config.potluckKeyData?.routingMode !== 'fixed' || !credential.supportedModels?.length ||
+                    credential.supportedModels.includes(model) || credential.supportedModels.includes('gpt-6.3-astra')));
+            const capable = await pool.filterCodex62UltrafastProviders(type, eligible, model);
+            return capable.length ? providerType === MODEL_PROVIDER.AUTO ? `${type}:${model}` : model : null;
+        }));
+        return available.filter(Boolean);
+    }));
+    return lists.flat();
+}
+
 /**
  * Get API service adapter with fallback support and return detailed result
  * @param {Object} config - The current request configuration
@@ -1604,6 +1638,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
         allowExcludedProviderFallback: false };
 
     const requestedServiceTier = options.serviceTier ?? config._codexRequestedServiceTier;
+    assertGpt63Speed(requestedModel, requestedServiceTier);
     const mixed = await getMixedApiService(config, requestedModel, { ...options, serviceTier: requestedServiceTier });
     if (mixed) return mixed;
 

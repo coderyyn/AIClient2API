@@ -56,7 +56,7 @@ import requestContext from '../../utils/context.js';
 import { performance } from 'node:perf_hooks';
 import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
-import { getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
+import { applyGpt63ResponseTier, isGpt63Model, assertGpt63Speed, normalizeGpt63Reasoning, codex63ConfigRejection, codex63Error, CODEX_STABLE_VERSION, getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
 import {
     CODEX_TURN_STATE_HEADER,
     REUSABLE_CODEX_TURN_STATE_BYTES,
@@ -72,7 +72,7 @@ import { beginRequestAttempt, finishRequestAttempt } from '../../utils/request-a
 
 const baseModels = getProviderModels(MODEL_PROVIDER.CODEX_API);
 const CODEX_MODELS = getCodexModelIds(baseModels);
-const CODEX_VERSION = '0.162.1';
+const CODEX_VERSION = CODEX_STABLE_VERSION;
 // 默认出站身份使用 codex-tui 形态（与 CPA 同为 tui，平台保留 Windows；Desktop 主请求带
 // x-oai-attestation，无法生成，故不冒充 Desktop）。2026-10-14 起由 codex_cli_rs 改回 tui。
 const CODEX_DEFAULT_ORIGINATOR = 'codex-tui';
@@ -82,6 +82,10 @@ function defaultCodexUserAgent(version, originator = CODEX_DEFAULT_ORIGINATOR) {
 }
 const CODEX_CLIENT_UA_PATTERN = /^(codex_cli_rs|codex-tui|codex_vscode|codex_exec|Codex Desktop)\/(\d+\.\d+\.\d+\S*)\s/;
 function codexVersionForModel(model, version) {
+    if (isGpt63Model(model)) {
+        const parts = String(version).match(/^(\d+)\.(\d+)\.\d+/);
+        return parts && (Number(parts[1]) > 0 || Number(parts[2]) >= 177) ? version : CODEX_VERSION;
+    }
     if (isGpt62Model(model)) {
         const parts = String(version).match(/^(\d+)\.(\d+)\.\d+/);
         return parts && (Number(parts[1]) > 0 || Number(parts[2]) >= 169)
@@ -725,6 +729,7 @@ export class CodexApiService {
      * 生成内容（非流式）
      */
     async generateContent(model, requestBody, imageEdit) {
+        assertGpt63Speed(model, requestBody?.service_tier);
         if (!this.isInitialized) {
             await this.initialize();
         }
@@ -820,6 +825,7 @@ export class CodexApiService {
                     const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
                     if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.replayDisabled) throw noContentError('completed_empty');
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
+                    applyGpt63ResponseTier(attempt, parsed?.response || parsed, body.model);
                     const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
                     if (upstreamResponseModel) {
                         requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel });
@@ -952,6 +958,7 @@ export class CodexApiService {
      * 流式生成内容
      */
     async* generateContentStream(model, requestBody) {
+        assertGpt63Speed(model, requestBody?.service_tier);
         if (!this.isInitialized) {
             await this.initialize();
         }
@@ -1057,7 +1064,10 @@ export class CodexApiService {
                                 fingerprintState.context.upstreamResponseModel = event.response.model;
                             }
                         }
-                        if (event?.type === 'response.completed') sawCompleted = true;
+                        if (event?.type === 'response.completed') {
+                            applyGpt63ResponseTier(attempt, event.response, body.model);
+                            sawCompleted = true;
+                        }
                         if (isCodexPreludeEvent(event)) {
                             bufferedPreludeBytes += Buffer.byteLength(JSON.stringify(event));
                             if (bufferedPrelude.length >= 256 || bufferedPreludeBytes > 1024 * 1024) {
@@ -1220,7 +1230,7 @@ export class CodexApiService {
             const inboundOriginator = String(getInboundHeader('originator') || '').trim();
             const inboundVersion = String(getInboundHeader('version') || '').trim() || match?.[2] || '';
             // GPT-6 Sol/Luna 要求较新客户端版本；旧版本无法整组透传，回落默认身份而不是只抬高 version 造成混搭。
-            if (match && (!inboundOriginator || inboundOriginator === match[1])
+            if (match && (!inboundOriginator || inboundOriginator === match[1]) && inboundVersion === match[2]
                 && codexVersionForModel(model, inboundVersion) === inboundVersion) {
                 return {
                     userAgent: inboundUserAgent,
@@ -1231,9 +1241,13 @@ export class CodexApiService {
             }
         }
 
-        const version = codexVersionForModel(model, configuredVersion || CODEX_VERSION);
+        const customUaVersion = configuredUserAgent.match(CODEX_CLIENT_UA_PATTERN)?.[2];
+        if (configuredVersion && customUaVersion && configuredVersion !== customUaVersion) {
+            throw codex63Error('Configured CODEX_VERSION differs from CODEX_USER_AGENT', 'CODEX_CLIENT_IDENTITY_MISMATCH');
+        }
+        const version = configuredVersion || customUaVersion || codexVersionForModel(model, CODEX_VERSION);
         return {
-            userAgent: configuredUserAgent || defaultCodexUserAgent(version),
+            userAgent: configuredUserAgent || defaultCodexUserAgent(version, configuredOriginator || CODEX_DEFAULT_ORIGINATOR),
             originator: configuredOriginator || CODEX_DEFAULT_ORIGINATOR,
             version,
             betaFeatures: configuredBeta || CODEX_DEFAULT_BETA_FEATURES
@@ -1304,7 +1318,7 @@ export class CodexApiService {
         const policy = fingerprintState?.policy || createCodexEgressPolicy(this.config, CONFIG);
         // SSE parsing and both conversion directions dispatch by event type/item, not
         // delta.sequence_number; reasoning ciphertext is read from the finished item.
-        if (policy.identity === 'fixed' && policy.identityVersion === '0.175.0' && responsesRequest && stream &&
+        if (policy.identity === 'fixed' && CODEX_IDENTITY_PACKAGES[policy.identityVersion]?.excludeStreamFields && responsesRequest && stream &&
             !headers['x-codex-exclude-stream-fields']) {
             headers['x-codex-exclude-stream-fields'] = CODEX_IDENTITY_PACKAGES[policy.identityVersion].excludeStreamFields;
         }
@@ -1509,6 +1523,7 @@ export class CodexApiService {
 
         // 判断速度档位并确定默认值
         const normalizedModel = String(model || '').trim();
+        assertGpt63Speed(normalizedModel, requestBody.service_tier);
         const isUltraFastModel = /-ultrafast$/i.test(normalizedModel);
         const isFastModel = /-fast$/i.test(normalizedModel);
         const isSpeedModel = isUltraFastModel || isFastModel;
@@ -1523,6 +1538,14 @@ export class CodexApiService {
         const effectiveUpstreamModel = isImageModel
             ? normalizeCodexImageHelperModel(resolveCodexImageHelperModel(policy.globalConfig, policyConfig))
             : resolveCodexOutboundModel(upstreamModel, policyConfig);
+
+        assertGpt63Speed(effectiveUpstreamModel, requestBody.service_tier || defaultServiceTier);
+        const incompatible = codex63ConfigRejection(normalizedModel, policyConfig);
+        if (incompatible) throw codex63Error('gpt-6.3-astra requires a consistent Codex client identity >= 0.177.0', incompatible);
+        if (isGpt63Model(effectiveUpstreamModel) && this.codexCatalogEvidence?.identityKey === this.catalogIdentityKey(policy) &&
+            this.codexCatalogEvidence.expires > Date.now() && !this.codexCatalogEvidence.models.has('gpt-6.3-astra')) {
+            throw codex63Error('Account catalog does not offer gpt-6.3-astra', 'CODEX_ACCOUNT_MODEL_UNAVAILABLE');
+        }
 
         // 凭据级改写到 5.6 系列时，5.6 无 max 档位，降为 xhigh
         const remapApplied = !isImageModel && resolveCodexModelRemap(upstreamModel, policyConfig) !== null;
@@ -1647,7 +1670,7 @@ export class CodexApiService {
             }
         }
 
-        const independentReasoning = isGpt61Model(effectiveUpstreamModel) || isGpt62Model(effectiveUpstreamModel);
+        const independentReasoning = isGpt61Model(effectiveUpstreamModel) || isGpt62Model(effectiveUpstreamModel) || isGpt63Model(effectiveUpstreamModel);
 
         // 注意：requestBody 已经去除了 metadata
         const result = {
@@ -1660,7 +1683,7 @@ export class CodexApiService {
                 : (cleanedBody.service_tier || defaultServiceTier),
             reasoning: {
                 ...cleanedBody.reasoning,
-                effort: ((effort) => (remapApplied && !isGpt62Model(effectiveUpstreamModel) && effort === 'max' ? 'xhigh' : effort))(
+                effort: ((effort) => (remapApplied && !isGpt62Model(effectiveUpstreamModel) && !isGpt63Model(effectiveUpstreamModel) && effort === 'max' ? 'xhigh' : effort))(
                     normalizeCodexReasoningEffort(effectiveUpstreamModel,
                         independentReasoning
                             ? (cleanedBody.reasoning?.effort ?? cleanedBody.reasoning_effort)
@@ -1670,6 +1693,9 @@ export class CodexApiService {
             stream,
             prompt_cache_key: cache.id
         };
+        if (isGpt63Model(effectiveUpstreamModel)) {
+            result.reasoning = { summary: 'auto', ...normalizeGpt63Reasoning(cleanedBody) };
+        }
         // 指纹在缓存键确定后再落到 body，避免改写后的 client_metadata 影响模板缓存指纹；
         // 非 device 模式下 prompt_cache_key 与 session-id 取同一 ID（原生根会话不变量）。
         if (fingerprintIds) {
@@ -2150,6 +2176,19 @@ export class CodexApiService {
     /**
      * 列出可用模型
      */
+    catalogIdentityKey(policy = createCodexEgressPolicy(this.config, CONFIG)) {
+        const identity = this.resolveClientIdentity('', () => undefined, policy);
+        return JSON.stringify([identity.version, identity.userAgent, identity.originator, this.config.providerConfigRevision || 0, this.accountId, crypto.createHash('sha256').update(this.accessToken || '').digest('hex')]);
+    }
+
+    supportsConfiguredModel(model) {
+        if (codex63ConfigRejection(model, this.config)) return false;
+        const target = resolveCodexOutboundModel(String(model || '').replace(/-(?:fast|ultrafast)$/i, ''), this.config);
+        const evidence = this.codexCatalogEvidence;
+        return !isGpt63Model(target) || !evidence || evidence.expires <= Date.now() ||
+            evidence.identityKey !== this.catalogIdentityKey() || evidence.models.has('gpt-6.3-astra');
+    }
+
     async getCodex62UltrafastModels(policy = createCodexEgressPolicy(this.config, CONFIG)) {
         try {
             await this.initialize();
@@ -2158,7 +2197,7 @@ export class CodexApiService {
         }
         if (!this.accessToken) return new Set();
         const cache = this.codex62Catalog;
-        const identityKey = policy.identity === 'fixed' ? policy.identityVersion : 'legacy';
+        const identityKey = this.catalogIdentityKey(policy);
         if (cache?.token === this.accessToken && cache.accountId === this.accountId && cache.identityKey === identityKey && cache.expires > Date.now()) {
             return cache.result;
         }
@@ -2167,13 +2206,14 @@ export class CodexApiService {
         this.codex62Catalog = catalog;
         catalog.result = (async () => {
             try {
-                const version = policy.identity === 'fixed' ? policy.identityVersion : codexVersionForModel('gpt-6.2-astra', policy.config.CODEX_VERSION || CODEX_VERSION);
+                const identity = this.resolveClientIdentity('', () => undefined, policy);
+                const version = identity.version || CODEX_VERSION;
                 const request = {
                     method: 'get',
                     url: `${this.baseUrl}/models`,
                     params: { client_version: version },
                     headers: { ...this.buildUsageHeaders(policy), accept: 'application/json',
-                        ...(policy.identity === 'fixed' ? {} : { 'user-agent': defaultCodexUserAgent(version) }) },
+                        'user-agent': identity.userAgent, originator: identity.originator, version },
                     timeout: 5000
                 };
                 this._applySidecar(request);
@@ -2181,11 +2221,13 @@ export class CodexApiService {
                 if (!Array.isArray(data?.models)) throw new Error('Invalid Codex model catalog');
                 catalog.expires = Date.now() + 15 * 60 * 1000;
                 if (catalog.token !== this.accessToken || catalog.accountId !== this.accountId) return new Set();
+                this.codexCatalogEvidence = { identityKey, expires: catalog.expires, models: new Set(data.models.map(model => model.slug)) };
                 return new Set(data.models.filter(model => typeof model?.slug === 'string' &&
                     ((Array.isArray(model.service_tiers) && model.service_tiers.some(tier => tier?.id === 'ultrafast')) ||
                         (Array.isArray(model.additional_speed_tiers) && model.additional_speed_tiers.includes('ultrafast'))))
                     .map(model => model.slug));
             } catch {
+                if (this.codexCatalogEvidence?.identityKey === identityKey) this.codexCatalogEvidence = null;
                 catalog.expires = Date.now() + 15 * 1000;
                 return new Set();
             }
@@ -2202,7 +2244,7 @@ export class CodexApiService {
     async listModels() {
         return {
             object: 'list',
-            data: CODEX_MODELS.map(id => ({
+            data: CODEX_MODELS.filter(id => this.supportsConfiguredModel(id)).map(id => ({
                 id,
                 object: 'model',
                 created: Math.floor(Date.now() / 1000),
@@ -2248,9 +2290,11 @@ export class CodexApiService {
             return { authorization: `Bearer ${this.accessToken}`, 'chatgpt-account-id': this.accountId,
                 'user-agent': identity.userAgent, originator: identity.originator, version: identity.version, accept: 'application/json' };
         }
+        const identity = this.resolveClientIdentity('', () => undefined, policy);
         return {
-            'user-agent': String(this.config.CODEX_USER_AGENT || '').trim() || defaultCodexUserAgent(CODEX_VERSION),
-            'originator': String(this.config.CODEX_ORIGINATOR || '').trim() || CODEX_DEFAULT_ORIGINATOR,
+            'user-agent': identity.userAgent,
+            'originator': identity.originator,
+            version: identity.version,
             'authorization': `Bearer ${this.accessToken}`,
             'chatgpt-account-id': this.accountId,
             'accept': '*/*',

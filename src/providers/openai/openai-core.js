@@ -1,3 +1,4 @@
+import { prepareGpt63ApiRequest } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
@@ -38,6 +39,7 @@ export class OpenAIApiService {
     async callApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
         signal = getRequestAbortSignal(body, signal);
         throwIfRequestAborted(signal);
+        body = prepareGpt63ApiRequest(body, { responses: false });
         const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -106,6 +108,7 @@ export class OpenAIApiService {
     }
 
     async *streamApi(endpoint, body, isRetry = false, retryCount = 0) {
+        body = prepareGpt63ApiRequest(body, { responses: false });
         const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 

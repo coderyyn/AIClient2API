@@ -1,10 +1,11 @@
+import { prepareGpt63ApiRequest, applyGpt63ResponseTier } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import { validateMixedSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
 import requestContext from '../../utils/context.js';
 import { beginOpenAIQuotaAttempt, finishOpenAIQuotaAttempt } from '../../services/openai-quota-recovery.js';
-import { beginRequestAttempt, finishRequestAttempt } from '../../utils/request-attempts.js';
+import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts } from '../../utils/request-attempts.js';
 import axios from 'axios';
 import { StringDecoder } from 'node:string_decoder';
 import logger from '../../utils/logger.js';
@@ -61,13 +62,15 @@ export class OpenAIResponsesApiService {
         if (!hasMixedNativeAttempts(MIXED_KEY)) return null;
         const state = requestContext.get('gptMixedState');
         body.model = state.selection.model;
+        body = prepareGpt63ApiRequest(body);
         return beginRequestAttempt(body, { providerType: MIXED_KEY, providerUuid: this.config.uuid,
-            plannedModel: state.selection.model, outboundModel: body.model, stream });
+            plannedModel: state.selection.model, outboundModel: body.model, stream, serviceTier: body.service_tier || null, reasoningEffort: body.reasoning?.effort || null });
     }
 
     async callApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
         signal = getRequestAbortSignal(body, signal);
         throwIfRequestAborted(signal);
+        body = prepareGpt63ApiRequest(body);
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -76,6 +79,7 @@ export class OpenAIResponsesApiService {
         let attempt;
         try {
             attempt = await this._beginMixedAttempt(body, false, quotaTicket?.trial);
+            body = prepareGpt63ApiRequest(body);
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
@@ -88,6 +92,7 @@ export class OpenAIResponsesApiService {
             if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
                 throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
             }
+            applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), response.data, body.model);
             await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: response.status,
                 upstreamResponseModel: response.data?.model || null });
@@ -137,6 +142,7 @@ export class OpenAIResponsesApiService {
     }
 
     async *streamApi(endpoint, body, isRetry = false, retryCount = 0) {
+        body = prepareGpt63ApiRequest(body);
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -144,12 +150,13 @@ export class OpenAIResponsesApiService {
         await validateMixedSend(MIXED_KEY, this.config.uuid);
         const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
         let attempt;
-        const streamRequestBody = { ...body, stream: true };
+        let streamRequestBody = { ...body, stream: true };
         let outputStarted = false;
         let completed = false;
 
         try {
             attempt = await this._beginMixedAttempt(body, true, quotaTicket?.trial);
+            streamRequestBody = { ...prepareGpt63ApiRequest(body), stream: true };
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
@@ -174,7 +181,10 @@ export class OpenAIResponsesApiService {
                         code: event.response?.incomplete_details?.reason || 'INCOMPLETE_UPSTREAM_STREAM'
                     }, { 'retry-after': response.headers?.['retry-after'] });
                 }
-                if (event.type === 'response.completed') completed = true;
+                if (event.type === 'response.completed') {
+                    applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), event.response, body.model);
+                    completed = true;
+                }
                 return event;
             };
 

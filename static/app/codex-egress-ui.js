@@ -3,7 +3,7 @@ export const CODEX_GROUP_FIELDS = ['lunaConcurrencyLimit', 'lunaRpmLimit', 'nonL
 export const CODEX_POLICY_SELECTS = ['identity', 'identityVersion', 'retryPolicy', 'session', 'timeContext'];
 export const CODEX_POLICY_FIELDS = [...CODEX_POLICY_SELECTS, ...CODEX_GROUP_FIELDS];
 export function getCodexPolicyFields(t) {
-    const values = { identity: ['legacy', 'fixed'], identityVersion: ['0.169.0', '0.175.0'], retryPolicy: ['legacy', 'strict'],
+    const values = { identity: ['legacy', 'fixed'], identityVersion: ['0.169.0', '0.175.0', '0.177.3'], retryPolicy: ['legacy', 'strict'],
         session: ['', 'off', 'device', 'session', 'mapped', 'full'], timeContext: ['proxy', 'native'] };
     const defaults = { identity: 'legacy', identityVersion: '0.175.0', retryPolicy: 'legacy', session: '', timeContext: 'proxy' };
     return [...CODEX_POLICY_SELECTS.map(id => ({ id, label: t(`modal.provider.egress.${id}`), type: 'select', value: defaults[id],

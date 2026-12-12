@@ -383,9 +383,9 @@ describe('Codex proxy quality gates', () => {
             });
             const old = inbound('0.154.0');
             expect(service.buildHeaders(null, false, old, 'gpt-6-luna')).toMatchObject({
-                version: '0.162.1', 'user-agent': 'codex-tui/0.162.1 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.162.1)'
+                version: '0.177.3', 'user-agent': 'codex-tui/0.177.3 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.177.3)'
             });
-            expect(service.buildHeaders(null, false, old, 'gpt-6-sol').version).toBe('0.162.1');
+            expect(service.buildHeaders(null, false, old, 'gpt-6-sol').version).toBe('0.177.3');
             expect(service.buildHeaders(null, false, old, 'gpt-6-astra').version).toBe('0.154.0');
             expect(service.buildHeaders(null, false, inbound('0.157.0'), 'gpt-6-luna').version).toBe('0.157.0');
         } finally {

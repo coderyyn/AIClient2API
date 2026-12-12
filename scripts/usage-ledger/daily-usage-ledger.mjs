@@ -289,8 +289,12 @@ function getCacheWriteTokens(usage = {}) {
 
 function getLongContextRates(promptTokens, pricing) {
     if (pricing?.longContextFrom) {
-        const rate = promptTokens >= pricing.longContextFrom ? pricing.longContextMultiplier : 1;
-        return { inputMultiplier: rate, cachedInputMultiplier: rate, outputMultiplier: rate };
+        const applies = pricing.longContextExclusive ? promptTokens > pricing.longContextFrom : promptTokens >= pricing.longContextFrom;
+        return {
+            inputMultiplier: applies ? pricing.longContextInputMultiplier || pricing.longContextMultiplier || 1 : 1,
+            cachedInputMultiplier: applies ? pricing.longContextCachedInputMultiplier || pricing.longContextMultiplier || 1 : 1,
+            outputMultiplier: applies ? pricing.longContextOutputMultiplier || pricing.longContextMultiplier || 1 : 1
+        };
     }
   const threshold = toNumber(LONG_CONTEXT_PRICING.threshold);
   const isLongContext = threshold > 0 && promptTokens > threshold;
@@ -723,7 +727,7 @@ function auditEventToRows(event, options = {}) {
     providerName: event.account?.providerNameDisplay || null,
     providerUuids: [event.account?.providerUuidHash || event.account?.providerUuid].filter(Boolean),
     models: {
-      [/^gpt-6\.2-(?:astra|sol)(?:-|$)/.test(event.request?.billingModel)
+      [/^gpt-6\.(?:2-(?:astra|sol)|3-astra)(?:-|$)/.test(event.request?.billingModel)
         ? event.request.billingModel : event.request?.actualModel || event.request?.model || 'unknown']: {
         ...normalizeUsage(event.usage || {}),
         requestCount: 1,

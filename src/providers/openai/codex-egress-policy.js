@@ -1,10 +1,12 @@
 // Account settings travel through the existing revisioned provider_config_sync.
 // Never persist defaults while resolving a request on an execution worker.
-export const CODEX_IDENTITY_VERSIONS = Object.freeze(['0.169.0', '0.175.0']);
+export const CODEX_IDENTITY_VERSIONS = Object.freeze(['0.169.0', '0.175.0', '0.177.3']);
 // codex-rs/core/src/client.rs at rust-v0.169.0 and rust-v0.175.0.
 // Beta features are optional in the native CLI; neither pack invents enabled flags.
 export const CODEX_IDENTITY_PACKAGES = Object.freeze({
     '0.169.0': Object.freeze({ betaFeatures: null, installationHeader: false, excludeStreamFields: null }),
+    '0.177.3': Object.freeze({ betaFeatures: null, installationHeader: true,
+        excludeStreamFields: 'delta.sequence_number,reasoning.added.encrypted_content' }),
     '0.175.0': Object.freeze({ betaFeatures: null, installationHeader: true,
         excludeStreamFields: 'delta.sequence_number,reasoning.added.encrypted_content' })
 });

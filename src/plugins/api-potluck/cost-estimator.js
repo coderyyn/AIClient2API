@@ -96,8 +96,12 @@ function resolvePrice(pricedModel, at = new Date()) {
 
 function getLongContextRates(parts, pricing, requestCount = 1) {
     if (pricing?.longContextFrom) {
-        const rate = requestCount <= 1 && parts.promptTokens >= pricing.longContextFrom ? pricing.longContextMultiplier : 1;
-        return { inputMultiplier: rate, cachedInputMultiplier: rate, outputMultiplier: rate };
+        const applies = requestCount <= 1 && (pricing.longContextExclusive ? parts.promptTokens > pricing.longContextFrom : parts.promptTokens >= pricing.longContextFrom);
+        return {
+            inputMultiplier: applies ? pricing.longContextInputMultiplier || pricing.longContextMultiplier || 1 : 1,
+            cachedInputMultiplier: applies ? pricing.longContextCachedInputMultiplier || pricing.longContextMultiplier || 1 : 1,
+            outputMultiplier: applies ? pricing.longContextOutputMultiplier || pricing.longContextMultiplier || 1 : 1
+        };
     }
     const threshold = toNumber(LONG_CONTEXT_PRICING.threshold);
     const isLongContext = threshold > 0 && parts.promptTokens > threshold;
@@ -110,7 +114,7 @@ function getLongContextRates(parts, pricing, requestCount = 1) {
 
 export function usesPerRequestPricing(model) {
     const name = normalizePricedModelName(model);
-    return Boolean(MODEL_PRICE_MULTIPLIERS[name]?.promotion || PRICE_PER_MILLION[name]?.longContextFrom);
+    return Boolean(MODEL_PRICE_MULTIPLIERS[name]?.promotion || PRICE_PER_MILLION[resolvePricedModel(name).pricedModel]?.longContextFrom);
 }
 
 function resolvePriceMultiplier(config, at) {

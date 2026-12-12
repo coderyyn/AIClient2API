@@ -105,7 +105,7 @@ test('aggregator reprices stale GPT-5.6 ledger rows with current prices', () => 
   }));
 
   const result = aggregator.result();
-  const normalCost = ((750_000 * 5) + (250_000 * 0.5) + (100_000 * 30)) / 1_000_000;
+  const normalCost = ((750_000 * 4) + (250_000 * 0.4) + (100_000 * 20)) / 1_000_000;
 
   assert.equal(result.models['gpt-5.6-sol'].cost.missingPriceTokens, 0);
   assert.equal(result.models['gpt-5.6-sol-fast'].cost.missingPriceTokens, 0);

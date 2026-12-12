@@ -2231,7 +2231,11 @@ function getUsageTrackingModel(model, requestBody, toProvider) {
     const normalizedModel = String(model || requestBody?.model || '').trim();
     if (!normalizedModel) return model;
 
-    if (!isCodexProvider(toProvider)) return normalizedModel;
+    const attempt = [...getRequestAttempts(requestBody)].reverse().find(item => item.status === 'success');
+    if (/^gpt-6\.3-astra$/.test(attempt?.outboundModel)) {
+        return attempt.outboundModel + (['priority', 'fast'].includes(attempt.serviceTier) ? '-fast' : '');
+    }
+    if (!isCodexProvider(toProvider) && !/^gpt-6\.3-astra(?:-fast)?$/.test(normalizedModel)) return normalizedModel;
 
     const baseModel = normalizedModel.replace(/-(?:fast|ultrafast)$/i, '');
 
@@ -3724,14 +3728,15 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
 
         if (endpointType === ENDPOINT_TYPE.OPENAI_MODEL_LIST &&
             (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO || isCodexProvider(CONFIG.MODEL_PROVIDER))) {
-            const { listCodex62UltrafastModels } = await import('../services/service-manager.js');
-            const availableAliases = await listCodex62UltrafastModels(CONFIG, providerPoolManager, service);
+            const { listCodex62UltrafastModels, listCodex63Models } = await import('../services/service-manager.js');
+            const ultraAliases = await listCodex62UltrafastModels(CONFIG, providerPoolManager, service);
+            const availableAliases = [...ultraAliases, ...await listCodex63Models(CONFIG, providerPoolManager, service)];
             clientModelList = { ...clientModelList };
             const allowed = new Set(availableAliases);
             clientModelList.data = (clientModelList.data || []).filter(({ id }) => {
                 const [prefix, slug] = id.split(':');
                 const codex = slug ? isCodexProvider(prefix) : isCodexProvider(CONFIG.MODEL_PROVIDER);
-                return !codex || !/^gpt-6\.2-(?:astra|sol)-ultrafast$/i.test(slug || prefix) || allowed.has(id);
+                return !codex || !/^(?:gpt-6\.2-(?:astra|sol)-ultrafast|gpt-6\.3-astra(?:-fast)?)$/i.test(slug || prefix) || allowed.has(id);
             });
             const existing = new Set(clientModelList.data.map(({ id }) => id));
             clientModelList.data.push(...availableAliases.filter(id => !existing.has(id)).map(id => ({
@@ -4033,8 +4038,8 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         || finalUsageModel;
     // A credential retry may switch from Gemini to Codex. Use successful
     // outbound evidence regardless of the provider selected at request entry.
-    const usagePricingModel = getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true })
-        || finalUsageModelForAudit;
+    const usagePricingModel = /^gpt-6\.3-astra(?:-fast)?$/.test(finalUsageModel) ? finalUsageModel
+        : getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true }) || finalUsageModelForAudit;
     const finalUsageAccount = resolveFinalUsageAccountContext(finalRouteResult, {
         providerUuid: actualUuid,
         providerName: actualCustomName,

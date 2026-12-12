@@ -1,5 +1,5 @@
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
-import { isGpt62Model } from '../../providers/openai/codex-model-capabilities.js';
+import { assertGpt63Speed, isGpt63Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
 /**
  * Codex 转换器
@@ -48,6 +48,7 @@ function sanitizeCodexToolParameters(schema) {
 }
 
 function resolveCodexSpeedModel(model, serviceTier) {
+    assertGpt63Speed(model, serviceTier);
     const suppliedTier = typeof serviceTier === 'string' && serviceTier.trim()
         ? serviceTier.trim()
         : 'default';
@@ -76,7 +77,7 @@ function resolveCodexSpeedModel(model, serviceTier) {
 // 原生 Responses 工具类型：转发给 Codex 时原样保留，不改写为 function 工具。
 const CODEX_PASSTHROUGH_TOOL_TYPES = new Set([
     'namespace', 'custom', 'local_shell', 'web_search', 'web_search_preview', 'file_search',
-    'mcp', 'tool_search', 'computer_use_preview', 'code_interpreter'
+    'mcp', 'tool_search', 'computer_use_preview', 'code_interpreter', 'clock'
 ]);
 // 客户端可额外请求、且 Codex 后端接受的 include 项（对齐 CPA）。
 const CODEX_PASSTHROUGH_INCLUDE = new Set(['web_search_call.action.sources']);
@@ -324,7 +325,8 @@ export class CodexConverter extends BaseConverter {
         
         // 添加 reasoning 配置
         codexRequest.reasoning = {
-          "effort": responsesRequest.reasoning_effort || responsesRequest.reasoning?.effort || (isGpt62Model(resolvedSpeed.model) ? undefined : "medium"),
+          ...(isGpt63Model(resolvedSpeed.model) ? responsesRequest.reasoning : {}),
+          "effort": responsesRequest.reasoning_effort || responsesRequest.reasoning?.effort,
           "summary": responsesRequest.reasoning?.summary || "auto"
         };
         
@@ -396,7 +398,8 @@ export class CodexConverter extends BaseConverter {
             store: false,
             metadata: data.metadata || {},
             reasoning: {
-                effort: data.reasoning_effort || data.reasoning?.effort || (isGpt62Model(resolvedSpeed.model) ? undefined : 'medium'),
+                ...(isGpt63Model(resolvedSpeed.model) ? data.reasoning : {}),
+                effort: data.reasoning_effort || data.reasoning?.effort,
                 summary: data.reasoning?.summary || 'auto'
             },
             parallel_tool_calls: true,

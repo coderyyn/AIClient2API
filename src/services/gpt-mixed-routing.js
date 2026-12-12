@@ -5,7 +5,7 @@ import requestContext from '../utils/context.js';
 import { assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
 import { getProviderModels } from '../providers/provider-models.js';
-import { resolveCodexOutboundModel } from '../providers/openai/codex-model-capabilities.js';
+import { resolveCodexOutboundModel, codex63ConfigRejection, assertGpt63Speed, isGpt63Model } from '../providers/openai/codex-model-capabilities.js';
 import { resolveCodexSparkAlias, createUnsupportedCodexModelError } from '../providers/openai/codex-model-routing.js';
 import { getProviderLeaseScope, registerProviderLease } from '../runtime/provider-lease-scope.js';
 import { resolveKeyRoutingAssignment } from './codex-key-routing.js';
@@ -33,8 +33,12 @@ export function mixedCandidateRejection(type, provider, model) {
     if (provider.isHealthy === false || provider.needsRefresh) return 'UNHEALTHY';
     if (Date.parse(provider.scheduledRecoveryTime) > Date.now()) return 'COOLDOWN';
     if (type === MIXED_CODEX) {
+        if (codex63ConfigRejection(model, provider)) return 'CODEX_CLIENT_VERSION_UNSUPPORTED';
         if (!isLunaModel(model) && provider.codexAllowNonLuna === false) return 'LUNA_ONLY';
-        if (!getProviderModels(type).includes(model) || provider.notSupportedModels?.includes(model)) return 'MODEL_UNSUPPORTED';
+        const supported = getProviderModels(type);
+        const codex63Fast = isGpt63Model(model) && /-fast$/.test(model) && supported.includes(baseModel(model));
+        if ((!supported.includes(model) && !codex63Fast) || provider.notSupportedModels?.includes(model) ||
+            (isGpt63Model(model) && provider.notSupportedModels?.includes(baseModel(model)))) return 'MODEL_UNSUPPORTED';
         if (baseModel(resolveCodexOutboundModel(model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
     } else if (type === MIXED_KEY) {
         if (!Array.isArray(provider.supportedModels) || !provider.supportedModels.includes(model)) return 'MODEL_CATALOG_UNAVAILABLE';
@@ -57,6 +61,7 @@ function coordinationFailure() {
 // Called only from the model-request entrypoint. No prompt or credential is
 // retained in the routing state or response binding.
 export function prepareMixedRequest(config, model, body, path, isImageRequest = false) {
+    assertGpt63Speed(model, body?.service_tier);
     if (isImageRequest || !/\/v1\/(?:responses|chat\/completions)$/.test(path || '')) {
         requestContext.set('gptRequestPolicy', null);
         return;

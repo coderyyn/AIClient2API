@@ -233,7 +233,7 @@ function createUsageProjection() {
                         requestId: context.requestId || context._monitorRequestId,
                         timestamp: item.createdAt, usage: getPendingUsageForHookContext(context),
                         pName: context.toProvider || 'unknown',
-                        mName: context.toProvider === 'openai-codex-oauth'
+                        mName: (context.toProvider === 'openai-codex-oauth' || /^gpt-6\.3-astra(?:-fast)?$/.test(context.usagePricingModel || context.model))
                             ? (context.usagePricingModel || context.model || 'unknown') : (context.model || 'unknown'),
                         context, trackedRequestIds: getTrackedRequestIds(context)
                     });
@@ -554,7 +554,7 @@ const apiPotluckPlugin = {
                     await incrementUsage(
                         potluckApiKey,
                         hookContext.toProvider, 
-                        hookContext.toProvider === 'openai-codex-oauth'
+                        (hookContext.toProvider === 'openai-codex-oauth' || /^gpt-6\.3-astra(?:-fast)?$/.test(hookContext.usagePricingModel || hookContext.model))
                             ? (hookContext.usagePricingModel || hookContext.model)
                             : hookContext.model,
                         usage,

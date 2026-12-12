@@ -134,7 +134,7 @@ test('coalesces directory reads and fails closed after expiry or credential repl
         .toEqual([true, true]);
     expect(axios.request).toHaveBeenCalledTimes(1);
     expect(axios.request.mock.calls[0][0]).toMatchObject({
-        method: 'get', params: { client_version: '0.169.0' }, headers: { 'chatgpt-account-id': 'a' }
+        method: 'get', params: { client_version: '0.177.3' }, headers: { 'chatgpt-account-id': 'a' }
     });
     service.codex62Catalog.expires = 0;
     axios.request.mockRejectedValueOnce(new Error('catalog temporarily unavailable'));

@@ -163,7 +163,7 @@ function normalizeRuntime(runtime = {}) {
     const policy = metadata.codexPolicy;
     const codexPolicy = policy && ['legacy', 'fixed'].includes(policy.identity) ? {
         identity: policy.identity,
-        identityVersion: ['0.169.0', '0.175.0'].includes(policy.identityVersion) ? policy.identityVersion : null,
+        identityVersion: ['0.169.0', '0.175.0', '0.177.3'].includes(policy.identityVersion) ? policy.identityVersion : null,
         retryPolicy: policy.retryPolicy === 'strict' ? 'strict' : 'legacy',
         session: ['off', 'device', 'session', 'mapped', 'full'].includes(policy.session) ? policy.session : 'off',
         timeContext: policy.timeContext === 'native' ? 'native' : 'proxy'
@@ -314,9 +314,9 @@ export function buildRequestAuditEvent(context = {}) {
     const plannedModel = context._modelRouting?.actualModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
-    const codex62 = /^gpt-6\.2-(?:astra|sol)$/.test(outboundModel);
+    const tieredCodex = /^gpt-6\.(?:2-(?:astra|sol)|3-astra)$/.test(outboundModel);
     const tier = lastAttempt?.serviceTier;
-    const billingModel = codex62
+    const billingModel = tieredCodex
         ? outboundModel + (tier === 'ultrafast' ? '-ultrafast' : ['priority', 'fast'].includes(tier) ? '-fast' : '')
         : lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel;
     const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });

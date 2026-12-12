@@ -155,7 +155,7 @@ test('one request and its shallow retry copies retain the captured account polic
     } finally { service.stopCacheCleanup(); }
 });
 
-test.each([undefined, 'legacy'])('normalized legacy outbound snapshot stays unchanged (identity=%s)', async identity => {
+test.each([undefined, 'legacy'])('normalized legacy outbound snapshot uses stable default (identity=%s)', async identity => {
     const clock = jest.spyOn(Date, 'now').mockReturnValue(1796558400000);
     const random = jest.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000000');
     const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', ...(identity ? { identity } : {}) });
@@ -169,7 +169,7 @@ test.each([undefined, 'legacy'])('normalized legacy outbound snapshot stays unch
             tools: [{ type: 'web_search', external_web_access: true }], tool_choice: 'auto', store: false, parallel_tool_calls: true,
             include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium', summary: 'auto' }, stream: true, instructions: '' });
         expect(JSON.parse(JSON.stringify(headers))).toEqual({ authorization: 'Bearer synthetic', 'chatgpt-account-id': null, 'content-type': 'application/json',
-            'user-agent': 'codex-tui/0.162.1 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.162.1)', originator: 'codex-tui', version: '0.162.1',
+            'user-agent': 'codex-tui/0.177.3 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.177.3)', originator: 'codex-tui', version: '0.177.3',
             'x-codex-beta-features': 'remote_compaction_v2', 'x-codex-routing-hint': 'model=gpt-6-sol', 'session-id': 'synthetic-cache', accept: 'text/event-stream' });
     } finally { service.stopCacheCleanup(); clock.mockRestore(); random.mockRestore(); }
 });

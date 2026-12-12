@@ -201,7 +201,7 @@ export function applyCodexFingerprintHeaders(headers = {}, ids) {
         deleteHeaderCaseInsensitive(headers, name);
     }
     // 0.169 uses metadata only; 0.175 also sends the account installation ID on authenticated Responses.
-    if (ids.identityVersion === '0.175.0') headers['x-codex-installation-id'] = ids.installationId;
+    if (['0.175.0', '0.177.3'].includes(ids.identityVersion)) headers['x-codex-installation-id'] = ids.installationId;
 
     const metadataFields = { installation_id: ids.installationId };
     if (ids.mode !== 'device') {

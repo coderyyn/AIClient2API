@@ -1,6 +1,6 @@
 import { codexGroupLimits, codexCapacityError, recordCodexGroupRejection } from './openai/codex-group-limits.js';
 import { LocalProviderRpmLimiter, createProviderRpmError } from '../runtime/provider-rpm.js';
-import { GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
+import { codex63ConfigRejection, isGpt63Model, assertGpt63Speed, GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
 import { isLunaModel, isMixedTextModel } from '../services/gpt-mixed-routing.js';
 import * as fs from 'fs';
 import path from 'path';
@@ -1753,6 +1753,19 @@ export class ProviderPoolManager {
     }
 
     async filterCodex62UltrafastProviders(providerType, providers, model, tier) {
+        if (isCodexProviderType(providerType) && model) {
+            assertGpt63Speed(model, tier);
+            providers = providers.filter(provider => {
+                const config = { ...this.globalConfig, ...provider.config, MODEL_PROVIDER: providerType };
+                try {
+                    if (codex63ConfigRejection(model, config)) return false;
+                    const target = resolveCodexOutboundModel(model.replace(/-(?:fast|ultrafast)$/i, ''), config);
+                    assertGpt63Speed(target, tier);
+                    if (!isGpt63Model(target)) return true;
+                    return this.serviceAdapterFactory(config)?.codexApiService?.supportsConfiguredModel?.(model) !== false;
+                } catch { return false; }
+            });
+        }
         if (!model || (tier !== 'ultrafast' && !requiresCodex62Ultrafast(model, tier))) return providers;
         const gated = requiresCodex62Ultrafast(model, tier);
         if (!isCodexProviderType(providerType)) return providers;
@@ -1821,7 +1834,7 @@ export class ProviderPoolManager {
                     return true;
                 }
                 return !p.config.notSupportedModels.includes(requestedModel) &&
-                    (!isCodexProviderType(providerType) || !isGpt62Model(requestedModel) ||
+                    (!isCodexProviderType(providerType) || !(isGpt62Model(requestedModel) || isGpt63Model(requestedModel)) ||
                         !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
             });
         }
@@ -2910,6 +2923,7 @@ export class ProviderPoolManager {
             const uuid = config.uuid || provider.uuid;
             if (excluded.has(uuid) || config.isDisabled || config.isArchived || config.needsRefresh) continue;
             if (options.allowedProviderUuids && !options.allowedProviderUuids.includes(uuid)) continue;
+            if (requestedModel && codex63ConfigRejection(requestedModel, config, this.globalConfig)) continue;
             const supported = getConfiguredSupportedModels(providerType, config);
             if (requestedModel && (supported.length ? !supported.includes(requestedModel) : config.notSupportedModels?.includes(requestedModel))) continue;
             if (!getCodexPlanStatusForProvider(providerType, uuid, usageCache, config).allowed) continue;
@@ -3045,7 +3059,7 @@ export class ProviderPoolManager {
                 }
                 // 检查 notSupportedModels 数组中是否包含请求的模型，如果包含则排除
                 return !p.config.notSupportedModels.includes(requestedModel) &&
-                    (!isCodexProviderType(providerType) || !isGpt62Model(requestedModel) ||
+                    (!isCodexProviderType(providerType) || !(isGpt62Model(requestedModel) || isGpt63Model(requestedModel)) ||
                         !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
             });
 

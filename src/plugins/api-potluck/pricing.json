@@ -1,5 +1,5 @@
 {
-    "pricingVersion": "official-2026-12-03-grok47-r1",
+    "pricingVersion": "official-2026-12-12-gpt63-r1",
     "longContext": {
         "threshold": 275000,
         "inputMultiplier": 1.0,
@@ -18,6 +18,7 @@
         "gpt-5.4-mini": { "input": 0.75, "cachedInput": 0.075, "output": 4.50, "provider": "openai", "source": "official" },
         "gpt-6-astra": { "input": 10.00, "cachedInput": 1.00, "output": 50.00, "provider": "openai", "source": "official" },
         "gpt-6-sol": { "input": 2.00, "cachedInput": 0.20, "output": 10.00, "provider": "openai", "source": "official:2026-09-22" },
+        "gpt-6.3-astra": { "input": 8, "cachedInput": 0.4, "output": 40, "longContextFrom": 272000, "longContextExclusive": true, "longContextInputMultiplier": 2, "longContextCachedInputMultiplier": 2, "longContextOutputMultiplier": 1.5, "provider": "openai", "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra", "cacheWritePricing": "unsupported-without-retention-evidence" },
         "gpt-6.2-astra": { "input": 8.00, "cachedInput": 0.40, "output": 40.00, "provider": "openai", "source": "official:2026-11-17" },
         "gpt-6.2-sol": { "input": 2.00, "cachedInput": 0.10, "output": 10.00, "provider": "openai", "source": "official:2026-11-17" },
         "gpt-6.1-sol": { "input": 2.00, "cachedInput": 0.10, "output": 10.00, "provider": "openai", "source": "official:2026-10-09" },
@@ -96,6 +97,7 @@
         "gpt-image-2.5-sunburst-2026-09-08": "gpt-image-2.5-sunburst"
     },
     "modelPriceMultipliers": {
+        "gpt-6.3-astra-fast": { "baseModel": "gpt-6.3-astra", "multiplier": 2, "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra" },
         "gpt-5.6-sol-fast": { "baseModel": "gpt-5.6-sol", "multiplier": 2.5, "source": "temporary:codex-fast-assumed" },
         "gpt-5.6-terra-fast": { "baseModel": "gpt-5.6-terra", "multiplier": 2.5, "source": "temporary:codex-fast-assumed" },
         "gpt-5.6-luna-fast": { "baseModel": "gpt-5.6-luna", "multiplier": 2.5, "source": "temporary:codex-fast-assumed" },
