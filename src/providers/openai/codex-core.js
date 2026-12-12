@@ -894,7 +894,7 @@ export class CodexApiService {
                         if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
                     }
                     if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
-                        || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
+                        || noContentPolicy.transportInterrupted || noContentPolicy.retryVeto || noContentPolicy.sends >= 2)) {
                         error.skipRetry = true; error.shouldSwitchCredential = false;
                     }
                     if (error.isCodexNoContent) {
@@ -916,7 +916,7 @@ export class CodexApiService {
                     // Classification retains cooldown metadata, but cannot reopen a
                     // replay boundary already closed by the no-content observer.
                     if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
-                        || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
+                        || noContentPolicy.transportInterrupted || noContentPolicy.retryVeto || noContentPolicy.sends >= 2)) {
                         error.skipRetry = true; error.shouldSwitchCredential = false;
                     }
                     codexPromptCacheObservability.recordUpstreamError({
@@ -989,7 +989,7 @@ export class CodexApiService {
                         error.credentialMarkedUnhealthy = true;
 
                         // Mark error for credential switch without recording error count
-                        error.shouldSwitchCredential = true;
+                        error.shouldSwitchCredential = !noContentPolicy?.retryVeto && !noContentPolicy?.transportInterrupted;
                         error.skipErrorCount = true;
                         throw error;
                     }

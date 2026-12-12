@@ -37,3 +37,30 @@
 证据边界：本轮生产脱敏计数的 35 个 error 子对象均包含 code/type/message/param 及两种字符串 retry hints，但未保留原始外层，不能据此声称生产双帧或完整外层已获实证。协议参考：[官方 Codex rust-v0.177.3 retry_after.rs](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/retry_after.rs)（error.headers 与两种嵌套）、[公开 issue 53594](https://github.com/openai/codex/issues/53594)（error 后跟 response.failed，同时说明 NO_MORE_RETRY 必须否决）；response 标量/空值参考 [openai-node Response schema](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts)。本地测试仅使用自造载荷及 HTTP loopback，不是生产账号恢复验收。
 
 非流式 `response.incomplete` 在正常 EOF 且 `status=incomplete`、包含真实 `output_text` 时可交付两种客户协议。Responses 保留 incomplete 状态、原因、output 和 usage；Chat 将 max_output_tokens 映射为 length、content_filter 映射为 content_filter，其他原因不冒称 stop。空 incomplete 继续由原解析器报错。断连后的 incomplete 不能转为成功：只有原解析器确认的上游错误可替代传输异常，否则保留原传输失败、单发及已知失败 usage；不改变流式协议、工具或原安全边界。容量与过载重叠时提示也不声称已执行重试。
+
+## Luna 已知配置回显的窄协议子集
+
+新增兼容仅供既有普通文本 unary/pool 策略使用。可信 attempt 的 `plannedModel` 和实际出站 model 都必须为普通 `gpt-6-luna`，出站无 service_tier、store=false、无持久会话，且实际只发出 `{type:"web_search",external_web_access:true}` 与 `tool_choice:"auto"`。客户端自己声明工具的请求仍被既有入口资格检查拒绝。
+
+扩展响应需要 `response.created → response.in_progress → 零或多个受限 metadata → error → response.failed`，所有事件都有严格递增的安全整数序号。两份 active 都有相同非空 id、相同实际模型、object=response、status=in_progress、usage=null、error=null、output=[]、store=false、background=false 和单个已知默认工具。第二 active 和 failed 的完整配置投影必须与第一份已独立校验的锚点相同；不逐字段拼合锚点。首错仅顶层 error，末错仅 response.error，code/type/message/param/headers 及两种数字字符串 retry hints 必须完整且深度严格相等。错误相等只是必要条件。
+
+只增加以下闭集：
+
+- `content_filters:null`；`frequency_penalty`、`presence_penalty` 仅数值 0，出站相应参数必须缺省或为 0。
+- reasoning 的有效 `context:"current_turn"`、`mode:"standard"`；有出站相应配置时还必须匹配。`all_turns`、pro、experimental/persistent 及其他未知键拒绝。
+- `tool_usage` 仅 SDK 的 image_gen/web_search 两个族。所有必需计数与已出现的可选 cache/output 明细逐项为数值 0；缺失必需计数、正数、字符串零、未知键或异常结构拒绝。
+- 搜索 filters 仅 null、空对象或 `{allowed_domains:null}`，归一化后仍由原工具声明校验检查；空数组和指定域不纳入这次兼容。其余默认值沿用原有 US/medium/live 约束。
+
+字段依据：[固定 openai-node ToolUsage](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L2020-L2122)、[固定 Reasoning](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/shared.ts#L429-L475)、[固定搜索声明与默认值](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L14224-L14295)。三个 Azure 配置字段及 current_turn/standard 的公开出现参见 [Bifrost #6419](https://github.com/maximhq/bifrost/issues/6419)。该 Azure 示例为 created→failed→error，tools=[] 且 failed.error=null，只支持这些配置值的公开存在性；不能当作 Codex 顺序、重放保证或 Luna 真实字段证据。
+
+[Codex rust-v0.177.3 的 search_content_types 测试](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/tools/spec_plan_tests.rs#L3774-L3791)显式设置 TextAndImage 模型类型后才得到 text/image。它不证明本适配器省略该字段时的通用默认值，本次仍拒绝该扩展。同样拒绝 prompt_cache_options、billing、context_management 或任意未知内部字段，即使所有快照完全相同。
+
+工具计数 0 不是“从未执行”的证明：SDK 明确说明 web_search 只统计计费搜索，且图像用量可能跳过不完整记录。新增许可同时依赖完整、无正文、无推理或工具事件、无状态副作用的过载拒绝序列；不能用零计数单独授权重放。metadata 扩展路径只接受空/null、闭集速率快照，以及明确通过的纯 prompt omnimod 分类：所有输出 is_blocked 显式 false、分类标志逐项 false，只有已知保护层且数组、键数、标识长度有界。任意未知层/额外字段、动作、缺通过状态或真标志均拒绝；不会将任意 Value 视为安全。HTTP、active、metadata 与任何事件层的 NO_MORE_RETRY、大小写不敏感的 x-should-retry=false（含数组）均否决；已知模型头必须与出站模型一致。
+
+扩展路径只在正常消费结束且原生 HTTP complete=true 后授予许可；首错或超时前缀不提前授予扩展许可。首次授予新增许可时把实际模型和 providerType 绑定到请求策略，二发前重新检查实际出站与 plannedModel，模型改写或换渠道在调用 send 前拒绝。本次组合保留 CR/LF 分行、异常 EOF 和首错保护。非 2xx HTTP headers 与完整读取后的结构化 body 否决均关闭同号和通用换号；读取中断同样关闭，不借 replayDisabled 改变客户计量。合法 active 配置本身不使正文成功、空终态、无内容超时或 quota 路径变为不安全；未完整 EOF 的有字节 reset 不获得新重放许可。没有新增诊断输出。
+
+离线构造入口为 `tests/codex-overload-echo-fixture.js` 的 syntheticEchoPair(0/1/2)。三个完整合成输入经固定 9ff92096 observer 的公开函数对照，可与受控枚举的三个观测对象完全相同；正工具计数、字符串零、未知状态及 persistent 也可产生完全相同观测。因此这种相等只证明观测特征，绝不证明构造中的三个额外键等于历史真实键、真实计数为零、生产全部字段已覆盖或上游绝无隐藏执行。全部新增验证只使用内存合成与本机 loopback，未验证生产。
+
+纯 prompt 分类候选形状来自主控提供的 [CLIProxyAPI #6856](https://github.com/router-for-me/CLIProxyAPI/issues/6856) 和 [Codex #50605](https://github.com/openai/codex/issues/50605) 摘要，速率结构按固定 Codex rust-v0.177.3 rate_limits.rs 的已知形状限定。公开示例中的 NO_MORE_RETRY、任一阻止层必须否决；本轮仅以合成 fixture 验证，不声称它们等于本机生产内部字段。非空分类内容只在内存验证，未持久化任何实际分类键、内容或值。遍历设深度及节点/字符串上限，已有有效正文后不继续做回显投影和否决树遍历。
+
+扩展 active 的 service_tier 必须明确为 default；priority、auto、flex 或缺失均不推断为相同普通档。旧简短失败终态的已知正输入/缓存 usage 保持原校验和失败计量语义；新增完整双帧许可仍要求每份 active/final 的 usage=null，正输入不能借配置扩展获准。
