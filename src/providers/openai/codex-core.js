@@ -2092,8 +2092,11 @@ export class CodexApiService {
         const fragmentItem = event => {
             const id = event.item_id || event.item?.id;
             const index = Number.isInteger(event.output_index) ? event.output_index : null;
-            let item = id ? fragmentItems.find(value => value.id === id) : null;
-            if (!item && index !== null) item = fragmentItems.find(value => value.index === index);
+            // A matching index never authorizes relabelling a different item, or vice versa.
+            const matches = fragmentItems.filter(value =>
+                (!id || !value.id || value.id === id) && (index === null || value.index === null || value.index === index)
+                && ((id && value.id === id) || (index !== null && value.index === index)));
+            let item = matches.length === 1 ? matches[0] : null;
             if (!item && !id && index === null) item = activeItem || (fragmentItems.length === 1 ? fragmentItems[0] : fragmentItems.find(value => !value.id && value.index === null));
             if (!item) { item = { id, index, order: fragmentItems.length, parts: new Map() }; fragmentItems.push(item); }
             if (id) item.id = id;
@@ -2231,7 +2234,8 @@ export class CodexApiService {
                 const parts = [...record.parts.values()].filter(part => part.text.length > 0)
                     .sort((a, b) => a.index - b.index || a.order - b.order);
                 if (parts.length === 0) continue;
-                let entry = record.id ? entries.find(value => value.item?.id === record.id) : null;
+                let entry = record.id ? entries.find(value => value.item?.id === record.id
+                    && (record.index === null || value.index === record.index)) : null;
                 if (!entry && record.index !== null) entry = entries.find(value => value.index === record.index && value.item?.type === 'message' && (!record.id || !value.item.id));
                 if (!entry && record.index === null && fragmentItems.length === 1) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant' && !value.item.id);
                 if (!entry && !record.id && record.index === null) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant');

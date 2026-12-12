@@ -89,6 +89,33 @@ const fragment=(kind,value,extra={})=>({type:`response.${kind}`, ...extra,
 const message=(id,content)=>({id,type:'message',role:'assistant',content});
 const textPart=text=>({type:'output_text',text});
 const refusalPart=refusal=>({type:'refusal',refusal});
+test.each(deliveryPaths.flatMap(path=>['other-id','other-index','added-item','late-incomplete'].map(kind=>[path,kind])))
+ ('unary delivery rejects conflicting fragment ownership %s %s',async(path,kind)=>{
+ const delta=(id,index,value)=>fragment('output_text.delta',value,{item_id:id,output_index:index,content_index:0});
+ const f=await fixture({timeout:1500,upstream:({res})=>{
+  const end=completed('',{input_tokens:7,output_tokens:2,total_tokens:9});
+  end.type='response.incomplete';end.response.status='incomplete';
+  end.response.incomplete_details={reason:'max_output_tokens'};
+  end.response.output=[message('a',[textPart('A')]),message('b',[textPart('')])];
+  const events=kind==='late-incomplete'
+   ? [completed('',{input_tokens:0,output_tokens:0,total_tokens:0}),end]
+   : [delta('a',0,'A'),kind==='other-index'?delta('b',2,'X'):delta('x',1,'X'),
+      kind==='added-item'?{type:'response.output_item.added',output_index:1,item:message('b',[])}:delta('b',1,'B'),end];
+  res.writeHead(200,{'content-type':'text/event-stream'});res.end(events.map(frame).join(''));
+ }});
+ try{
+  const r=await post(f,path,source(path));const body=await r.json();
+  expect(f.wires).toHaveLength(1);
+  if(kind==='late-incomplete'){
+   expect(r.status).toBe(504);
+   expect(mockHooks.filter(([name])=>name==='onUnaryResponse'||name==='onContentGenerated')).toHaveLength(0);
+   return;
+  }
+  expect(r.status).toBe(200);expect(body.usage.total_tokens).toBe(9);
+  const text=path.includes('/chat/')?body.choices[0].message.content:body.output.flatMap(item=>item.content).map(p=>p.text).join('');
+  expect(text).toBe(kind==='added-item'?'A':'AB');
+ }finally{await f.close();}
+});
 test.each(deliveryPaths.flatMap(path=>['late','late-error','late-empty','partial','wrong-id','done-and-delta','delta-and-done'].map(kind=>[path,kind])))
  ('unary terminal boundary %s %s',async(path,kind)=>{
  const delta=(id,index,value,slot=0)=>fragment('output_text.delta',value,{item_id:id,output_index:index,content_index:slot});

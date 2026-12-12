@@ -353,7 +353,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         const type = event.type || '';
         // The delivery parser ignores post-completion fragments. They cannot
         // turn an empty result into success or make the interrupted turn replayable.
-        if (terminal && !['error', 'response.failed', 'response.incomplete'].includes(type)) {
+        if (terminal && !['error', 'response.failed'].includes(type)) {
             disableReplay('unknown_terminal_field');
             return;
         }
