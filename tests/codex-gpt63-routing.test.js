@@ -52,6 +52,8 @@ test('mixed only uses actually supported Key models and excludes version-incompa
     expect(mixedCandidateRejection(MIXED_KEY, { supportedModels: ['gpt-6.1-sol'] }, model)).toBe('MODEL_CATALOG_UNAVAILABLE');
     expect(mixedCandidateRejection(MIXED_KEY, { supportedModels: [model] }, model)).toBeNull();
     expect(getServiceAdapter).toBeDefined();
+    const remapped = { ...manager.providerStatus[MIXED_CODEX][1].config, codexModelRemap: { [model]: 'gpt-6-luna' } };
+    expect(mixedCandidateRejection(MIXED_CODEX, remapped, `${model}-fast`)).toBe('MODEL_REMAP_CONFLICT');
 });
 
 test('real mixed entry selects OAuth Fast and validates send without opening Key catalog', async () => {

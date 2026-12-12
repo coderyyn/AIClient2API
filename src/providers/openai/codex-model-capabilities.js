@@ -1,4 +1,5 @@
 import { getProviderModels } from '../provider-models.js';
+import { createCodexEgressPolicy } from './codex-egress-policy.js';
 
 export const GPT6_ASTRA_MODEL = 'gpt-6-astra';
 export const GPT61_SOL_MODEL = 'gpt-6.1-sol';
@@ -26,10 +27,16 @@ export function assertGpt63Speed(model, tier) {
 }
 
 export function codex63ConfigRejection(model, config = {}, globalConfig = {}) {
-    const target = resolveCodexOutboundModel(String(model || '').replace(/-(?:fast|ultrafast)$/i, ''), config);
-    if (!isGpt63Model(target)) return null;
     const merged = { ...globalConfig, ...config };
-    const version = merged.identity === 'fixed' ? merged.identityVersion || '0.175.0'
+    const target = resolveCodexOutboundModel(String(model || '').replace(/-(?:fast|ultrafast)$/i, ''), merged);
+    return codex63OutboundRejection(target, merged);
+}
+
+export function codex63OutboundRejection(target, config = {}) {
+    if (!isGpt63Model(target)) return null;
+    const policy = createCodexEgressPolicy(config);
+    const merged = policy.config;
+    const version = policy.identity === 'fixed' ? policy.identityVersion
         : String(merged.CODEX_VERSION || '').trim() || String(merged.CODEX_USER_AGENT || '').match(/\/(\d+\.\d+\.\d+)/)?.[1] || CODEX_STABLE_VERSION;
     const parts = String(version).match(/^(\d+)\.(\d+)\.(\d+)$/);
     if (!parts || !(Number(parts[1]) > 0 || Number(parts[2]) >= 177)) return 'CODEX_CLIENT_VERSION_UNSUPPORTED';
@@ -84,10 +91,13 @@ export function prepareGpt63ApiRequest(body = {}, { responses = true } = {}) {
     return Object.assign(body, result);
 }
 
-export function applyGpt63ResponseTier(attempt, response, outboundModel = attempt?.outboundModel) {
+export function applyGpt63ResponseTier(attempt, response, outboundModel = attempt?.outboundModel, sentTier) {
     if (!attempt || !isGpt63Model(outboundModel)) return;
-    attempt.outboundModel = String(outboundModel).replace(/-(?:fast|ultrafast)$/i, '');
+    const normalized = String(outboundModel).replace(/-(?:fast|ultrafast)$/i, '');
+    const wasAlias = attempt.outboundModel !== normalized;
+    attempt.outboundModel = normalized;
     if (['default', 'priority', 'fast'].includes(response?.service_tier)) attempt.serviceTier = response.service_tier;
+    else if ((attempt.serviceTier == null || wasAlias) && ['default', 'priority', 'fast'].includes(sentTier)) attempt.serviceTier = sentTier;
 }
 
 export function isGpt62Model(model) {

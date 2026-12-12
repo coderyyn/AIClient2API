@@ -56,7 +56,7 @@ import requestContext from '../../utils/context.js';
 import { performance } from 'node:perf_hooks';
 import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
-import { applyGpt63ResponseTier, isGpt63Model, assertGpt63Speed, normalizeGpt63Reasoning, codex63ConfigRejection, codex63Error, CODEX_STABLE_VERSION, getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
+import { applyGpt63ResponseTier, isGpt63Model, assertGpt63Speed, normalizeGpt63Reasoning, codex63ConfigRejection, codex63OutboundRejection, codex63Error, CODEX_STABLE_VERSION, getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
 import {
     CODEX_TURN_STATE_HEADER,
     REUSABLE_CODEX_TURN_STATE_BYTES,
@@ -1540,7 +1540,7 @@ export class CodexApiService {
             : resolveCodexOutboundModel(upstreamModel, policyConfig);
 
         assertGpt63Speed(effectiveUpstreamModel, requestBody.service_tier || defaultServiceTier);
-        const incompatible = codex63ConfigRejection(normalizedModel, policyConfig);
+        const incompatible = codex63OutboundRejection(effectiveUpstreamModel, policyConfig);
         if (incompatible) throw codex63Error('gpt-6.3-astra requires a consistent Codex client identity >= 0.177.0', incompatible);
         if (isGpt63Model(effectiveUpstreamModel) && this.codexCatalogEvidence?.identityKey === this.catalogIdentityKey(policy) &&
             this.codexCatalogEvidence.expires > Date.now() && !this.codexCatalogEvidence.models.has('gpt-6.3-astra')) {

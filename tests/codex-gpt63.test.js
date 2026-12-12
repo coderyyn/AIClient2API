@@ -103,6 +103,17 @@ test('identity compatibility follows final remap target and preserves explicit o
     expect(codex63ConfigRejection(model, { CODEX_VERSION: '0.177.3', CODEX_USER_AGENT: 'codex-tui/0.175.0 (test)' })).toBe('CODEX_CLIENT_IDENTITY_MISMATCH');
 });
 
+test('unknown fixed package resolves like actual policy and image helper checks final model exactly once', async () => {
+    for (const version of ['0.177.0', '0.177.1', '0.180.0']) {
+        expect(codex63ConfigRejection(model, { identity: 'fixed', identityVersion: version })).toBe('CODEX_CLIENT_VERSION_UNSUPPORTED');
+    }
+    const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', uuid: 'synthetic-image', identity: 'fixed',
+        identityVersion: '0.175.0', CODEX_IMAGE_HELPER_MODEL: model });
+    try {
+        await expect(service.prepareRequestBody('gpt-image-2.5-flare', {}, true)).rejects.toMatchObject({ code: 'CODEX_CLIENT_VERSION_UNSUPPORTED' });
+    } finally { service.stopCacheCleanup(); }
+});
+
 test('audit follows actual outgoing Fast tier and recognizes stable fixed policy', () => {
     const processedRequestBody = { model };
     Object.defineProperty(processedRequestBody, '_requestAuditAttempts', { value: [{ outboundModel: model,

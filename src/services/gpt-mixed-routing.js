@@ -39,7 +39,7 @@ export function mixedCandidateRejection(type, provider, model) {
         const codex63Fast = isGpt63Model(model) && /-fast$/.test(model) && supported.includes(baseModel(model));
         if ((!supported.includes(model) && !codex63Fast) || provider.notSupportedModels?.includes(model) ||
             (isGpt63Model(model) && provider.notSupportedModels?.includes(baseModel(model)))) return 'MODEL_UNSUPPORTED';
-        if (baseModel(resolveCodexOutboundModel(model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
+        if (baseModel(resolveCodexOutboundModel(isGpt63Model(model) ? baseModel(model) : model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
     } else if (type === MIXED_KEY) {
         if (!Array.isArray(provider.supportedModels) || !provider.supportedModels.includes(model)) return 'MODEL_CATALOG_UNAVAILABLE';
     } else return 'PROVIDER_UNSUPPORTED';

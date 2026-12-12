@@ -92,7 +92,7 @@ export class OpenAIResponsesApiService {
             if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
                 throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
             }
-            applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), response.data, body.model);
+            applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), response.data, body.model, body.service_tier || 'default');
             await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: response.status,
                 upstreamResponseModel: response.data?.model || null });
@@ -182,7 +182,7 @@ export class OpenAIResponsesApiService {
                     }, { 'retry-after': response.headers?.['retry-after'] });
                 }
                 if (event.type === 'response.completed') {
-                    applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), event.response, body.model);
+                    applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), event.response, body.model, body.service_tier || 'default');
                     completed = true;
                 }
                 return event;

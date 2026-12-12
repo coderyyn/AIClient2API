@@ -1,4 +1,5 @@
-import { prepareGpt63ApiRequest } from './codex-model-capabilities.js';
+import { getRequestAttempts } from '../../utils/request-attempts.js';
+import { prepareGpt63ApiRequest, applyGpt63ResponseTier } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
@@ -53,6 +54,7 @@ export class OpenAIApiService {
             };
             this._applySidecar(axiosConfig);
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
+            applyGpt63ResponseTier(getRequestAttempts(body).at(-1), response.data, body.model, body.service_tier || 'default');
             return response.data;
         } catch (error) {
             if (signal?.aborted) throw requestAbortedError(signal);
@@ -142,6 +144,7 @@ export class OpenAIApiService {
                         }
                         try {
                             const parsedChunk = JSON.parse(jsonData);
+                            applyGpt63ResponseTier(getRequestAttempts(body).at(-1), parsedChunk, body.model, body.service_tier || 'default');
                             yield parsedChunk;
                         } catch (e) {
                             logger.warn("[OpenAIApiService] Failed to parse stream chunk JSON:", e.message, "Data:", jsonData);

@@ -6,7 +6,7 @@
 
 双协议进入 Codex 后默认 effort 为 low，支持 low/medium/high/xhigh/max。Codex UI Ultra 对应 xhigh，Persistent 对应原生 OAuth wire 的 disabled。官 Key 不接受 disabled；Responses Persistent 必须显式给出 `reasoning.experimental.persistent.deadline=24h`、clock 工具并省略 effort；Chat Persistent 返回 400。这里不保证单次连接持续 24 小时。
 
-价格唯一来源为 `src/plugins/api-potluck/pricing.json`：每百万输入 8、缓存读取 0.4、输出 40 美元；总输入严格超过 272000 时整请求分别为 16 / 0.8 / 60，Fast 再乘 2。汇总多请求不能推断单请求长度，缺请求长度时按标准价估算并标记。缓存写入缺少可核验的保留时长/独立 token 字段，不额外收取或声称已完整核算；音频独立计价同样未实现。本地成本估算不等于官方额度。
+价格唯一来源为 `src/plugins/api-potluck/pricing.json`：每百万输入 8、缓存读取 0.4、输出 40 美元；总输入严格超过 272000 时整请求分别为 16 / 0.8 / 60，Fast 再乘 2。响应明确返回 `default`、`priority`、`fast` 时按实际处理档计费，未返回才沿用发送档。汇总多请求不能推断单请求长度，缺请求长度时按标准价估算并标记。缓存写入缺少可核验的保留时长/独立 token 字段，不额外收取或声称已完整核算；音频独立计价同样未实现。本地成本估算不等于官方额度。
 
 验证使用 synthetic 数据和本地 HTTP loopback，无真实账号/付费模型调用。Responses 图片、音频内容和现有工具保持透传；未验证真实订阅账号的模型权限、音频推理、Persistent 运行或生产表现。
 

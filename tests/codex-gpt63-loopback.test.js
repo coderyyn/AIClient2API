@@ -23,12 +23,14 @@ const model = 'gpt-6.3-astra';
 test('actual converters and OAuth/Key adapters emit verified bodies on loopback with zero rejected sends', async () => {
     const captured = [];
     let catalogHasModel = true;
+    let catalogFailure = false;
     let responseTier;
     const server = http.createServer(async (req, res) => {
         let text = '';
         for await (const chunk of req) text += chunk;
         captured.push({ url: req.url, headers: req.headers, body: text ? JSON.parse(text) : null });
         if (req.method === 'GET') {
+            if (catalogFailure) { res.statusCode = 503; res.end('{}'); return; }
             res.setHeader('content-type', 'application/json');
             res.end(JSON.stringify({ models: catalogHasModel ? [{ slug: model, service_tiers: [{ id: 'priority' }] }] : [] }));
         } else {
@@ -68,6 +70,7 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
         const chat = converter.toOpenAIRequestToCodexRequest({ model, messages: [{ role: 'user', content: 'synthetic' }] });
         for await (const event of service.generateContentStream(model, chat)) expect(event.type).toBe('response.completed');
         expect(captured.at(-1).body.reasoning.effort).toBe('low');
+        expect(captured.some(entry => entry.url.startsWith('/models'))).toBe(false);
 
         await service.getCodex62UltrafastModels();
         expect(captured.at(-1).url).toBe('/models?client_version=0.177.3');
@@ -82,6 +85,10 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
         await expect(service.generateContent(model, { service_tier: 'ultrafast' })).rejects.toMatchObject({ status: 400 });
         await expect(key.generateContent(model, { model, reasoning: { effort: 'disabled' } })).rejects.toMatchObject({ status: 400 });
         expect(captured).toHaveLength(before);
+        catalogFailure = true;
+        service.codex62Catalog.expires = 0;
+        await service.getCodex62UltrafastModels();
+        expect(service.supportsConfiguredModel(model)).toBe(true); // failed catalog is unknown
 
         await key.generateContent(model, { model: `${model}-fast`, input: 'synthetic', temperature: 0.5, logprobs: true });
         expect(captured.at(-1).body).toMatchObject({ model, service_tier: 'priority', reasoning: { effort: 'low' } });
