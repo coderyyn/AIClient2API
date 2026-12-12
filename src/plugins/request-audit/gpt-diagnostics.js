@@ -89,7 +89,7 @@ function reasoningTokens(value) {
 }
 
 function buildRequest(providerType, model, prompt, maxOutputTokens = 4096) {
-    if (String(providerType).includes('codex') || String(providerType).includes('responses')) {
+    if (/codex|responses/i.test(providerType)) {
         return {
             model,
             stream: false,

@@ -10,7 +10,13 @@ This branch adds three related capabilities without storing business prompts or 
 
 Set `codexTurnStateReuseEnabled: true` on an individual `openai-codex-oauth` credential to enable server reuse. The cache key includes the caller key hash, credential identity and configuration revision, outbound model, original session, and original turn ID. Requests without both an original session and turn ID are pass-through only. Client and response values may be up to 8 KiB and are still relayed opaquely, but the server cache accepts a value only after a successful upstream response and only when its UTF-8 byte length is exactly 292. Cached values stay in bounded memory for 30 idle minutes and are shared between local workers through non-durable IPC. Their length is observable; their value is never written to request audit records or logs.
 
-Codex client identity (`User-Agent`, `originator`, `version`, `x-codex-beta-features`) is decided as one group. With `CODEX_CLOAKING_ENABLED` (default on) every request uses the configured values or the default `codex_cli_rs/0.162.1 (Windows 10.0.19045; x86_64) unknown` identity. With cloaking off, a recognised Codex client identity is passed through as a whole; a mismatched originator, an unrecognised UA, or a version too old for GPT-6 Sol/Luna falls back to the default group instead of mixing values. Authorization and account identity always come from the selected credential. See `docs/cpa-codex-protocol-alignment.md`.
+## Codex client versions and non-streaming requests
+
+The default outbound identity uses `codex-tui/0.177.3`. The account selects its identity independently of the machine's installed CLI. Fixed accounts retain their configured version. GPT-6.3 Astra requires at least `0.177.0`. A fixed `0.169.0` or `0.175.0` account can still serve compatible models. See [GPT-6.3 support](codex-gpt63-support.md) for model aliases, pricing and limitations.
+
+Legacy accounts use the configured or default identity with `CODEX_CLOAKING_ENABLED` on. With this setting off, a recognized inbound client can supply a compatible set of `User-Agent`, `originator`, `version` and beta headers. Authorization and account identity always come from the selected credential.
+
+For eligible plain-text Chat or Responses requests, the original client's `stream` setting determines whether the no-content policy can run. The internal Codex connection still reads SSE. By default the first attempt has 45 seconds to produce usable content. An eligible pool request can switch to a different account on the same provider and model once if there is an immediate slot and enough time left in the 110-second retry budget. The policy permits at most two upstream sends in total. Strict retry policy blocks this switch. Streaming requests, tools, stateful continuations and multimodal inputs are excluded. After usable output or a client cancellation the gateway does not replay the request.
 
 ## GPT request records
 
@@ -25,7 +31,7 @@ Filters include `since`, `until`, `keyHash`, `credential`, `provider`, `model`, 
 
 ## GPT diagnostics
 
-Open `gpt-diagnostics.html` as an authenticated administrator. Search and select up to ten GPT/OpenAI credentials. Each selected credential is tested serially against the fixed model group `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`; disabled credentials cannot be selected, and the run never invokes normal fallback routing. The page shows request/output upper bounds before a run, not actual usage.
+Open `gpt-diagnostics.html` as an authenticated administrator. Select up to ten enabled GPT/OpenAI credentials. Each credential is tested against `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` without falling back to another credential. These diagnostics do not establish GPT-6.3 access.
 
 - `POST /api/gpt-diagnostics/runs`
 - `GET /api/gpt-diagnostics/runs`
@@ -33,8 +39,10 @@ Open `gpt-diagnostics.html` as an authenticated administrator. Search and select
 - `POST /api/gpt-diagnostics/runs/:runId/cancel`
 - `GET /api/gpt-diagnostics/capabilities`
 
-New runs use `gpt-diagnostics-v4` and ModelTrace only. Each model receives three challenges capped at 8,192 output tokens each, for a maximum of nine requests and 73,728 output tokens per credential. Capabilities expose `testVersion`, `maxTargets`, `models`, `defaultTests`, `tests` (ID, label, request count and per-request token limit), and `perCredential` budget; execution and estimation use the same definitions. Completed legacy records remain readable without migration.
+New runs use `gpt-diagnostics-v4` and ModelTrace. The planner budgets three challenges per model, or nine probes per credential. Its estimate of 8,192 output tokens per probe is not an enforceable spending limit. OAuth conversion can remove the output limit, and adapter retries can add sends. Use a separately bounded test for a fixed request or cost budget. Completed legacy records remain readable without migration.
 
 ModelTrace uses a bundled, SHA-256-verified candidate bank pinned to commit `df3a0f9d3e054c0dc02d6d586686db8daf8fa7c8`, which includes GPT-6 Sol and Luna. A valid versioned cache is reused; a missing or invalid cache falls back to the bundled bank, with the pinned upstream URL as a final fallback. Its probability is labeled as closed-set attribution, not identity proof. Empty output, upstream model mismatch, and the community `518n-2` reasoning-token pattern are shown as separate passive signals and never change credential health.
 
-Diagnostic outputs and legacy artifacts are retained for 35 days under `configs/gpt-diagnostics`. A restart marks queued or running jobs as interrupted; it does not resume them. Cancellation prevents subsequent requests; an in-flight request may still finish. The UI refreshes every five seconds while visible, retains expanded evidence and user input, and preserves existing results when refresh fails. New target results snapshot the credential name and channel; legacy or deleted credentials fall back to their UUID.
+The job and each probe run independently of the HTTP request that created the job. Returning HTTP 202 leaves the background work running. Cancelling a run prevents queued probes from sending and signals active requests and retry waits to stop. The audit records explicit cancellation as 499 and probe timeouts as 504, preserving actual upstream HTTP errors. A cancellation cannot refund a request already accepted upstream.
+
+Diagnostic outputs and legacy artifacts are retained for 35 days under `configs/gpt-diagnostics`. Restarting marks queued or running jobs as interrupted. The UI refreshes every five seconds while visible and preserves existing results, expanded evidence and unsent input when a refresh fails. New results record the credential name and channel. Older records can fall back to the credential UUID.

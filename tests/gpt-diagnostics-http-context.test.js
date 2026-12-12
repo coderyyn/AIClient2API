@@ -95,6 +95,18 @@ test.each(['openai-custom','openaiResponses-custom'].flatMap(providerType=>['suc
    await f.post(`/api/gpt-diagnostics/runs/${created.data.run.runId}/cancel`);}
   const run=await f.settled(created.data.run.runId);await until(()=>f.closed.length===f.wires.length);
   expect(run.status).toBe(mode==='success'?'completed':'cancelled');expect(f.wires).toHaveLength(mode==='success'?9:3);
+  for (const body of f.wires) {
+   if (providerType === 'openaiResponses-custom') {
+    expect(body).toMatchObject({ stream: false, store: false, max_output_tokens: 8192,
+     input: [{ role: 'user', content: [{ type: 'input_text', text: expect.any(String) }] }] });
+    expect(body).not.toHaveProperty('messages');
+    expect(body).not.toHaveProperty('max_tokens');
+   } else {
+    expect(body).toMatchObject({ stream: false, max_tokens: 8192, messages: [{ role: 'user', content: expect.any(String) }] });
+    expect(body).not.toHaveProperty('input');
+    expect(body).not.toHaveProperty('max_output_tokens');
+   }
+  }
   expect(f.records).toHaveLength(mode==='success'?9:3);
   expect(f.records.every(r=>r.response.httpStatus===(mode==='success'?200:499))).toBe(true);
  }finally{await f.close();}

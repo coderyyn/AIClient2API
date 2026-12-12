@@ -108,7 +108,7 @@ function updateBudget() {
     if (state.ready) $('credential-summary').textContent = count ? `已选择 ${count} 个凭据` : '选择检测凭据';
     if (state.capabilities) {
         const budget = state.capabilities.perCredential;
-        $('budget').textContent = `${count} 个凭据 · 最多 ${fmt(count * budget.requestCount)} 次请求 · ${fmt(count * budget.maxOutputTokens)} 输出 tokens`;
+        $('budget').textContent = `${count} 个凭据 · 预计 ${fmt(count * budget.requestCount)} 次请求 · ${fmt(count * budget.maxOutputTokens)} 输出 tokens`;
     }
     $('start').disabled = !state.ready || !count || state.submitting;
     $('start').textContent = state.submitting ? '正在创建…' : '开始检测';
@@ -187,7 +187,7 @@ function runResults(run) {
         ${active(run) ? pendingHtml(run) : ''}`;
 }
 function runMeta(run) {
-    return `<p class="run-meta">${esc(run.testVersion || '版本未知')} · 预算上限 ${fmt(run.estimate?.requestCount)} 次请求 / ${fmt(run.estimate?.maxOutputTokens)} 输出 tokens</p>`;
+    return `<p class="run-meta">${esc(run.testVersion || '版本未知')} · 预估 ${fmt(run.estimate?.requestCount)} 次请求 / ${fmt(run.estimate?.maxOutputTokens)} 输出 tokens</p>`;
 }
 function formatDate(date) { return date && Number.isFinite(Date.parse(date)) ? new Date(date).toLocaleString('zh-CN', { hour12: false }) : '时间未知'; }
 function renderRuns() {
