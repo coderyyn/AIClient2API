@@ -62,31 +62,63 @@ export function hasBlockedMetadata(value) {
     return walk(value, 0);
 }
 
-// Consume a bounded error body in memory. SSE data may span multiple lines.
+const diagnosticCodes = new Set([
+    'server_is_overloaded', 'service_unavailable_error', 'server_error', 'invalid_api_key',
+    'invalid_request_error', 'invalid_prompt', 'authentication_error', 'insufficient_quota',
+    'rate_limit_exceeded', 'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded',
+    'account_deactivated', 'account_disabled', 'account_banned', 'content_policy_violation'
+]);
+
+// Keep only classification and cooldown fields. Neither a response snapshot nor
+// an upstream message should become a client-facing error through normalization.
+function describeStreamFailure(error) {
+    const summary = { message: '上游请求失败，请稍后重试' };
+    if (!record(error)) return summary;
+    for (const key of ['code', 'type']) {
+        if (diagnosticCodes.has(error[key])) summary[key] = error[key];
+    }
+    for (const key of ['resets_in_seconds', 'resets_at']) {
+        if (Number.isFinite(error[key]) && error[key] > 0) summary[key] = error[key];
+    }
+    if (summary.code === 'server_is_overloaded' || summary.type === 'service_unavailable_error') {
+        summary.message = '[上游 Codex] 服务当前繁忙，请稍后重试';
+    }
+    return summary;
+}
+
+// This is a bounded, possibly truncated non-2xx response. Unlike the successful
+// SSE transport, it cannot establish complete delivery or authorize a replay.
 export function inspectCodexErrorBody(data, contentType) {
-    if (typeof data !== 'string' || !/text\/event-stream/i.test(String(contentType || ''))) return { veto: hasRetryVeto(data) };
-    let veto = hasRetryVeto(data), malformed = false, firstError, usage, dataLines = [], frames = 0;
+    if (!/text\/event-stream/i.test(String(contentType || ''))) return { veto: hasRetryVeto(data) };
+    if (typeof data !== 'string') return { veto: true, firstError: describeStreamFailure(data?.error) };
+    let firstError, usage, dataLines = [], ended = false;
     const flush = () => {
-        if (!dataLines.length) return;
+        if (ended || !dataLines.length) return;
         const payload = dataLines.join('\n'); dataLines = [];
-        if (payload.trim() === '[DONE]') return;
+        if (payload.trim() === '[DONE]') { ended = true; return; }
         try {
-            const event = JSON.parse(payload); frames++;
-            if (!record(event)) { malformed = true; return; }
-            veto ||= hasRetryVeto(event) || hasBlockedMetadata(event);
-            firstError ||= event.type === 'error' && record(event.error) ? event.error
-                : event.type === 'response.failed' && record(event.response?.error) ? event.response.error : undefined;
+            const event = JSON.parse(payload);
+            if (!record(event)) return;
+            if (event.type === 'error') {
+                firstError ??= describeStreamFailure(event.error ?? event);
+                return;
+            }
+            if (event.type !== 'response.failed') return;
+            const failure = describeStreamFailure(event.response?.error ?? event.error);
+            firstError ??= failure;
+            if (firstError.code !== failure.code || firstError.type !== failure.type) return;
             const observed = event.response?.usage;
-            if (record(observed) && ['input_tokens','output_tokens','total_tokens'].some(k => typeof observed[k] === 'number' && Number.isFinite(observed[k]) && observed[k] >= 0)) usage = observed;
-        } catch { malformed = true; }
+            if (record(observed) && ['input_tokens','output_tokens','total_tokens'].some(k => Number.isSafeInteger(observed[k]) && observed[k] >= 0)) usage = observed;
+            ended = true;
+        } catch { /* Invalid frames provide no diagnostic fields. Retry remains closed. */ }
     };
     for (const line of data.split(/\r\n|\r|\n/)) {
+        if (ended) break;
         if (!line.trim()) { flush(); continue; }
         if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /,''));
-        else if (!line.startsWith(':') && !/^(event|id|retry):/.test(line)) malformed = true;
     }
     flush();
-    return { veto: veto || malformed || frames === 0, firstError, usage };
+    return { veto: true, firstError: firstError ?? describeStreamFailure(), usage };
 }
 
 // A closed, separately validated extension of the existing Response subset.

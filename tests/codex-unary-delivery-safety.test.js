@@ -140,6 +140,45 @@ test.each(paths.flatMap(path=>['legacy','strict'].flatMap(mode=>['http-empty','m
 });
 
 
+test.each(paths.flatMap(path=>['legacy','strict'].flatMap(mode=>
+ ['tool','tool-usage','visible','unknown','first-error','later-usage','veto','malformed'].map(kind=>[path,mode,kind]))))
+ ('non2xx SSE %s %s %s never grants replay or echoes the error body',async(path,mode,kind)=>{
+ const marker='synthetic-private-upstream-message';
+ const f=await fixture({timeout:1000,retryPolicy:mode,upstream:({res},n)=>{
+  if(n>1){res.writeHead(200,{'content-type':'text/event-stream'});return res.end(frame(completed()));}
+  res.writeHead(503,{'content-type':'text/event-stream; charset=utf-8',...(kind==='veto'?{'X-Should-Retry':'false'}:{})});
+  const events=syntheticEchoPair();
+  const failed=events.at(-1).response;
+  events.at(-2).error.message=failed.error.message=marker;
+  failed.usage={input_tokens:7,output_tokens:0,total_tokens:7};
+  if(kind==='tool') failed.output=[{type:'web_search_call',status:'completed'}];
+  if(kind==='tool-usage') for(const item of events) if(item.response) item.response.tool_usage.web_search.num_requests=1;
+  if(kind==='visible') failed.output=completed('visible').response.output;
+  if(kind==='unknown') events.unshift({type:'future.unknown',executed:true});
+  if(kind==='first-error') events.unshift({type:'error',code:'invalid_api_key',message:marker});
+  if(kind==='later-usage') events.push({type:'future.unknown',response:{usage:{total_tokens:0}}});
+  if(kind==='malformed') return res.end('data: {'+marker+'\r\n\r\n');
+  res.end(events.map(frame).join(''));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try{
+  const r=await post(f,path,source(path));const body=await r.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(r.status).toBe(503);
+  expect(body).not.toContain(marker);
+  const hooks=name=>mockHooks.filter(([n])=>n===name);
+  const attempts=hooks('onRequestCompleted')[0][1].requestAttempts;
+  expect(attempts).toHaveLength(1);expect(attempts[0].status).toBe('error');
+  expect(hooks('onContentGenerated')).toHaveLength(0);expect(hooks('onUnaryResponse')).toHaveLength(0);
+  if(kind==='first-error') expect(attempts[0].errorCode).toBe('invalid_api_key');
+  else if(kind!=='malformed'){
+   expect(attempts[0]).toMatchObject({errorCode:'server_is_overloaded',usage:{total_tokens:7}});
+   expect(hooks('onStreamChunk')).toHaveLength(1);
+   expect(hooks('onStreamChunk')[0][1].nativeChunk.usage.total_tokens).toBe(7);
+  }
+ }finally{await f.close();}
+});
+
 test.each(paths.flatMap(path=>['legacy','strict'].flatMap(mode=>[401,429,503].flatMap(status=>['body-false','body-no-more','body-comma','http-false'].map(kind=>[path,mode,status,kind])))))
  ('non2xx SSE safety %s %s %s %s preserves original failure and known usage',async(path,mode,status,kind)=>{
  const f=await fixture({timeout:200,retryPolicy:mode,upstream:({res},n)=>{
