@@ -5,6 +5,23 @@ import { REQUEST_ROUTING_MODE } from './request-abort.js';
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
 const BUDGET_MS = 110000;
 const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
+// Only this HTTP-side inspection may distinguish client intent from Codex's
+// internal SSE transport. Never accept a serializable flag from the body.
+const TEXT_REQUEST_FIELDS = new Set(['model', 'stream', 'messages', 'input', 'instructions', 'metadata',
+    'temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'stop', 'n',
+    'presence_penalty', 'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs', 'seed',
+    'response_format', 'text', 'reasoning', 'reasoning_effort', 'verbosity', 'service_tier',
+    'store', 'user', 'prompt_cache_key', 'prompt_cache_retention', 'truncation']);
+
+export function captureCodexClientIntent(body, { isStream, fromProvider, inboundHeaders } = {}) {
+    const replayable = ['openai', 'openaiResponses'].includes(fromProvider) && !isStream
+        && (body.stream === undefined || body.stream === false)
+        && Object.keys(body).every(key => TEXT_REQUEST_FIELDS.has(key))
+        && body.store !== true && (body.instructions === undefined || typeof body.instructions === 'string')
+        && !Object.keys(inboundHeaders || {}).some(key => key.toLowerCase() === 'x-codex-turn-state')
+        && isReplayableText(body);
+    requestContext.set('codexClientTextIntent', { replayable });
+}
 
 // Consume non-2xx bodies before releasing this attempt's timer/transport.
 // Preserve the original HTTP error; a diagnostic read timeout is not a new 504.
@@ -39,14 +56,20 @@ export function isReplayableText(body) {
         || body.tool_choice !== undefined || body.function_call !== undefined
         || body.previous_response_id || body.conversation || body.resume || body.turn_state
         || body.audio || body.modalities || body.attachments
+        || body.background !== undefined || body.reasoning?.experimental !== undefined
+        || (body.reasoning && Object.keys(body.reasoning).some(key => !['effort', 'summary', 'generate_summary'].includes(key)))
+        || [body.reasoning_effort, body.reasoning?.effort].some(effort => effort !== undefined
+            && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))
         || Object.keys(body._codexFingerprintContext?.inboundCodexHeaders || {}).some(k => k.toLowerCase() === 'x-codex-turn-state')) return false;
     const content = value => typeof value === 'string' || (Array.isArray(value) && value.every(part =>
-        part && ['text', 'input_text'].includes(part.type) && typeof part.text === 'string'));
-    const messages = body.input ?? body.messages;
-    return typeof messages === 'string' || (Array.isArray(messages) && messages.length > 0
+        part && ['text', 'input_text', 'output_text'].includes(part.type) && typeof part.text === 'string'
+        && Object.keys(part).every(key => ['type', 'text'].includes(key))));
+    const histories = [body.input, body.messages].filter(value => value !== undefined);
+    return histories.length > 0 && histories.every(messages => typeof messages === 'string' || (Array.isArray(messages) && messages.length > 0
         && messages.every(item => item && ['user', 'assistant', 'system', 'developer'].includes(item.role)
-            && (!item.type || item.type === 'message') && !item.tool_calls && !item.function_call && !item.tool_call_id && !item.call_id && !item.tool_use_id
-            && content(item.content)));
+            && Object.keys(item).every(key => ['role', 'type', 'content', 'name'].includes(key))
+            && (!item.type || item.type === 'message')
+            && content(item.content))));
 }
 
 // The request owns this policy. Protocol conversion may replace the body and
@@ -71,8 +94,10 @@ export function getNoContentPolicy(body, config, imageEdit) {
         return existing;
     }
     const mode = body[REQUEST_ROUTING_MODE] ?? config.potluckKeyData?.routingMode;
+    const intent = requestContext.get('codexClientTextIntent');
     if (imageEdit || mode !== 'pool' || !String(config.MODEL_PROVIDER || '').startsWith('openai-codex-oauth')
-        || !isReplayableText(body)) return null;
+        || (intent && !intent.replayable)
+        || !isReplayableText(intent?.replayable ? { ...body, stream: false } : body)) return null;
     const timeout = Number(config.CODEX_NO_CONTENT_TIMEOUT_MS ?? process.env.CODEX_NO_CONTENT_TIMEOUT_MS);
     const edge = requestContext.get('edgeAdmissionLease');
     const edgeWaitMs = edge?.verified === true ? Math.max(0, Number(edge.waitedMs) || 0) : 0;

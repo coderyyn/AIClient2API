@@ -1,0 +1,137 @@
+import http from 'node:http';
+import { CodexApiServiceAdapter } from '../src/providers/adapter.js';
+import { createRequestHandler } from '../src/handlers/request-handler.js';
+import requestContext from '../src/utils/context.js';
+import { getProviderLeaseScope, registerProviderLease } from '../src/runtime/provider-lease-scope.js';
+import { getApiServiceWithFallback, getCodexNoContentAlternative } from '../src/services/service-manager.js';
+import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.js';
+import '../src/converters/register-converters.js';
+
+const mockHooks=[];
+jest.mock('open',()=>({__esModule:true,default:jest.fn()}));
+jest.mock('../src/utils/logger.js',()=>({__esModule:true,default:{info:jest.fn(),warn:jest.fn(),error:jest.fn(),debug:jest.fn(),getCurrentRequestId:()=>null,runWithContext:(_id,fn)=>fn()}}));
+jest.mock('../src/auth/oauth-handlers.js',()=>({refreshCodexTokensWithRetry:jest.fn()}));
+jest.mock('../src/ui-modules/auth.js',()=>({checkAuth:async()=>true}));
+jest.mock('../src/services/ui-manager.js',()=>({handleUIApiRequests:async()=>false,serveStaticFiles:async()=>false}));
+jest.mock('../src/utils/grok-assets-proxy.js',()=>({handleGrokAssetsProxy:jest.fn()}));
+jest.mock('../src/core/config-manager.js',()=>({CONFIG:{},PROMPT_LOG_FILENAME:null}));
+jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>null,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn()}));
+jest.mock('../src/utils/proxy-utils.js',()=>({configureTLSSidecar:c=>c,configureAxiosProxy:c=>c,isTLSSidecarEnabledForProvider:()=>false,getProxyConfigForProvider:()=>null}));
+jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicRoute:()=>false,isPluginStaticPath:()=>false,
+ executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>({handled:false}),
+ executeHook:async(name,args)=>{mockHooks.push([name,args]);}})}));
+
+const type='openai-codex-oauth',model='gpt-6-luna';
+const frame=event=>'data: '+JSON.stringify(event)+'\n\n';
+const completed=(text='synthetic',usage={input_tokens:10,output_tokens:5,total_tokens:15})=>({type:'response.completed',response:{id:'offline-response',object:'response',status:'completed',model,
+ output:text?[{id:'m',type:'message',role:'assistant',content:[{type:'output_text',text}]}]:[],usage}});
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(predicate){for(let i=0;i<200;i++){if(predicate())return;await sleep(5);}throw new Error('condition did not settle');}
+
+async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
+ const wires=[],events=[],stores=[],adapters=[];
+ const upstreamServer=http.createServer(async(req,res)=>{
+  const chunks=[];for await(const c of req)chunks.push(c);
+  const wire={body:JSON.parse(Buffer.concat(chunks)),account:req.headers['chatgpt-account-id'],res};wires.push(wire);
+  res.on('close',()=>events.push('upstream-close:'+wire.account));
+  if(upstream)return upstream(wire,wires.length);
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(wires.length===1){res.write(frame({type:'response.created',response:{status:'in_progress',output:[]}}));return;}
+  res.end(frame(completed()));
+ });
+ await new Promise(r=>upstreamServer.listen(0,'127.0.0.1',r));
+ const config={MODEL_PROVIDER:type,UI_ENABLED:false,PROMPT_LOG_MODE:'none',CODEX_NO_CONTENT_TIMEOUT_MS:timeout,
+  potluckKeyData:{id:'synthetic-key',routingMode:'pool',queueTimeoutMs:40000},CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:0};
+ for(const uuid of ['a','b']){
+  const a=new CodexApiServiceAdapter({...config,uuid,identity:'fixed',retryPolicy,session:'off',timeContext:'native',CODEX_BASE_URL:`http://127.0.0.1:${upstreamServer.address().port}`});
+  const s=a.codexApiService;s.isInitialized=true;s.accessToken='synthetic';s.accountId=uuid;s.isExpiryDateNear=()=>false;
+  s._applySidecar=c=>{c.proxy=false;return c;};s.triggerBackgroundRefresh=jest.fn();adapters.push(a);
+ }
+ const release=jest.fn(async id=>{events.push('release:'+id);return true;});
+ const keyRelease=jest.fn(async()=>{events.push('key-release');return true;});
+ const select=async index=>{
+  const store=requestContext.getStore();
+  if(index===0){stores.push(store);store.potluckKeyConcurrencyLease={release:keyRelease};store.providerQueueDeadlineAt=Date.now()+40000;entry?.(store);}
+  else {expect(store.potluckKeyConcurrencyLease).toBeDefined();expect(release).toHaveBeenCalledWith('a');}
+  await registerProviderLease(getProviderLeaseScope(),{release},{leaseId:index?'b':'a',providerType:type,uuid:index?'b':'a'},model);
+  return {service:adapters[index],uuid:index?'b':'a',actualProviderType:type,serviceConfig:{codexAccountKey:index?'canonical-b':'canonical-a'}};
+ };
+ getApiServiceWithFallback.mockImplementation(()=>select(0));
+ getCodexNoContentAlternative.mockImplementation(async(_config,_model,options)=>{events.push('select-b');expect(options.providerType).toBe(type);return select(1);});
+ const manager={releaseAccountSlot:async(t,id)=>{
+  const {releaseProviderLease}=await import('../src/runtime/provider-lease-scope.js');return releaseProviderLease(t,id);
+ },markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn(),markProviderUnhealthyImmediately:jest.fn(),markProviderUnhealthyWithRecoveryTime:jest.fn()};
+ const server=http.createServer(createRequestHandler(config,manager));
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ return {wires,events,stores,release,keyRelease,manager,adapters,config,url:`http://127.0.0.1:${server.address().port}`,
+  close:async()=>{server.closeAllConnections();upstreamServer.closeAllConnections();await Promise.all([new Promise(r=>server.close(r)),new Promise(r=>upstreamServer.close(r))]);adapters.forEach(a=>a.codexApiService.stopCacheCleanup());}};
+}
+beforeEach(()=>{mockHooks.length=0;jest.clearAllMocks();});
+async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
+function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
+
+test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s converts client intent, aborts first transport and bills second account once',async path=>{
+ const f=await fixture();try{
+  const response=await post(f,path,source(path));expect(response.status).toBe(200);const result=await response.json();expect(JSON.stringify(result)).toContain('synthetic');
+  await until(()=>f.keyRelease.mock.calls.length===1);
+  expect(f.wires).toHaveLength(2);expect(f.wires.map(x=>x.account)).toEqual(['a','b']);expect(f.wires.every(x=>x.body.stream===true)).toBe(true);
+  const attempts=f.stores[0].requestAudit.attempts;expect(attempts).toHaveLength(2);expect(attempts[0]).toMatchObject({status:'error',noContentReason:'timeout',noContentRetryResult:'switched'});
+  expect(attempts[1]).toMatchObject({status:'success',outboundModel:model,noContentRetryResult:'succeeded',replayDisabled:false});expect(attempts[1].ttftMs).toBeGreaterThanOrEqual(0);
+  expect(f.release.mock.calls.map(c=>c[0])).toEqual(['a','b']);expect(f.events.indexOf('release:a')).toBeLessThan(f.events.indexOf('select-b'));
+  const hooks=mockHooks.filter(([name])=>['onStreamChunk','onUnaryResponse'].includes(name));
+  expect(hooks.map(([name])=>name)).toEqual(['onUnaryResponse']);
+  const metered=mergeAttemptUsage({},extractUsage(hooks[0][1].nativeResponse),hooks[0][1].usageAttempt);expect(metered.usage.totalTokens).toBe(15);
+  expect(hooks[0][1]).toMatchObject({model,providerUuid:'b',accountIdentity:'canonical-b'});
+  expect(mockHooks.find(([name])=>name==='onContentGenerated')[1]).toMatchObject({model,usagePricingModel:model});
+ }finally{await f.close();}
+});
+
+test('real 45s wall clock timeout outlives 40s selection deadline and completes on account b',async()=>{
+ const f=await fixture({timeout:undefined});delete f.config.CODEX_NO_CONTENT_TIMEOUT_MS;
+ // Cached adapters must see the actual default too.
+ f.adapters.forEach(a=>{delete a.codexApiService.config.CODEX_NO_CONTENT_TIMEOUT_MS;});
+ const started=performance.now();try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/'));expect(response.status).toBe(200);await response.text();
+  expect(performance.now()-started).toBeGreaterThanOrEqual(44900);expect(f.wires).toHaveLength(2);
+  expect(f.stores[0].providerQueueDeadlineAt).toBeLessThan(Date.now());
+  expect(getCodexNoContentAlternative.mock.calls[0][2].allowExpiredDeadline).toBe(true);
+ }finally{await f.close();}
+},65000);
+
+test('HTTP business disconnect aborts live transport without retry or billing',async()=>{
+ const f=await fixture({timeout:500});const controller=new AbortController();
+ try{const pending=post(f,'/v1/responses',source('/responses'),controller.signal).catch(e=>e);await until(()=>f.wires.length===1);controller.abort();await pending;
+  await until(()=>f.keyRelease.mock.calls.length===1);expect(f.wires).toHaveLength(1);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(0);expect(f.stores[0].requestAudit.attempts[0].status).toBe('client_aborted');
+ }finally{await f.close();}
+});
+
+test.each([401,429,503])('HTTP %i retains bounded same-channel recovery before content',async status=>{
+ const f=await fixture({upstream:(wire,n)=>{if(n===1){wire.res.writeHead(status,{'content-type':'application/json','retry-after':'0'});wire.res.end(JSON.stringify({error:{code:status===401?'token_invalidated':'offline_error',message:'synthetic failure'}}));}
+  else{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed()));}}});
+ try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();expect(f.wires).toHaveLength(2);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+ }finally{await f.close();}
+});
+
+test('strict identity still observes TTFT but strict policy forbids empty-output replay',async()=>{
+ const f=await fixture({retryPolicy:'strict'});try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(504);await response.text();
+  expect(f.wires).toHaveLength(1);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+ }finally{await f.close();}
+});
+
+test.each([false,true])('empty terminal replays once; second empty=%s never sends a third request',async secondEmpty=>{
+ const f=await fixture({upstream:(wire,n)=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed(n===1||secondEmpty?'':'synthetic')));}});
+ try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(secondEmpty?504:200);await response.text();
+  expect(f.wires.map(x=>x.account)).toEqual(['a','b']);expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+  expect(f.stores[0].requestAudit.attempts.map(x=>x.status)).toEqual(['error',secondEmpty?'error':'success']);
+ }finally{await f.close();}
+});
+
+test('visible text disarms the timer for a longer HTTP response',async()=>{
+ let timer;const f=await fixture({timeout:30,upstream:wire=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  wire.res.write(frame({type:'response.output_text.delta',item_id:'m',delta:'synthetic'}));timer=setTimeout(()=>wire.res.end(frame(completed())),120);}});
+ try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();
+  expect(f.wires).toHaveLength(1);expect(f.stores[0].requestAudit.attempts[0].ttftMs).toBeLessThan(100);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+ }finally{clearTimeout(timer);await f.close();}
+});

@@ -11,7 +11,7 @@ import { getRequestAttempts } from '../src/utils/request-attempts.js';
 import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import '../src/converters/register-converters.js';
 
-jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } }));
+jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), getCurrentRequestId:()=>null } }));
 jest.mock('../src/auth/oauth-handlers.js', () => ({ refreshCodexTokensWithRetry: jest.fn() }));
 // The real service-manager rejection occurs before adapter construction. Avoid
 // loading unrelated Gemini CLI ESM dependencies in this CommonJS Jest fixture.

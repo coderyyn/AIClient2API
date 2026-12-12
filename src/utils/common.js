@@ -1,4 +1,4 @@
-import { activeNoContentPolicy, assertNoContentFallbackAllowed, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
+import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
@@ -3194,7 +3194,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         });
         const noContentPolicy = activeNoContentPolicy(requestBody);
         if (noContentPolicy) noContentPolicy.lastError = error;
-        if (noContentPolicy && (!error.isCodexNoContent || noContentPolicy.hasContent
+        if (noContentPolicy && (noContentPolicy.hasContent
             || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
@@ -3348,7 +3348,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
         const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
             && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
-        const shouldSwitchNow = !error.skipRetry && strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
+        const shouldSwitchNow = !error.skipRetry && strictRouteAllowed
+            && (!noContentPolicy || (!noContentPolicy.retried && !res.headersSent
+                && remainingNoContentBudget(noContentPolicy) >= noContentPolicy.timeoutMs))
+            && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,
@@ -3408,10 +3411,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             
             try {
                 // 动态导入以避免循环依赖
-                const { getApiServiceWithFallback } = await import('../services/service-manager.js');
+                const { getApiServiceWithFallback, getCodexNoContentAlternative } = await import('../services/service-manager.js');
                 const selectionDiagnostics = {};
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
-                const result = await getApiServiceWithFallback(CONFIG, model, {
+                const result = noContentPolicy
+                    ? await getCodexNoContentAlternative(CONFIG, model, { providerType: toProvider, providerUuid: pooluuid, signal: abortSignal })
+                    : await getApiServiceWithFallback(CONFIG, model, {
                     acquireSlot: true,
                     abortSignal,
                     queueKey: retryContext?.queueKey,
@@ -3426,6 +3431,13 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         : {}),
                     selectionDiagnostics
                 });
+                if (noContentPolicy && result?.service) {
+                    if (abortSignal.aborted || remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                        await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
+                        throw abortSignal.aborted ? requestAbortedError(abortSignal) : noContentError('attempt_budget', false);
+                    }
+                    noContentPolicy.retried = true;
+                }
                 if (shouldRecordRetryAudit(error)) {
                     codexTransientRetryObservability.record({
                         ...getCodexRetryAuditFields(CONFIG, error),
@@ -3481,7 +3493,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         res,
                         result.service,
                         result.actualModel || model,
-                        await mixedRetryBody(requestBody, toProvider, result.actualProviderType || toProvider, retryContext),
+                        noContentPolicy ? requestBody : await mixedRetryBody(requestBody, toProvider, result.actualProviderType || toProvider, retryContext),
                         fromProvider,
                         result.actualProviderType || toProvider,
                         PROMPT_LOG_MODE,
@@ -3804,6 +3816,8 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
 
     // 2. Extract model and determine if the request is for streaming.
     let { model, isStream } = _extractModelAndStreamInfo(req, originalRequestBody, fromProvider);
+    captureCodexClientIntent(originalRequestBody, { isStream, fromProvider,
+        inboundHeaders: inboundCodexFingerprintContext.inboundCodexHeaders });
 
     if (!model) {
         throw new Error("Could not determine the model from the request.");
