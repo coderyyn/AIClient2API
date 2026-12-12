@@ -884,7 +884,7 @@ export class CodexApiService {
                         httpStatus: error.response?.status,
                         errorClass: diagnostic?.type || diagnostic?.code
                     });
-                    if (!error.skipRetry && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                    if ((!noContentPolicy || !error.skipRetry) && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                         rejectedFieldRetryCount += 1;
                         logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
                         continue;

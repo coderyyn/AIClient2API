@@ -3,6 +3,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+// These unit cases use local quota; coordination lifecycle has its own suite.
+jest.mock('../src/services/service-manager.js', () => ({ getProviderPoolManager: () => null }));
+
 const originalCwd = process.cwd();
 let tempDir;
 let consoleSpies = [];

@@ -55,6 +55,7 @@ async function scenario(name, dir) {
     const tokens = async () => (await current()).summary.totalTokens;
     let report;
     let potluckPlugin;
+    let originalSetTimeout, releasePersistenceTimer;
     try {
         if (['ledger-ack', 'timer-after-publish'].includes(name)) {
             potluckPlugin = (await import('../src/plugins/api-potluck/index.js')).default;
@@ -266,6 +267,13 @@ async function scenario(name, dir) {
             await projector.close({ drain: false }); await store.close();
             report = { fatalCalls: 1, pendingRecovered: 0, tokens: 3, requests: 1 };
         } else if (name === 'timer-after-publish') {
+            // The real persistence timer may otherwise finish before the second
+            // ledger append under load, missing the fault window entirely.
+            const timerMayPersist = new Promise(resolve => { releasePersistenceTimer = resolve; });
+            originalSetTimeout = globalThis.setTimeout;
+            globalThis.setTimeout = (callback, delay, ...args) => originalSetTimeout(
+                delay === 15 ? (...values) => timerMayPersist.then(() => callback(...values)) : callback,
+                delay, ...args);
             const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
             const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
             const store = new UsageEventStore({ dbPath: process.env.USAGE_EVENT_DB_PATH }); await store.snapshot();
@@ -275,7 +283,7 @@ async function scenario(name, dir) {
             const publish = plugin.usageProjection.publish;
             plugin.usageProjection.publish = () => { throw new Error('synthetic model publish fault'); };
             const nativeFail = store.failProjections.bind(store);
-            store.failProjections = async items => { await new Promise(resolve => setTimeout(resolve, 150)); return nativeFail(items); };
+            store.failProjections = async items => { releasePersistenceTimer(); await new Promise(resolve => setTimeout(resolve, 150)); return nativeFail(items); };
             let fatals = 0;
             const projector = new RuntimeUsageProjector({ store,
                 executeProjectionBatch: (...args) => manager.executeUsageProjectionBatch(...args), onFatalProjectionError() { fatals++; }
@@ -317,7 +325,7 @@ async function scenario(name, dir) {
                 report = { oldWriteOrdered: true, latestJson: 8, latestSql: 8 };
             } finally { release(); pfs.rename = nativeRename; }
         } else throw new Error('unknown scenario');
-    } finally { await potluckPlugin?.destroy(); await plugin.destroy(); }
+    } finally { releasePersistenceTimer?.(); if (originalSetTimeout) globalThis.setTimeout = originalSetTimeout; await potluckPlugin?.destroy(); await plugin.destroy(); }
     console.log(`RESULT ${JSON.stringify(report)}`);
 }
 
