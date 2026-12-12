@@ -20,6 +20,8 @@
 
 最小诊断保持现有 `noContentReplaySafety` 契约：终态拒绝仍为 `unknown_terminal_field`。服务端只额外输出固定原因 `top_level_field`、`response_field`、`error`、`headers`、`identity_conflict`、`duplicate_conflict`、`output_usage`，每进程每 10 秒最多一条；不输出任意上游键值、请求头、ID 或原文。
 
-保留的退化行为：`replayDisabled=true` 的不安全终态失败仍沿用 common 层的 `onContentGenerated` 上下文钩子路径；本轮未改变该钩子或插件结算行为，不能把它等同于成功响应。HTTP 反例验证原 503、单次发送、error attempt、无 `onUnaryResponse`、无账号成功标记；没有验证真实插件结算结果。
+失败响应可能回显输出格式和可用工具。结构化文本仅接受本次实际发送的 `json_object` 或相同的 `json_schema`。普通文本请求默认附带一个 `web_search` 声明。只有出站请求确实包含该默认声明、工具选择为自动、失败响应明确提供空输出数组且回显符合[官方声明及默认值](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L14224-L14251)时，才允许这个非空声明列表。任何实际 `web_search_call`、额外工具或未识别的工具配置均禁止重放。空值 `access_programs`、`moderation`、`prompt_cache_diagnostics` 可以保留。
+
+`replayDisabled=true` 的不安全终态失败仍可能经 `onContentGenerated` 计一次请求。单发、错误审计与账号未标记成功不能证明客户额度已经释放。判断计量结果应核对请求水位和额度回执。
 
 证据边界：本轮生产脱敏计数的 35 个 error 子对象均包含 code/type/message/param 及两种字符串 retry hints，但未保留原始外层，不能据此声称生产双帧或完整外层已获实证。协议参考：[官方 Codex rust-v0.177.3 retry_after.rs](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/retry_after.rs)（error.headers 与两种嵌套）、[公开 issue 53594](https://github.com/openai/codex/issues/53594)（error 后跟 response.failed，同时说明 NO_MORE_RETRY 必须否决）；response 标量/空值参考 [openai-node Response schema](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts)。本地测试仅使用自造载荷及 HTTP loopback，不是生产账号恢复验收。

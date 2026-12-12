@@ -98,6 +98,47 @@ test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirro
  } finally {await f.close();}
 });
 
+test.each([
+ ['json_object',true],['json_schema',true],['search-declaration',true],['search-defaults',true],['search-default-location',true],['nullable',true],
+ ['schema-changed',false],['schema-extra',false],['search-call',false],['search-action',false],
+ ['extra-tool',false],['changed-tool',false],['unknown-default',false],['search-location-extra',false],['active-program',false],
+])('HTTP overload distinguishes echoed request configuration from output: %s',async(kind,allowed)=>{
+ const schema={type:'json_schema',name:'answer',schema:{type:'object',properties:{answer:{type:'string'}}},strict:true};
+ const path='/v1/responses';
+ const format=kind==='json_object'?{type:kind}:schema;
+ const f=await fixture({timeout:1000,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload(),r=failed.response;
+  if(kind==='nullable')Object.assign(r,{access_programs:null,moderation:null,prompt_cache_diagnostics:null});
+  if(kind==='active-program')r.access_programs={unknown:true};
+  if(kind.startsWith('json_')||kind.startsWith('schema-'))r.text={format:structuredClone(wire.body.text.format)};
+  if(kind==='schema-changed')r.text.format.schema.properties.answer.type='number';
+  if(kind==='schema-extra')r.text.format.item={type:'function_call'};
+  if(kind.includes('search')||kind.includes('tool')||kind==='unknown-default')r.tools=structuredClone(wire.body.tools);
+  if(kind==='search-defaults')Object.assign(r.tools[0],{search_context_size:'medium',filters:null,user_location:null});
+  if(kind==='search-default-location'||kind==='search-location-extra'){
+   r.tools[0].user_location={type:'approximate',country:'US',city:null,region:null,timezone:null};
+   if(kind==='search-location-extra')r.tools[0].user_location.tool_calls=[];
+  }
+  if(kind==='search-call')r.output=[{type:'web_search_call',status:'completed'}];
+  if(kind==='search-action')r.tools[0].action={type:'search'};
+  if(kind==='extra-tool')r.tools.push({type:'function'});
+  if(kind==='changed-tool')r.tools[0].external_web_access=false;
+  if(kind==='unknown-default')r.tools[0].user_location={type:'function_call'};
+  wire.res.end(frame({type:'error',sequence_number:2,error:r.error})+frame(failed));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try {
+  const res=await post(f,path,source(path,{text:{format}}));await res.text();
+  expect(f.wires[0].body.text.format).toEqual(format);
+  expect(f.wires[0].body.tools).toEqual([{type:'web_search',external_web_access:true}]);
+  expect(res.status).toBe(allowed?200:503);
+  expect(f.wires.map(w=>w.account)).toEqual(allowed?['a','b']:['a']);
+  expect(f.stores[0].requestAudit.attempts[0].replayDisabled).toBe(!allowed);
+ } finally {await f.close();}
+});
+
 test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s official metadata then overload selects a different account at most twice and bills only delivered success',async path=>{
  for(const secondFails of [false,true]){
   const f=await fixture({upstream:(wire,n)=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(metadataFrames().map(frame).join('')+frame(n===1||secondFails?overload():completed()));}});

@@ -1,4 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
+import { isDeepStrictEqual } from 'node:util';
 import requestContext from '../utils/context.js';
 import logger from '../utils/logger.js';
 import { REQUEST_ROUTING_MODE } from './request-abort.js';
@@ -61,7 +62,7 @@ const terminalResponseFields = ['id', 'object', 'model', 'status', 'created_at',
         'background', 'completed_at', 'incomplete_details', 'instructions', 'max_output_tokens', 'max_tool_calls',
         'metadata', 'parallel_tool_calls', 'previous_response_id', 'prompt_cache_key', 'prompt_cache_retention',
         'reasoning', 'safety_identifier', 'service_tier', 'store', 'temperature', 'text', 'tool_choice', 'tools',
-        'top_logprobs', 'top_p', 'truncation', 'user'];
+        'top_logprobs', 'top_p', 'truncation', 'user', 'access_programs', 'moderation', 'prompt_cache_diagnostics'];
 const nullableString = value => value == null || typeof value === 'string';
 const nonnegative = value => value == null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
 // These are shape hints, never retry instructions. Unknown/veto headers fail closed.
@@ -80,7 +81,40 @@ function knownOverloadError(error) {
         && (error.message === undefined || (typeof error.message === 'string' && !/NO_MORE_RETRY/i.test(error.message)))
         && error.param == null && knownRetryHints(error.headers);
 }
-function knownFailedResponse(r) {
+// Only accept structured configuration echoed from the actual outbound request.
+// Schema content is caller-defined, so a response cannot introduce a new schema.
+function knownTextFormat(format, sent) {
+    if (format == null) return true;
+    if (onlyFields(format, ['type'])) {
+        return format.type === 'text' || (format.type === 'json_object' && sent?.type === 'json_object');
+    }
+    return onlyFields(format, ['type', 'name', 'description', 'strict', 'schema'])
+        && format.type === 'json_schema' && typeof format.name === 'string' && format.name.length > 0
+        && nullableString(format.description) && (format.strict == null || typeof format.strict === 'boolean')
+        && format.schema != null && typeof format.schema === 'object' && !Array.isArray(format.schema)
+        && isDeepStrictEqual(format, sent);
+}
+// A plain text request receives this one declaration in prepareRequestBody.
+// A web_search_call is an output item, which always disables replay.
+function knownToolDeclaration(r, wire) {
+    if (r.tools === undefined || (Array.isArray(r.tools) && !r.tools.length)) return true;
+    if (!Array.isArray(r.tools) || r.tools.length !== 1 || r.status !== 'failed'
+        || !Array.isArray(r.output) || r.output.length || wire?.tool_choice !== 'auto'
+        || (r.tool_choice !== undefined && r.tool_choice !== 'auto')
+        || !Array.isArray(wire.tools) || wire.tools.length !== 1) return false;
+    const [sent] = wire.tools;
+    const [tool] = r.tools;
+    const location = tool?.user_location;
+    return onlyFields(sent, ['type', 'external_web_access']) && sent.type === 'web_search' && sent.external_web_access === true
+        && onlyFields(tool, ['type', 'external_web_access', 'filters', 'user_location', 'search_context_size'])
+        && tool.type === sent.type && (tool.external_web_access === undefined || tool.external_web_access === true)
+        && tool.filters == null
+        && (location == null || (onlyFields(location, ['type', 'country', 'city', 'region', 'timezone'])
+            && location.type === 'approximate' && location.country === 'US'
+            && location.city == null && location.region == null && location.timezone == null))
+        && (tool.search_context_size === undefined || tool.search_context_size === 'medium');
+}
+function knownFailedResponse(r, wire) {
     if (!onlyFields(r, terminalResponseFields)) return 'response_field';
     if (!knownRetryHints(r.headers)) return 'headers';
     if (r.output !== undefined && (!Array.isArray(r.output) || r.output.length)) return 'output_usage';
@@ -98,7 +132,8 @@ function knownFailedResponse(r) {
         || !['background', 'store'].every(k => r[k] == null || r[k] === false)
         || (r.parallel_tool_calls != null && typeof r.parallel_tool_calls !== 'boolean')
         || r.previous_response_id != null || r.incomplete_details != null || r.conversation != null || r.prompt != null
-        || (r.tools !== undefined && (!Array.isArray(r.tools) || r.tools.length))
+        || r.access_programs != null || r.moderation != null || r.prompt_cache_diagnostics != null
+        || !knownToolDeclaration(r, wire)
         || (r.tool_choice != null && !['auto', 'none'].includes(r.tool_choice))
         || (r.truncation != null && !['auto', 'disabled'].includes(r.truncation))
         || (r.metadata != null && (!onlyFields(r.metadata, Object.keys(r.metadata)) || !Object.values(r.metadata).every(v => typeof v === 'string')))
@@ -107,17 +142,17 @@ function knownFailedResponse(r) {
             || !['summary', 'generate_summary'].every(k => r.reasoning[k] == null || ['auto', 'concise', 'detailed'].includes(r.reasoning[k]))))
         || (r.text != null && (!onlyFields(r.text, ['format', 'verbosity'])
             || (r.text.verbosity != null && !['low', 'medium', 'high'].includes(r.text.verbosity))
-            || (r.text.format != null && (!onlyFields(r.text.format, ['type']) || r.text.format.type !== 'text'))))) return 'response_field';
+            || !knownTextFormat(r.text.format, wire?.text?.format)))) return 'response_field';
     return null;
 }
-function preOutputOverloadFailure(event) {
+function preOutputOverloadFailure(event, wire) {
     if (!['error', 'response.failed'].includes(event.type)
         || !onlyFields(event, ['type', 'sequence_number', 'response', 'error', 'headers', 'safety_buffering'])
         || (event.sequence_number !== undefined && (!Number.isSafeInteger(event.sequence_number) || event.sequence_number < 0))
         || !knownBuffering(event.safety_buffering)) return 'top_level_field';
     if (!knownRetryHints(event.headers)) return 'headers';
     if (event.response !== undefined) {
-        const failure = knownFailedResponse(event.response);
+        const failure = knownFailedResponse(event.response, wire);
         if (failure) return failure;
     }
     // Match the adapter's first-frame precedence; never let a later nested error replace it.
@@ -318,7 +353,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
                 terminal = true;
             }
             if (['response.failed','response.incomplete','error'].includes(type)) {
-                const failure = preOutputOverloadFailure(event);
+                const failure = preOutputOverloadFailure(event, config.data);
                 const currentError = type === 'error' ? event.error : event.response?.error || event.error;
                 const mirrored = failureCount === 1 && firstFailure?.type === 'error' && type === 'response.failed'
                     && !failure && sameError(firstFailure.error, currentError)
