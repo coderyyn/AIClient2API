@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import axios from 'axios';
 import requestContext from '../src/utils/context.js';
 import { handleContentGenerationRequest, ENDPOINT_TYPE } from '../src/utils/common.js';
+import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import '../src/converters/register-converters.js';
 
@@ -11,6 +12,9 @@ jest.mock('../src/services/service-manager.js', () => ({ getProviderPoolManager:
 jest.mock('../src/auth/oauth-handlers.js', () => ({ refreshCodexTokensWithRetry: jest.fn() }));
 jest.mock('../src/utils/proxy-utils.js', () => ({ configureTLSSidecar: config => config, isTLSSidecarEnabledForProvider: () => false, getProxyConfigForProvider: () => null }));
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager: () => null }));
+
+// The real entry schedules a debounced write even for an empty prompt.
+afterAll(flushSystemPromptPersistence);
 
 test.each([true, false])('real content entry isolates mapped business keys on one cached adapter (session header=%s)', async withSession => {
     const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', uuid: 'Test-1', identity: 'fixed', session: 'mapped',

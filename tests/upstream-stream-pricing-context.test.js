@@ -21,6 +21,7 @@ jest.mock('../src/plugins/api-potluck/key-manager.js', () => ({
 
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { ENDPOINT_TYPE, handleContentGenerationRequest } from '../src/utils/common.js';
+import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
 import requestContext from '../src/utils/context.js';
 import potluckPlugin from '../src/plugins/api-potluck/index.js';
@@ -28,6 +29,7 @@ import auditPlugin from '../src/plugins/request-audit/index.js';
 import { incrementUsage } from '../src/plugins/api-potluck/key-manager.js';
 import { estimateUsageCost } from '../src/plugins/api-potluck/cost-estimator.js';
 import '../src/converters/register-converters.js';
+afterAll(flushSystemPromptPersistence);
 
 const codex = 'openai-codex-oauth';
 const usage = { promptTokens: 10, completionTokens: 10, totalTokens: 20, cachedTokens: 2, reasoningTokens: 3 };

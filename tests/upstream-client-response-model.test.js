@@ -21,6 +21,7 @@ jest.mock('../src/plugins/api-potluck/key-manager.js', () => ({
 
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { ENDPOINT_TYPE, handleContentGenerationRequest } from '../src/utils/common.js';
+import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 
 import requestContext from '../src/utils/context.js';
 
@@ -28,6 +29,7 @@ import requestContext from '../src/utils/context.js';
 
 
 import '../src/converters/register-converters.js';
+afterAll(flushSystemPromptPersistence);
 
 const codex = 'openai-codex-oauth';
 const cases = ['claude', 'gemini'].flatMap(protocol =>
