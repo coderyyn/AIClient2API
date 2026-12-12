@@ -620,10 +620,10 @@ function getClientFacingErrorMessage(error, fallbackMessage) {
         return '[上游 Antigravity] 所选模型当前容量不足，已自动重试可用账号后仍不可用，请稍后重试';
     }
     if (error?.isCodexModelCapacity === true) {
-        return '[上游 Codex] 所选模型当前容量不足，已自动重试可用凭证后仍不可用，请稍后重试';
+        return '[上游 Codex] 所选模型当前容量不足，请稍后重试';
     }
     if (error?.isCodexOverload === true) {
-        return '[上游 Codex] 服务当前繁忙，已自动重试可用凭证后仍不可用，请稍后重试';
+        return '[上游 Codex] 服务当前繁忙，请稍后重试';
     }
     if (error?.origin === 'upstream_codex') {
         return fallbackMessage;

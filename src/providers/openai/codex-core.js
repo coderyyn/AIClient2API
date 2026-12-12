@@ -845,6 +845,9 @@ export class CodexApiService {
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
                     const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
+                    if (noContentPolicy?.transportInterrupted && response.observedTransportError) {
+                        throw response.observedTransportError;
+                    }
                     if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.replayDisabled) throw noContentError('completed_empty');
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     applyGpt63ResponseTier(attempt, parsed?.response || parsed, body.model);
@@ -865,11 +868,16 @@ export class CodexApiService {
                     if (requestAbortSignal?.aborted) {
                         // Preserve a known upstream failure for account cooldown while
                         // keeping cancellation terminal for the client and all retries.
+                        let cancellationDiagnostic;
                         if (error.response?.status) {
-                            await captureSafeUpstreamErrorDiagnostic(error);
+                            cancellationDiagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                             this.applyRequestRetryPolicy(error, fingerprintState.policy);
                         }
-                        finishRequestAttempt(attempt, { status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status });
+                        finishRequestAttempt(attempt, {
+                            ...(noContentPolicy?.transportInterrupted && noContentPolicy.failedTerminal
+                                ? requestAttemptErrorFields(error, cancellationDiagnostic) : {}),
+                            status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status
+                        });
                         const aborted = requestAbortedError(requestAbortSignal);
                         if (error.response?.status) {
                             error.origin ||= 'upstream_codex';
@@ -885,11 +893,15 @@ export class CodexApiService {
                         });
                         if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
                     }
-                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
+                        || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
                         error.skipRetry = true; error.shouldSwitchCredential = false;
                     }
                     if (error.isCodexNoContent) {
                         this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                        if (noContentPolicy?.transportInterrupted) {
+                            error.skipRetry = true; error.shouldSwitchCredential = false;
+                        }
                         finishRequestAttempt(attempt, { status: 'error', errorCode: error.code, noContentReason: error.noContentReason });
                         throw error;
                     }
@@ -903,7 +915,8 @@ export class CodexApiService {
                     this.applyRequestRetryPolicy(error, fingerprintState.policy);
                     // Classification retains cooldown metadata, but cannot reopen a
                     // replay boundary already closed by the no-content observer.
-                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
+                        || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
                         error.skipRetry = true; error.shouldSwitchCredential = false;
                     }
                     codexPromptCacheObservability.recordUpstreamError({
@@ -2072,7 +2085,7 @@ export class CodexApiService {
         const responseText = typeof data === 'string' ? data : String(data);
 
         // 从 SSE 流中提取所有事件，累积 output
-        const lines = responseText.split('\n');
+        const lines = responseText.split(/\r\n|\r|\n/);
         const outputItems = new Map(); // id -> output item
         const textDeltas = new Map(); // item_id -> accumulated text
 

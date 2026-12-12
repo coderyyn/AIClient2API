@@ -8,6 +8,7 @@ import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.j
 import '../src/converters/register-converters.js';
 
 const mockHooks=[];
+let mockCoordinationManager=null;
 jest.mock('open',()=>({__esModule:true,default:jest.fn()}));
 jest.mock('../src/utils/logger.js',()=>({__esModule:true,default:{info:jest.fn(),warn:jest.fn(),error:jest.fn(),debug:jest.fn(),getCurrentRequestId:()=>null,runWithContext:(_id,fn)=>fn()}}));
 jest.mock('../src/auth/oauth-handlers.js',()=>({refreshCodexTokensWithRetry:jest.fn()}));
@@ -15,7 +16,7 @@ jest.mock('../src/ui-modules/auth.js',()=>({checkAuth:async()=>true}));
 jest.mock('../src/services/ui-manager.js',()=>({handleUIApiRequests:async()=>false,serveStaticFiles:async()=>false}));
 jest.mock('../src/utils/grok-assets-proxy.js',()=>({handleGrokAssetsProxy:jest.fn()}));
 jest.mock('../src/core/config-manager.js',()=>({CONFIG:{},PROMPT_LOG_FILENAME:null}));
-jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>null,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn()}));
+jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>mockCoordinationManager,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn()}));
 jest.mock('../src/utils/proxy-utils.js',()=>({configureTLSSidecar:c=>c,configureAxiosProxy:c=>c,isTLSSidecarEnabledForProvider:()=>false,getProxyConfigForProvider:()=>null}));
 jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicRoute:()=>false,isPluginStaticPath:()=>false,
  executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>({handled:false}),
@@ -71,13 +72,13 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
  getCodexNoContentAlternative.mockImplementation(async(_config,_model,options)=>{events.push('select-b');expect(options.providerType).toBe(type);return select(1);});
  const manager={releaseAccountSlot:async(t,id)=>{
   const {releaseProviderLease}=await import('../src/runtime/provider-lease-scope.js');return releaseProviderLease(t,id);
- },markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn(),markProviderUnhealthyImmediately:jest.fn(),markProviderUnhealthyWithRecoveryTime:jest.fn()};
+ },markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn(),markProviderUnhealthyImmediately:jest.fn(),markProviderUnhealthyWithRecoveryTime:jest.fn(),markCodexQuotaBucketUnhealthy:jest.fn()};
  const server=http.createServer(createRequestHandler(config,manager));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
  return {wires,events,stores,release,keyRelease,manager,adapters,config,url:`http://127.0.0.1:${server.address().port}`,
   close:async()=>{server.closeAllConnections();upstreamServer.closeAllConnections();await Promise.all([new Promise(r=>server.close(r)),new Promise(r=>upstreamServer.close(r))]);adapters.forEach(a=>a.codexApiService.stopCacheCleanup());}};
 }
-beforeEach(()=>{mockHooks.length=0;jest.clearAllMocks();});
+beforeEach(()=>{mockHooks.length=0;mockCoordinationManager=null;jest.clearAllMocks();});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
 
@@ -383,4 +384,318 @@ test.each(['content','tool'])('observed %s followed by failure retains previous 
   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
   expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);expect(f.wires).toHaveLength(1);
  }finally{await f.close();}
+});
+
+const failureTransportCases = ['/v1/chat/completions','/v1/responses'].flatMap(path =>
+ ['single','mirror'].flatMap(shape => [false,true].map(eof => [path,shape,eof])));
+test.each(failureTransportCases)('HTTP %s overload %s EOF=%s requires complete transport before replay',async(path,shape,eof)=>{
+ const f=await fixture({timeout:100,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload();
+  const frames=[{type:'error',sequence_number:2,error:failed.response.error},...(shape==='mirror'?[failed]:[])].map(frame).join('');
+  if(eof)wire.res.end(frames);
+  else wire.res.write(frames); // No EOF: observer must abort the live transport.
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ const rpm=f.adapters.map(a=>jest.spyOn(a.codexApiService,'consumeProviderRpm').mockResolvedValue(undefined));
+ const started=performance.now();
+ try{
+  const response=await post(f,path,source(path));const body=await response.text();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(eof?['a','b']:['a']);
+  expect(f.wires.every(w=>w.body.model===model)).toBe(true);
+  expect(response.status).toBe(eof?200:503);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(eof?1:0);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+  expect(rpm[0]).toHaveBeenCalledTimes(1);expect(rpm[1]).toHaveBeenCalledTimes(eof?1:0);
+  const attempts=f.stores[0].requestAudit.attempts;
+  expect(attempts.map(a=>a.status)).toEqual(eof?['error','success']:['error']);
+  expect(attempts[0]).toMatchObject({noContentReason:null,replayDisabled:false,noContentReplaySafety:'pre_output_overload',httpStatus:503,errorCode:'server_is_overloaded',errorType:'service_unavailable_error',errorMessage:'synthetic overload'});
+  expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(eof?1:0);
+  expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(eof?1:0);
+  if(!eof){
+   expect(performance.now()-started).toBeGreaterThanOrEqual(90);
+   expect(JSON.parse(body).error).toMatchObject({type:'server_error',code:'server_error'});
+   expect(body).toContain('[上游 Codex] 服务当前繁忙');expect(body).toContain('请稍后重试');expect(body).not.toContain('synthetic overload');
+   expect(f.wires[0].res.writableEnded).toBe(false);
+   await until(()=>f.events.includes('upstream-close:a'));
+   expect(f.manager.markProviderRequestSucceeded).not.toHaveBeenCalled();
+  }
+ }finally{await f.close();}
+});
+
+test.each(['single','mirror'].flatMap(shape=>['strict','disabled'].map(mode=>[shape,mode])))(
+ 'HTTP timed-out overload %s preserves %s boundaries without a same-account replay',async(shape,mode)=>{
+ const f=await fixture({timeout:100,retryPolicy:mode==='strict'?'strict':'legacy',upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload();wire.res.write(frame({type:'error',sequence_number:2,error:failed.response.error})+(shape==='mirror'?frame(failed):''));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:mode==='disabled'?0:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));const body=await response.text();
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  expect(response.status).toBe(503);expect(JSON.parse(body).error).toMatchObject({code:'server_error',type:'server_error'});
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({httpStatus:503,errorCode:'server_is_overloaded',errorType:'service_unavailable_error',errorMessage:'synthetic overload'});
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['error']);
+ }finally{await f.close();}
+});
+
+test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s no incoming body bytes still permits the ordinary no-content retry',async path=>{
+ const f=await fixture({timeout:100,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n===1){wire.res.flushHeaders();return;}
+  wire.res.end(frame(completed()));
+ }});
+ try{
+  const response=await post(f,path,source(path));expect(response.status).toBe(200);await response.text();
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',noContentReason:'timeout',replayDisabled:false,noContentReplaySafety:'no_output'});
+ }finally{await f.close();}
+});
+
+
+test.each(['cr-only','reset'])('transport boundary %s preserves the first failure and refuses replay',async kind=>{
+ const timers=[];
+ const f=await fixture({timeout:210,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const first=frame({type:'error',sequence_number:2,error:overload().response.error});
+  if(kind==='cr-only')wire.res.write(first.replaceAll('\n','\r'));
+  else{wire.res.write(first);timers.push(setTimeout(()=>wire.res.destroy(),45));}
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));const body=await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  expect(response.status).toBe(503);expect(JSON.parse(body).error).toMatchObject({code:'server_error',type:'server_error'});
+  expect(body).toContain('[上游 Codex] 服务当前繁忙');expect(body).toContain('请稍后重试');expect(body).not.toContain('synthetic overload');
+  expect(f.stores[0].requestAudit.attempts).toHaveLength(1);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',httpStatus:503,errorCode:'server_is_overloaded',errorType:'service_unavailable_error',errorMessage:'synthetic overload',noContentReason:null});
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+test.each(['legacy','strict'])('interrupted non-overload terminal scope %s',async mode=>{
+ const timers=[];
+ const f=await fixture({timeout:210,retryPolicy:mode,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  wire.res.write(frame({type:'error',sequence_number:2,error:{code:'insufficient_quota',type:'insufficient_quota',message:'synthetic quota'}}));
+  timers.push(setTimeout(()=>wire.res.destroy(),45));
+ }});
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));await response.text();
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  expect(response.status).toBe(429);
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+
+const transportCases=[
+ ['/v1/chat/completions','legacy','cr','reset','mirror'],
+ ['/v1/responses','legacy','lf','reset','single'],
+ ['/v1/chat/completions','strict','split-crlf','reset','mirror'],
+ ['/v1/responses','strict','cr','timeout','failed'],
+ ['/v1/chat/completions','legacy','split-crlf','timeout','mirror'],
+ ['/v1/responses','legacy','cr','eof','mirror'],
+ ['/v1/chat/completions','strict','split-crlf','eof','failed'],
+ ['/v1/responses','disabled','split-crlf','reset','mirror']
+];
+test.each(transportCases)('transport matrix %s %s %s %s %s retains audit, leases and known usage',async(path,mode,eol,stop,shape)=>{
+ const timers=[];
+ const f=await fixture({timeout:170,retryPolicy:mode==='strict'?'strict':'legacy',upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload();failed.response.usage={input_tokens:7,output_tokens:0,total_tokens:7};
+  const first={type:'error',sequence_number:2,error:failed.response.error};
+  const records=shape==='single'?[first]:shape==='failed'?[failed]:[first,failed];
+  const bytes=records.map(frame).join('').replaceAll('\n',eol==='cr'?'\r':eol==='lf'?'\n':'\r\n');
+  const finish=()=>{if(stop==='eof')wire.res.end();else if(stop==='reset')timers.push(setTimeout(()=>wire.res.destroy(),30));};
+  if(eol==='split-crlf'){
+   const cut=bytes.indexOf('\r')+1;wire.res.write(bytes.slice(0,cut));
+   timers.push(setTimeout(()=>{wire.res.write(bytes.slice(cut));finish();},5));
+  }else{wire.res.write(bytes);finish();}
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:mode==='disabled'?0:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ const rpm=f.adapters.map(a=>jest.spyOn(a.codexApiService,'consumeProviderRpm').mockResolvedValue(undefined));
+ try{
+  const response=await post(f,path,source(path));const body=await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted')&&f.keyRelease.mock.calls.length===1);
+  const complete=stop==='eof',strict=mode==='strict';
+  expect(f.wires.map(w=>w.account)).toEqual(complete?['a',strict?'a':'b']:['a']);
+  expect(response.status).toBe(complete?200:503);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(complete&&!strict?1:0);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+  expect(f.release.mock.calls.map(c=>c[0])).toEqual(complete&&!strict?['a','b']:['a']);
+  expect(f.keyRelease).toHaveBeenCalledTimes(1);
+  expect(rpm[0]).toHaveBeenCalledTimes(complete&&strict?2:1);expect(rpm[1]).toHaveBeenCalledTimes(complete&&!strict?1:0);
+  const ctx=mockHooks.find(([n])=>n==='onRequestCompleted')[1];
+  const {buildRequestAuditEvent}=await import('../src/plugins/request-audit/audit-event.js');
+  const event=buildRequestAuditEvent(ctx);
+  expect(event.attempts[0]).toMatchObject({status:'error',httpStatus:503,errorCode:'server_is_overloaded',errorType:'service_unavailable_error',errorMessage:'synthetic overload',noContentReason:null,replayDisabled:false,noContentReplaySafety:'pre_output_overload'});
+  expect(event.attempts.map(a=>a.status)).toEqual(complete?['error','success']:['error']);
+  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(complete?1:0);
+  expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(complete?1:0);
+  if(!complete){
+   expect(body).not.toContain('synthetic overload');expect(body).not.toContain('server_is_overloaded');expect(body).not.toContain('已自动重试');
+   const chunks=mockHooks.filter(([n])=>n==='onStreamChunk');expect(chunks).toHaveLength(shape==='single'?0:1);
+   if(chunks.length)expect(chunks[0][1]).toMatchObject({nativeChunk:{usage:{input_tokens:7,output_tokens:0,total_tokens:7}},usageAttempt:{status:'error',usageKnown:true}});
+   const release=jest.fn().mockResolvedValue({status:'released'}),settle=jest.fn();
+   mockCoordinationManager={coordination:{releasePotluckDailyQuota:release,settlePotluckDailyQuota:settle}};
+   const potluck=(await import('../src/plugins/api-potluck/index.js')).default;
+   for(const [,args] of chunks)await potluck.hooks.onStreamChunk(args);
+   expect(potluck.getRuntimeMetrics().pendingUsage).toBe(chunks.length);
+   await potluck.hooks.onRequestCompleted({...ctx,potluckQuotaReservationId:'synthetic-interrupted-reservation'});
+   expect(potluck.getRuntimeMetrics().pendingUsage).toBe(0);
+   expect(release.mock.calls).toEqual([['synthetic-interrupted-reservation']]);expect(settle).not.toHaveBeenCalled();
+  }
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+test.each(['legacy','strict'].flatMap(mode=>[[mode,false,'reset'],[mode,true,'eof'],[mode,false,'timeout']]))(
+ 'quota transport %s EOF=%s stop=%s preserves classification and complete-response recovery',async(mode,eof,stop)=>{
+ const timers=[];
+ const f=await fixture({timeout:150,retryPolicy:mode,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload();failed.response.error={code:'insufficient_quota',type:'insufficient_quota',message:'synthetic quota',resets_in_seconds:3601};
+  failed.response.usage={input_tokens:7,output_tokens:0,total_tokens:7};
+  wire.res.write(frame(failed));if(eof)wire.res.end();else if(stop==='reset')timers.push(setTimeout(()=>wire.res.destroy(),35));
+ }});
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(eof?['a','b']:['a']);expect(response.status).toBe(eof?200:429);
+  const first=f.stores[0].requestAudit.attempts[0];expect(first).toMatchObject({status:'error',httpStatus:429,errorCode:'insufficient_quota',errorType:'insufficient_quota',errorMessage:'synthetic quota',noContentReason:null,replayDisabled:false,usage:{input_tokens:7,output_tokens:0,total_tokens:7}});
+  expect(f.manager.markCodexQuotaBucketUnhealthy).toHaveBeenCalledTimes(1);
+  expect(f.manager.markCodexQuotaBucketUnhealthy).toHaveBeenCalledWith(type,{uuid:'a'},'general','Codex quota exhausted until upstream reset',expect.any(Date));
+  expect(f.manager.markCodexQuotaBucketUnhealthy.mock.calls[0][4].getTime()).toBeGreaterThan(Date.now()+3600000);
+  if(!eof){expect(getCodexNoContentAlternative).not.toHaveBeenCalled();expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(0);}
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+const partialCases=[['text','timeout','legacy'],['tool','reset','legacy'],['prefix','timeout','strict'],['utf8','reset','strict']];
+test.each(partialCases)('partial unframed %s %s %s is not zero-byte replay evidence',async(kind,stop,mode)=>{
+ const timers=[];const path=mode==='strict'?'/v1/chat/completions':'/v1/responses';
+ const f=await fixture({timeout:100,retryPolicy:mode,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return wire.res.end(frame(completed()));
+  const payload=kind==='text'?frame({type:'response.output_text.delta',item_id:'m',delta:'synthetic'}).trimEnd():kind==='tool'?'data: {"type":"response.output_item.added","item":{"type":"function_call"':kind==='prefix'?'data: {"type":"respon':Buffer.from([0xe4]);
+  wire.res.write(payload);if(stop==='reset')timers.push(setTimeout(()=>wire.res.destroy(),35));
+ }});
+ try{
+  const response=await post(f,path,source(path));await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(response.status).toBeGreaterThanOrEqual(400);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  const ctx=mockHooks.find(([n])=>n==='onRequestCompleted')[1];const {buildRequestAuditEvent}=await import('../src/plugins/request-audit/audit-event.js');
+  const event=buildRequestAuditEvent(ctx);expect(event.attempts).toHaveLength(1);
+  expect(event.attempts[0]).toMatchObject({status:'error',noContentReplaySafety:'incomplete_line',replayDisabled:false,noContentReason:stop==='timeout'?'timeout':null});
+  expect(event.attempts[0].usage).toBeUndefined();
+  expect(mockHooks.filter(([n])=>['onContentGenerated','onUnaryResponse','onStreamChunk'].includes(n))).toHaveLength(0);
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+test.each(['unknown','text','tool','veto'])('interrupted overload retains the prior %s replay boundary',async kind=>{
+ const timers=[];
+ const f=await fixture({timeout:150,upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});if(n>1)return wire.res.end(frame(completed()));
+  const failed=overload();const extra=kind==='unknown'?{type:'future_event'}:kind==='text'?{type:'response.output_text.delta',item_id:'m',delta:'synthetic'}:kind==='tool'?{type:'response.output_item.added',item:{id:'t',type:'function_call',name:'synthetic',arguments:'{}'}}:null;
+  if(kind==='veto')failed.response.error.headers['x-retry-metadata']='NO_MORE_RETRY';
+  wire.res.write((extra?frame(extra):'')+frame(failed));timers.push(setTimeout(()=>wire.res.destroy(),35));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(response.status).toBe(503);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',errorCode:'server_is_overloaded',replayDisabled:kind!=='text'});
+  expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(0);
+  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(1);
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+test.each(['/v1/chat/completions','/v1/responses'])('cancel after a known failure on %s remains terminal and retains the failure audit',async path=>{
+ const controller=new AbortController();
+ const f=await fixture({timeout:500,upstream:wire=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});const failed=overload();failed.response.usage={input_tokens:7,output_tokens:0,total_tokens:7};wire.res.write(frame(failed));
+ }});
+ try{
+  const pending=post(f,path,source(path),controller.signal).catch(e=>e);
+  await until(()=>f.stores[0]?.requestAudit?.attempts?.[0]?.usage?.total_tokens===7);
+  controller.abort();await pending;
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted')&&f.keyRelease.mock.calls.length===1);
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  const ctx=mockHooks.find(([n])=>n==='onRequestCompleted')[1];expect(ctx.response.httpStatus).toBe(499);
+  expect(ctx.requestAttempts[0]).toMatchObject({status:'client_aborted',httpStatus:503,errorCode:'server_is_overloaded',errorType:'service_unavailable_error',usage:{input_tokens:7,output_tokens:0,total_tokens:7}});
+  expect(f.release.mock.calls).toEqual([['a']]);expect(f.keyRelease).toHaveBeenCalledTimes(1);
+  expect(mockHooks.filter(([n])=>['onContentGenerated','onUnaryResponse'].includes(n))).toHaveLength(0);
+ }finally{await f.close();}
+});
+
+
+test.each(['/v1/chat/completions','/v1/responses'].flatMap(path =>
+ ['reset','max_output_tokens','content_filter','other_reason','completed','empty'].map(kind=>[path,kind])))
+ ('unary text incomplete %s %s preserves delivery and failure semantics',async(path,kind)=>{
+ let timer;
+ const f=await fixture({timeout:250,upstream:({res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const record=completed(kind==='empty'?'':'synthetic-marker',kind==='empty'?{input_tokens:10,output_tokens:0,total_tokens:10}:undefined);
+  if(kind!=='completed'){
+   record.type='response.incomplete';record.response.status='incomplete';
+   record.response.incomplete_details={reason:kind==='reset'||kind==='empty'?'max_output_tokens':kind};
+  }
+  res.write(frame(record));
+  if(kind==='reset')timer=setTimeout(()=>res.destroy(),40);else res.end();
+ }});
+ try{
+  const response=await post(f,path,source(path)),body=await response.text();
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted')&&f.keyRelease.mock.calls.length===1);
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  const hooks=name=>mockHooks.filter(([n])=>n===name);
+  const attempt=hooks('onRequestCompleted')[0][1].requestAttempts[0];
+  expect(hooks('onRequestCompleted')).toHaveLength(1);expect(f.keyRelease).toHaveBeenCalledTimes(1);
+  if(kind==='reset'||kind==='empty'){
+   expect(response.status).toBe(kind==='reset'?500:503);expect(body).not.toBe('null');
+   expect(attempt).toMatchObject({status:'error',errorCode:kind==='reset'?'ECONNRESET':'server_is_overloaded'});
+   expect(hooks('onUnaryResponse')).toHaveLength(0);
+   expect(hooks('onStreamChunk')).toHaveLength(1);
+   expect(hooks('onStreamChunk')[0][1]).toMatchObject({usageAttempt:{status:'error',usageKnown:true},nativeChunk:{usage:{total_tokens:kind==='empty'?10:15}}});
+  }else{
+   expect(response.status).toBe(200);expect(body).toContain('synthetic-marker');
+   const payload=JSON.parse(body);expect(attempt).toMatchObject({status:'success',httpStatus:200});
+   expect(hooks('onUnaryResponse')).toHaveLength(1);expect(hooks('onStreamChunk')).toHaveLength(0);
+   if(path.includes('/chat/')){
+    expect(payload.choices[0].message.content).toBe('synthetic-marker');
+    expect(payload.choices[0].finish_reason).toBe(kind==='completed'?'stop':kind==='max_output_tokens'?'length':kind==='content_filter'?'content_filter':null);
+    expect(payload.usage).toMatchObject({prompt_tokens:10,completion_tokens:5,total_tokens:15});
+   }else{
+    expect(payload).toMatchObject({status:kind==='completed'?'completed':'incomplete',usage:{input_tokens:10,output_tokens:5,total_tokens:15}});
+    expect(payload.output[0].content[0].text).toBe('synthetic-marker');
+    if(kind!=='completed')expect(payload.incomplete_details).toEqual({reason:kind});
+   }
+  }
+ }finally{clearTimeout(timer);await f.close();}
+});
+
+test.each(['/v1/chat/completions','/v1/responses'].flatMap(path=>['reset','timeout'].map(stop=>[path,stop])))
+ ('capacity overlap %s %s never claims an unperformed retry',async(path,stop)=>{
+ let timer;
+ const f=await fixture({timeout:120,upstream:({res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const failed=overload();failed.response.error.message='Selected model is at capacity';
+  res.write(frame(failed));if(stop==='reset')timer=setTimeout(()=>res.destroy(),30);
+ }});
+ try{
+  const response=await post(f,path,source(path)),body=await response.text();
+  expect(response.status).toBe(503);expect(body).toContain('容量不足');expect(body).not.toContain('已自动重试');
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
+  expect(mockHooks.find(([n])=>n==='onRequestCompleted')[1].requestAttempts[0]).toMatchObject({status:'error',errorCode:'server_is_overloaded'});
+ }finally{clearTimeout(timer);await f.close();}
 });

@@ -308,7 +308,8 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const started = performance.now();
-    let timer, stream, response, timedOut = false, httpError = false, text = '', pending = '';
+    let timer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
+    let streamComplete = false, partialLine = false;
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
     let firstFailure = null, failureCount = 0;
@@ -390,18 +391,21 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         response = await send({ ...config, responseType: 'stream', signal });
         stream = response.data;
         if (signal.aborted) { stream?.destroy?.(); throw signal.reason || noContentError('timeout'); }
-        const decoder = new StringDecoder('utf8');
+        decoder = new StringDecoder('utf8');
         const consume = chunk => {
             text += chunk; pending += chunk;
             let end;
-            while ((end = pending.indexOf('\n')) >= 0) {
-                observe(pending.slice(0, end)); pending = pending.slice(end + 1);
+            while ((end = pending.search(/[\r\n]/)) >= 0) {
+                observe(pending.slice(0, end));
+                const width = pending[end] === '\r' && pending[end + 1] === '\n' ? 2 : 1;
+                pending = pending.slice(end + width);
             }
         };
         if (stream?.[Symbol.asyncIterator]) {
             for await (const chunk of stream) consume(typeof chunk === 'string' ? chunk : decoder.write(chunk));
             consume(decoder.end());
         } else consume(typeof stream === 'string' ? stream : String(stream));
+        streamComplete = true;
         if (pending.trim()) observe(pending);
         if (!valid && !unsafe && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
@@ -415,21 +419,27 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
             throw error;
         }
-        // A received terminal error takes precedence over the empty-output
-        // policy; let the original parser preserve quota/auth/error semantics.
-        if (timedOut && failedTerminal && !requestSignal?.aborted) return { ...response, data:text };
-        if (timedOut && !requestSignal?.aborted) error = noContentError('timeout');
-        if (valid || unsafe) { error.skipRetry = true; error.shouldSwitchCredential = false; }
+        partialLine = !streamComplete && (pending.length > 0 || decoder?.lastNeed > 0);
+        // Preserve the first received terminal error through interrupted reads;
+        // only a normal EOF can prove that no later output or veto was omitted.
+        if (failedTerminal && (!requestSignal?.aborted || firstFailure?.error)) {
+            // Only a parser-confirmed upstream error can supersede this interrupted read.
+            return Object.defineProperty({ ...response, data: text }, 'observedTransportError', { value: error });
+        }
+        if (timedOut && !requestSignal?.aborted) error = noContentError('timeout', !partialLine);
+        if (valid || unsafe || partialLine) { error.skipRetry = true; error.shouldSwitchCredential = false; }
         throw error;
     } finally {
         disarm();
-        attempt.noContentReason = failedTerminal || httpError ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
+        attempt.noContentReason = failedTerminal || httpError || (partialLine && !timedOut) ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
         attempt.replayDisabled = unsafe;
         // Fixed irreversible categories only; never persist event payloads/types supplied by upstream.
-        attempt.noContentReplaySafety = unsafeReason || (valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
+        attempt.noContentReplaySafety = unsafeReason || (partialLine ? 'incomplete_line' : valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
             : explicitOverload ? 'pre_output_overload' : 'no_output');
         policy.hasContent = valid; policy.replayDisabled = unsafe;
         policy.failedTerminal = failedTerminal;
-        policy.preOutputOverload = explicitOverload && !valid && !unsafe;
+        // Separate retry closure from observed output safety and billing semantics.
+        policy.transportInterrupted = !streamComplete && (failedTerminal || partialLine);
+        policy.preOutputOverload = explicitOverload && streamComplete && !valid && !unsafe;
     }
 }

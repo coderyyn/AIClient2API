@@ -26,6 +26,14 @@ import {
  * An explicitly supplied non-default service tier takes precedence over the
  * suffix. The suffix is still removed so it is never sent upstream.
  */
+// Unary incomplete responses are deliverable only when they contain real text.
+function isTextIncompleteResponse(root) {
+    return root?.type === 'response.incomplete' && root.response?.status === 'incomplete'
+        && Array.isArray(root.response.output) && root.response.output.some(item => item?.type === 'message'
+            && Array.isArray(item.content) && item.content.some(part => part?.type === 'output_text'
+                && typeof part.text === 'string' && part.text.length > 0));
+}
+
 function sanitizeCodexToolParameters(schema) {
     if (Array.isArray(schema)) {
         return schema.map(item => sanitizeCodexToolParameters(item));
@@ -849,7 +857,7 @@ export class CodexConverter extends BaseConverter {
      */
     toOpenAIResponse(rawJSON, model, requestId) {
         const root = typeof rawJSON === 'string' ? JSON.parse(rawJSON) : rawJSON;
-        if (root.type !== 'response.completed') {
+        if (root.type !== 'response.completed' && !isTextIncompleteResponse(root)) {
             return null;
         }
 
@@ -938,6 +946,11 @@ export class CodexConverter extends BaseConverter {
         if (response.status === 'completed') {
             openaiResponse.choices[0].finish_reason = toolCalls.length > 0 ? 'tool_calls' : 'stop';
             openaiResponse.choices[0].native_finish_reason = 'stop';
+        } else if (isTextIncompleteResponse(root)) {
+            const reason = response.incomplete_details?.reason;
+            openaiResponse.choices[0].finish_reason = reason === 'max_output_tokens' ? 'length'
+                : reason === 'content_filter' ? 'content_filter' : null;
+            openaiResponse.choices[0].native_finish_reason = reason || null;
         }
 
         return openaiResponse;
@@ -948,7 +961,7 @@ export class CodexConverter extends BaseConverter {
      */
     toOpenAIResponsesResponse(rawJSON, model, requestId) {
         const root = typeof rawJSON === 'string' ? JSON.parse(rawJSON) : rawJSON;
-        if (root.type !== 'response.completed') {
+        if (root.type !== 'response.completed' && !isTextIncompleteResponse(root)) {
             return null;
         }
 

@@ -227,7 +227,7 @@ function normalizeAttempts(context = {}) {
             noContentRetryResult: sanitizeDiagnosticCode(attempt.noContentRetryResult),
             replayDisabled: typeof attempt.replayDisabled === 'boolean' ? attempt.replayDisabled : null,
             noContentReplaySafety: ['content', 'side_effect', 'unknown_part', 'unknown_item', 'malformed_event',
-                'unknown_metadata_field', 'unknown_terminal_field', 'unknown_event', 'known_metadata', 'pre_output_overload', 'no_output']
+                'unknown_metadata_field', 'unknown_terminal_field', 'unknown_event', 'known_metadata', 'pre_output_overload', 'no_output', 'incomplete_line']
                 .includes(attempt.noContentReplaySafety) ? attempt.noContentReplaySafety : null,
             httpStatus: Number.isFinite(Number(attempt.httpStatus)) ? Number(attempt.httpStatus) : null,
             errorCode: sanitizeDiagnosticCode(attempt.errorCode),

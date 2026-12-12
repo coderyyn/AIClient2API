@@ -18,6 +18,14 @@
 
 外层 `response.headers` 还可包含匹配响应模型的 `openai-model` 或数值型 `x-processing-ms`，均接受单个字符串和非空字符串数组。该兼容规则不会传递到 `error.headers`。
 
+观察器与非流式聚合器按 CR、LF 或 CRLF 分行，CRLF 可跨传输块。预输出过载只有正常读到上游 EOF 才具备重放资格。观察器已收到失败终态（含 quota）后，若本地计时器截断或连接 reset，仍将已收到的数据交原解析器保留首个错误，不用超时/传输错误覆盖原语义；独立的传输中断标志在 unary 错误分类后再次关闭同账号重试、换号及通用重发。正常 EOF 的 quota 恢复、strict 完整过载策略及独立 HTTP 401/429/503 处理保持原规则。客户协议仍使用既有状态/脱敏码映射，过载提示为“服务当前繁忙，请稍后重试”，原始错误语义保留在失败审计中。
+
+传输中断标志独立于 `replayDisabled`，不把已知失败标成未知输出，不改变既有 usage、冷却和计量分支。已知失败 usage 仍可进入失败 attempt 的计量链路；未知 usage 不补零。客户端取消保持 499 和单发，已收到的首错与已知 usage 仅用于原有冷却及失败审计，不恢复重试。
+
+中断时存在未分行残留字节或未解码完整的 UTF-8 字符，无法证明没有后续文本或工具，关闭本次重发资格。固定 `incomplete_line` 类别可进入审计，不持久化残留原文；该类别不证明已生成有效内容，不伪造成功或 usage。纯零响应体字节以及完整已识别的非内容帧仍执行原无内容计时与重试规则，默认窗口 45 秒。已有有效文本、工具或未知事件的原安全/计量边界保持不变。
+
+本规则限于已启用观察器的 Codex pool 普通文本非流式请求，不扩大流式客户端或入站启用范围，不放宽过载载荷与镜像校验。分行兼容沿用每行 JSON 的既有解析方式，并不增加任意多行 SSE data 拼接协议支持。本机合成连接、失败 usage 与内存协调器测试不能代替生产账号恢复、审计落盘或真实 quota 回执验证。
+
 仅容许一次 `error → response.failed` 相同过载镜像对。两帧错误语义及已提供的响应身份必须一致，已提供的序号必须递增。反向、第三条、任意重复终态、顶层/嵌套错误冲突、失败后 completed 或重新 created 均关闭重放。聚合器仍由第一帧抛出原错误，观察器不以后帧覆盖其语义。完整失败 response 按字段及嵌套类型校验。官方 schema 的 `conversation`、`prompt` 仅承认空值，`output_text` 仅承认空字符串。`output:null` 不被视作空输出。
 
 最小诊断保持现有 `noContentReplaySafety` 契约：终态拒绝仍为 `unknown_terminal_field`。服务端只额外输出固定原因 `top_level_field`、`response_field`、`error`、`headers`、`identity_conflict`、`duplicate_conflict`、`output_usage`，每进程每 10 秒最多一条；不输出任意上游键值、请求头、ID 或原文。
@@ -27,3 +35,5 @@
 `replayDisabled=true` 的不安全终态失败仍可能经 `onContentGenerated` 计一次请求。单发、错误审计与账号未标记成功不能证明客户额度已经释放。判断计量结果应核对请求水位和额度回执。
 
 证据边界：本轮生产脱敏计数的 35 个 error 子对象均包含 code/type/message/param 及两种字符串 retry hints，但未保留原始外层，不能据此声称生产双帧或完整外层已获实证。协议参考：[官方 Codex rust-v0.177.3 retry_after.rs](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/retry_after.rs)（error.headers 与两种嵌套）、[公开 issue 53594](https://github.com/openai/codex/issues/53594)（error 后跟 response.failed，同时说明 NO_MORE_RETRY 必须否决）；response 标量/空值参考 [openai-node Response schema](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts)。本地测试仅使用自造载荷及 HTTP loopback，不是生产账号恢复验收。
+
+非流式 `response.incomplete` 在正常 EOF 且 `status=incomplete`、包含真实 `output_text` 时可交付两种客户协议。Responses 保留 incomplete 状态、原因、output 和 usage；Chat 将 max_output_tokens 映射为 length、content_filter 映射为 content_filter，其他原因不冒称 stop。空 incomplete 继续由原解析器报错。断连后的 incomplete 不能转为成功：只有原解析器确认的上游错误可替代传输异常，否则保留原传输失败、单发及已知失败 usage；不改变流式协议、工具或原安全边界。容量与过载重叠时提示也不声称已执行重试。

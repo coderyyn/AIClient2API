@@ -76,7 +76,8 @@ describe('Codex overload cross-request failover', () => {
 
         expect(payload).toContain('event: response.failed');
         expect(payload).not.toContain('server_is_overloaded');
-        expect(payload).toContain('[上游 Codex] 服务当前繁忙，已自动重试可用凭证后仍不可用，请稍后重试');
+        expect(payload).toContain('[上游 Codex] 服务当前繁忙，请稍后重试');
+        expect(payload).not.toContain('已自动重试');
         const failedEvent = JSON.parse(payload.split('\n').find(line => line.startsWith('data: ')).slice(6));
         expect(failedEvent.response).toEqual(expect.objectContaining({
             id: 'resp_upstream',
@@ -119,7 +120,8 @@ describe('Codex overload cross-request failover', () => {
 
         expect(payload).toContain('event: response.failed');
         expect(payload).not.toContain('server_is_overloaded');
-        expect(payload).toContain('[上游 Codex] 所选模型当前容量不足，已自动重试可用凭证后仍不可用，请稍后重试');
+        expect(payload).toContain('[上游 Codex] 所选模型当前容量不足，请稍后重试');
+        expect(payload).not.toContain('已自动重试');
         const failedEvent = JSON.parse(payload.split('\n').find(line => line.startsWith('data: ')).slice(6));
         expect(failedEvent.response.error.code).toBe('server_error');
     });

@@ -5,7 +5,7 @@ import { getPricingDiagnostics, resetPricingDiagnostics } from '../src/plugins/a
 
 describe('request audit event', () => {
   test('no-content replay safety persists fixed categories and drops upstream strings', () => {
-    for (const [value, expected] of [['unknown_event', 'unknown_event'], ['pre_output_overload', 'pre_output_overload'], ['never-retain-upstream-body', null]]) {
+    for (const [value, expected] of [['unknown_event', 'unknown_event'], ['pre_output_overload', 'pre_output_overload'], ['incomplete_line', 'incomplete_line'], ['never-retain-upstream-body', null]]) {
       const event = buildRequestAuditEvent({ requestAttempts: [{ status: 'error', noContentReplaySafety: value, rawEvent: 'never-retain-upstream-body' }] });
       expect(event.attempts[0].noContentReplaySafety).toBe(expected);
       expect(JSON.stringify(event)).not.toContain('never-retain-upstream-body');
