@@ -38,7 +38,8 @@ export function hasRetryVeto(value) {
         return Object.entries(v).some(([key, item]) => {
             if (key.toLowerCase() === 'x-should-retry') {
                 const values = Array.isArray(item) ? item : [item];
-                if (values.some(x => x === false || (typeof x === 'string' && x.trim().toLowerCase() === 'false'))) return true;
+                // Node can join repeated response headers into a single comma-separated value.
+                if (values.some(x => x === false || (typeof x === 'string' && /(?:^|,)\s*false\s*(?:,|$)/i.test(x)))) return true;
             }
             return walk(item, depth + 1);
         });
@@ -80,6 +81,16 @@ export function projectKnownOverloadEcho(r, wire) {
     return { response: projected, extended };
 }
 
+function allCategoryFlagsClear(flags) {
+    if (!record(flags)) return false;
+    const names = Object.keys(flags);
+    if (!names.length || names.length > 64 || names.some(name => flags[name] !== false)) return false;
+    // Compact prompt-category identifiers can occur in sets of 42 (openai/codex#50605).
+    // Keep their grammar and limit separate from the original named categories.
+    if (names.every(name => /^(?:[A-Z]{1,4}-)?(?:[A-Z]{1,4}\d{1,2}\+?|SH|REFUSED)$/.test(name))) return true;
+    return names.length <= 32 && names.every(name => name.length <= 64 && /^[a-z][a-z_]*(?:\/[a-z][a-z_]*)?$/.test(name));
+}
+
 // Closed non-execution metadata shapes. A protocol Value is never a blanket exemption.
 function passingPromptClassification(metadata) {
     if (!only(metadata, ['openai_chatgpt_moderation_metadata'])) return false;
@@ -90,10 +101,7 @@ function passingPromptClassification(metadata) {
         && Array.isArray(omni.outputs) && omni.outputs.length > 0 && omni.outputs.length <= 4
         && omni.outputs.every(output => only(output, ['results', 'is_blocked']) && output.is_blocked === false
             && Array.isArray(output.results) && output.results.length > 0 && output.results.length <= 4
-            && output.results.every(result => only(result, ['category_flags']) && record(result.category_flags)
-                && Object.keys(result.category_flags).length > 0 && Object.keys(result.category_flags).length <= 32
-                && Object.entries(result.category_flags).every(([key, value]) => key.length <= 64
-                    && /^[a-z][a-z_]*(?:\/[a-z][a-z_]*)?$/.test(key) && value === false)));
+            && output.results.every(result => only(result, ['category_flags']) && allCategoryFlagsClear(result.category_flags)));
 }
 export function knownEchoMetadata(event, model) {
     if (event.type === 'codex.rate_limits') {

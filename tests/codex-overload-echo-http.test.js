@@ -152,6 +152,31 @@ const officialMetadata=kind=>{
 const metadataPair=kind=>{
  const e=syntheticEchoPair();e[2]=officialMetadata(kind);if(kind==='rate-moderation'||kind==='rate-blocked')e.splice(2,1,officialMetadata('rate'),officialMetadata(kind==='rate-blocked'?'blocked':'moderation'));if(kind==='no-more-error'){e[3].error.message='synthetic NO_MORE_RETRY';e[4].response.error.message='synthetic NO_MORE_RETRY';}return e.map((event,i)=>({...event,sequence_number:i+1}));
 };
+test.each(['/v1/chat/completions','/v1/responses'].flatMap(path =>
+ ['one-code','compact','flagged','blocked','mixed','too-many','veto','duplicate-header'].map(kind=>[path,kind])))
+ ('compact flags and combined retry headers %s %s',async(path,kind)=>{
+ const events=metadataPair('moderation');
+ const result=events[2].metadata.openai_chatgpt_moderation_metadata.prompt.omnimod.outputs[0];
+ const codes=[...Array.from({length:39},(_,i)=>'A'+(i+1)), 'S3+', 'IMG-SH', 'TXT-C3'];
+ const flags=Object.fromEntries(codes.map(code=>[code,false]));
+ if(kind==='flagged') flags['S3+']=true;
+ if(kind==='blocked') result.is_blocked=true;
+ if(kind==='mixed') flags.action=false;
+ if(kind==='too-many') for(let i=0;i<23;i++) flags['B'+i]=false;
+ if(kind!=='duplicate-header') result.results[0].category_flags=kind==='one-code'?{A1:false}:flags;
+ const headers=kind==='veto'?{'X-Should-Retry':['true','FaLsE']}:kind==='duplicate-header'?{'X-Should-Retry':['false','false']}:{};
+ const f=await fixture({timeout:1000,upstream:({res},n)=>{
+  res.writeHead(200,{'content-type':'text/event-stream',...(n===1?headers:{})});
+  res.end(n===1?events.map(frame).join(''):frame(completed()));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try {
+  const r=await post(f,path,source(path)); await r.text();
+  const allowed=kind==='one-code'||kind==='compact';
+  expect(f.wires.map(w=>w.account)).toEqual(allowed?['a','b']:['a']);
+  expect(r.status).toBe(allowed?200:503);
+ } finally {await f.close();}
+});
 test.each(['/v1/chat/completions','/v1/responses'].flatMap(path=>['empty','rate','headers','moderation','blocked','flagged','unknown-layer','unknown-payload','no-more','no-more-error','rate-moderation','rate-blocked'].map(kind=>[path,kind])))
  ('sequenced official metadata %s %s respects explicit safety evidence',async(path,kind)=>{
  const allowed=['empty','rate','headers','moderation','rate-moderation'].includes(kind);
