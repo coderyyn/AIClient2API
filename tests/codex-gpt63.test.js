@@ -1,7 +1,7 @@
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { CodexConverter } from '../src/converters/strategies/CodexConverter.js';
 import { estimateUsageCost, usesPerRequestPricing } from '../src/plugins/api-potluck/cost-estimator.js';
-import { codex63ConfigRejection, normalizeGpt63Reasoning, prepareGpt63ApiRequest } from '../src/providers/openai/codex-model-capabilities.js';
+import { codex63ConfigRejection, codex63OutboundRejection, normalizeGpt63Reasoning, prepareGpt63ApiRequest } from '../src/providers/openai/codex-model-capabilities.js';
 import { REQUEST_ABORT_SIGNAL } from '../src/runtime/request-abort.js';
 import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
 
@@ -112,6 +112,15 @@ test('unknown fixed package resolves like actual policy and image helper checks 
     try {
         await expect(service.prepareRequestBody('gpt-image-2.5-flare', {}, true)).rejects.toMatchObject({ code: 'CODEX_CLIENT_VERSION_UNSUPPORTED' });
     } finally { service.stopCacheCleanup(); }
+});
+
+test('outbound identity admission never traverses the provider pool', () => {
+    const ownKeys = jest.fn(() => { throw new Error('providerPools must not be traversed'); });
+    const providerPools = new Proxy({}, { ownKeys });
+    expect(codex63OutboundRejection(model, { identity: 'fixed', identityVersion: '0.177.3', providerPools })).toBeNull();
+    expect(codex63OutboundRejection(model, { identity: 'fixed', identityVersion: '0.177.0', providerPools })).toBe('CODEX_CLIENT_VERSION_UNSUPPORTED');
+    expect(codex63OutboundRejection(model, { CODEX_VERSION: '0.177.0', providerPools })).toBeNull();
+    expect(ownKeys).not.toHaveBeenCalled();
 });
 
 test('audit follows actual outgoing Fast tier and recognizes stable fixed policy', () => {

@@ -34,8 +34,8 @@ export function codex63ConfigRejection(model, config = {}, globalConfig = {}) {
 
 export function codex63OutboundRejection(target, config = {}) {
     if (!isGpt63Model(target)) return null;
-    const policy = createCodexEgressPolicy(config);
-    const merged = policy.config;
+    const policy = createCodexEgressPolicy({ identity: config.identity, identityVersion: config.identityVersion });
+    const merged = config;
     const version = policy.identity === 'fixed' ? policy.identityVersion
         : String(merged.CODEX_VERSION || '').trim() || String(merged.CODEX_USER_AGENT || '').match(/\/(\d+\.\d+\.\d+)/)?.[1] || CODEX_STABLE_VERSION;
     const parts = String(version).match(/^(\d+)\.(\d+)\.(\d+)$/);
