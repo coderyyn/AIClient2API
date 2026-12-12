@@ -5,6 +5,38 @@ import { REQUEST_ROUTING_MODE } from './request-abort.js';
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
 const BUDGET_MS = 110000;
 const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
+const METADATA_EVENTS = new Set(['codex.rate_limits', 'response.metadata', 'codex.response.metadata', 'keepalive', 'responsesapi.websocket_timing']);
+const onlyFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => fields.includes(key));
+// Shapes: openai/codex rust-v0.177.3 codex-api/src/{rate_limits.rs,sse/responses.rs}.
+// Metadata/headers are opaque protocol diagnostics, never output items. They
+// are inspected in memory only and are never copied to attempt diagnostics.
+// A familiar event name alone never proves that an unknown payload is safe.
+function isBoundedMetadata(event) {
+    const fields = event.type === 'responsesapi.websocket_timing' ? ['type', 'sequence_number', 'response_id', 'timing_metrics'] : event.type === 'codex.rate_limits'
+        ? ['type', 'sequence_number', 'response', 'plan_type', 'rate_limits', 'credits', 'metered_limit_name', 'limit_name']
+        : ['type', 'sequence_number', 'response', 'response_id', 'headers', 'metadata'];
+    return onlyFields(event, fields)
+        && (event.response === undefined || (onlyFields(event.response, ['id', 'object', 'model', 'status', 'created_at'])
+            && Object.values(event.response).every(value => ['string', 'number'].includes(typeof value))))
+        && ['headers', 'metadata', 'rate_limits', 'credits', 'timing_metrics'].every(key => event[key] == null
+            || (typeof event[key] === 'object' && !Array.isArray(event[key])));
+}
+function isExplicitPreOutputOverload(event) {
+    if (!['error', 'response.failed'].includes(event.type)
+        || !onlyFields(event, ['type', 'sequence_number', 'response', 'error'])) return false;
+    const response = event.response;
+    if (response !== undefined && (!onlyFields(response, ['id', 'object', 'model', 'status', 'created_at', 'output', 'error', 'usage',
+        'background', 'completed_at', 'incomplete_details', 'instructions', 'max_output_tokens', 'max_tool_calls',
+        'metadata', 'parallel_tool_calls', 'previous_response_id', 'prompt_cache_key', 'prompt_cache_retention',
+        'reasoning', 'safety_identifier', 'service_tier', 'store', 'temperature', 'text', 'tool_choice', 'tools',
+        'top_logprobs', 'top_p', 'truncation', 'user'])
+        || (response.status !== undefined && response.status !== 'failed')
+        || (response.output !== undefined && (!Array.isArray(response.output) || response.output.length)))) return false;
+    const error = response?.error || event.error;
+    return onlyFields(error, ['code', 'type', 'message', 'param']) && error.code === 'server_is_overloaded'
+        && (response?.usage?.output_tokens === undefined || response.usage.output_tokens === 0);
+}
 // Only this HTTP-side inspection may distinguish client intent from Codex's
 // internal SSE transport. Never accept a serializable flag from the body.
 const TEXT_REQUEST_FIELDS = new Set(['model', 'stream', 'messages', 'input', 'instructions', 'metadata',
@@ -130,7 +162,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const started = performance.now();
     let timer, stream, response, timedOut = false, httpError = false, text = '', pending = '';
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
+    let metadataSeen = false, explicitOverload = false, unsafeReason = null;
     const disarm = () => clearTimeout(timer);
+    const disableReplay = reason => { unsafe = true; unsafeReason ||= reason; disarm(); };
     const effective = () => {
         if (!valid) attempt.ttftMs = performance.now() - started;
         valid = true; disarm();
@@ -139,23 +173,28 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (!part) return;
         if (part.type === 'output_text' || part.type === 'text') { if (part.text) effective(); }
         else if (part.type === 'refusal') { if (part.refusal) effective(); }
-        else { unsafe = true; disarm(); }
+        else { disableReplay('unknown_part'); }
     };
     const inspectItem = item => {
         if (!item) return;
         if (item.type === 'message') (item.content || []).forEach(inspectPart);
         else if (item.type === 'reasoning') attempt.reasoningProgress = true;
-        else { unsafe = true; disarm(); }
+        else { disableReplay(['function_call', 'image_generation_call', 'web_search_call', 'computer_call', 'file_search_call'].includes(item.type) ? 'side_effect' : 'unknown_item'); }
     };
     const observe = line => {
         const raw = line.trim().replace(/^data:\s?/, '');
         if (!raw || raw === '[DONE]' || line.startsWith(':') || /^(event|id|retry):/.test(line)) return;
         let event;
-        try { event = JSON.parse(raw); } catch { unsafe = true; disarm(); return; }
+        try { event = JSON.parse(raw); } catch { disableReplay('malformed_event'); return; }
+        if (!event || typeof event !== 'object' || Array.isArray(event)) { disableReplay('malformed_event'); return; }
         const type = event.type || '';
         const usage = event.response?.usage;
         if (usage && ['input_tokens','output_tokens','total_tokens'].some(k => typeof usage[k] === 'number' && Number.isFinite(usage[k]) && usage[k] >= 0)) attempt.usage = usage;
-        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
+        if (METADATA_EVENTS.has(type)) {
+            metadataSeen = true;
+            if (!isBoundedMetadata(event)) disableReplay('unknown_metadata_field');
+        }
+        else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
         else if (type === 'response.output_text.done') { if (event.text) effective(); }
         else if (type === 'response.refusal.done') { if (event.refusal) effective(); }
         else if (type.startsWith('response.reasoning')) attempt.reasoningProgress = true;
@@ -165,7 +204,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             (event.response?.output || []).forEach(inspectItem);
             if (type === 'response.completed') terminal = true;
             if (['response.failed','response.incomplete','error'].includes(type)) failedTerminal = true;
-        } else { unsafe = true; disarm(); }
+            if (isExplicitPreOutputOverload(event)) explicitOverload = true;
+            else if ((event.response?.error || event.error)?.code === 'server_is_overloaded') disableReplay('unknown_terminal_field');
+        } else { disableReplay('unknown_event'); }
     };
     timer = setTimeout(() => {
         timedOut = true;
@@ -211,6 +252,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         disarm();
         attempt.noContentReason = failedTerminal || httpError ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
         attempt.replayDisabled = unsafe;
+        // Fixed irreversible categories only; never persist event payloads/types supplied by upstream.
+        attempt.noContentReplaySafety = unsafeReason || (valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
+            : explicitOverload ? 'pre_output_overload' : 'no_output');
         policy.hasContent = valid; policy.replayDisabled = unsafe;
     }
 }

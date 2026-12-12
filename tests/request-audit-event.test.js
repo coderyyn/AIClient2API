@@ -4,6 +4,13 @@ import { buildAuditSummary } from '../src/plugins/request-audit/api-routes.js';
 import { getPricingDiagnostics, resetPricingDiagnostics } from '../src/plugins/api-potluck/cost-estimator.js';
 
 describe('request audit event', () => {
+  test('no-content replay safety persists fixed categories and drops upstream strings', () => {
+    for (const [value, expected] of [['unknown_event', 'unknown_event'], ['pre_output_overload', 'pre_output_overload'], ['never-retain-upstream-body', null]]) {
+      const event = buildRequestAuditEvent({ requestAttempts: [{ status: 'error', noContentReplaySafety: value, rawEvent: 'never-retain-upstream-body' }] });
+      expect(event.attempts[0].noContentReplaySafety).toBe(expected);
+      expect(JSON.stringify(event)).not.toContain('never-retain-upstream-body');
+    }
+  });
   test('persists bounded effective policy and group limit decisions, excluding runtime configuration', () => {
     const event = buildRequestAuditEvent({ runtime: { metadata: {
       codexPolicy: { identity: 'fixed', identityVersion: '0.175.0', retryPolicy: 'strict', session: 'mapped', timeContext: 'native', raw: 'must-not-persist' },

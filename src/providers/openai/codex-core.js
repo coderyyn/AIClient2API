@@ -1,4 +1,4 @@
-import { getNoContentPolicy, readObservedCodexResponse, noContentError } from '../../runtime/codex-no-content.js';
+import { getNoContentPolicy, readObservedCodexResponse, noContentError, remainingNoContentBudget } from '../../runtime/codex-no-content.js';
 import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
@@ -768,6 +768,7 @@ export class CodexApiService {
         const headers = this.buildHeaders(body.prompt_cache_key, true, fingerprintState, body.model || selectedModel, body.service_tier);
 
         const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit);
+        const noContentEntrySends = noContentPolicy?.sends || 0;
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
@@ -775,6 +776,19 @@ export class CodexApiService {
         while (true) {
             throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
+            if (noContentPolicy?.sends > 0) {
+                if (noContentPolicy.sends >= 2 || remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                    throw noContentError('attempt_budget', false);
+                }
+                if (fingerprintState.policy.retryPolicy !== 'strict' && noContentPolicy.sends > noContentEntrySends
+                    && Math.max(Number(requestContext.get('upstreamAttempts') || 0), noContentPolicy.sends)
+                        >= getMaxUpstreamAttempts(this.config, null, selectedModel)) {
+                    throw Object.assign(new Error('Total upstream attempt limit reached'), {
+                        status: 503, code: 'UPSTREAM_ATTEMPT_LIMIT_EXCEEDED', origin: 'local_outbound_budget',
+                        skipRetry: true, shouldSwitchCredential: false, skipErrorCount: true
+                    });
+                }
+            }
             const reservation = this.reserveStrictAttempt(fingerprintState, selectedModel);
             try {
                 await this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy);
@@ -816,7 +830,15 @@ export class CodexApiService {
                     const response = imageEdit
                         ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt, () => reservation.commit())
                         : noContentPolicy
-                            ? await readObservedCodexResponse(c => (reservation.commit(), sendCapturedRequest(axios, c)), axiosRequestConfig, noContentPolicy, attempt, requestAbortSignal)
+                            ? await readObservedCodexResponse(c => {
+                                reservation.commit();
+                                // The unary entry counts the first legacy dispatch. Internal retries
+                                // must also consume the shared request budget at the actual send.
+                                if (fingerprintState.policy.retryPolicy !== 'strict' && noContentPolicy.sends > noContentEntrySends + 1) {
+                                    requestContext.set('upstreamAttempts', Math.max(Number(requestContext.get('upstreamAttempts') || 0), noContentPolicy.sends - 1) + 1);
+                                }
+                                return sendCapturedRequest(axios, c);
+                            }, axiosRequestConfig, noContentPolicy, attempt, requestAbortSignal)
                             : await (reservation.commit(), sendCapturedRequest(axios, axiosRequestConfig));
                     this.observeTurnStateFromResponse(response?.headers, fingerprintState);
                     const upstreamReceivedAt = performance.now();

@@ -26,7 +26,72 @@ const frame=e=>'data: '+JSON.stringify(e)+'\r\n\r\n';
 const completed=(output=[])=>({type:'response.completed',response:{status:'completed',model:'gpt-6-sol',output}});
 const text=()=>completed([{type:'message',role:'assistant',content:[{type:'output_text',text:'你好'}]}]);
 const response=(events)=>({status:200,data:Readable.from(events.map(frame))});
+const overload=()=>({type:'response.failed',response:{status:'failed',output:[],error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
 afterEach(()=>{services.splice(0).forEach(s=>s.stopCacheCleanup());axios.request.mockReset();getCodexNoContentAlternative.mockReset();mockExecuteHook.mockReset();});
+
+test.each(['codex.rate_limits','response.metadata','codex.response.metadata','keepalive'])('known bounded %s prelude permits one explicit overload recovery',async type=>{
+ const body={input:'synthetic'};
+ axios.request.mockResolvedValueOnce(response([{type,response:{id:'synthetic'}},overload()])).mockResolvedValueOnce(response([text()]));
+ await expect(service('a',{CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body)).resolves.toBeDefined();
+ expect(axios.request).toHaveBeenCalledTimes(2);expect(getRequestAttempts(body).map(a=>a.status)).toEqual(['error','success']);
+ expect(getRequestAttempts(body)[0]).toMatchObject({replayDisabled:false,noContentReplaySafety:'pre_output_overload'});
+});
+
+test.each([
+ [{type:'future_event',body:'never retained'},'unknown_event'],
+ [{type:'codex.rate_limits',future:'never retained'},'unknown_metadata_field'],
+ [{type:'codex.rate_limits',response:{id:'synthetic',output:[]}},'unknown_metadata_field'],
+ [{type:'response.output_item.added',item:{type:'function_call',name:'synthetic',arguments:'{}'}},'side_effect'],
+ [{type:'response.output_item.added',item:{type:'future_item'}},'unknown_item'],
+ [{type:'response.content_part.added',part:{type:'future_part'}},'unknown_part'],
+])('overload after unsafe %j remains terminal',async(event,reason)=>{
+ const body={input:'synthetic'};axios.request.mockResolvedValue(response([event,overload()]));
+ await expect(service('a',{CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body)).rejects.toMatchObject({skipRetry:true,shouldSwitchCredential:false});
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(getRequestAttempts(body)[0]).toMatchObject({replayDisabled:true,noContentReplaySafety:reason});
+});
+
+test.each(['unknown-terminal-field'])('metadata without exact overload proof (%s) never replays',async kind=>{
+ const body={input:'synthetic'},end=kind==='completed'?completed([]):kind==='incomplete'?{type:'response.incomplete',response:{output:[]}}:overload();
+ if(kind==='quota')end.response.error.code='insufficient_quota';
+ if(kind==='unknown-terminal-field')end.response.future='unknown';
+ axios.request.mockResolvedValue(response([{type:'codex.rate_limits',response:{id:'synthetic'}},end]));
+ try{await service('a',{CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body);}catch(error){expect(error.skipRetry).toBe(true);}
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(body[NO_CONTENT_POLICY].replayDisabled).toBe(true);
+});
+
+test('known protocol metadata preserves no-content timeout and empty-output recovery',async()=>{
+ for(const empty of [true,false]){
+  const policy={startedAt:performance.now(),timeoutMs:10,sends:0},attempt={};
+  const data=empty?response([{type:'response.metadata',response_id:'synthetic',metadata:{}},completed([])]).data:
+   new Readable({read(){this.push(frame({type:'response.metadata',response_id:'synthetic',metadata:{}}));this._read=()=>{};}});
+  await expect(readObservedCodexResponse(async()=>({data}),{},policy,attempt)).rejects.toMatchObject({isCodexNoContent:true,shouldSwitchCredential:true});
+  expect(attempt).toMatchObject({replayDisabled:false,noContentReplaySafety:'known_metadata'});
+ }
+});
+
+test('legacy overload shared cap refuses second RPM debit and wire request',async()=>requestContext.run({},async()=>{
+ const body={input:'synthetic'},s=service('a',{MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:1,CODEX_OVERLOAD_RETRY_DELAY_MS:0});
+ const rpm=jest.spyOn(s,'consumeProviderRpm').mockResolvedValue(undefined);
+ axios.request.mockResolvedValue(response([{type:'codex.rate_limits',response:{id:'synthetic'}},overload()]));
+ await expect(s.generateContent('gpt-6-luna',body)).rejects.toMatchObject({code:'UPSTREAM_ATTEMPT_LIMIT_EXCEEDED'});
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(rpm).toHaveBeenCalledTimes(1);
+}));
+
+test('legacy alternative second send is counted once with an exact two-attempt cap',async()=>requestContext.run({},async()=>{
+ const body={input:'synthetic'},extra={MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:2};
+ axios.request.mockResolvedValueOnce(response([completed([])])).mockResolvedValueOnce(response([text()]));
+ getCodexNoContentAlternative.mockImplementation(async()=>({service:service('b',extra),uuid:'b',serviceConfig:{codexAccountKey:'other'}}));
+ const res=responseObject();
+ await handleUnaryRequest(res,service('a',extra),'gpt-6-luna',body,'openai-codex-oauth','openai-codex-oauth','none',null,{releaseAccountSlot:jest.fn(),markProviderRequestSucceeded:jest.fn()},'a',null,{CONFIG:{...config,...extra}});
+ expect(res.status).toBe(200);expect(axios.request).toHaveBeenCalledTimes(2);expect(requestContext.get('upstreamAttempts')).toBe(2);
+}));
+
+test.each(['strict','legacy'])('%s refusal after metadata is content and cannot replay an overload',async retryPolicy=>{
+ const body={input:'synthetic'};axios.request.mockResolvedValue(response([{type:'response.metadata',response_id:'synthetic',metadata:{}},
+  {type:'response.refusal.delta',delta:'synthetic refusal'},overload()]));
+ await expect(service('a',{retryPolicy,CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body)).rejects.toMatchObject({skipRetry:true,shouldSwitchCredential:false});
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(getRequestAttempts(body)[0].ttftMs).toBeGreaterThanOrEqual(0);
+});
 
 test.each([
  {input:'hello',tools:[]},{input:'hello',previous_response_id:'x'},

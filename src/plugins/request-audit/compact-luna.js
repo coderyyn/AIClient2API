@@ -32,7 +32,7 @@ export function compactAuditRecord(event, local429, luna) {
         const attemptFields = ['attemptId', 'sequence', 'startedAt', 'completedAt', 'durationMs',
             'providerType', 'providerUuidHash', 'plannedModel', 'outboundModel', 'upstreamResponseModel',
             'status', 'httpStatus', 'stream', 'ttftMs', 'reasoningProgress', 'noContentReason',
-            'noContentRetryResult', 'replayDisabled'];
+            'noContentRetryResult', 'replayDisabled', 'noContentReplaySafety'];
         const attempts = event.attempts.map(attempt => Object.fromEntries(attemptFields
             .filter(key => Object.hasOwn(attempt, key)).map(key => [key, attempt[key]])));
         const queue = Object.fromEntries(['routingMode', 'providerQueueWaitMs', 'providerQueueOutcome', 'keyQueueWaitMs', 'keyQueueOutcome']

@@ -25,6 +25,12 @@ const type='openai-codex-oauth',model='gpt-6-luna';
 const frame=event=>'data: '+JSON.stringify(event)+'\n\n';
 const completed=(text='synthetic',usage={input_tokens:10,output_tokens:5,total_tokens:15})=>({type:'response.completed',response:{id:'offline-response',object:'response',status:'completed',model,
  output:text?[{id:'m',type:'message',role:'assistant',content:[{type:'output_text',text}]}]:[],usage}});
+// Public protocol shapes from openai/codex rust-v0.177.3 rate_limits.rs and sse/responses.rs.
+const metadataFrames=()=>[
+ {type:'codex.rate_limits',plan_type:'plus',rate_limits:{allowed:true,limit_reached:false,primary:{used_percent:1,window_minutes:300,reset_at:1700000000},secondary:null},credits:{has_credits:false,unlimited:false,balance:'0'},metered_limit_name:'codex'},
+ {type:'response.metadata',sequence_number:2,response_id:'synthetic',metadata:{openai_chatgpt_moderation_metadata:{synthetic:true}}},
+ {type:'codex.response.metadata',headers:{'openai-model':model,'x-models-etag':'synthetic'}}];
+const overload=()=>({type:'response.failed',response:{id:'synthetic',status:'failed',error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){for(let i=0;i<200;i++){if(predicate())return;await sleep(5);}throw new Error('condition did not settle');}
 
@@ -69,6 +75,24 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
 beforeEach(()=>{mockHooks.length=0;jest.clearAllMocks();});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
+
+test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s official metadata then overload retries same route at most twice and bills only delivered success',async path=>{
+ for(const secondFails of [false,true]){
+  const f=await fixture({upstream:(wire,n)=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(metadataFrames().map(frame).join('')+frame(n===1||secondFails?overload():completed()));}});
+  f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+  const rpm=jest.spyOn(f.adapters[0].codexApiService,'consumeProviderRpm').mockResolvedValue(undefined);
+  try{
+   const response=await post(f,path,source(path));expect(response.status).toBe(secondFails?503:200);await response.text();
+   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+   expect(f.wires.map(w=>w.account)).toEqual(['a','a']);expect(f.wires.map(w=>w.body.model)).toEqual([model,model]);
+   expect(rpm).toHaveBeenCalledTimes(2);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+   expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['error',secondFails?'error':'success']);
+   expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({noContentReplaySafety:'pre_output_overload',replayDisabled:false,noContentReason:null});
+   expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(secondFails?0:1);
+   expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(secondFails?0:1);
+  }finally{await f.close();jest.clearAllMocks();mockHooks.length=0;}
+ }
+});
 
 test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s converts client intent, aborts first transport and bills second account once',async path=>{
  const f=await fixture();try{
