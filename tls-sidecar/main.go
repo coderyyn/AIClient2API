@@ -307,6 +307,9 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			if readErr != io.EOF {
 				log.Printf("[TLS-Sidecar] Read error: %v", readErr)
+				// Headers/body may already be flushed. Abort the connection (or H2
+				// stream) so a truncated upstream is not completed successfully.
+				panic(http.ErrAbortHandler)
 			}
 			return
 		}
