@@ -19,7 +19,7 @@ function createManager(generateContent) {
         logLevel: 'error',
         serviceAdapterFactory,
         globalConfig: {},
-        saveDebounceTime: 60_000
+        persistenceEnabled: false
     });
     managers.push(manager);
     return { manager, serviceAdapterFactory };
@@ -40,6 +40,8 @@ describe('provider health check timeout and de-duplication', () => {
     test('returns a timeout result after the hard 60 second deadline', async () => {
         const generateContent = jest.fn(() => new Promise(() => {}));
         const { manager, serviceAdapterFactory } = createManager(generateContent);
+        // Advancing the fake health clock must never initiate real provider-pool I/O.
+        expect(manager.saveTimer).toBeNull();
         const promise = manager._checkProviderHealth('gemini-antigravity', {
             uuid: 'health-one',
             checkModelName: 'gemini-3.1-flash-lite'
@@ -94,7 +96,7 @@ describe('provider health check timeout and de-duplication', () => {
         const serviceAdapterFactory = jest.fn(() => { throw new Error('adapter init failed'); });
         const manager = new ProviderPoolManager({
             'gemini-antigravity': [{ uuid: 'health-one', checkModelName: 'gemini-3.1-flash-lite' }]
-        }, { logLevel: 'error', serviceAdapterFactory, saveDebounceTime: 60_000 });
+        }, { logLevel: 'error', serviceAdapterFactory, persistenceEnabled: false });
         managers.push(manager);
         const config = { uuid: 'health-one', checkModelName: 'gemini-3.1-flash-lite' };
 
