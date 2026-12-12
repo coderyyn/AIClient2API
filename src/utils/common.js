@@ -3037,6 +3037,9 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 }
 
 
+// Internal lifecycle evidence shared across unary retries, never read from JSON.
+const UNARY_DELIVERY_OUTCOME = Symbol('unaryDeliveryOutcome');
+
 function unaryNoContentUsageAttempt(body, fields, attempt = getRequestAttempts(body).at(-1)) {
     if (!attempt) return null;
     return { ...fields, attemptId: attempt.attemptId, sequence: getRequestAttempts(body).indexOf(attempt) + 1,
@@ -3181,6 +3184,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
         //logger.info(`[Response] Sending response to client: ${JSON.stringify(clientResponse)}`);
         await handleUnifiedResponse(res, JSON.stringify(clientResponse), false);
+        if (retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'delivered';
         await logConversation('output', responseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
         // fs.writeFile('oldResponse'+Date.now()+'.json', JSON.stringify(clientResponse));
         
@@ -3197,6 +3201,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             ...requestAttemptFailureFields(error)
         });
         const noContentPolicy = activeNoContentPolicy(requestBody);
+        if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]?.state === 'delivered') return;
+        if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'failed';
         if (noContentPolicy) noContentPolicy.lastError = error;
         if (noContentPolicy && (noContentPolicy.hasContent
             || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
@@ -3992,8 +3998,10 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // - 凭证切换重试：凭证被标记不健康后切换到其他凭证
     // 当没有不同的健康凭证可用时，重试会自动停止
     const credentialSwitchMaxRetries = getCredentialSwitchMaxRetries(CONFIG, clientRequestedModel || model);
+    const unaryDeliveryOutcome = { state: 'pending' };
     const retryContext = {
         CONFIG,
+        [UNARY_DELIVERY_OUTCOME]: unaryDeliveryOutcome,
         ...(requestContext.get('gptMixedState') ? { mixedRequestSource: {
             body: originalRequestBody, provider: fromProvider, fingerprint: inboundCodexFingerprintContext
         } } : {}),
@@ -4046,6 +4054,19 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         accountIdentity: actualAccountIdentity,
         accountEmail: actualAccountEmail
     });
+
+    // A handled unary failure must still reach onRequestCompleted, but cannot
+    // announce generated content and settle the customer's quota first. Keep
+    // existing semantics once content/tool effects were observed or delivered.
+    const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
+    if (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.replayDisabled
+        && unaryDeliveryOutcome.state === 'failed') {
+        // Completion owns failed-request audit/quota release. Retain the same
+        // trusted route metadata even when no usage chunk reached the bridge.
+        Object.assign(CONFIG, { fromProvider, toProvider, ...finalUsageAccount,
+            model: finalUsageModelForAudit, usagePricingModel, isStream });
+        return;
+    }
 
     // 执行插件钩子：内容生成后
     try {

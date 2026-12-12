@@ -610,6 +610,10 @@ const apiPotluckPlugin = {
             } catch (error) {
                 quotaMetrics.finalizeErrors += 1;
                 logger.warn(`[API Potluck] Failed to finalize quota reservation: ${error.message}`);
+            } finally {
+                // Failed unary requests do not emit onContentGenerated. Drop
+                // only this completed request's observed attempt usage.
+                for (const trackedRequestId of getTrackedRequestIds(hookContext)) pendingUsage.delete(trackedRequestId);
             }
         }
 

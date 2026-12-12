@@ -69,3 +69,16 @@ test('manager getter errors are surfaced rather than cached as an absent manager
     expect(warn.mock.calls.flat().join(' ')).toContain(getterError.message);
     expect(importAttempts).toBe(1);
 });
+
+
+test('failed completion releases one reservation and only its own pending usage', async () => {
+ const release=jest.fn().mockResolvedValue({status:'released'}),settle=jest.fn();
+ manager={coordination:{releasePotluckDailyQuota:release,settlePotluckDailyQuota:settle}};
+ for(const requestId of ['failed-no-content','other-pending'])await plugin.hooks.onStreamChunk({requestId,nativeChunk:{usage:{input_tokens:2,total_tokens:2}},usageAttempt:{attemptId:requestId,status:'error',usageKnown:true}});
+ expect(plugin.getRuntimeMetrics().pendingUsage).toBe(2);
+ await plugin.hooks.onRequestCompleted({requestId:'failed-no-content',potluckQuotaReservationId:'one-reservation',response:{httpStatus:504}});
+ expect(release).toHaveBeenCalledTimes(1);expect(release).toHaveBeenCalledWith('one-reservation');expect(settle).not.toHaveBeenCalled();
+ expect(plugin.getRuntimeMetrics().pendingUsage).toBe(1);
+ await plugin.hooks.onRequestCompleted({requestId:'other-pending',response:{httpStatus:499,clientAborted:true}});
+ expect(plugin.getRuntimeMetrics().pendingUsage).toBe(0);
+});

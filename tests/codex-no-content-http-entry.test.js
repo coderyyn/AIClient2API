@@ -117,6 +117,9 @@ test.each([401,429,503])('HTTP %i retains bounded same-channel recovery before c
 test('strict identity still observes TTFT but strict policy forbids empty-output replay',async()=>{
  const f=await fixture({retryPolicy:'strict'});try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(504);await response.text();
   expect(f.wires).toHaveLength(1);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
+  expect(mockHooks.find(([name])=>name==='onRequestCompleted')[1]).toMatchObject({model,fromProvider:'openaiResponses',toProvider:type,providerUuid:'a',isStream:false});
  }finally{await f.close();}
 });
 
@@ -134,4 +137,52 @@ test('visible text disarms the timer for a longer HTTP response',async()=>{
  try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();
   expect(f.wires).toHaveLength(1);expect(f.stores[0].requestAudit.attempts[0].ttftMs).toBeLessThan(100);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
  }finally{clearTimeout(timer);await f.close();}
+});
+
+
+test.each(['strict', 'no-alternative', 'empty-empty', 'timeout-timeout', 'retry-error', 'retry-cancel'])(
+ 'undelivered active policy %s skips generation success and preserves terminal audit', async mode => {
+ const f=await fixture({timeout:60,retryPolicy:mode==='strict'?'strict':'legacy',upstream:(wire,n)=>{
+  if(mode==='retry-error' && n===2){wire.res.writeHead(503,{'content-type':'application/json'});wire.res.end(JSON.stringify({error:{message:'synthetic retry failed'}}));return;}
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  if(mode==='timeout-timeout'||(mode==='retry-cancel'&&n===2)){wire.res.write(frame({type:'response.created',response:{output:[]}}));return;}
+  wire.res.end(frame(completed('',{input_tokens:2,output_tokens:0,total_tokens:2})));
+ }});
+ if(mode==='no-alternative')getCodexNoContentAlternative.mockRejectedValue(Object.assign(new Error('synthetic unavailable'),{status:503,code:'NO_ALTERNATIVE'}));
+ const controller=new AbortController();
+ try{
+  const pending=post(f,'/v1/responses',source('/responses'),controller.signal);
+  if(mode==='retry-cancel'){await until(()=>f.wires.length===2);controller.abort();await expect(pending).rejects.toThrow();}
+  else{const response=await pending;expect(response.status).toBe(mode==='retry-error'||mode==='no-alternative'?503:504);await response.text();}
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
+  const terminal=mockHooks.find(([name])=>name==='onRequestCompleted')[1];
+  expect(terminal).toMatchObject({model,fromProvider:'openaiResponses',toProvider:type,isStream:false});
+  expect(terminal.requestId).toBeTruthy();expect(terminal.response.httpStatus).toBe(mode==='retry-cancel'?499:mode==='retry-error'||mode==='no-alternative'?503:504);
+  expect(terminal.requestAttempts).toHaveLength(['strict','no-alternative'].includes(mode)?1:2);
+  expect(terminal.requestAttempts[0]).toMatchObject({status:'error',noContentReason:mode==='timeout-timeout'?'timeout':'completed_empty'});
+  expect(terminal.requestAttempts[0].attemptId).toBeTruthy();
+  if(mode!=='timeout-timeout')expect(terminal.requestAttempts[0].usage).toMatchObject({total_tokens:2});
+  expect(f.wires.length).toBeLessThanOrEqual(2);
+ }finally{await f.close();}
+});
+
+test.each([false,true])('active policy success remains generated after send failure; retry=%s',async retry=>{
+ const f=await fixture(retry?{}:{upstream:wire=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed()));}});
+ f.manager.markProviderRequestSucceeded.mockImplementation(()=>{throw new Error('synthetic post-send failure');});
+ try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);
+ }finally{await f.close();}
+});
+
+
+test.each(['content','tool'])('observed %s followed by failure retains previous generation semantics',async kind=>{
+ const f=await fixture({upstream:wire=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  wire.res.write(frame(kind==='content'?{type:'response.output_text.delta',item_id:'m',delta:'synthetic'}:{type:'response.output_item.added',item:{id:'t',type:'function_call',name:'synthetic',arguments:'{}'}}));
+  wire.res.end(frame({type:'response.failed',response:{status:'failed',error:{code:'server_error',message:'synthetic failure'}}}));}});
+ try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBeGreaterThanOrEqual(400);await response.text();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);expect(f.wires).toHaveLength(1);
+ }finally{await f.close();}
 });
