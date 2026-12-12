@@ -898,6 +898,7 @@ export class CodexConverter extends BaseConverter {
 
         const output = response.output || [];
         let contentText = '';
+        let refusalText = '';
         let reasoningText = '';
         const toolCalls = [];
         const imageMarkdownParts = [];
@@ -915,6 +916,8 @@ export class CodexConverter extends BaseConverter {
                         for (const part of item.content) {
                             if (part?.type === 'output_text' && typeof part.text === 'string') {
                                 contentText += part.text;
+                            } else if (part?.type === 'refusal' && typeof part.refusal === 'string') {
+                                refusalText += part.refusal;
                             }
                         }
                     }
@@ -943,6 +946,7 @@ export class CodexConverter extends BaseConverter {
         }
 
         if (contentText) openaiResponse.choices[0].message.content = contentText;
+        if (refusalText) openaiResponse.choices[0].message.refusal = refusalText;
         if (reasoningText) openaiResponse.choices[0].message.reasoning_content = reasoningText;
         if (toolCalls.length > 0) openaiResponse.choices[0].message.tool_calls = toolCalls;
 

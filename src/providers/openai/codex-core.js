@@ -2087,12 +2087,38 @@ export class CodexApiService {
         // 从 SSE 流中提取所有事件，累积 output
         const lines = responseText.split(/\r\n|\r|\n/);
         const outputItems = new Map(); // id -> output item
-        const textDeltas = new Map(); // item_id -> accumulated text
+        const fragmentItems = [];
+        let activeItem = null;
+        const fragmentItem = event => {
+            const id = event.item_id || event.item?.id;
+            const index = Number.isInteger(event.output_index) ? event.output_index : null;
+            let item = id ? fragmentItems.find(value => value.id === id) : null;
+            if (!item && index !== null) item = fragmentItems.find(value => value.index === index);
+            if (!item && !id && index === null) item = activeItem || (fragmentItems.length === 1 ? fragmentItems[0] : fragmentItems.find(value => !value.id && value.index === null));
+            if (!item) { item = { id, index, order: fragmentItems.length, parts: new Map() }; fragmentItems.push(item); }
+            if (id) item.id = id;
+            if (index !== null) item.index = index;
+            return item;
+        };
+        const collectFragment = event => {
+            const kind = event.type.startsWith('response.refusal.') ? 'refusal' : 'output_text';
+            const value = event.type.endsWith('.delta') ? event.delta : kind === 'refusal' ? event.refusal : event.text;
+            if (typeof value !== 'string' || value.length === 0) return;
+            const item = fragmentItem(event);
+            const index = Number.isInteger(event.content_index) ? event.content_index : 0;
+            const key = `${index}:${kind}`;
+            let part = item.parts.get(key);
+            if (!part) { part = { kind, index, explicitIndex: Number.isInteger(event.content_index), text: '', done: false, order: item.parts.size }; item.parts.set(key, part); }
+            part.explicitIndex ||= Number.isInteger(event.content_index);
+            if (event.type.endsWith('.done')) { part.text = value; part.done = true; }
+            else if (!part.done) part.text += value;
+        };
 
         const outputItemsByIndex = new Map();
         const outputItemsFallback = [];
 
         let completedEvent = null;
+        let completedTerminalSeen = false;
 
         for (const line of lines) {
             const trimmedLine = line.trim();
@@ -2121,24 +2147,21 @@ export class CodexApiService {
                     }
                     case 'response.output_item.added':
                         if (parsed.item) {
-                            outputItems.set(parsed.item.id, parsed.item);
+                            outputItems.set(parsed.item.id || `index:${parsed.output_index ?? outputItems.size}`, parsed.item);
+                            activeItem = fragmentItem(parsed);
                         }
                         break;
                     case 'response.output_item.done':
                         this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
                         break;
                     case 'response.output_text.delta':
-                        if (parsed.item_id && parsed.delta) {
-                            const existing = textDeltas.get(parsed.item_id) || '';
-                            textDeltas.set(parsed.item_id, existing + parsed.delta);
-                        }
-                        break;
                     case 'response.output_text.done':
-                        if (parsed.item_id && parsed.text) {
-                            textDeltas.set(parsed.item_id, parsed.text);
-                        }
+                    case 'response.refusal.delta':
+                    case 'response.refusal.done':
+                        collectFragment(parsed);
                         break;
                     case 'response.completed':
+                        completedTerminalSeen = true;
                         completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
                         break;
                 }
@@ -2154,7 +2177,7 @@ export class CodexApiService {
 
         if (!completedEvent) {
             // 如果我们已经收集到了一些输出项或文本，尝试合成一个完成事件
-            if (outputItems.size > 0 || textDeltas.size > 0 || outputItemsByIndex.size > 0 || outputItemsFallback.length > 0) {
+            if ([...outputItems.values(), ...outputItemsByIndex.values(), ...outputItemsFallback].some(item => item?.type !== 'message' || item.content?.some(part => part?.text || part?.refusal))) {
                 logger.warn('[Codex] No completed response found, but some output items were received. Synthesizing response.');
 
                 // 构造一个模拟的 completed 事件
@@ -2184,39 +2207,47 @@ export class CodexApiService {
             }
         }
 
-        // 用累积的 delta 文本 & output_item.done 数据填充 output items 中缺失的内容
-        if (completedEvent.response) {
-            const output = completedEvent.response.output || [];
-
-            for (const item of output) {
-                if (item.type === 'message' && item.role === 'assistant') {
-                    const accumulatedText = textDeltas.get(item.id);
-                    if (accumulatedText !== undefined) {
-                        if (!item.content || item.content.length === 0) {
-                            item.content = [{type: 'output_text', text: accumulatedText}];
-                        } else {
-                            item.content = item.content.map(c => {
-                                if (c.type === 'output_text' && !c.text) {
-                                    return {...c, text: accumulatedText};
-                                }
-                                return c;
-                            });
-                        }
-                    }
+        // Only a completed terminal may recover fragment-only output. Incomplete/error
+        // and transport handling retain their existing delivery/retry decisions.
+        if (completedTerminalSeen && completedEvent.type === 'response.completed' && completedEvent.response) {
+            const output = Array.isArray(completedEvent.response.output) ? completedEvent.response.output : [];
+            const finalOutputHasEntries = output.length > 0;
+            if (output.length === 0 && outputItems.size > 0) output.push(...outputItems.values());
+            const entries = output.map((item, index) => ({ item,
+                index: finalOutputHasEntries ? index : (fragmentItems.find(record => record.id && record.id === item?.id)?.index ?? index), order: index }));
+            for (const record of fragmentItems) {
+                const parts = [...record.parts.values()].filter(part => part.text.length > 0)
+                    .sort((a, b) => a.index - b.index || a.order - b.order);
+                if (parts.length === 0) continue;
+                let entry = record.id ? entries.find(value => value.item?.id === record.id) : null;
+                if (!entry && record.index !== null) entry = entries.find(value => value.index === record.index && value.item?.type === 'message' && (!record.id || !value.item.id));
+                if (!entry && record.index === null && fragmentItems.length === 1) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant' && !value.item.id);
+                if (!entry && !record.id && record.index === null) entry = entries.find(value => value.item?.type === 'message' && value.item.role === 'assistant');
+                if (!entry) {
+                    // Unidentified fragments cannot displace authoritative final tools/data.
+                    if (finalOutputHasEntries) continue;
+                    const item = { type: 'message', role: 'assistant', content: [] };
+                    if (record.id) item.id = record.id;
+                    entry = { item, index: record.index ?? entries.length, order: entries.length };
+                    entries.push(entry);
                 }
-            }
-
-            // 如果 output 完全为空，从累积事件重建
-            if (output.length === 0 && outputItems.size > 0) {
-                for (const [id, item] of outputItems) {
-                    const accumulatedText = textDeltas.get(id);
-                    if (accumulatedText !== undefined && item.type === 'message') {
-                        item.content = [{type: 'output_text', text: accumulatedText}];
-                    }
-                    output.push(item);
+                if (entry.item.type !== 'message' || entry.item.role !== 'assistant') continue;
+                const content = Array.isArray(entry.item.content) ? [...entry.item.content] : [];
+                const nonempty = part => part && ((typeof part.text === 'string' && part.text.length > 0)
+                    || (typeof part.refusal === 'string' && part.refusal.length > 0)
+                    || !['output_text', 'refusal'].includes(part.type));
+                for (const part of parts) {
+                    const existing = content[part.index];
+                    if (nonempty(existing)) continue;
+                    if (!part.explicitIndex && content.some(nonempty)) continue;
+                    const recovered = part.kind === 'refusal' ? { type: 'refusal', refusal: part.text }
+                        : { type: 'output_text', text: part.text };
+                    if (existing) content[part.index] = recovered;
+                    else content.push(recovered);
                 }
-                completedEvent.response.output = output;
+                entry.item = { ...entry.item, content };
             }
+            completedEvent.response.output = entries.sort((a, b) => a.index - b.index || a.order - b.order).map(value => value.item);
         }
 
         return completedEvent;
