@@ -115,6 +115,17 @@ export class RateManager {
         this.globalTracker = new RateTracker(windowSeconds);
     }
 
+    /** Isolate transient counters until a synchronous projection commits. */
+    clone() {
+        const copyTracker = tracker => Object.assign(new RateTracker(tracker.windowSeconds), tracker, {
+            buckets: tracker.buckets.map(bucket => ({ ...bucket }))
+        });
+        const copy = new RateManager(this.windowSeconds, this.maxTrackers);
+        copy.globalTracker = copyTracker(this.globalTracker);
+        copy.trackers = new Map([...this.trackers].map(([key, tracker]) => [key, copyTracker(tracker)]));
+        return copy;
+    }
+
     /**
      * 记录用量
      * @param {string} key - 标识符（如 provider 或 model）

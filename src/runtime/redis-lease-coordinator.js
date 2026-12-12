@@ -351,13 +351,14 @@ local reservation_key = KEYS[1] .. ':potluck:reservation:' .. ARGV[1]
 local key_hash = redis.call('HGET', reservation_key, 'keyHash')
 local date_key = redis.call('HGET', reservation_key, 'dateKey')
 local status = redis.call('HGET', reservation_key, 'status')
-if not key_hash or not date_key then return cjson.encode({ settled = false, idempotent = true }) end
-if status ~= 'reserved' then return cjson.encode({ settled = false, idempotent = true, status = status }) end
+if not key_hash or not date_key then return cjson.encode({ settled = false, status = 'missing' }) end
+if status == 'settled' then return cjson.encode({ settled = false, idempotent = true, status = 'already-settled', dateKey = date_key }) end
+if status ~= 'reserved' then return cjson.encode({ settled = false, idempotent = true, status = status, dateKey = date_key }) end
 local quota_key = KEYS[1] .. ':potluck:quota:' .. date_key .. ':' .. key_hash
 redis.call('HINCRBY', quota_key, 'reserved', -1)
 redis.call('HINCRBY', quota_key, 'admitted', 1)
 redis.call('HSET', reservation_key, 'status', 'settled')
-return cjson.encode({ settled = true, admitted = tonumber(redis.call('HGET', quota_key, 'admitted') or '0'), reserved = tonumber(redis.call('HGET', quota_key, 'reserved') or '0') })
+return cjson.encode({ settled = true, status = 'settled', dateKey = date_key, admitted = tonumber(redis.call('HGET', quota_key, 'admitted') or '0'), reserved = tonumber(redis.call('HGET', quota_key, 'reserved') or '0') })
 `;
 
 const RELEASE_POTLUCK_DAILY_QUOTA_SCRIPT = `
@@ -365,13 +366,14 @@ local reservation_key = KEYS[1] .. ':potluck:reservation:' .. ARGV[1]
 local key_hash = redis.call('HGET', reservation_key, 'keyHash')
 local date_key = redis.call('HGET', reservation_key, 'dateKey')
 local status = redis.call('HGET', reservation_key, 'status')
-if not key_hash or not date_key then return cjson.encode({ released = false, idempotent = true }) end
-if status ~= 'reserved' then return cjson.encode({ released = false, idempotent = true, status = status }) end
+if not key_hash or not date_key then return cjson.encode({ released = false, status = 'missing' }) end
+if status == 'settled' then return cjson.encode({ released = false, idempotent = true, status = 'already-settled', dateKey = date_key }) end
+if status ~= 'reserved' then return cjson.encode({ released = false, idempotent = true, status = status, dateKey = date_key }) end
 local quota_key = KEYS[1] .. ':potluck:quota:' .. date_key .. ':' .. key_hash
 local reserved = tonumber(redis.call('HGET', quota_key, 'reserved') or '0')
 redis.call('HSET', quota_key, 'reserved', math.max(0, reserved - 1))
 redis.call('HSET', reservation_key, 'status', 'released')
-return cjson.encode({ released = true, admitted = tonumber(redis.call('HGET', quota_key, 'admitted') or '0'), reserved = math.max(0, reserved - 1) })
+return cjson.encode({ released = true, status = 'released', dateKey = date_key, admitted = tonumber(redis.call('HGET', quota_key, 'admitted') or '0'), reserved = math.max(0, reserved - 1) })
 `;
 
 const GET_POTLUCK_DAILY_QUOTA_SCRIPT = `
@@ -1506,7 +1508,7 @@ export class RedisLeaseCoordinator {
         try {
             const result = await this._eval('reserve-potluck-daily-quota', RESERVE_POTLUCK_DAILY_QUOTA_SCRIPT, [
                 hashAffinityKey(normalizedKey), normalizedDate, String(Date.now()), String(effectiveTtl),
-                String(limit), hashAffinityKey(normalizedRequestId), randomUUID(), String(Math.max(0, Number(baseline) || 0))
+                String(limit), hashAffinityKey(normalizedRequestId), `${normalizedDate}:${randomUUID()}`, String(Math.max(0, Number(baseline) || 0))
             ]);
             const state = typeof result === 'string' ? JSON.parse(result) : result;
             if (state?.idempotent) this.potluckQuotaMetrics.idempotent += 1;

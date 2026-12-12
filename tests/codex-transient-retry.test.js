@@ -75,44 +75,72 @@ function createRateLimitError() {
 }
 
 describe('Codex transient credential retry', () => {
-    test('waits out the upstream rate-limit window before selecting another credential', async () => {
-        mockGetApiServiceWithFallback.mockReset();
-        const firstService = { generateContent: jest.fn().mockRejectedValue(createRateLimitError()) };
-        const secondService = { generateContent: jest.fn().mockResolvedValue({ id: 'resp_rate_limit_retry_success' }) };
-        mockGetApiServiceWithFallback.mockResolvedValueOnce({
-            service: secondService,
-            uuid: 'codex-b',
-            actualModel: 'gpt-5.5',
-            actualProviderType: 'openai-codex-oauth',
-            serviceConfig: {}
-        });
-        const providerPoolManager = createProviderPoolManager();
-        const res = new FakeResponse();
-        const config = { CREDENTIAL_SWITCH_MAX_RETRIES: 1, CODEX_GROUP_RATE_LIMIT_WAIT_MS: 20 };
+    test.each([
+        { processingElapsedMs: 5, expectedWaitMs: 15 },
+        { processingElapsedMs: 25, expectedWaitMs: 0 }
+    ])('handles a 20ms rate-limit window after $processingElapsedMs ms of processing', async ({ processingElapsedMs, expectedWaitMs }) => {
+        const constructedAt = Date.parse('2026-12-12T00:00:00.000Z');
+        const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(constructedAt);
+        const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0.001);
+        try {
+            mockGetApiServiceWithFallback.mockReset();
+            logger.info.mockClear();
+            const firstError = createRateLimitError();
+            expect(Date.parse(firstError.nextRecoveryTime)).toBe(constructedAt + 20);
+            const firstService = { generateContent: jest.fn().mockImplementation(async () => {
+                // Advance only the processing clock; the original upstream window stays 20ms.
+                nowSpy.mockReturnValue(constructedAt + processingElapsedMs);
+                throw firstError;
+            }) };
+            const secondService = { generateContent: jest.fn().mockResolvedValue({ id: 'resp_rate_limit_retry_success' }) };
+            mockGetApiServiceWithFallback.mockResolvedValueOnce({
+                service: secondService,
+                uuid: 'codex-b',
+                actualModel: 'gpt-5.5',
+                actualProviderType: 'openai-codex-oauth',
+                serviceConfig: {}
+            });
+            const providerPoolManager = createProviderPoolManager();
+            const res = new FakeResponse();
+            const config = { CREDENTIAL_SWITCH_MAX_RETRIES: 1, CODEX_GROUP_RATE_LIMIT_WAIT_MS: 20 };
 
-        await handleUnaryRequest(
-            res,
-            firstService,
-            'gpt-5.5',
-            { input: [] },
-            'openai-codex-oauth',
-            'openai-codex-oauth',
-            'none',
-            null,
-            providerPoolManager,
-            'codex-a',
-            'Codex A',
-            { CONFIG: config, maxRetries: 1 }
-        );
+            await handleUnaryRequest(
+                res,
+                firstService,
+                'gpt-5.5',
+                { input: [] },
+                'openai-codex-oauth',
+                'openai-codex-oauth',
+                'none',
+                null,
+                providerPoolManager,
+                'codex-a',
+                'Codex A',
+                { CONFIG: config, maxRetries: 1 }
+            );
 
-        expect(mockGetApiServiceWithFallback).toHaveBeenCalledWith(config, 'gpt-5.5', expect.objectContaining({
-            allowExcludedProviderFallback: false
-        }));
-        expect(config._codexRouting).toMatchObject({
-            availabilityReason: 'UPSTREAM_RATE_LIMIT',
-            groupRetryCount: 1
-        });
-        expect(res.body).toContain('resp_rate_limit_retry_success');
+            expect(mockGetApiServiceWithFallback).toHaveBeenCalledWith(config, 'gpt-5.5', expect.objectContaining({
+                allowExcludedProviderFallback: false
+            }));
+            expect(nowSpy).toHaveReturnedWith(constructedAt + processingElapsedMs);
+            if (expectedWaitMs > 0) {
+                expect(config._codexRouting).toMatchObject({
+                    availabilityReason: 'UPSTREAM_RATE_LIMIT',
+                    groupWaitMs: expectedWaitMs,
+                    groupRetryCount: 1
+                });
+            } else {
+                expect(config._codexRouting).toBeUndefined();
+            }
+            expect(logger.info).toHaveBeenCalledWith(expect.stringContaining(`Waiting ${expectedWaitMs || 10}ms before retry 1/1`));
+            expect(firstService.generateContent).toHaveBeenCalledTimes(1);
+            expect(secondService.generateContent).toHaveBeenCalledTimes(1);
+            expect(secondService.generateContent).toHaveBeenCalledWith('gpt-5.5', { input: [], model: 'gpt-5.5' });
+            expect(res.body).toContain('resp_rate_limit_retry_success');
+        } finally {
+            randomSpy.mockRestore();
+            nowSpy.mockRestore();
+        }
     });
 
     test('uses one final credential snapshot for usage metadata after switching providers', () => {

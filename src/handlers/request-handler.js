@@ -192,6 +192,7 @@ async function renewEdgeAdmissionLease(lease) { return mutateEdgeAdmissionLease(
  */
 export function createRequestHandler(config, providerPoolManager) {
     return async function requestHandler(req, res) {
+        const requestEnteredAt = performance.now();
         const network = getClientIp(req, config, { detailed: true });
         const requestId = ensureRequestId(req);
         res.setHeader('X-Request-ID', requestId);
@@ -228,7 +229,7 @@ export function createRequestHandler(config, providerPoolManager) {
             runtimeCompletion ||= runtimeRequest.end({ statusCode });
             return runtimeCompletion;
         };
-        const requestStore = { requestId, runtimeRequest, requestAudit: { requestId, ...network, originalPath }, edgeAdmissionLease: null };
+        const requestStore = { requestEnteredAt, requestId, runtimeRequest, requestAudit: { requestId, ...network, originalPath }, edgeAdmissionLease: null };
         getProviderLeaseScope(requestStore);
         const releaseProviderResources = reason => closeProviderLeaseScope(requestStore, reason);
         const keyLeaseSignal = getProviderLeaseScope(requestStore).abortController.signal;

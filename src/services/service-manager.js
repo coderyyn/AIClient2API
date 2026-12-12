@@ -1,3 +1,4 @@
+import { noContentError, assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
 import { providerQueueError } from '../runtime/provider-weighted-queue.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError } from '../runtime/request-abort.js';
@@ -495,8 +496,8 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
         preferredProviderUuid: null
     }, { forceSticky: true });
     let selectedResult;
-    if (useAcquire && Number(config.potluckKeyData?.queueTimeoutMs) > 0) {
-        const deadlineAt = requestContext.get('providerQueueDeadlineAt')
+    if (useAcquire && (options.noContentImmediateOnly || Number(config.potluckKeyData?.queueTimeoutMs) > 0)) {
+        const deadlineAt = options.noContentImmediateOnly ? Date.now() : requestContext.get('providerQueueDeadlineAt')
             ?? Date.now() + Math.min(300000, Number(config.potluckKeyData.queueTimeoutMs));
         const waitState = () => providerPoolManager.getCodexPoolWaitState(providerType, requestedModel, poolOptions, deadlineAt);
         selectedResult = await selectWithCodexPoolWait(async selectionOptions => {
@@ -1399,6 +1400,7 @@ export async function getApiService(config, requestedModel = null, options = {})
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
+    assertNoContentFallbackAllowed();
     options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
@@ -1545,6 +1547,7 @@ export async function getApiServiceWithFallback(config, requestedModel = null, o
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
+    assertNoContentFallbackAllowed();
     options = { ...options, signal, abortSignal: signal };
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
@@ -2124,4 +2127,54 @@ export async function getProviderStatus(config, options = {}) {
         unhealthyCount,
         unhealthyRatio
     };
+}
+
+// The only post-deadline direct selection exception. Keep the original deadline
+// untouched; weighted admission still decides whether a newcomer may take a slot.
+export async function getCodexNoContentAlternative(config, model, { providerType, providerUuid, signal, allowExpiredDeadline = false } = {}) {
+    throwIfRequestAborted(signal);
+    if ((config._codexRouting?.routingMode || config.potluckKeyData?.routingMode) !== 'pool') throw noContentError('pool_required', false);
+    const originalDeadline = requestContext.get('providerQueueDeadlineAt');
+    if (Number.isFinite(originalDeadline) && Date.now() >= originalDeadline && !allowExpiredDeadline) throw noContentError('queue_deadline', false);
+    const providers = providerPoolManager?.providerStatus?.[providerType] || [];
+    const source = providers.find(p => (p.uuid || p.config?.uuid) === providerUuid);
+    if (!source) throw noContentError('account_identity_unknown', false);
+    const identity = async p => {
+        const value = { ...(p.config || p) };
+        await ensureCodexIdentityForServiceConfig(value, providerType, p.uuid || value.uuid);
+        return String(value.codexAccountKey || '').trim().toLowerCase();
+    };
+    const sourceIdentity = await identity(source);
+    if (!sourceIdentity) throw noContentError('account_identity_unknown', false);
+    const allowed = [];
+    for (const p of providers) {
+        throwIfRequestAborted(signal);
+        const key = await identity(p);
+        throwIfRequestAborted(signal);
+        if (key && key !== sourceIdentity) allowed.push(p.uuid || p.config.uuid);
+    }
+    if (!allowed.length) throw noContentError('no_different_account', false);
+    const store = requestContext.getStore();
+    setProviderLeaseKey(config, store);
+    const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
+    try {
+        config.MODEL_PROVIDER = providerType;
+        const service = await getApiServiceInternal(config, model, {
+            acquireSlot: true, signal, abortSignal: signal,
+            allowedProviderUuids: allowed, excludeProviderUuids: [providerUuid],
+            disableProviderFallback: true, noContentImmediateOnly: true,
+            allowExpiredImmediateSelection: true
+        });
+        const uuid = config.uuid;
+        const provider = providers.find(p => (p.uuid || p.config?.uuid) === uuid);
+        const serviceConfig = { ...(provider?.config || provider) };
+        await ensureCodexIdentityForServiceConfig(serviceConfig, providerType, uuid);
+        throwIfRequestAborted(signal);
+        finalizeCodexRouteResult(config, {selectedProviderUuid: uuid, actualProviderType: providerType, serviceConfig, actualModel: model});
+        return { service, uuid, serviceConfig };
+    } catch (error) {
+        await rollbackProviderLeases(checkpoint, store);
+        if (signal?.aborted) throw requestAbortedError(signal);
+        throw noContentError('no_immediate_account', false);
+    }
 }

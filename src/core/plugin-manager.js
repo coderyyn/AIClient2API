@@ -9,6 +9,8 @@
  */
 
 import { atomicWriteFile } from '../utils/file-lock.js';
+import { projectionError } from '../runtime/projection-error.js';
+import { requireSynchronousProjectionResult } from '../runtime/projection-write-store.js';
 import { promises as fs } from 'fs';
 import logger from '../utils/logger.js';
 import { existsSync } from 'fs';
@@ -104,6 +106,17 @@ export const PLUGIN_TYPE = {
  * 插件管理器类
  */
 class PluginManager {
+    ownsUsageProjections() {
+        return process.env.USAGE_PROJECTION_ENABLED === 'true'
+            && ['control', 'standalone'].includes(this.runtimeRole);
+    }
+
+    requiredUsageProjectionError(name) {
+        return Object.assign(new Error(`Required usage projection ${name} is unavailable`), {
+            code: 'USAGE_PROJECTION_PLUGIN_REQUIRED', projectionName: name, phase: 'availability'
+        });
+    }
+
     constructor() {
         /** @type {Map<string, Plugin>} */
         this.plugins = new Map();
@@ -289,6 +302,16 @@ class PluginManager {
     async initAll(config) {
         this.config = config;
         await this.loadConfig();
+        if (this.ownsUsageProjections()) {
+            this.initialized = false;
+            for (const name of ['api-potluck', 'model-usage-stats']) {
+                const plugin = this.plugins.get(name);
+                if (!plugin || plugin._placeholder || typeof plugin.init !== 'function'
+                    || this.pluginsConfig.plugins[name]?.enabled === false) {
+                    throw this.requiredUsageProjectionError(name);
+                }
+            }
+        }
         
         for (const [name, plugin] of this.plugins) {
             const pluginConfig = this.pluginsConfig.plugins[name] || {};
@@ -308,12 +331,20 @@ class PluginManager {
                         ? { ...config, _requestAuditExecutionLocalOnly: true }
                         : config;
                     await this.executePluginOperation(plugin, 'init', () => plugin.init(pluginInitConfig));
+                    if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(name)
+                        && !plugin.usageProjection) throw this.requiredUsageProjectionError(name);
                     logger.info(`[PluginManager] Initialized plugin: ${name}`);
                 }
                 plugin._enabled = true;
             } catch (error) {
                 this.recordPluginError(plugin, 'init', error);
                 plugin._enabled = false;
+                if (this.ownsUsageProjections()
+                    && ['api-potluck', 'model-usage-stats'].includes(name)) {
+                    // Never accept and ACK metering events after a required
+                    // projection failed to initialize its authoritative state.
+                    throw error;
+                }
             }
         }
         
@@ -662,6 +693,8 @@ class PluginManager {
 
     async executeUsageProjection(pluginName, hookName, args = [], eventId = null) {
         const plugin = this.plugins.get(pluginName);
+        if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(pluginName)
+            && (!plugin || plugin._enabled !== true || !plugin.usageProjection)) throw this.requiredUsageProjectionError(pluginName);
         if (!plugin || plugin._enabled !== true) return false;
         const hook = plugin.hooks?.[hookName];
         if (typeof hook !== 'function') return false;
@@ -676,10 +709,78 @@ class PluginManager {
         );
     }
 
-    async executeUsageProjectionBatch(pluginName, items = []) {
+    async executeUsageProjectionBatch(pluginName, items = [], { signal } = {}) {
         const plugin = this.plugins.get(pluginName);
+        if (this.ownsUsageProjections() && ['api-potluck', 'model-usage-stats'].includes(pluginName)
+            && (!plugin || plugin._enabled !== true || !plugin.usageProjection)) {
+            const error = this.requiredUsageProjectionError(pluginName);
+            return { completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                error, retryable: false, requiresRestart: true };
+        }
         if (!plugin || plugin._enabled !== true) {
             return { completed: items, failed: [] };
+        }
+        if (plugin.usageProjection) {
+            const protocol = plugin.usageProjection;
+            let phase = 'prepare';
+            let prepared;
+            let prepareReturned = false;
+            let result;
+            try {
+                signal?.throwIfAborted();
+                prepared = await protocol.prepare?.(items, { signal });
+                prepareReturned = true;
+                signal?.throwIfAborted();
+                phase = 'transaction';
+                if (protocol.store.runProjectionWrite?.constructor?.name === 'AsyncFunction') {
+                    throw new TypeError('Projection store runner must be synchronous');
+                }
+                const draft = requireSynchronousProjectionResult(protocol.store.runProjectionWrite({
+                    buildDraft: protocol.buildDraft.bind(protocol, items, prepared),
+                    applySql: protocol.applySql.bind(protocol),
+                    publish: protocol.publish.bind(protocol)
+                }), 'Projection store runner must be synchronous');
+                phase = 'finalize';
+                // Once committed, finish finalization and its ledger ACK even
+                // when shutdown cancels pre-transaction preparation.
+                await protocol.finalize?.(draft, prepared);
+                result = { completed: items, failed: [] };
+            } catch (caught) {
+                const error = projectionError(caught, { projectionName: pluginName });
+                error.phase ||= phase;
+                // prepare/finalize failures are not replayable without a durable
+                // plugin-specific idempotency contract. Default to fail-closed.
+                const cancelled = phase === 'prepare' && signal?.aborted && caught === signal.reason;
+                const retryable = cancelled || (phase === 'transaction' && error.safeToRetry === true);
+                result = {
+                    completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                    error, retryable, requiresRestart: !retryable,
+                    attemptDurationMs: error.attemptDurationMs || 0
+                };
+            } finally {
+                // prepare owns cleanup until it returns, including a return of
+                // undefined. Afterwards exactly one finish owns the lease.
+                if (prepareReturned && protocol.finish) {
+                    try {
+                        if (protocol.finish.constructor?.name === 'AsyncFunction') {
+                            throw new TypeError('Projection finish must be synchronous');
+                        }
+                        requireSynchronousProjectionResult(protocol.finish(prepared), 'Projection finish must be synchronous');
+                    } catch (caught) {
+                        const cleanup = projectionError(caught, { projectionName: pluginName, phase: 'finish' });
+                        const error = result?.error || cleanup;
+                        if (error !== cleanup) error.cleanupError = cleanup;
+                        error.safeToRetry = false;
+                        error.requiresRestart = true;
+                        result = {
+                            completed: [], failed: items.map(item => ({ ...item, error: error.message })),
+                            error, retryable: false, requiresRestart: true,
+                            attemptDurationMs: error.attemptDurationMs || 0
+                        };
+                    }
+                }
+            }
+            return result;
         }
         const completed = [];
         const failed = [];
@@ -696,11 +797,13 @@ class PluginManager {
             await plugin.commitUsageProjectionBatch?.();
             return { completed, failed };
         } catch (error) {
-            await plugin.rollbackUsageProjectionBatch?.();
+            try { await plugin.rollbackUsageProjectionBatch?.(); }
+            catch (rollbackError) { error.rollbackError = rollbackError; }
             return {
                 completed: [],
                 failed: items.map(item => ({ ...item, error: error?.message || String(error) })),
-                requiresRestart: true
+                requiresRestart: true,
+                error: projectionError(error, { projectionName: pluginName, phase: error.phase || 'legacy-batch' })
             };
         }
     }

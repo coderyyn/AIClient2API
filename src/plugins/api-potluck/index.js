@@ -35,15 +35,19 @@ import {
     getBeijingMonthKey,
     applyKeyStoreSyncEvent,
     getKeyRoutingRevision,
-    getKeyConfigSyncState
+    getKeyConfigSyncState,
+    buildPotluckProjectionDraft, applyPotluckProjectionSql, publishPotluckProjection,
+    finalizePotluckProjection, potluckMutationQueue
 } from './key-manager.js';
 import {
     beginUsageHistoryEventBatch,
     closeUsageHistoryStore,
     commitUsageHistoryEventBatch,
     rollbackUsageHistoryEventBatch,
-    recordRequestRateEvent
+    recordRequestRateEvent,
+    getPotluckProjectionStore, loadPotluckQuotaReceipt
 } from './usage-history-store.js';
+import { assertUsageProjectionEvent } from '../../runtime/usage-projection-migration.js';
 
 import {
     extractPotluckKey,
@@ -59,7 +63,7 @@ import { handlePotluckApiRoutes, handlePotluckUserApiRoutes } from './api-routes
 
 const pendingUsage = new Map();
 const localQuotaReservations = new Map();
-let providerPoolManagerPromise = null;
+let serviceManagerModulePromise = null;
 const quotaMetrics = {
     mode: 'local-only',
     localDegradedRequests: 0,
@@ -73,12 +77,16 @@ function getBeijingDateKey() {
 }
 
 async function getPotluckCoordination() {
-    if (!providerPoolManagerPromise) {
-        providerPoolManagerPromise = import('../../services/service-manager.js')
-            .then(module => module.getProviderPoolManager?.() || null)
-            .catch(() => null);
+    if (!serviceManagerModulePromise) {
+        serviceManagerModulePromise = import('../../services/service-manager.js')
+            .catch(error => {
+                serviceManagerModulePromise = null;
+                throw error;
+            });
     }
-    return (await providerPoolManagerPromise) ?.coordination || null;
+    // Plugin init can precede pool creation; only cache the module, never its current manager.
+    const serviceManager = await serviceManagerModulePromise;
+    return serviceManager.getProviderPoolManager()?.coordination || null;
 }
 
 function distributedQuotaEnabled() {
@@ -156,7 +164,7 @@ function releaseLocalQuota(requestId) {
 
 function getTrackedRequestIds(hookContext = {}) {
     return [...new Set([
-        hookContext._monitorRequestId
+        hookContext._monitorRequestId, hookContext.requestId
     ].filter(Boolean))];
 }
 
@@ -170,6 +178,81 @@ function getPendingUsageForHookContext(hookContext = {}) {
     }
 
     return emptyUsage();
+}
+
+function createUsageProjection() {
+    const store = getPotluckProjectionStore();
+    const epoch = process.env.USAGE_PROJECTION_PRODUCER_EPOCH;
+    return {
+        store,
+        async prepare(items, { signal }) {
+            const release = await potluckMutationQueue.acquire(signal);
+            try {
+                const entries = [];
+                for (const item of items) {
+                    signal?.throwIfAborted();
+                    assertUsageProjectionEvent(store.db, item, epoch);
+                    const context = item.args?.[0] || {};
+                    const apiKey = context.potluckApiKey || resolveKeyIdByHash(context.potluckKeyHash);
+                    if (!apiKey) continue;
+                    if (!['onContentGenerated', 'onRequestCompleted'].includes(item.hookName)) {
+                        throw new Error('Unsupported Potluck projection hook');
+                    }
+                    const content = item.hookName === 'onContentGenerated';
+                    const response = context.response || {};
+                    const status = Number(response.httpStatus || response.statusCode || 0);
+                    const successful = status >= 200 && status < 400 && response.clientAborted !== true && response.errorClass == null;
+                    const reservation = context.potluckQuotaReservationId;
+                    if (!reservation && context.potluckQuotaMode === 'distributed-strict') {
+                        throw Object.assign(new Error('Potluck strict quota reservation identity missing; retained pending'), { code: 'POTLUCK_QUOTA_RESERVATION_MISSING' });
+                    }
+                    let quotaStatus = 'local';
+                    if (reservation) {
+                        const receipt = loadPotluckQuotaReceipt(reservation);
+                        let state = receipt;
+                        if (!state) {
+                            const coordination = await getPotluckCoordination();
+                            const method = content || successful ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota';
+                            if (!coordination?.[method]) throw new Error('Potluck quota coordination unavailable');
+                            state = await coordination[method](reservation);
+                        }
+                        quotaStatus = state?.status;
+                        if (quotaStatus === 'missing' || quotaStatus === 'expired-history') {
+                            const reservationDay = /^(\d{4}-\d{2}-\d{2}):/.exec(reservation)?.[1];
+                            const billingDay = new Date(Date.parse(item.createdAt) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+                            if (reservationDay && reservationDay === billingDay && reservationDay < getBeijingDateKey()) quotaStatus = 'expired-history';
+                            else throw Object.assign(new Error('Potluck quota reservation missing; settlement unverified, retained pending'), { code: 'POTLUCK_QUOTA_RESERVATION_MISSING' });
+                        } else if (!['settled', 'already-settled', 'released'].includes(quotaStatus)
+                            || ((content || successful) && quotaStatus === 'released')) {
+                            throw Object.assign(new Error('Potluck quota settlement state conflicts; retained pending'), { code: 'POTLUCK_QUOTA_STATE_CONFLICT' });
+                        }
+                    }
+                    signal?.throwIfAborted();
+                    entries.push({
+                        apiKey, eventId: item.eventId, content, successful, quotaStatus, reservationId: reservation,
+                        requestId: context.requestId || context._monitorRequestId,
+                        timestamp: item.createdAt, usage: getPendingUsageForHookContext(context),
+                        pName: context.toProvider || 'unknown',
+                        mName: context.toProvider === 'openai-codex-oauth'
+                            ? (context.usagePricingModel || context.model || 'unknown') : (context.model || 'unknown'),
+                        context, trackedRequestIds: getTrackedRequestIds(context)
+                    });
+                }
+                return { entries, release };
+            } catch (error) { release(); throw error; }
+        },
+        buildDraft(_items, prepared) { return buildPotluckProjectionDraft(prepared.entries); },
+        applySql: applyPotluckProjectionSql,
+        publish(draft) {
+            publishPotluckProjection(draft);
+            for (const entry of draft.cleanupEntries) {
+                for (const requestId of entry.trackedRequestIds) pendingUsage.delete(requestId);
+                releaseLocalQuota(entry.requestId);
+            }
+        },
+        finalize: finalizePotluckProjection,
+        finish(prepared) { prepared.release(); }
+    };
 }
 
 /**
@@ -203,6 +286,9 @@ const apiPotluckPlugin = {
      * @param {Object} config - 服务器配置
      */
     async init(config) {
+        if (process.env.USAGE_PROJECTION_ENABLED === 'true' && process.env.RUNTIME_WORKER_ROLE !== 'execution') {
+            this.usageProjection = createUsageProjection();
+        }
         setKeyStoreSyncPublisher(config?._potluckKeyConfigEventSink || config?._potluckKeyRoutingEventSink, {
             epoch: config?._potluckKeyConfigEpoch
         });
@@ -429,11 +515,11 @@ const apiPotluckPlugin = {
      * 钩子函数
      */
     hooks: {
-        async onUnaryResponse({ requestId, nativeResponse, clientResponse }) {
+        async onUnaryResponse({ requestId, nativeResponse, clientResponse, usageAttempt }) {
             if (!requestId) return;
             pendingUsage.set(requestId, mergeAttemptUsage(
                 pendingUsage.get(requestId),
-                extractUsage(nativeResponse, clientResponse)
+                extractUsage(nativeResponse, clientResponse), usageAttempt
             ));
         },
 

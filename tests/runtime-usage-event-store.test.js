@@ -1,3 +1,5 @@
+import Database from 'better-sqlite3';
+import { installUsageStoreMetadata } from '../src/runtime/usage-store-maintenance.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -204,4 +206,68 @@ describe('runtime usage event store', () => {
         expect(result.deleted).toBe(1);
         expect(await store.countEvents()).toBe(1);
     });
+    test('resumes an interrupted atomic backfill and skips it on repeated startup', async () => {
+        const dbPath = path.join(dir,'migration.sqlite');
+        store=createUsageEventStore({dbPath});await store.snapshot();await store.close();
+        const db=new Database(dbPath);
+        for(const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger'").all())db.exec(`DROP TRIGGER ${row.name}`);
+        db.exec('DROP TABLE runtime_usage_store_meta');
+        const insert=db.prepare("INSERT INTO runtime_usage_events(event_id,hook_name,created_at,billing_date,payload_json) VALUES (?,'onContentGenerated','2026-06-01','2026-06-01',?)");
+        db.transaction(()=>{for(let i=0;i<777;i++)insert.run(`legacy-${i}`,JSON.stringify(event(`legacy-${i}`)));})();
+        const meta=installUsageStoreMetadata(db);
+        expect(meta.backfillBatch(17)).toEqual({done:false,rows:17});
+        expect(meta.count()).toBe(17);
+        expect(db.prepare("SELECT value FROM runtime_usage_store_meta WHERE name='dedupe_backfill_cursor'").get().value).toBe(17);
+        db.close();
+        store=createUsageEventStore({dbPath});expect(await store.snapshot()).toMatchObject({events:777,pending:777,eventCountLoads:0});await store.close();
+        const check=new Database(dbPath);expect(check.prepare("SELECT value FROM runtime_usage_store_meta WHERE name='dedupe_backfill_version'").get().value).toBe(1);check.close();
+        store=createUsageEventStore({dbPath});expect(await store.countEvents()).toBe(777);
+    });
+
+    test('new-old-new writes keep the exact dedupe count; missing triggers force a detectable rebuild',async()=>{
+        const dbPath=path.join(dir,'rollback.sqlite');store=createUsageEventStore({dbPath});
+        await store.appendBatch([event('new')]);await store.markProjected(['new']);await store.close();
+        const db=new Database(dbPath);db.pragma('foreign_keys=ON');
+        // The previous writer inserts dedupe separately, replays startup backfill,
+        // and prunes with SQL. The durable triggers must cover all three.
+        db.prepare('INSERT INTO runtime_usage_event_dedupe VALUES (?,?)').run('old','2026-06-01');
+        db.prepare("INSERT INTO runtime_usage_events(event_id,hook_name,created_at,billing_date,payload_json) VALUES (?,'onContentGenerated','2026-06-01','2026-06-01',?)").run('old',JSON.stringify(event('old')));
+        db.exec('INSERT OR IGNORE INTO runtime_usage_event_dedupe SELECT event_id,created_at FROM runtime_usage_events');
+        expect(db.prepare("SELECT value FROM runtime_usage_store_meta WHERE name='dedupe_count'").get().value).toBe(2);
+        db.exec("DELETE FROM runtime_usage_event_dedupe WHERE event_id='new'");
+        db.close();store=createUsageEventStore({dbPath});expect(await store.countEvents()).toBe(1);await store.close();
+        const legacy=new Database(dbPath);legacy.exec('DROP TRIGGER runtime_usage_dedupe_insert_v1');
+        legacy.prepare('INSERT INTO runtime_usage_event_dedupe VALUES (?,?)').run('untracked-old','2026-06-01');legacy.close();
+        store=createUsageEventStore({dbPath});expect(await store.snapshot()).toMatchObject({events:2,eventCountLoads:1});
+        expect(await store.appendBatch([event('old')])).toMatchObject({inserted:0,duplicates:1});
+    });
+
+    test('startup compact and prune yield to append ACK and preserve pending projections and counters',async()=>{
+        const dbPath=path.join(dir,'bounded.sqlite');store=createUsageEventStore({dbPath});await store.snapshot();await store.close();
+        const db=new Database(dbPath);const insert=db.prepare("INSERT INTO runtime_usage_events(event_id,hook_name,created_at,billing_date,payload_json,projected_at) VALUES (?,'onContentGenerated','2026-06-01','2026-06-01',?,?)");
+        const project=db.prepare('INSERT INTO runtime_usage_projections(event_id,projection_name,status) VALUES (?,?,?)');
+        db.transaction(()=>{for(let i=0;i<12000;i++){
+            const id=`batch-${i}`;insert.run(id,JSON.stringify(event(id)),i<2?null:'2026-06-01');
+            for(const name of ['api-potluck','model-usage-stats','request-audit'])project.run(id,name,i<2?'pending':'completed');
+        }})();db.close();
+        store=createUsageEventStore({dbPath});const initial=await store.snapshot();expect(initial.pending).toBe(2);
+        const reader=new Database(dbPath,{readonly:true});reader.exec('BEGIN');
+        const observed=reader.prepare('SELECT COUNT(*) AS n FROM runtime_usage_events').get().n;
+        const order=[];const pruning=store.prune({before:'2026-07-01'}).then(r=>{order.push('prune');return r;});
+        const appended=store.appendBatch([event('ack-during-maintenance')]).then(r=>{order.push('ack');return r;});
+        expect((await appended).inserted).toBe(1);expect(order[0]).toBe('ack');
+        expect(reader.prepare('SELECT COUNT(*) AS n FROM runtime_usage_events').get().n).toBe(observed);
+        reader.exec('COMMIT');reader.close();
+        expect((await pruning).deleted).toBe(11998);
+        const final=await store.snapshot();expect(final).toMatchObject({events:3,rawEvents:3,pending:3});
+        expect(final.maintenance.compactBatches).toBeGreaterThan(1);expect(final.maintenance.pruneBatches).toBeGreaterThan(1);
+        expect(final.maintenance.maxCompactBatchRows).toBeLessThanOrEqual(250);expect(final.maintenance.maxPruneBatchRows).toBeLessThanOrEqual(250);
+        expect((await store.listPendingProjections({limit:20})).length).toBe(9);
+        expect(await store.appendBatch([event('batch-0')])).toMatchObject({inserted:0});
+        await store.close();const check=new Database(dbPath);
+        expect(check.pragma('integrity_check',{simple:true})).toBe('ok');
+        expect(check.prepare('SELECT COUNT(*) AS n FROM runtime_usage_event_dedupe').get().n).toBe(3);
+        expect(check.prepare("SELECT value FROM runtime_usage_store_meta WHERE name='dedupe_count'").get().value).toBe(3);check.close();
+    });
+
 });

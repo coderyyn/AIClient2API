@@ -23,6 +23,7 @@ import { RuntimeEventConsumer, createDurableRuntimeHookApply } from '../runtime/
 import { createRuntimeHookStreamFromEnv } from '../runtime/runtime-hook-stream.js';
 import { createUsageEventStore } from '../runtime/usage-event-store.js';
 import { RuntimeUsageProjector } from '../runtime/runtime-usage-projector.js';
+import { projectionErrorDiagnostics } from '../runtime/projection-error.js';
 import { RuntimeEventBatcher } from '../runtime/runtime-event-batcher.js';
 import { drainRuntimeHookTransport } from '../runtime/runtime-hook-shutdown.js';
 import { RuntimeHookPoller } from '../runtime/runtime-hook-poller.js';
@@ -500,6 +501,11 @@ function gracefulShutdown(exitCode = 0) {
 
 // --- Server Initialization ---
 async function startServer() {
+    if (process.env.USAGE_PROJECTION_ENABLED === 'true') {
+        const { usageProjectionChildEnvironment } = await import('../runtime/usage-projection-authority.js');
+        const authority = usageProjectionChildEnvironment(process.env);
+        process.env.USAGE_PROJECTION_PRODUCER_EPOCH = authority.USAGE_PROJECTION_PRODUCER_EPOCH;
+    }
     // Initialize configuration
     await initializeConfig(process.argv.slice(2), 'configs/config.json');
     configureMainlandPolicy(CONFIG);
@@ -587,12 +593,13 @@ async function startServer() {
             runtimeUsageProjector = new RuntimeUsageProjector({
                 store: usageEventStore,
                 batchSize: resolveRuntimeBatchConfig({ env: process.env, config: CONFIG }).projectionBatchSize,
-                executeProjectionBatch: (projectionName, items) => getPluginManager()?.executeUsageProjectionBatch?.(
+                executeProjectionBatch: (projectionName, items, options) => getPluginManager()?.executeUsageProjectionBatch?.(
                     projectionName,
-                    items
+                    items,
+                    options
                 ),
                 onFatalProjectionError: error => {
-                    logger.error('[Usage Projection] Fatal batch failure; restarting control worker:', error.message);
+                    logger.error('[Usage Projection] Fatal batch failure; restarting control worker:', projectionErrorDiagnostics(error));
                     setImmediate(() => process.exit(1));
                 },
                 onProgress: async () => {
@@ -615,12 +622,16 @@ async function startServer() {
                 await usageEventStore?.prune({ before });
                 usageEventStoreSnapshot = await usageEventStore?.snapshot();
             };
-            await pruneUsageEvents();
+            // The SQLite worker commits/yields bounded maintenance batches.
+            // Retention is independent of replay readiness and must not gate ACKs.
+            let nextUsagePruneAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+            pruneUsageEvents().catch(error => logger.error('[Usage Ledger] Startup retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: nextUsagePruneAt }));
             scheduleUsageProjectionRefresh().catch(error => logger.error('[Usage Projection] Startup drain failed:', error.message));
             usageEventMaintenanceTimerId = setInterval(() => {
+                nextUsagePruneAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
                 pruneUsageEvents()
                     .then(() => scheduleUsageProjectionRefresh())
-                    .catch(error => logger.error('[Usage Ledger] Retention cleanup failed:', error.message));
+                    .catch(error => logger.error('[Usage Ledger] Retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: nextUsagePruneAt }));
             }, 24 * 60 * 60 * 1000);
             usageEventMaintenanceTimerId.unref?.();
             startRuntimeHookPolling();
@@ -632,12 +643,13 @@ async function startServer() {
         runtimeUsageProjector = new RuntimeUsageProjector({
             store: usageEventStore,
             batchSize: resolveRuntimeBatchConfig({ env: process.env, config: CONFIG }).projectionBatchSize,
-            executeProjectionBatch: (projectionName, items) => getPluginManager()?.executeUsageProjectionBatch?.(
+            executeProjectionBatch: (projectionName, items, options) => getPluginManager()?.executeUsageProjectionBatch?.(
                 projectionName,
-                items
+                items,
+                options
             ),
             onFatalProjectionError: error => {
-                logger.error('[Usage Projection] Fatal batch failure; restarting standalone worker:', error.message);
+                logger.error('[Usage Projection] Fatal batch failure; restarting standalone worker:', projectionErrorDiagnostics(error));
                 setImmediate(() => process.exit(1));
             },
             onProgress: async () => {
@@ -672,7 +684,7 @@ async function startServer() {
                 .then(() => usageEventStore?.snapshot?.())
                 .then(snapshot => { usageEventStoreSnapshot = snapshot; })
                 .then(() => scheduleUsageProjectionRefresh())
-                .catch(error => logger.error('[Usage Ledger] Standalone retention cleanup failed:', error.message));
+                .catch(error => logger.error('[Usage Ledger] Standalone retention cleanup failed:', error.message, { code: error.code, maintenance: error.maintenance, nextRetryAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }));
         }, 24 * 60 * 60 * 1000);
         usageEventMaintenanceTimerId.unref?.();
     }

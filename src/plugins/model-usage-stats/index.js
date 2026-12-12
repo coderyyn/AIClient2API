@@ -10,13 +10,21 @@ import {
     resetStats,
     resetTokenStats,
     setConfigGetter,
-    shutdownStatsPersistence
+    shutdownStatsPersistence,
+    initializeModelUsageProjection,
+    normalizeModelUsageProjection,
+    buildModelUsageProjectionDraft,
+    applyModelUsageProjectionSql,
+    publishModelUsageProjection,
+    modelUsageMutationQueue
 } from './stats-manager.js';
 import {
     beginModelUsageEventBatch,
     commitModelUsageEventBatch,
-    rollbackModelUsageEventBatch
+    rollbackModelUsageEventBatch,
+    getModelUsageProjectionStore
 } from './sqlite-store.js';
+import { assertUsageProjectionEvent } from '../../runtime/usage-projection-migration.js';
 
 const pendingAttempts = new Map();
 const PENDING_ATTEMPT_TTL_MS = 10 * 60_000;
@@ -63,7 +71,7 @@ async function finalizeAttempts(config, attempts) {
             model: attempt.model, provider: attempt.toProvider,
             providerUuid: attempt.providerUuid, providerName: attempt.providerName,
             accountIdentity: attempt.accountIdentity, accountEmail: attempt.accountEmail,
-            fromProvider: attempt.fromProvider, isStream: true,
+            fromProvider: attempt.fromProvider, isStream: attempt.isStream ?? true,
             requestCounts: {
                 global: countOnce('global'),
                 provider: countOnce(`provider:${attempt.toProvider}`),
@@ -80,6 +88,79 @@ async function finalizeAttempts(config, attempts) {
     }
     pendingAttempts.delete(requestId);
     cleanPendingAttempts();
+}
+
+function createUsageProjection() {
+    const store = getModelUsageProjectionStore();
+    initializeModelUsageProjection();
+    const epoch = process.env.USAGE_PROJECTION_PRODUCER_EPOCH;
+    return {
+        store,
+        async prepare(items, { signal }) {
+            const release = await modelUsageMutationQueue.acquire(signal);
+            try {
+                const entries = [];
+                const cleanupAttempts = new Set();
+                for (const item of items) {
+                    signal?.throwIfAborted();
+                    assertUsageProjectionEvent(store.db, item, epoch);
+                    const config = item.args?.[0] || {};
+                    const requestId = config.requestId || config._monitorRequestId;
+                    if (!requestId) throw new Error('Model usage projection request identity missing');
+                    if (!['onContentGenerated', 'onRequestCompleted'].includes(item.hookName)) throw new Error('Unsupported model usage projection hook');
+                    const attempts = config._runtimeUsageAttempts || pendingAttempts.get(requestId)?.usageAttempts;
+                    if (Array.isArray(attempts)) {
+                        if (item.hookName === 'onContentGenerated' && config._requestAuditLifecycle === true) continue;
+                        const counted = new Set();
+                        const countOnce = key => { const n = counted.has(key) ? 0 : 1; counted.add(key); return n; };
+                        for (const attempt of [...attempts].sort((a, b) => a.sequence - b.sequence)) {
+                            if (attempt.status === 'not_sent') continue;
+                            if (attempt.status !== 'success' && !Object.values(attempt.usage || {}).some(value => Number(value) > 0)) continue;
+                            if (!attempt.attemptId) throw new Error('Model usage projection attempt identity missing');
+                            const account = getAccountKey(attempt.toProvider, attempt.providerUuid, attempt.accountIdentity, attempt.accountEmail, attempt.providerName);
+                            entries.push(normalizeModelUsageProjection({
+                                requestId: `${requestId}:attempt:${attempt.attemptId}`,
+                                eventId: `model-usage-attempt:${attempt.attemptId}`,
+                                model: attempt.model, provider: attempt.toProvider,
+                                providerUuid: attempt.providerUuid, providerName: attempt.providerName,
+                                accountIdentity: attempt.accountIdentity, accountEmail: attempt.accountEmail,
+                                timestamp: item.createdAt,
+                                requestCounts: {
+                                    global: countOnce('global'), provider: countOnce(`provider:${attempt.toProvider}`),
+                                    model: countOnce(`model:${attempt.toProvider}:${attempt.model}`),
+                                    dailyModel: countOnce(`dailyModel:${attempt.model}`), account: countOnce(`account:${account}`),
+                                    accountModel: countOnce(`accountModel:${account}:${attempt.model}`)
+                                }
+                            }, extractUsage({ usage: attempt.usage })));
+                        }
+                        cleanupAttempts.add(requestId);
+                    } else if (item.hookName === 'onContentGenerated') {
+                        const entry = normalizeModelUsageProjection({
+                            requestId, eventId: item.eventId, model: config.model, provider: config.toProvider,
+                            providerUuid: config.providerUuid, providerName: config.providerName,
+                            accountIdentity: config.accountIdentity, accountEmail: config.accountEmail,
+                            timestamp: item.createdAt
+                        }, config._runtimeUsage ? extractUsage(config._runtimeUsage) : null);
+                        if (entry) entries.push(entry);
+                    }
+                }
+                signal?.throwIfAborted();
+                return { entries, cleanupAttempts, release };
+            } catch (error) { release(); throw error; }
+        },
+        buildDraft(_items, prepared) {
+            const draft = buildModelUsageProjectionDraft(prepared.entries);
+            draft.cleanupAttempts = prepared.cleanupAttempts;
+            return draft;
+        },
+        applySql: applyModelUsageProjectionSql,
+        publish(draft) {
+            publishModelUsageProjection(draft);
+            for (const requestId of draft.cleanupAttempts) pendingAttempts.delete(requestId);
+            cleanPendingAttempts();
+        },
+        finish(prepared) { prepared.release(); }
+    };
 }
 
 const modelUsageStatsPlugin = {
@@ -108,6 +189,9 @@ const modelUsageStatsPlugin = {
             persistInterval: config.MODEL_USAGE_STATS_PERSIST_INTERVAL,
             maxDirtyAgeMs: config.MODEL_USAGE_STATS_MAX_DIRTY_AGE_MS
         }));
+        if (process.env.USAGE_PROJECTION_ENABLED === 'true' && process.env.RUNTIME_WORKER_ROLE !== 'execution') {
+            this.usageProjection = createUsageProjection();
+        }
         logger.info('[Model Usage Stats] Initialized');
     },
 
@@ -144,7 +228,11 @@ const modelUsageStatsPlugin = {
     staticPaths: ['model-usage-stats.html'],
 
     hooks: {
-        async onUnaryResponse({ requestId, model, fromProvider, toProvider, providerUuid, providerName, accountIdentity, accountEmail, nativeResponse, clientResponse }) {
+        async onUnaryResponse({ requestId, model, fromProvider, toProvider, providerUuid, providerName, accountIdentity, accountEmail, nativeResponse, clientResponse, usageAttempt }) {
+            if (usageAttempt?.attemptId) {
+                await modelUsageStatsPlugin.hooks.onStreamChunk({ requestId, nativeChunk: nativeResponse, chunkToSend: clientResponse, usageAttempt });
+                return;
+            }
             recordUnaryUsage({
                 requestId,
                 model,

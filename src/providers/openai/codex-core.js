@@ -1,3 +1,4 @@
+import { getNoContentPolicy, readObservedCodexResponse, noContentError } from '../../runtime/codex-no-content.js';
 import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
@@ -761,6 +762,7 @@ export class CodexApiService {
         // });
         const headers = this.buildHeaders(body.prompt_cache_key, true, fingerprintState, body.model || selectedModel, body.service_tier);
 
+        const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit);
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
@@ -808,12 +810,15 @@ export class CodexApiService {
                     const upstreamStartedAt = performance.now();
                     const response = imageEdit
                         ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt, () => reservation.commit())
-                        : await (reservation.commit(), sendCapturedRequest(axios, axiosRequestConfig));
+                        : noContentPolicy
+                            ? await readObservedCodexResponse(c => (reservation.commit(), sendCapturedRequest(axios, c)), axiosRequestConfig, noContentPolicy, attempt, requestAbortSignal)
+                            : await (reservation.commit(), sendCapturedRequest(axios, axiosRequestConfig));
                     this.observeTurnStateFromResponse(response?.headers, fingerprintState);
                     const upstreamReceivedAt = performance.now();
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
                     const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
+                    if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.replayDisabled) throw noContentError('completed_empty');
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
                     if (upstreamResponseModel) {
@@ -823,6 +828,7 @@ export class CodexApiService {
                     runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
                     finishRequestAttempt(attempt, {
                         status: 'success',
+                        ...(noContentPolicy?.retried ? { noContentRetryResult: 'succeeded' } : {}),
                         httpStatus: Number(response?.status || 200),
                         upstreamResponseModel
                     });
@@ -851,6 +857,14 @@ export class CodexApiService {
                         });
                         if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
                     }
+                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+                        error.skipRetry = true; error.shouldSwitchCredential = false;
+                    }
+                    if (error.isCodexNoContent) {
+                        this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                        finishRequestAttempt(attempt, { status: 'error', errorCode: error.code, noContentReason: error.noContentReason });
+                        throw error;
+                    }
                     const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                     finishRequestAttempt(attempt, {
                         status: 'error',
@@ -859,13 +873,18 @@ export class CodexApiService {
                     });
                     error.origin = error.origin || 'upstream_codex';
                     this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                    // Classification retains cooldown metadata, but cannot reopen a
+                    // replay boundary already closed by the no-content observer.
+                    if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+                        error.skipRetry = true; error.shouldSwitchCredential = false;
+                    }
                     codexPromptCacheObservability.recordUpstreamError({
                         providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                         promptCacheOptions: body.prompt_cache_options,
                         httpStatus: error.response?.status,
                         errorClass: diagnostic?.type || diagnostic?.code
                     });
-                    if (!imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                    if (!error.skipRetry && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                         rejectedFieldRetryCount += 1;
                         logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
                         continue;
@@ -886,7 +905,7 @@ export class CodexApiService {
                         continue;
                     }
 
-                    if (!imageEdit?.hasSeen520() && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                    if (!error.skipRetry && !imageEdit?.hasSeen520() && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
                         rateLimitRetryCount += 1;
                         const delayMs = getCodexRetryDelayMs(error, {
                             fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),

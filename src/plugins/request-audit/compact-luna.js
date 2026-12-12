@@ -28,13 +28,14 @@ export function compactAuditRecord(event, local429, luna) {
         && (cleanSuccess(event) || compactLocalRejection(event, { retainSample: false }) !== event)) {
         const { schemaVersion, eventId, requestId, timestamp, beijingDate, beijingHour, request,
             potluckKey, account, usage, cost, status, capture, response } = event;
-        const attempts = event.attempts.map(({ attemptId, sequence, startedAt, providerType, providerUuidHash,
-            plannedModel, outboundModel, upstreamResponseModel, status, httpStatus }) => ({
-            attemptId, sequence, startedAt, providerType, providerUuidHash, plannedModel,
-            outboundModel, upstreamResponseModel, status, httpStatus
-        }));
-        // Keep only the queue diagnostics; the rest of routing stays out of the summary.
-        const queue = Object.fromEntries(['providerQueueWaitMs', 'providerQueueOutcome', 'keyQueueWaitMs', 'keyQueueOutcome']
+        // Explicit safe metrics only: never retain raw upstream data or request bodies.
+        const attemptFields = ['attemptId', 'sequence', 'startedAt', 'completedAt', 'durationMs',
+            'providerType', 'providerUuidHash', 'plannedModel', 'outboundModel', 'upstreamResponseModel',
+            'status', 'httpStatus', 'stream', 'ttftMs', 'reasoningProgress', 'noContentReason',
+            'noContentRetryResult', 'replayDisabled'];
+        const attempts = event.attempts.map(attempt => Object.fromEntries(attemptFields
+            .filter(key => Object.hasOwn(attempt, key)).map(key => [key, attempt[key]])));
+        const queue = Object.fromEntries(['routingMode', 'providerQueueWaitMs', 'providerQueueOutcome', 'keyQueueWaitMs', 'keyQueueOutcome']
             .filter(key => event.routing?.[key] != null).map(key => [key, event.routing[key]]));
         return { schemaVersion, detailLevel: 'luna-summary', eventId, requestId, timestamp, beijingDate,
             beijingHour, request, potluckKey, account, usage, cost, status, capture, response, attempts,

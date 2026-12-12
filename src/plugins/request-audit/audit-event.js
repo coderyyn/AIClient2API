@@ -219,8 +219,13 @@ function normalizeAttempts(context = {}) {
             // turnStateSkipReason: attempt.turnStateSkipReason || null,
             ...(attempt.codexPolicy ? { codexPolicy: normalizeRuntime({ metadata: { codexPolicy: attempt.codexPolicy } })?.codexPolicy } : {}),
             ...(attempt.codexGroupLimit ? { codexGroupLimit: normalizeRuntime({ metadata: { codexGroupLimit: attempt.codexGroupLimit } })?.codexGroupLimit } : {}),
-            stream: attempt.stream === true,
+            stream: typeof attempt.stream === 'boolean' ? attempt.stream : null,
             status: attempt.status || 'unknown',
+            ttftMs: typeof attempt.ttftMs === 'number' && Number.isFinite(attempt.ttftMs) ? attempt.ttftMs : null,
+            reasoningProgress: typeof attempt.reasoningProgress === 'boolean' ? attempt.reasoningProgress : null,
+            noContentReason: sanitizeDiagnosticCode(attempt.noContentReason),
+            noContentRetryResult: sanitizeDiagnosticCode(attempt.noContentRetryResult),
+            replayDisabled: typeof attempt.replayDisabled === 'boolean' ? attempt.replayDisabled : null,
             httpStatus: Number.isFinite(Number(attempt.httpStatus)) ? Number(attempt.httpStatus) : null,
             errorCode: sanitizeDiagnosticCode(attempt.errorCode),
             errorType: sanitizeDiagnosticCode(attempt.errorType),
@@ -344,7 +349,7 @@ export function buildRequestAuditEvent(context = {}) {
             upstreamResponseModel,
             modelMismatch: Boolean(upstreamResponseModel && outboundModel && upstreamResponseModel !== outboundModel),
             billingModel,
-            stream: Boolean(context.isStream)
+            stream: typeof context.isStream === 'boolean' ? context.isStream : null
         },
         network: {
             clientIp: context.clientIp || null,

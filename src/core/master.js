@@ -25,6 +25,7 @@ import {
     restartAfterGracefulStop
 } from './master-worker-lifecycle.js';
 import { startMultiWorkerRuntime } from '../runtime/multi-worker-runtime.js';
+import { usageProjectionChildEnvironment } from '../runtime/usage-projection-authority.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,7 +96,7 @@ function startWorker() {
     workerProcess = fork(config.workerScript, config.args, {
         stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
         env: {
-            ...process.env,
+            ...usageProjectionChildEnvironment(process.env),
             IS_WORKER_PROCESS: 'true'
         }
     });

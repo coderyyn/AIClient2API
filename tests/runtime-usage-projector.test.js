@@ -10,8 +10,8 @@ test('advances successful projections while retrying only the failed projection'
     const failed = [];
     const store = {
         listPendingProjections: jest.fn().mockResolvedValueOnce(pending).mockResolvedValueOnce([]),
-        completeProjections: jest.fn(items => completed.push(...items.map(item => item.projectionName))),
-        failProjections: jest.fn(items => failed.push(...items.map(item => item.projectionName)))
+        completeProjections: jest.fn(async items => completed.push(...items.map(item => item.projectionName))),
+        failProjections: jest.fn(async items => failed.push(...items.map(item => item.projectionName)))
     };
     const executeProjection = jest.fn(async (projectionName) => {
         if (projectionName === 'model-usage-stats') throw new Error('model projection unavailable');
@@ -109,7 +109,9 @@ test('groups a ledger batch by projection before committing checkpoints', async 
 
     expect(result).toEqual({ count: 4, failures: 0 });
     expect(executeProjectionBatch).toHaveBeenCalledTimes(3);
-    expect(executeProjectionBatch).toHaveBeenCalledWith('api-potluck', [pending[0], pending[2]]);
+    expect(executeProjectionBatch).toHaveBeenCalledWith('api-potluck', [pending[0], pending[2]], {
+        signal: expect.any(AbortSignal)
+    });
     expect(store.completeProjections).toHaveBeenCalledWith(expect.arrayContaining(pending));
     expect(store.completeProjections.mock.calls[0][0]).toHaveLength(pending.length);
     expect(store.failProjections).not.toHaveBeenCalled();
@@ -176,12 +178,21 @@ test('refreshes projection health during a long-running drain without snapshot s
 });
 
 test('shutdown drain stops at its timeout instead of waiting forever', async () => {
+    let releasePending;
+    const pending = new Promise(resolve => { releasePending = resolve; });
     const store = {
-        listPendingProjections: jest.fn(async () => new Promise(() => {})),
+        listPendingProjections: jest.fn(() => pending),
         completeProjections: jest.fn(),
         failProjections: jest.fn()
     };
     const projector = new RuntimeUsageProjector({ store, executeProjection: jest.fn(), drainTimeoutMs: 25 });
 
-    await expect(projector.drain({ timeoutMs: 25 })).rejects.toThrow('timed out');
+    try {
+        await expect(projector.drain({ timeoutMs: 25 })).rejects.toThrow('timed out');
+    } finally {
+        const task = projector.drainTask;
+        releasePending([]);
+        await Promise.allSettled([task]);
+        await projector.close({ drain: false });
+    }
 });
