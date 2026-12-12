@@ -32,10 +32,10 @@ const metadataFrames=()=>[
  {type:'codex.response.metadata',headers:{'openai-model':model,'x-models-etag':'synthetic'}},
  {type:'responsesapi.websocket_timing',timing_metrics:{synthetic_ms:1}}];
 const overload=()=>({type:'response.failed',sequence_number:3,response:{id:'synthetic',object:'response',created_at:1700000000,status:'failed',
- background:false,incomplete_details:null,user:null,metadata:{},usage:null,model,tools:[],tool_choice:'auto',parallel_tool_calls:true,
+ background:false,incomplete_details:null,user:null,metadata:{},usage:null,output:[],model,tools:[],tool_choice:'auto',parallel_tool_calls:true,
  previous_response_id:null,max_output_tokens:null,max_tool_calls:null,text:{format:{type:'text'}},reasoning:{effort:'high',summary:'auto'},
  store:false,temperature:1,top_p:1,truncation:'disabled',
- error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
+ error:{code:'server_is_overloaded',type:'service_unavailable_error',param:null,message:'synthetic overload',headers:{'retry-after':'1','retry-after-ms':'1000'}}}});
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){for(let i=0;i<200;i++){if(predicate())return;await sleep(5);}throw new Error('condition did not settle');}
 
@@ -81,6 +81,23 @@ beforeEach(()=>{mockHooks.length=0;jest.clearAllMocks();});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
 
+test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirror keeps account, model and channel boundaries',async path=>{
+ const f=await fixture({upstream:(wire,n)=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  const failed=overload();
+  wire.res.end(n===1?[{type:'response.created',response:{id:'synthetic',model,status:'in_progress',output:[]}},
+   {type:'error',sequence_number:2,error:{...failed.response.error}},failed].map(frame).join(''):frame(completed()));
+ }});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try {
+  const res=await post(f,path,source(path));expect(res.status).toBe(200);await res.text();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);expect(f.wires.map(w=>w.body.model)).toEqual([model,model]);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({noContentReplaySafety:'pre_output_overload',replayDisabled:false});
+ } finally {await f.close();}
+});
+
 test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s official metadata then overload selects a different account at most twice and bills only delivered success',async path=>{
  for(const secondFails of [false,true]){
   const f=await fixture({upstream:(wire,n)=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(metadataFrames().map(frame).join('')+frame(n===1||secondFails?overload():completed()));}});
@@ -99,7 +116,7 @@ test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s official metadata t
  }
 });
 
-test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown-field','tool','text','disabled'])(
+test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown-field','tool','text','disabled','no-more','mirror-conflict','mirror-third'])(
  'HTTP explicit overload boundary %s keeps one send and original 503',async boundary=>{
  const f=await fixture({entry:store=>{
   if(boundary==='deadline')store.providerQueueDeadlineAt=Date.now()-1;
@@ -109,7 +126,12 @@ test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown
   const extra=boundary==='unknown'?{type:'future_event'}:boundary==='unknown-field'?{type:'codex.rate_limits',future:'synthetic'}:
    boundary==='tool'?{type:'response.output_item.added',item:{id:'t',type:'function_call',name:'synthetic',arguments:'{}'}}:
    boundary==='text'?{type:'response.output_text.delta',item_id:'m',delta:'synthetic'}:null;
-  wire.res.end(metadataFrames().map(frame).join('')+(extra?frame(extra):'')+frame(overload()));
+  const failed=overload(),first={type:'error',sequence_number:2,error:{...failed.response.error,headers:{...failed.response.error.headers}}};
+  if(boundary==='no-more')first.error.headers['x-retry-metadata']='NO_MORE_RETRY';
+  if(boundary==='mirror-conflict')first.error.message='synthetic different first';
+  const terminalFrames=['no-more','mirror-conflict','mirror-third'].includes(boundary)
+   ?[first,failed,...(boundary==='mirror-third'?[failed]:[])]:[failed];
+  wire.res.end(metadataFrames().map(frame).join('')+(extra?frame(extra):'')+terminalFrames.map(frame).join(''));
  }});
  f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:boundary==='disabled'?0:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0,
   ...(boundary==='attempt-cap'?{MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:1}:{}),...(boundary==='budget'?{CODEX_NO_CONTENT_TIMEOUT_MS:45000}:{})}));
@@ -119,8 +141,15 @@ test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown
   const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(503);await response.text();
   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
   expect(f.wires).toHaveLength(1);expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
-  if(['attempt-cap','budget','unknown','unknown-field','tool','text','disabled'].includes(boundary))expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
-  if(!['unknown','unknown-field','tool','text'].includes(boundary))expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
+  if(['attempt-cap','budget','unknown','unknown-field','tool','text','disabled','no-more','mirror-conflict','mirror-third'].includes(boundary))expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  if(['no-more','mirror-conflict','mirror-third'].includes(boundary)){
+   // Existing degraded path emits the request-context hook on an unsafe failure;
+   // it must not emit the successful native response/usage hook or mark success.
+   expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);
+   expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(0);
+   expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['error']);
+   expect(f.manager.markProviderRequestSucceeded).not.toHaveBeenCalled();
+  }else if(!['unknown','unknown-field','tool','text'].includes(boundary))expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
  }finally{await f.close();}
 });
 

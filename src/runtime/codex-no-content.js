@@ -1,5 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import requestContext from '../utils/context.js';
+import logger from '../utils/logger.js';
 import { REQUEST_ROUTING_MODE } from './request-abort.js';
 
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
@@ -54,21 +55,86 @@ function isBoundedMetadata(event) {
         && ['metadata', 'rate_limits', 'credits', 'timing_metrics'].every(key => event[key] == null
             || (typeof event[key] === 'object' && !Array.isArray(event[key])));
 }
-function isExplicitPreOutputOverload(event) {
-    if (!['error', 'response.failed'].includes(event.type)
-        || !onlyFields(event, ['type', 'sequence_number', 'response', 'error', 'headers', 'safety_buffering'])
-        || !knownBuffering(event.safety_buffering) || !isHeaderMap(event.headers)) return false;
-    const response = event.response;
-    if (response !== undefined && (!onlyFields(response, ['id', 'object', 'model', 'status', 'created_at', 'output', 'error', 'usage', 'headers',
+// Scalar/null subset of the official openai-node Response schema. Stateful
+// conversation/prompt objects and SDK output_text content are never replayable.
+const terminalResponseFields = ['id', 'object', 'model', 'status', 'created_at', 'output', 'output_text', 'conversation', 'prompt', 'error', 'usage', 'headers',
         'background', 'completed_at', 'incomplete_details', 'instructions', 'max_output_tokens', 'max_tool_calls',
         'metadata', 'parallel_tool_calls', 'previous_response_id', 'prompt_cache_key', 'prompt_cache_retention',
         'reasoning', 'safety_identifier', 'service_tier', 'store', 'temperature', 'text', 'tool_choice', 'tools',
-        'top_logprobs', 'top_p', 'truncation', 'user'])
-        || !isHeaderMap(response.headers) || (response.status !== undefined && response.status !== 'failed')
-        || (response.output !== undefined && (!Array.isArray(response.output) || response.output.length)))) return false;
-    const error = response?.error || event.error;
-    return onlyFields(error, ['code', 'type', 'message', 'param']) && error.code === 'server_is_overloaded'
-        && (response?.usage?.output_tokens === undefined || response.usage.output_tokens === 0);
+        'top_logprobs', 'top_p', 'truncation', 'user'];
+const nullableString = value => value == null || typeof value === 'string';
+const nonnegative = value => value == null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+// These are shape hints, never retry instructions. Unknown/veto headers fail closed.
+function knownRetryHints(headers) {
+    return headers === undefined || (onlyFields(headers, ['retry-after', 'retry-after-ms'])
+        && Object.values(headers).every(v => typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v))));
+}
+function sameError(a, b) {
+    return !!a && !!b && ['code', 'type', 'message', 'param'].every(k => a[k] === b[k])
+        && ['retry-after', 'retry-after-ms'].every(k => a.headers?.[k] === b.headers?.[k]);
+}
+function knownOverloadError(error) {
+    return onlyFields(error, ['code', 'type', 'message', 'param', 'headers'])
+        && error.code === 'server_is_overloaded'
+        && (error.type === undefined || ['service_unavailable_error', 'server_error'].includes(error.type))
+        && (error.message === undefined || (typeof error.message === 'string' && !/NO_MORE_RETRY/i.test(error.message)))
+        && error.param == null && knownRetryHints(error.headers);
+}
+function knownFailedResponse(r) {
+    if (!onlyFields(r, terminalResponseFields)) return 'response_field';
+    if (!knownRetryHints(r.headers)) return 'headers';
+    if (r.output !== undefined && (!Array.isArray(r.output) || r.output.length)) return 'output_usage';
+    if (r.output_text !== undefined && r.output_text !== '') return 'output_usage';
+    if (r.usage != null && (!onlyFields(r.usage, ['input_tokens', 'output_tokens', 'total_tokens', 'input_tokens_details', 'output_tokens_details'])
+        || !['input_tokens', 'total_tokens'].every(k => nonnegative(r.usage[k]))
+        || (r.usage.output_tokens !== undefined && r.usage.output_tokens !== 0)
+        || (r.usage.input_tokens_details != null && (!onlyFields(r.usage.input_tokens_details, ['cached_tokens']) || !nonnegative(r.usage.input_tokens_details.cached_tokens)))
+        || (r.usage.output_tokens_details != null && (!onlyFields(r.usage.output_tokens_details, ['reasoning_tokens'])
+            || (r.usage.output_tokens_details.reasoning_tokens !== undefined && r.usage.output_tokens_details.reasoning_tokens !== 0))))) return 'output_usage';
+    if (!['id', 'model'].every(k => r[k] === undefined || typeof r[k] === 'string')
+        || (r.object !== undefined && r.object !== 'response') || (r.status !== undefined && r.status !== 'failed')) return 'identity_conflict';
+    if (!['created_at', 'completed_at', 'max_output_tokens', 'max_tool_calls', 'temperature', 'top_logprobs', 'top_p'].every(k => nonnegative(r[k]))
+        || !['instructions', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'service_tier', 'user'].every(k => nullableString(r[k]))
+        || !['background', 'store'].every(k => r[k] == null || r[k] === false)
+        || (r.parallel_tool_calls != null && typeof r.parallel_tool_calls !== 'boolean')
+        || r.previous_response_id != null || r.incomplete_details != null || r.conversation != null || r.prompt != null
+        || (r.tools !== undefined && (!Array.isArray(r.tools) || r.tools.length))
+        || (r.tool_choice != null && !['auto', 'none'].includes(r.tool_choice))
+        || (r.truncation != null && !['auto', 'disabled'].includes(r.truncation))
+        || (r.metadata != null && (!onlyFields(r.metadata, Object.keys(r.metadata)) || !Object.values(r.metadata).every(v => typeof v === 'string')))
+        || (r.reasoning != null && (!onlyFields(r.reasoning, ['effort', 'summary', 'generate_summary'])
+            || (r.reasoning.effort != null && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(r.reasoning.effort))
+            || !['summary', 'generate_summary'].every(k => r.reasoning[k] == null || ['auto', 'concise', 'detailed'].includes(r.reasoning[k]))))
+        || (r.text != null && (!onlyFields(r.text, ['format', 'verbosity'])
+            || (r.text.verbosity != null && !['low', 'medium', 'high'].includes(r.text.verbosity))
+            || (r.text.format != null && (!onlyFields(r.text.format, ['type']) || r.text.format.type !== 'text'))))) return 'response_field';
+    return null;
+}
+function preOutputOverloadFailure(event) {
+    if (!['error', 'response.failed'].includes(event.type)
+        || !onlyFields(event, ['type', 'sequence_number', 'response', 'error', 'headers', 'safety_buffering'])
+        || (event.sequence_number !== undefined && (!Number.isSafeInteger(event.sequence_number) || event.sequence_number < 0))
+        || !knownBuffering(event.safety_buffering)) return 'top_level_field';
+    if (!knownRetryHints(event.headers)) return 'headers';
+    if (event.response !== undefined) {
+        const failure = knownFailedResponse(event.response);
+        if (failure) return failure;
+    }
+    // Match the adapter's first-frame precedence; never let a later nested error replace it.
+    const errors = [event.error, event.response?.error].filter(e => e !== undefined);
+    if (!errors.length || errors.some(e => !knownOverloadError(e))) return errors.some(e => e?.headers !== undefined && !knownRetryHints(e.headers)) ? 'headers' : 'error';
+    if (errors.length === 2 && !sameError(errors[0], errors[1])) return 'identity_conflict';
+    if (event.type === 'error' && !event.error) return 'error';
+    return null;
+}
+// Fixed categories only, globally bounded to one message per 10s per process.
+// Keep the existing noContentReplaySafety contract and storage unchanged.
+let terminalDiagnosticAt = -Infinity;
+function terminalDiagnostic(reason) {
+    const now = performance.now();
+    if (now - terminalDiagnosticAt < 10000) return;
+    terminalDiagnosticAt = now;
+    logger.warn(`[Codex] No-content terminal safety: ${reason}`);
 }
 // Only this HTTP-side inspection may distinguish client intent from Codex's
 // internal SSE transport. Never accept a serializable flag from the body.
@@ -196,6 +262,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     let timer, stream, response, timedOut = false, httpError = false, text = '', pending = '';
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
+    let firstFailure = null, failureCount = 0;
+    const identity = {};
+    const terminalUnsafe = reason => { disableReplay('unknown_terminal_field'); terminalDiagnostic(reason); };
     const disarm = () => clearTimeout(timer);
     const disableReplay = reason => { unsafe = true; unsafeReason ||= reason; disarm(); };
     const effective = () => {
@@ -234,13 +303,32 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         else if (['response.output_item.added', 'response.output_item.done'].includes(type)) inspectItem(event.item);
         else if (['response.content_part.added', 'response.content_part.done'].includes(type)) inspectPart(event.part);
         else if (['response.created', 'response.in_progress', 'response.queued', 'response.completed', 'response.failed', 'response.incomplete', 'error'].includes(type)) {
-            (event.response?.output || []).forEach(inspectItem);
-            if (type === 'response.completed') terminal = true;
+            if (failedTerminal && ['response.created', 'response.in_progress', 'response.queued'].includes(type)) terminalUnsafe('duplicate_conflict');
+            if (Array.isArray(event.response?.output)) event.response.output.forEach(inspectItem);
+            else if (event.response?.output !== undefined && event.response.output !== null) terminalUnsafe('output_usage');
+            for (const key of ['id', 'model']) {
+                const value = event.response?.[key];
+                if (value !== undefined) {
+                    if (typeof value !== 'string' || (identity[key] !== undefined && identity[key] !== value)) terminalUnsafe('identity_conflict');
+                    identity[key] = value;
+                }
+            }
+            if (type === 'response.completed') {
+                if (failedTerminal) terminalUnsafe('duplicate_conflict');
+                terminal = true;
+            }
             if (['response.failed','response.incomplete','error'].includes(type)) {
-                if (failedTerminal || terminal) disableReplay('unknown_terminal_field');
+                const failure = preOutputOverloadFailure(event);
+                const currentError = type === 'error' ? event.error : event.response?.error || event.error;
+                const mirrored = failureCount === 1 && firstFailure?.type === 'error' && type === 'response.failed'
+                    && !failure && sameError(firstFailure.error, currentError)
+                    && (firstFailure.sequence === undefined || event.sequence_number === undefined || event.sequence_number > firstFailure.sequence);
+                if (terminal || (failedTerminal && !mirrored)) terminalUnsafe('duplicate_conflict');
+                failureCount++;
                 failedTerminal = true;
-                explicitOverload = isExplicitPreOutputOverload(event);
-                if (!explicitOverload && (event.response?.error || event.error)?.code === 'server_is_overloaded') disableReplay('unknown_terminal_field');
+                explicitOverload = !failure && (!firstFailure || mirrored);
+                if (failure && (event.response?.error?.code === 'server_is_overloaded' || event.error?.code === 'server_is_overloaded')) terminalUnsafe(failure);
+                firstFailure ||= { type, error: currentError, sequence: event.sequence_number };
             }
         } else { disableReplay('unknown_event'); }
     };

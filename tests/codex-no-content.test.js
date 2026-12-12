@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { jest } from '@jest/globals';
 import axios from 'axios';
+import logger from '../src/utils/logger.js';
 import { getPluginManager } from '../src/core/plugin-manager.js';
 import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.js';
 import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
@@ -28,6 +29,89 @@ const text=()=>completed([{type:'message',role:'assistant',content:[{type:'outpu
 const response=(events)=>({status:200,data:Readable.from(events.map(frame))});
 const overload=()=>({type:'response.failed',response:{status:'failed',output:[],error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
 afterEach(()=>{services.splice(0).forEach(s=>s.stopCacheCleanup());axios.request.mockReset();getCodexNoContentAlternative.mockReset();mockExecuteHook.mockReset();});
+
+const hintedError=()=>({code:'server_is_overloaded',type:'service_unavailable_error',param:null,message:'synthetic overload',headers:{'retry-after':'1','retry-after-ms':'1000'}});
+const hintedFailure=()=>({type:'response.failed',response:{id:'synthetic',model:'gpt-6-sol',status:'failed',output:[],usage:{output_tokens:0},error:hintedError()}});
+test.each(['single','error','mirror'])('numeric terminal retry hints permit only known %s overload shape',async kind=>{
+ const policy={startedAt:performance.now(),timeoutMs:100,sends:0},attempt={};
+ const events=kind==='single'?[hintedFailure()]:kind==='error'?[{type:'error',error:hintedError()}]:[{type:'error',error:hintedError()},hintedFailure()];
+ await readObservedCodexResponse(async()=>response(events),{},policy,attempt);
+ expect(policy.preOutputOverload).toBe(true);expect(attempt).toMatchObject({replayDisabled:false,noContentReplaySafety:'pre_output_overload'});
+});
+
+test.each([
+ ['reverse', p=>p.reverse()], ['third', p=>[...p,p[1]]], ['duplicate-error', p=>[p[0],p[0]]],
+ ['duplicate-failed',p=>[p[1],p[1]]], ['completed-after',p=>[...p,completed([])]],
+ ['message-conflict',p=>{p[1].response.error.message='different synthetic';return p;}],
+ ['identity-conflict',p=>{p[0].response={id:'other'};return p;}],
+ ['dual-error-conflict',p=>{p[1].error={...hintedError(),code:'insufficient_quota'};return p;}],
+ ['tool-error-type',p=>{p[0].error.type='function_call';return p;}],
+ ['tool-error-param',p=>{p[0].error.param='function_call';return p;}],
+ ['tool-error-message',p=>{p[0].error.message={type:'function_call'};return p;}],
+ ['error-extra',p=>{p[0].error.tool_calls=[];return p;}],
+ ['header-tool',p=>{p[0].error.headers['retry-after']={type:'function_call'};return p;}],
+ ['header-array',p=>{p[0].error.headers['retry-after']=['1'];return p;}],
+ ['header-number',p=>{p[0].error.headers['retry-after']=1;return p;}],
+ ['header-negative',p=>{p[0].error.headers['retry-after']='-1';return p;}],
+ ['no-more',p=>{p[0].error.headers['x-retry-metadata']='NO_MORE_RETRY';return p;}],
+ ['top-veto',p=>{p[0].headers={'x-should-retry':'false'};return p;}],
+ ['response-veto',p=>{p[1].response.headers={'x-retry-metadata':'NO_MORE_RETRY'};return p;}],
+ ['message-veto',p=>{p[0].error.message='synthetic NO_MORE_RETRY';return p;}],
+ ['null-output',p=>{p[1].response.output=null;return p;}],
+ ['tokens',p=>{p[1].response.usage.output_tokens=1;return p;}],
+ ['unknown-usage',p=>{p[1].response.usage.future={type:'function_call'};return p;}],
+ ['tool-tools',p=>{p[1].response.tools=[{type:'function'}];return p;}],
+ ['tool-choice',p=>{p[1].response.tool_choice={type:'function',name:'synthetic'};return p;}],
+ ['tool-metadata',p=>{p[1].response.metadata={nested:{type:'function_call'}};return p;}],
+ ['tool-text',p=>{p[1].response.text={format:{type:'text',tool_calls:[]}};return p;}],
+ ['tool-reasoning',p=>{p[1].response.reasoning={effort:{type:'function_call'}};return p;}],
+ ['unknown-top',p=>{p[0].future={type:'function_call'};return p;}],
+ ['unknown-response',p=>{p[1].response.future={type:'function_call'};return p;}],
+ ['missing-first-error',p=>{delete p[0].error;return p;}],
+ ['first-quota',p=>{p[0].error.code='insufficient_quota';return p;}],
+ ['sequence-conflict',p=>{p[0].sequence_number=3;p[1].sequence_number=2;return p;}],
+ ['created-after',p=>[...p,{type:'response.created',response:{id:'synthetic',output:[]}}]],
+ ['conversation',p=>{p[1].response.conversation={id:'synthetic'};return p;}],
+ ['prompt-tool',p=>{p[1].response.prompt={variables:{nested:{type:'function_call'}}};return p;}],
+ ['output-text',p=>{p[1].response.output_text='synthetic';return p;}],
+ ['visible',p=>[{type:'response.output_text.delta',delta:'synthetic'},...p]],
+ ['tool-event',p=>[{type:'response.output_item.added',item:{type:'function_call'}},...p]],
+])('terminal mirror rejects %s without replay or payload diagnostics',async(_name,mutate)=>{
+ const policy={startedAt:performance.now(),timeoutMs:100,sends:0},attempt={};
+ const events=mutate([{type:'error',error:hintedError()},hintedFailure()]);
+ await readObservedCodexResponse(async()=>response(events),{},policy,attempt);
+ expect(policy.preOutputOverload).toBe(false);
+ expect(attempt.replayDisabled||policy.hasContent).toBe(true);
+ expect(attempt).not.toHaveProperty('headers');expect(attempt).not.toHaveProperty('error');
+});
+
+test('adapter preserves first error semantics when later failed mirror conflicts',async()=>{
+ const s=service(),first=hintedError();first.code='insufficient_quota';first.message='synthetic first quota';
+ expect(()=>s.parseNonStreamResponse(frame({type:'error',error:first})+frame(hintedFailure()),{redactError:true})).toThrow('synthetic first quota');
+});
+
+test('official failed response scalar/null subset remains safe',async()=>{
+ const end=hintedFailure();Object.assign(end.response,{conversation:null,prompt:null,output_text:'',completed_at:null,store:false,
+  instructions:null,metadata:{synthetic:'fixture'},reasoning:{effort:'high',summary:null},text:{format:{type:'text'},verbosity:'medium'}});
+ const policy={startedAt:performance.now(),timeoutMs:100,sends:0};
+ await readObservedCodexResponse(async()=>response([end]),{},policy,{});expect(policy.preOutputOverload).toBe(true);
+});
+
+test('terminal diagnostics contain fixed reasons and are rate bounded',async()=>{
+ const clock=jest.spyOn(performance,'now').mockReturnValue(1000000000);
+ const run=async()=>{
+  const end=hintedFailure();end.response.future={type:'function_call'};
+  await readObservedCodexResponse(async()=>response([end]),{},{startedAt:performance.now(),timeoutMs:100,sends:0},{});
+ };
+ try {
+  const before=logger.warn.mock.calls.filter(([m])=>m.startsWith('[Codex] No-content terminal safety:')).length;
+  await run();await run();
+  expect(logger.warn.mock.calls.filter(([m])=>m.startsWith('[Codex] No-content terminal safety:')).slice(before)).toEqual([
+   ['[Codex] No-content terminal safety: response_field']]);
+  clock.mockReturnValue(1000010001);await run();
+  expect(logger.warn.mock.calls.filter(([m])=>m.startsWith('[Codex] No-content terminal safety:')).slice(before)).toHaveLength(2);
+ } finally {clock.mockRestore();}
+});
 
 test.each(['codex.rate_limits','response.metadata','codex.response.metadata','keepalive'])('known bounded %s prelude permits explicit overload alternative selection',async type=>{
  const body={input:'synthetic'};

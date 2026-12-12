@@ -13,3 +13,13 @@
 请求审计显式记录 TTFT、reasoning 进展、无内容原因、是否禁用重放及换号结果，不新增 prompt/输出/凭据日志。已知失败 usage 进入现有 attempt 合并链路；成功尝试决定业务计费，每次已知 usage 保留账号归属，未知 usage 不补零。
 
 账号的 `retryPolicy=strict` 继续优先执行既有严格决策表：无内容与无内容超时不跨号重放。观察器关闭重放后，额度/过载分类仍保留冷却信息，但不能重新打开重放。即时换号同时检查请求的共享总尝试上限与客户端首字节边界。
+
+预输出过载仅识别明确 `code=server_is_overloaded` 的 `error.error` 或 `response.failed.response.error`（保留原顶层 error 兼容），输出必须缺省或为 `[]`，输出 token 缺省或为 0。error 中只承认已知标量及 `headers` 内 `retry-after`、`retry-after-ms` 的非负数字字符串；这些提示只用于证明载荷形状，不改变重试次数、等待时间、状态或严格策略。终态中的未知头、否决头、`NO_MORE_RETRY`、工具字段/值及未知嵌套均关闭重放。
+
+仅容许一次 `error → response.failed` 相同过载镜像对；两帧错误语义及已提供的响应身份必须一致，已提供的序号必须递增。反向、第三条、任意重复终态、顶层/嵌套错误冲突、失败后 completed 或重新 created 均关闭重放。聚合器仍由第一帧抛出原错误，观察器不以后帧覆盖其语义。完整失败 response 按字段及嵌套类型校验；官方 schema 的 `conversation`、`prompt` 仅承认空值，`output_text` 仅承认空字符串；`output:null` 不被视作空输出。
+
+最小诊断保持现有 `noContentReplaySafety` 契约：终态拒绝仍为 `unknown_terminal_field`。服务端只额外输出固定原因 `top_level_field`、`response_field`、`error`、`headers`、`identity_conflict`、`duplicate_conflict`、`output_usage`，每进程每 10 秒最多一条；不输出任意上游键值、请求头、ID 或原文。
+
+保留的退化行为：`replayDisabled=true` 的不安全终态失败仍沿用 common 层的 `onContentGenerated` 上下文钩子路径；本轮未改变该钩子或插件结算行为，不能把它等同于成功响应。HTTP 反例验证原 503、单次发送、error attempt、无 `onUnaryResponse`、无账号成功标记；没有验证真实插件结算结果。
+
+证据边界：本轮生产脱敏计数的 35 个 error 子对象均包含 code/type/message/param 及两种字符串 retry hints，但未保留原始外层，不能据此声称生产双帧或完整外层已获实证。协议参考：[官方 Codex rust-v0.177.3 retry_after.rs](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/retry_after.rs)（error.headers 与两种嵌套）、[公开 issue 53594](https://github.com/openai/codex/issues/53594)（error 后跟 response.failed，同时说明 NO_MORE_RETRY 必须否决）；response 标量/空值参考 [openai-node Response schema](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts)。本地测试仅使用自造载荷及 HTTP loopback，不是生产账号恢复验收。
