@@ -134,11 +134,11 @@ test('exported rejects even dirty zero; old writes mark dirty and dropped trigge
     assert.equal(inspectUsageProjectionExport(db).schemaIntact, false);
 });
 
-test('manifest and baseline are whitelisted; canonical hash ignores object order', () => {
+test('manifest rejects unknown fields; baseline is whitelisted and canonical hash ignores object order', () => {
     const input = evidence(); input.secret = 'synthetic-secret'; input.samples[0].cookie = 'synthetic-cookie';
-    const manifest = prepareUsageProjectionManifest(input);
-    assert.ok(!JSON.stringify(manifest).includes('synthetic-secret'));
-    assert.ok(!JSON.stringify(manifest).includes('synthetic-cookie'));
+    assert.throws(() => prepareUsageProjectionManifest(input), requiresMigration);
+    delete input.secret;
+    assert.throws(() => prepareUsageProjectionManifest(input), requiresMigration);
     const baseline = usageCounterBaseline({ 'synthetic-key': { totalTokens: 3, name: 'synthetic-private', secret: 'synthetic-secret' } });
     assert.deepEqual(Object.values(baseline), [{ totalTokens: 3 }]);
     assert.ok(!JSON.stringify(baseline).includes('synthetic-key'));

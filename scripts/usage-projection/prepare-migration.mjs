@@ -33,7 +33,7 @@ export function migrationCommand(argv) {
     const [command, ...rest] = argv;
     const options = {};
     for (let i = 0; i < rest.length; i += 2) {
-        if (!/^--[a-z]+$/.test(rest[i]) || !rest[i + 1]) throw new Error('Expected --name value');
+        if (!/^--(db|keys|evidence|manifest|out|approval|approvalhash)$/.test(rest[i]) || !rest[i + 1] || options[rest[i].slice(2)]) throw new Error('Expected unique --name value');
         options[rest[i].slice(2)] = rest[i + 1];
     }
     if (!['baseline', 'prepare', 'import', 'inspect'].includes(command) || !options.db) {
@@ -46,19 +46,22 @@ export function migrationCommand(argv) {
         if (!options.keys) throw new Error('--keys required');
         const baseline = inputBaseline(db, path.resolve(options.keys));
         if (command === 'baseline') return { baselineHash: baseline.hash, hasLegacyState: baseline.hasLegacyState };
+        const sourceAuthority = options.approval && options.approvalhash ? {
+            approval: JSON.parse(readFileSync(path.resolve(options.approval), 'utf8')), approvalHash: options.approvalhash
+        } : {};
         if (command === 'prepare') {
             if (!options.evidence || !options.out) throw new Error('--evidence and --out required');
-            const manifest = prepareUsageProjectionManifest(JSON.parse(readFileSync(options.evidence, 'utf8')));
+            const manifest = prepareUsageProjectionManifest(JSON.parse(readFileSync(options.evidence, 'utf8')), sourceAuthority);
             if (manifest.baselineHash !== baseline.hash) throw new Error('Evidence baseline differs from current committed input');
             writeFileSync(path.resolve(options.out), `${JSON.stringify(manifest, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
             return { prepared: true, manifestHash: usageProjectionDigest(manifest), producerEpoch: manifest.producerEpoch };
         }
         if (!options.manifest) throw new Error('--manifest required');
-        const manifest = prepareUsageProjectionManifest(JSON.parse(readFileSync(options.manifest, 'utf8')));
+        const manifest = prepareUsageProjectionManifest(JSON.parse(readFileSync(options.manifest, 'utf8')), sourceAuthority);
         const result = initializeUsageProjectionCompatibility(db, {
             producerEpoch: manifest.producerEpoch, manifest, baselineHash: baseline.hash,
             baseline: baseline.values,
-            hasLegacyState: baseline.hasLegacyState
+            hasLegacyState: baseline.hasLegacyState, sourceAuthority
         });
         return { imported: true, manifestHash: result.manifest_hash, producerEpoch: result.producer_epoch };
     } finally { db.close(); }

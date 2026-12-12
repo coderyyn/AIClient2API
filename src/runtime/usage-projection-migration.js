@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { strictFields, validateUsageSourceScope } from './usage-source-scope.js';
 
 const COMPAT_TABLE = 'usage_projection_compat';
 const LEGACY_TABLES = [
@@ -60,14 +61,19 @@ function validDate(value) {
     return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
 
-/** Whitelist-only manifest. Evidence is supplied by an offline operator, not inferred from health. */
-export function prepareUsageProjectionManifest(input) {
+/** Strict versioned evidence. V2 requires an independently reviewed offline approval anchor. */
+export function prepareUsageProjectionManifest(input, authority = {}) {
+    strictFields(input, ['version', 'kind', 'producerEpoch', 'previousEpoch', 'cutoff', 'baselineHash', 'sourceFence', 'samples', 'sourceApproval', 'sourceApprovalHash'], 'manifest');
+    const version = input.version === undefined ? 1 : input.version;
+    if (![1, 2].includes(version) || (input.kind !== undefined && input.kind !== 'drained-epoch-fence')) throw migrationError('unsupported manifest schema');
+    if (version === 1 && (input.sourceApproval !== undefined || input.sourceApprovalHash !== undefined)) throw migrationError('v1 cannot contain quarantine');
     if (!input || !EPOCH.test(input.producerEpoch || '') || !EPOCH.test(input.previousEpoch || '')
         || input.producerEpoch === input.previousEpoch || !validDate(input.cutoff)
         || !DIGEST.test(input.baselineHash || '')) {
         throw migrationError('invalid epoch, cutoff or baseline digest');
     }
     const fence = input.sourceFence;
+    strictFields(fence, ['streamHash', 'spoolHash', 'bridgeHash', 'admissionStopped', 'oldProducersStopped', ...(version === 2 ? ['scope'] : [])], 'source fence');
     if (!fence || !DIGEST.test(fence.streamHash || '') || !DIGEST.test(fence.spoolHash || '')
         || !DIGEST.test(fence.bridgeHash || '') || fence.admissionStopped !== true
         || fence.oldProducersStopped !== true) {
@@ -78,27 +84,39 @@ export function prepareUsageProjectionManifest(input) {
     }
     let previousAt = -Infinity;
     const samples = input.samples.map(sample => {
+        strictFields(sample, ['at', 'writerStopped', 'flushComplete', 'baselineHash', ...ZERO_FIELDS,
+            ...(version === 2 ? ['managedPending', 'quarantinedPending'] : [])], 'drain sample');
         if (!validDate(sample.at) || Date.parse(sample.at) <= previousAt
             || Date.parse(sample.at) > Date.parse(input.cutoff)
             || sample.writerStopped !== true || sample.flushComplete !== true
             || sample.baselineHash !== input.baselineHash
-            || ZERO_FIELDS.some(field => sample[field] !== 0)) {
+            || ZERO_FIELDS.filter(field => version === 1 || field !== 'redisPending').some(field => sample[field] !== 0)
+            || (version === 2 && sample.managedPending !== 0)) {
             throw migrationError('fence not drained, flushed, stopped or stable');
         }
         previousAt = Date.parse(sample.at);
         return {
             at: sample.at, writerStopped: true, flushComplete: true,
             baselineHash: sample.baselineHash,
-            ...Object.fromEntries(ZERO_FIELDS.map(field => [field, 0]))
+            ...Object.fromEntries(ZERO_FIELDS.map(field => [field, sample[field]])),
+            ...(version === 2 ? { managedPending: sample.managedPending, quarantinedPending: sample.quarantinedPending } : {})
         };
     });
+    let scoped = {};
+    if (version === 2) {
+        const verified = validateUsageSourceScope(fence.scope, authority, input);
+        if ((input.sourceApproval !== undefined && usageProjectionDigest(input.sourceApproval) !== usageProjectionDigest(verified.approval))
+            || (input.sourceApprovalHash !== undefined && input.sourceApprovalHash !== verified.approvalHash)) throw migrationError('manifest approval differs from offline authority');
+        scoped = { sourceApproval: verified.approval, sourceApprovalHash: verified.approvalHash };
+    }
     return {
-        version: 1, kind: 'drained-epoch-fence', producerEpoch: input.producerEpoch,
+        version, kind: 'drained-epoch-fence', producerEpoch: input.producerEpoch,
         previousEpoch: input.previousEpoch, cutoff: input.cutoff, baselineHash: input.baselineHash,
         sourceFence: {
             streamHash: fence.streamHash, spoolHash: fence.spoolHash, bridgeHash: fence.bridgeHash,
-            admissionStopped: true, oldProducersStopped: true
-        }, samples
+            admissionStopped: true, oldProducersStopped: true,
+            ...(version === 2 ? { scope: fence.scope } : {})
+        }, samples, ...scoped
     };
 }
 
@@ -134,13 +152,18 @@ function assertLedgerDrained(db) {
 }
 
 /** Offline import only. This does not reconstruct historical request watermarks. */
-export function initializeUsageProjectionCompatibility(db, { producerEpoch, manifest = null, baselineHash, baseline = null, hasLegacyState = false }) {
+export function initializeUsageProjectionCompatibility(db, { producerEpoch, manifest = null, baselineHash, baseline = null, hasLegacyState = false, sourceAuthority = {} }) {
+    const accepted = manifest ? prepareUsageProjectionManifest(manifest, sourceAuthority) : null;
     const existing = readUsageProjectionCompatibility(db);
-    if (existing) return assertUsageProjectionCompatibility(db, producerEpoch || existing.producer_epoch);
+    if (existing) {
+        if (accepted && (usageProjectionDigest(accepted) !== existing.manifest_hash || accepted.baselineHash !== baselineHash)) {
+            throw migrationError('repeat import differs from persisted manifest or baseline');
+        }
+        return assertUsageProjectionCompatibility(db, producerEpoch || existing.producer_epoch);
+    }
     const legacy = hasLegacyState || [...LEGACY_TABLES, 'runtime_usage_event_dedupe', 'runtime_usage_events',
         'potluck_usage_counters', 'potluck_request_watermarks', 'potluck_quota_receipts'].some(table => tableExists(db, table)
         && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
-    const accepted = manifest ? prepareUsageProjectionManifest(manifest) : null;
     if (legacy && !accepted) throw migrationError('existing usage requires a drained epoch-fence manifest');
     // Only an explicit fresh initialization can generate an epoch. Ordinary
     // authority lookups never initialize, and existing metadata always wins.

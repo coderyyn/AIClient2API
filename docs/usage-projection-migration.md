@@ -25,7 +25,25 @@
 3. `prepare --db <DB> --keys <keys.json> --evidence <evidence.json> --out <manifest.json>`：只读 DB，校验后以独占创建方式写白名单 manifest，不覆盖已有文件。
 4. `import --db <DB> --keys <keys.json> --manifest <manifest.json>`：重新核对 baseline，检查 SQLite durable pending 为零，单事务建立 compatibility record 和 manifest 批准的 Key 计量白名单基准。工具只能核验提供的外部排空证据形状；操作者仍须独立核实真实来源。工具不启用插件或重建历史水位。已有 compatibility 的重复 import 不补写 counter；缺基准的既有 active 库必须单独制定受控迁移，禁止把当前 JSON 当作补基准来源。
 
-evidence 字段白名单：`producerEpoch`、`previousEpoch`、ISO `cutoff`、64 位 SHA256 `baselineHash`、`sourceFence`、`samples`。`sourceFence` 包含来源配置标识的 `streamHash`、`spoolHash`、`bridgeHash` 和 `admissionStopped=true`、`oldProducersStopped=true`。samples 包含上一段的数值、布尔字段和 ISO `at`、相同 `baselineHash`。所有样本时间必须不晚于 cutoff。额外输入字段被剔除，禁止把账号、密钥、Cookie、配置正文放进这些标识。
+v1 evidence 接受省略 `version` 或显式 `version=1`；所有层级拒绝未知字段，不再静默剔除。字段为 `producerEpoch`、`previousEpoch`、ISO `cutoff`、64 位 SHA256 `baselineHash`、`sourceFence`、`samples`，规范 manifest 额外包含 `kind=drained-epoch-fence`。`sourceFence` 包含来源配置标识的 `streamHash`、`spoolHash`、`bridgeHash` 和 `admissionStopped=true`、`oldProducersStopped=true`。samples 包含上一段的数值、布尔字段和 ISO `at`、相同 `baselineHash`。所有样本时间必须不晚于 cutoff。禁止把账号、密钥、Cookie、配置正文放进这些标识。v1 的 `redisPending=2` 仍拒绝，不能把 v2 隔离字段塞进 v1 绕过门禁。
+
+### v2 首迁移来源接管隔离
+
+这是一项明确审批的首迁移接管范围例外：managed 当前来源必须完全排空，超过保留窗口且无法确定计量状态的 historical 来源原样保留，状态为 `unknown-accounting-beyond-retention`。隔离不是已计量、已完成或 ACK，不支持自动重放；未来处理须独立取证。本工具不执行 XACK、XDEL、XCLAIM、TTL 修改或数据备份。
+
+信任根是**独立复核的本机离线审批文件与命令行摘要锚点**。工具不能从 Redis 独立证明另一台机器已停机、旧服务不会被运维重新拉起；操作者必须在审批前核实所有 producer 已停止、当前配置正确，并关闭隔离 deployment 的 producer/consumer、spool、重启和回滚恢复入口。无法证明时不得出具审批。仅客户端 evidence JSON、仅健康检查或自带 `sourceApprovalHash` 均不能导入。摘要是操作员审批锚点，不是密码学签名，也不代替操作员核实。
+
+1. 建立受审的最小 producer 配置文件，严格字段为 `activeEpoch`、`nextEpoch`、`producerEpochs`、`recoveryEpochs`。producer 列表必须仅含 active；recovery 列表必须恰为 active 与 next，二者不同。它代表停机前实际配置及经批准的启动入口；禁止将历史 deployment 作为 next。该配置正文不进入 manifest，仅保留 digest 和 namespace hash。
+2. 完成停写/flush/fence，在专用环境变量 `REDIS_URL` 下分别执行两次 `node scripts/usage-projection/collect-sources.mjs --routing <config.json> --baseline <HASH> --out <unique-snapshot.json>`。collector 只读完整 SCAN `aiclient2api:*:runtime-hooks`，逐 stream/group 分页读取 XRANGE、XPENDING 与 consumer 状态；保留全集的 stream/group/epoch hash、entry/eventId/payload hash、事件及 stream 时间、lag、逐 entry PEL 状态和 consumer idle。未知 lag、缺 entry/payload、无 group、超采集预算均拒绝，不生成部分成功证据。collector 不读取业务原文入报告，不把原始 payload 输出到文件或错误日志。
+3. 合并两次输出为 `sourceFence.scope={version:1,patternHash,routing,snapshots:[snapshot1,snapshot2]}`，两次 routing 必须相同。两次 source inventory/hash 必须完全稳定、时间严格递增、baseline 相同，sample `at` 与 snapshot 对齐且不晚于 cutoff。`redisPending` 是**全集 observedPending**，保持真实非零值；另外写 `managedPending=0`、`quarantinedPending=N`，总数与每个来源、consumer、entry 必须逐项核对。未批准历史来源若还有 entry/lag/pending，一律拒绝。
+4. 独立审批 JSON 严格包含 `version:1`、`kind:offline-source-quarantine-approval`、`baselineHash`、`collectorHash=usageProjectionDigest(scope)`、`routingHash=usageProjectionDigest(scope.routing)`、`retentionMs`、`approvedSources`、`offlineFence`。保留窗口不得少于 45 天。每个 approved source 明确列出 `streamHash/groupHash/epochHash/snapshotHash/reason`，reason 仅允许上文未知计量原因；offlineFence 必须为 `{allProducersStopped:true,recoveryRestrictedToRouting:true}`。隔离来源不得属于 active/next producer/recovery 路由，不得重复或重叠，所有 entry 的事件和 stream 时间须早于 cutoff 减保留窗口；consumer 至少连续 30 秒无活动（必要但不充分，仍须核实关闭恢复入口）。`snapshotHash` 使用导出的 `sourceSnapshotHash`，排除自然递增的 consumer idle，其余身份、计数、entry 和 consumer 状态均纳入摘要。
+5. 用 `usageProjectionDigest` 的规范对象摘要独立核对审批文件，**从受审操作清单**提供 `--approval <approval.json> --approvalhash <SHA256>`，prepare 与 import 都必须传入；不能从待导入 manifest 自取摘要作为批准。evidence 显式 `version:2`。prepare 输出和 compatibility DB 完整保存 scope、sourceApproval 与 sourceApprovalHash；重复 import 若 manifest 或 baseline 不同则拒绝，不改累计 SQL、counter 或业务 epoch。
+
+v2 启动权威检查只允许此次审批的 `nextEpochHash` namespace，master/worker/API 和 stream factory 都复用持久检查。启动、重启或 claim 旧 active/historical namespace 均拒绝；正常消费者仍固定一个 stream，不扫描历史源。runtime pending 只表示当前 namespace，manifest 仍记录历史 observed/quarantined pending。后续部署若要换 deployment namespace，需要另行明确批准接管范围，不能靠修改 `RUNTIME_DEPLOYMENT_EPOCH` 绕过当前批准；业务 `usageProducerEpoch` 保持独立，旧事件不改 epoch。
+
+回滚导出沿用严格 schema：v2 库不接受 v1 排空证据；v2 导出必须重新提供审批文件与摘要参数，并把完整排空证据及原迁移 manifest hash 纳入导出 intent 摘要，不能靠剔除新字段获得成功。该导出仍遵守原有备份/离线规则；本次无备份原地首迁移路径没有改动。
+
+合成验证：`tests/usage-source-scope.test.mjs` 覆盖 schema、审批锚点、总数、活跃/重叠来源、缺 entry、摘要和时间篡改、导入回读及旧 namespace 拒绝。`tests/usage-source-scope-linux.test.mjs` 仅在 Linux、专用 REDIS_URL 和固定 OLD_USAGE_SOURCE 下执行：真实 f1 writer 写 17，v2 原地无备份接管、新 projection 到 20、实际子进程重启/重投保持 20；真实 Redis 两条历史 entry 的 PEL/内容摘要/绝对过期时间不变，新 runtime pending=0 且无历史 claim，无外部 AI。
 
 baseline 只包含按 key hash 索引的计量标量白名单和 model 全局 summary 计量字段；不保存完整 key、secret、配置或原始请求。schema 使用附加 `usage_projection_compat` 表。新库可首次初始化；既有 SQL/JSON 计量或已接受事件缺 manifest 时拒绝初始化。相同 epoch 重启保留 compatibility record，不重新设 cutoff。
 

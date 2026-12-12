@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { RedisRespClient } from './redis-resp-client.js';
+import { usageProjectionChildEnvironment } from './usage-projection-authority.js';
 
 const COMMIT_SCRIPT = `
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[2], ARGV[1])
@@ -599,6 +600,7 @@ export class RuntimeHookStream {
 }
 
 export function createRuntimeHookStreamFromEnv({ env = process.env, workerId } = {}) {
+    env = usageProjectionChildEnvironment(env);
     if (!env.REDIS_URL) return null;
     const url = new URL(env.REDIS_URL);
     const redisOptions = {

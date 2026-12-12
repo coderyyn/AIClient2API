@@ -112,6 +112,17 @@ function verifyFiles(options, manifest) {
 function saveIntent(file, body) { atomic(file,{body,hash:digest(body)}); }
 function loadIntent(file) { const v=read(file); if (v.hash!==digest(v.body)) fail('intent digest'); return v.body; }
 
+export function rollbackDrainEvidence(input, compat, sourceHash, authority = {}) {
+    const evidence = prepareUsageProjectionManifest(input, authority);
+    const migration = JSON.parse(compat.manifest_json);
+    if (migration.version === 2 && (evidence.version !== 2
+        || digest(evidence.sourceApproval.approvedSources) !== digest(migration.sourceApproval.approvedSources))) {
+        fail('scoped migration requires unchanged quarantine in scoped export evidence');
+    }
+    if (evidence.producerEpoch !== compat.producer_epoch || evidence.baselineHash !== sourceHash) fail('evidence differs from final SQL snapshot');
+    return evidence;
+}
+
 /** Linux offline-only; external drain attestations must be independently collected. */
 export async function exportRollback(options, { afterPhase = () => {} } = {}) {
     if (process.platform !== 'linux') fail('run in Linux with verified private filesystem permissions');
@@ -137,11 +148,12 @@ export async function exportRollback(options, { afterPhase = () => {} } = {}) {
         const snapshot=db.transaction(()=>rollbackSnapshot(db,options.keys))();
         if (!intent) {
             if (!options.evidence) fail('drain evidence required');
-            const evidence=prepareUsageProjectionManifest(read(options.evidence));
-            if (evidence.producerEpoch!==compat.producer_epoch || evidence.baselineHash!==snapshot.sourceHash) fail('evidence differs from final SQL snapshot');
+            const evidence=rollbackDrainEvidence(read(options.evidence), compat, snapshot.sourceHash, options.approval && options.approvalhash
+                ? { approval: read(options.approval), approvalHash: options.approvalhash } : {});
             const manifest={version:1,kind:'usage-rollback-export',producerEpoch:compat.producer_epoch,
                 sourceHash:snapshot.sourceHash,revisions:snapshot.revisions,schemaHash:digest(schema(db)),evidenceHash:digest(evidence),
-                outputHashes:{keys:digest(snapshot.keys),model:digest(snapshot.model)}};
+                outputHashes:{keys:digest(snapshot.keys),model:digest(snapshot.model)},
+                ...(evidence.version === 2 ? { migrationManifestHash: compat.manifest_hash, drainEvidence: evidence } : {})};
             intent={version:1,phase:'planned',paths:options,manifest};
             fs.writeFileSync(intentFile,JSON.stringify({body:intent,hash:digest(intent)}),{flag:'wx',mode:0o600});
             const fd=fs.openSync(intentFile,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}syncDirectory(options.state);
@@ -184,7 +196,7 @@ export async function exportRollback(options, { afterPhase = () => {} } = {}) {
 if (process.argv[1] && import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href) {
     try {
         const [command,...args]=process.argv.slice(2);const options={};
-        for(let i=0;i<args.length;i+=2){if(!/^--(db|keys|model|state|evidence)$/.test(args[i])||!args[i+1])fail('arguments');options[args[i].slice(2)]=path.resolve(args[i+1]);}
+        for(let i=0;i<args.length;i+=2){if(!/^--(db|keys|model|state|evidence|approval|approvalhash)$/.test(args[i])||!args[i+1]||options[args[i].slice(2)])fail('arguments');options[args[i].slice(2)]=args[i]==='--approvalhash'?args[i+1]:path.resolve(args[i+1]);}
         if(command==='baseline') {
             if(!options.db||!options.keys)fail('--db and --keys required');
             const db=new Database(options.db,{readonly:true,fileMustExist:true});
