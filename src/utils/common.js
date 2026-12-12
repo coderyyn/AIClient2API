@@ -3205,7 +3205,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'failed';
         if (noContentPolicy) noContentPolicy.lastError = error;
         if (noContentPolicy && (noContentPolicy.hasContent
-            || noContentPolicy.replayDisabled || noContentPolicy.sends >= 2)) {
+            || noContentPolicy.replayDisabled || noContentPolicy.retryVeto
+            || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
         }
@@ -3256,8 +3257,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // upstream failure solely for the account-state updates below.
         error = error.providerFailure || error;
         const upstreamLogDecision = getUpstreamErrorLogDecision(error, 'Server', toProvider, model);
-        if (upstreamLogDecision.log) logger.error('\n[Server] Error during unary processing:', error.stack);
-        logUpstreamResponse(error, 'Server', toProvider, model, upstreamLogDecision);
+        if (String(toProvider || '').startsWith('openai-codex-oauth')) {
+            if (upstreamLogDecision.log) logger.error('[Server] Codex unary request failed');
+        } else {
+            if (upstreamLogDecision.log) logger.error('\n[Server] Error during unary processing:', error.stack);
+            logUpstreamResponse(error, 'Server', toProvider, model, upstreamLogDecision);
+        }
 
         if (error.recordProviderForNextRequest && pooluuid && CONFIG?._codexOverloadFailoverKey) {
             codexOverloadFailoverStore.recordFailure(CONFIG._codexOverloadFailoverKey, pooluuid);
@@ -3548,7 +3553,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         skipReasons: retryError.filterReasons
                     });
                 }
-                logger.error(`[Unary Retry] Failed to get alternative service:`, retryError.message);
+                if (String(toProvider || '').startsWith('openai-codex-oauth')) logger.error('[Unary Retry] Codex alternative unavailable');
+                else logger.error(`[Unary Retry] Failed to get alternative service:`, retryError.message);
                 logSkippedAntigravityCapacitySwitch('Unary Retry', {
                     isAntigravityTransientCapacity,
                     isTerminalAntigravityUnavailable,
@@ -4067,7 +4073,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // announce generated content and settle the customer's quota first. Keep
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
-    if (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.replayDisabled
+    if (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved
         && unaryDeliveryOutcome.state === 'failed') {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.

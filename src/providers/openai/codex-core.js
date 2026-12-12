@@ -848,7 +848,7 @@ export class CodexApiService {
                     if (noContentPolicy?.transportInterrupted && response.observedTransportError) {
                         throw response.observedTransportError;
                     }
-                    if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.replayDisabled) throw noContentError('completed_empty');
+                    if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.outputObserved) throw noContentError('completed_empty');
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     applyGpt63ResponseTier(attempt, parsed?.response || parsed, body.model);
                     const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
@@ -899,7 +899,7 @@ export class CodexApiService {
                     }
                     if (error.isCodexNoContent) {
                         this.applyRequestRetryPolicy(error, fingerprintState.policy);
-                        if (noContentPolicy?.transportInterrupted) {
+                        if (noContentPolicy && (noContentPolicy.transportInterrupted || noContentPolicy.retryVeto || noContentPolicy.replayDisabled)) {
                             error.skipRetry = true; error.shouldSwitchCredential = false;
                         }
                         finishRequestAttempt(attempt, { status: 'error', errorCode: error.code, noContentReason: error.noContentReason });
@@ -997,7 +997,7 @@ export class CodexApiService {
                     if (error.response?.status) {
                         await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'non-stream' });
                     }
-                    if (!imageEdit) logger.error(`[Codex] Error calling non-stream API (Status: ${error.response?.status}, Code: ${error.code || 'N/A'}): ${error.message}`);
+                    if (!imageEdit) logger.error('[Codex] Non-stream request failed');
                     throw error;
                 }
             } catch (error) { reservation.reject(error); throw error; }
@@ -2111,7 +2111,7 @@ export class CodexApiService {
                     case 'response.incomplete': {
                         const error = createCodexTerminalError(parsed);
                         if (error) {
-                            if (!redactError) logger.error('[Codex] API returned terminal error:', parsed.error || parsed.response?.error || parsed);
+                            if (!redactError) logger.error('[Codex] Non-stream terminal response rejected');
                             throw error;
                         }
                         if (parsed.type === 'response.incomplete') {
@@ -2148,7 +2148,7 @@ export class CodexApiService {
                 }
                 // 继续解析下一行
                 if (redactError) logger.debug('[Codex] Failed to parse image edit SSE line');
-                else logger.debug('[Codex] Failed to parse SSE line:', e.message);
+                else logger.debug('[Codex] Non-stream SSE line rejected');
             }
         }
 
@@ -2178,9 +2178,7 @@ export class CodexApiService {
                 }
             } else {
                 logger.error('[Codex] No completed response found in Codex response');
-                // 记录前 1000 个字符用于调试
-                const debugInfo = responseText.length > 1000 ? responseText.slice(0, 1000) + '...' : responseText;
-                logger.debug('[Codex] Raw response data:', debugInfo);
+                logger.debug('[Codex] Non-stream response missing completion');
 
                 throw new Error('stream error: stream disconnected before completion: stream closed before response.completed');
             }

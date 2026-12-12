@@ -107,5 +107,6 @@ test('retry veto traversal fails closed at fixed work limits',()=>{
  expect(hasRetryVeto(Array(5000).fill(0))).toBe(true);
  expect(hasRetryVeto('x'.repeat(65537))).toBe(true);
  expect(hasRetryVeto({headers:{'X-Should-Retry':['false']}})).toBe(true);
+ expect(hasRetryVeto({metadata:{NO_MORE_RETRY:'true'}})).toBe(true);
  expect(hasRetryVeto({headers:{'x-should-retry':['true']}})).toBe(false);
 });

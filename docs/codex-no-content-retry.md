@@ -22,7 +22,7 @@
 
 传输中断标志独立于 `replayDisabled`，不把已知失败标成未知输出，不改变既有 usage、冷却和计量分支。已知失败 usage 仍可进入失败 attempt 的计量链路；未知 usage 不补零。客户端取消保持 499 和单发，已收到的首错与已知 usage 仅用于原有冷却及失败审计，不恢复重试。
 
-中断时存在未分行残留字节或未解码完整的 UTF-8 字符，无法证明没有后续文本或工具，关闭本次重发资格。固定 `incomplete_line` 类别可进入审计，不持久化残留原文；该类别不证明已生成有效内容，不伪造成功或 usage。纯零响应体字节以及完整已识别的非内容帧仍执行原无内容计时与重试规则，默认窗口 45 秒。已有有效文本、工具或未知事件的原安全/计量边界保持不变。
+中断时存在未分行残留字节或未解码完整的 UTF-8 字符，无法证明没有后续文本或工具，关闭本次重发资格。固定 `incomplete_line` 类别可进入审计，不持久化残留原文；该类别不证明已生成有效内容，不伪造成功或 usage。纯零响应体字节以及完整已识别的非内容帧仍执行原无内容计时与重试规则，默认窗口 45 秒。已有有效文本或工具输出的原处理保持不变；未知控制事件不等于实际输出。
 
 本规则限于已启用观察器的 Codex pool 普通文本非流式请求，不扩大流式客户端或入站启用范围，不放宽过载载荷与镜像校验。分行兼容沿用每行 JSON 的既有解析方式，并不增加任意多行 SSE data 拼接协议支持。本机合成连接、失败 usage 与内存协调器测试不能代替生产账号恢复、审计落盘或真实 quota 回执验证。
 
@@ -32,7 +32,7 @@
 
 失败响应可能回显输出格式和可用工具。结构化文本仅接受本次实际发送的 `json_object` 或相同的 `json_schema`。普通文本请求默认附带一个 `web_search` 声明。只有出站请求确实包含该默认声明、工具选择为自动、失败响应明确提供空输出数组且回显符合[官方声明及默认值](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L14224-L14251)时，才允许这个非空声明列表。任何实际 `web_search_call`、额外工具或未识别的工具配置均禁止重放。空值 `access_programs`、`moderation`、`prompt_cache_diagnostics` 可以保留。
 
-`replayDisabled=true` 的不安全终态失败仍可能经 `onContentGenerated` 计一次请求。单发、错误审计与账号未标记成功不能证明客户额度已经释放。判断计量结果应核对请求水位和额度回执。
+`replayDisabled` 只表示协议重放边界，不能作为交付证据。只有实际观察到正文或输出项时才保留原 generated 处理；纯控制拒绝的失败经完成钩子释放，不能先结算成功。模拟回执不代表生产配额已释放。
 
 证据边界：本轮生产脱敏计数的 35 个 error 子对象均包含 code/type/message/param 及两种字符串 retry hints，但未保留原始外层，不能据此声称生产双帧或完整外层已获实证。协议参考：[官方 Codex rust-v0.177.3 retry_after.rs](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/retry_after.rs)（error.headers 与两种嵌套）、[公开 issue 53594](https://github.com/openai/codex/issues/53594)（error 后跟 response.failed，同时说明 NO_MORE_RETRY 必须否决）；response 标量/空值参考 [openai-node Response schema](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts)。本地测试仅使用自造载荷及 HTTP loopback，不是生产账号恢复验收。
 
@@ -64,3 +64,8 @@
 纯 prompt 分类候选形状来自主控提供的 [CLIProxyAPI #6856](https://github.com/router-for-me/CLIProxyAPI/issues/6856) 和 [Codex #50605](https://github.com/openai/codex/issues/50605) 摘要，速率结构按固定 Codex rust-v0.177.3 rate_limits.rs 的已知形状限定。公开示例中的 NO_MORE_RETRY、任一阻止层必须否决；本轮仅以合成 fixture 验证，不声称它们等于本机生产内部字段。非空分类内容只在内存验证，未持久化任何实际分类键、内容或值。遍历设深度及节点/字符串上限，已有有效正文后不继续做回显投影和否决树遍历。
 
 扩展 active 的 service_tier 必须明确为 default；priority、auto、flex 或缺失均不推断为相同普通档。旧简短失败终态的已知正输入/缓存 usage 保持原校验和失败计量语义；新增完整双帧许可仍要求每份 active/final 的 usage=null，正输入不能借配置扩展获准。
+
+
+重试否决、协议不安全和实际输出证据分别处理。HTTP/元事件的否决只关闭重试，不停止无内容计时，也不表示交付。未知 active 或风险元数据后仅有空 completed 时仍失败；没有实际正文或输出项的失败不调用成功用量或 generated 钩子。已观察正文、拒绝或工具输出保留原处理；已有失败 usage 进入失败 chunk，未知 usage 不补零。纯控制失败由完成钩子释放模拟配额，不结算成功。明确 is_blocked=true 或任一 category_flags 真标志在旧短镜像和扩展路径均否决。
+
+非 2xx 的有界错误体按 Content-Type 处理；SSE 支持 CR/LF/CRLF 和多行 data，只在内存检查全部帧的 false/NO_MORE_RETRY，保留首错和已知 usage。合并 false 头、严格策略和分类后的处理不能重新打开重试。SSE 错误体未完整读取或帧不可解释时关闭重放；已知无否决的完整状态沿用原分类和冷却。非流式终态、解析失败和缺完成日志仅用固定分类，不打印整帧、上游任意 message、raw 截取或错误堆栈；原有必要审计字段仍保留。两协议隐私 canary 用例不代表历史日志已清理。

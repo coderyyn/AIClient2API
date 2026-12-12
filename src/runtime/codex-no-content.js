@@ -1,4 +1,4 @@
-import { createOverloadEchoGuard, hasRetryVeto, hasModelHeaderConflict, knownEchoMetadata } from './codex-overload-echo.js';
+import { createOverloadEchoGuard, hasRetryVeto, hasModelHeaderConflict, knownEchoMetadata, hasBlockedMetadata, inspectCodexErrorBody } from './codex-overload-echo.js';
 import { StringDecoder } from 'node:string_decoder';
 import { isDeepStrictEqual } from 'node:util';
 import requestContext from '../utils/context.js';
@@ -316,6 +316,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const started = performance.now();
     let timer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
     let streamComplete = false, partialLine = false, httpInterrupted = false;
+    let outputObserved = false;
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
     let firstFailure = null, failureCount = 0;
@@ -324,22 +325,22 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     let lastSequence = -1, doneSeen = false;
     const terminalUnsafe = reason => { disableReplay('unknown_terminal_field'); terminalDiagnostic(reason); };
     const disarm = () => clearTimeout(timer);
-    const disableReplay = reason => { unsafe = true; unsafeReason ||= reason; disarm(); };
+    const disableReplay = reason => { unsafe = true; unsafeReason ||= reason; };
     const effective = () => {
         if (!valid) attempt.ttftMs = performance.now() - started;
-        valid = true; disarm();
+        valid = true; outputObserved = true; disarm();
     };
     const inspectPart = part => {
         if (!part) return;
         if (part.type === 'output_text' || part.type === 'text') { if (part.text) effective(); }
         else if (part.type === 'refusal') { if (part.refusal) effective(); }
-        else { disableReplay('unknown_part'); }
+        else { outputObserved = true; disarm(); disableReplay('unknown_part'); }
     };
     const inspectItem = item => {
         if (!item) return;
         if (item.type === 'message') (item.content || []).forEach(inspectPart);
         else if (item.type === 'reasoning') attempt.reasoningProgress = true;
-        else { disableReplay(['function_call', 'image_generation_call', 'web_search_call', 'computer_call', 'file_search_call'].includes(item.type) ? 'side_effect' : 'unknown_item'); }
+        else { outputObserved = true; disarm(); disableReplay(['function_call', 'image_generation_call', 'web_search_call', 'computer_call', 'file_search_call'].includes(item.type) ? 'side_effect' : 'unknown_item'); }
     };
     const observe = line => {
         const raw = line.trim().replace(/^data:\s?/, '');
@@ -352,7 +353,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         const type = event.type || '';
         const observingSafety = !valid && !unsafe;
         const projection = observingSafety ? echoGuard.observe(event) : null;
-        if (observingSafety && (hasRetryVeto(event) || hasModelHeaderConflict(event.headers, config.data?.model || identity.model)
+        if (!valid && hasRetryVeto(event)) policy.retryVeto = true;
+        if (METADATA_EVENTS.has(type) && hasBlockedMetadata(event)) { policy.retryVeto = true; disableReplay('unknown_metadata_field'); }
+        if (observingSafety && (hasModelHeaderConflict(event.headers, config.data?.model || identity.model)
             || hasModelHeaderConflict(event.response?.headers, config.data?.model || event.response?.model || identity.model))) terminalUnsafe('headers');
         if (event.sequence_number !== undefined && !REASONING_EVENTS.has(type)) {
             if (!Number.isSafeInteger(event.sequence_number) || event.sequence_number < 0 || event.sequence_number <= lastSequence) terminalUnsafe('duplicate_conflict');
@@ -427,7 +430,8 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     try {
         response = await send({ ...config, responseType: 'stream', signal });
         stream = response.data;
-        if (hasRetryVeto(response.headers) || hasModelHeaderConflict(response.headers, config.data?.model)) terminalUnsafe('headers');
+        if (hasRetryVeto(response.headers)) policy.retryVeto = true;
+        if (hasModelHeaderConflict(response.headers, config.data?.model)) terminalUnsafe('headers');
         if (signal.aborted) { stream?.destroy?.(); throw signal.reason || noContentError('timeout'); }
         decoder = new StringDecoder('utf8');
         const consume = chunk => {
@@ -452,7 +456,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
             else terminalUnsafe('response_field');
         }
-        if (!valid && !unsafe && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
+        if (!valid && !outputObserved && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
     } catch (error) {
         if (error.response?.status) {
@@ -464,7 +468,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
                 httpInterrupted = !stream.readableEnded || error.response.request?.res?.complete === false;
             }
             // A negative retry hint closes retries independently of output/billing safety.
-            policy.retryVeto = hasRetryVeto(error.response.headers) || hasRetryVeto(error.response.data);
+            const inspected = inspectCodexErrorBody(error.response.data, error.response.headers?.['content-type']);
+            policy.retryVeto ||= hasRetryVeto(error.response.headers) || inspected.veto;
+            if (inspected.firstError) error.response.data = { error: inspected.firstError };
+            if (inspected.usage) attempt.usage = inspected.usage;
             if (policy.retryVeto || httpInterrupted) { error.skipRetry = true; error.shouldSwitchCredential = false; }
             throw error;
         }
@@ -485,10 +492,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         // Fixed irreversible categories only; never persist event payloads/types supplied by upstream.
         attempt.noContentReplaySafety = unsafeReason || (partialLine ? 'incomplete_line' : valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
             : explicitOverload ? 'pre_output_overload' : 'no_output');
-        policy.hasContent = valid; policy.replayDisabled = unsafe;
+        policy.hasContent = valid; policy.outputObserved = outputObserved; policy.replayDisabled = unsafe;
         policy.failedTerminal = failedTerminal;
         // Separate retry closure from observed output safety and billing semantics.
         policy.transportInterrupted = httpInterrupted || (!streamComplete && (failedTerminal || partialLine || (!timedOut && text.length > 0)));
-        policy.preOutputOverload = explicitOverload && streamComplete && !valid && !unsafe;
+        policy.preOutputOverload = explicitOverload && streamComplete && !valid && !unsafe && !policy.retryVeto;
     }
 }

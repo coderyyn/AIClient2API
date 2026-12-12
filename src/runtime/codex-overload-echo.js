@@ -36,6 +36,7 @@ export function hasRetryVeto(value) {
         if (!v || typeof v !== 'object') return false;
         if (depth > 32) return true;
         return Object.entries(v).some(([key, item]) => {
+            if (/NO_MORE_RETRY/i.test(key)) return true;
             if (key.toLowerCase() === 'x-should-retry') {
                 const values = Array.isArray(item) ? item : [item];
                 // Node can join repeated response headers into a single comma-separated value.
@@ -45,6 +46,47 @@ export function hasRetryVeto(value) {
         });
     };
     return walk(value, 0);
+}
+
+// Explicit blocking evidence applies to both legacy and extended metadata.
+export function hasBlockedMetadata(value) {
+    let budget = 4096;
+    const walk = (v, depth) => {
+        if (--budget < 0 || depth > 32) return true;
+        if (!record(v) && !Array.isArray(v)) return false;
+        return Object.entries(v).some(([key, item]) =>
+            (key === 'is_blocked' && item === true)
+            || (key === 'category_flags' && record(item) && Object.values(item).some(flag => flag === true))
+            || walk(item, depth + 1));
+    };
+    return walk(value, 0);
+}
+
+// Consume a bounded error body in memory. SSE data may span multiple lines.
+export function inspectCodexErrorBody(data, contentType) {
+    if (typeof data !== 'string' || !/text\/event-stream/i.test(String(contentType || ''))) return { veto: hasRetryVeto(data) };
+    let veto = hasRetryVeto(data), malformed = false, firstError, usage, dataLines = [], frames = 0;
+    const flush = () => {
+        if (!dataLines.length) return;
+        const payload = dataLines.join('\n'); dataLines = [];
+        if (payload.trim() === '[DONE]') return;
+        try {
+            const event = JSON.parse(payload); frames++;
+            if (!record(event)) { malformed = true; return; }
+            veto ||= hasRetryVeto(event) || hasBlockedMetadata(event);
+            firstError ||= event.type === 'error' && record(event.error) ? event.error
+                : event.type === 'response.failed' && record(event.response?.error) ? event.response.error : undefined;
+            const observed = event.response?.usage;
+            if (record(observed) && ['input_tokens','output_tokens','total_tokens'].some(k => typeof observed[k] === 'number' && Number.isFinite(observed[k]) && observed[k] >= 0)) usage = observed;
+        } catch { malformed = true; }
+    };
+    for (const line of data.split(/\r\n|\r|\n/)) {
+        if (!line.trim()) { flush(); continue; }
+        if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /,''));
+        else if (!line.startsWith(':') && !/^(event|id|retry):/.test(line)) malformed = true;
+    }
+    flush();
+    return { veto: veto || malformed || frames === 0, firstError, usage };
 }
 
 // A closed, separately validated extension of the existing Response subset.

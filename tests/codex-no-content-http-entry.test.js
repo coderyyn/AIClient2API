@@ -213,9 +213,9 @@ test.each(['no-alternative','attempt-cap','deadline','budget','unknown','unknown
   expect(f.wires).toHaveLength(1);expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
   if(['attempt-cap','budget','unknown','unknown-field','tool','text','disabled','no-more','mirror-conflict','mirror-third'].includes(boundary))expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
   if(['no-more','mirror-conflict','mirror-third'].includes(boundary)){
-   // Existing degraded path emits the request-context hook on an unsafe failure;
-   // it must not emit the successful native response/usage hook or mark success.
-   expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);
+   // Control rejection without observed text/tool output must not settle quota.
+   // Keep the same single-send, failure audit and provider-state assertions.
+   expect(mockHooks.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
    expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(0);
    expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['error']);
    expect(f.manager.markProviderRequestSucceeded).not.toHaveBeenCalled();
@@ -616,7 +616,7 @@ test.each(['unknown','text','tool','veto'])('interrupted overload retains the pr
   expect(f.wires.map(w=>w.account)).toEqual(['a']);expect(response.status).toBe(503);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
   expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',errorCode:'server_is_overloaded',replayDisabled:kind!=='text'});
   expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(0);
-  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(1);
+  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(['text','tool'].includes(kind)?1:0);
  }finally{timers.forEach(clearTimeout);await f.close();}
 });
 
