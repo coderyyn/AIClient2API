@@ -525,7 +525,16 @@ test('ACK retry retains partial hooks and complete success while retrying fail o
         store: {
             async listPendingProjections() { reads++; return attempts ? [] : [item, other]; },
             async completeProjections() { completes++; },
-            async failProjections() { failures++; await new Promise(r => setTimeout(r, 20)); if (failures < 3) throw safeLedgerBusy(); attempts++; },
+            async failProjections() {
+                failures++;
+                // Node timers can fire just before their nominal duration. Keep
+                // this synthetic ACK cost at least 20ms, as asserted below.
+                const started = performance.now();
+                while (performance.now() - started < 20) {
+                    await new Promise(r => setTimeout(r, Math.max(1, Math.ceil(20 - (performance.now() - started)))));
+                }
+                if (failures < 3) throw safeLedgerBusy(); attempts++;
+            },
             async snapshot() { return { pending: attempts ? 0 : 2 }; }
         },
         executeProjectionBatch: async () => { hooks++; return { completed: [item], failed: [other] }; }
