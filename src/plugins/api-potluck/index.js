@@ -63,7 +63,7 @@ import { handlePotluckApiRoutes, handlePotluckUserApiRoutes } from './api-routes
 
 const pendingUsage = new Map();
 const localQuotaReservations = new Map();
-let providerPoolManagerPromise = null;
+let serviceManagerModulePromise = null;
 const quotaMetrics = {
     mode: 'local-only',
     localDegradedRequests: 0,
@@ -77,12 +77,16 @@ function getBeijingDateKey() {
 }
 
 async function getPotluckCoordination() {
-    if (!providerPoolManagerPromise) {
-        providerPoolManagerPromise = import('../../services/service-manager.js')
-            .then(module => module.getProviderPoolManager?.() || null)
-            .catch(() => null);
+    if (!serviceManagerModulePromise) {
+        serviceManagerModulePromise = import('../../services/service-manager.js')
+            .catch(error => {
+                serviceManagerModulePromise = null;
+                throw error;
+            });
     }
-    return (await providerPoolManagerPromise) ?.coordination || null;
+    // Plugin init can precede pool creation; only cache the module, never its current manager.
+    const serviceManager = await serviceManagerModulePromise;
+    return serviceManager.getProviderPoolManager()?.coordination || null;
 }
 
 function distributedQuotaEnabled() {

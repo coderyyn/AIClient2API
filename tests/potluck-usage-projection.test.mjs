@@ -52,11 +52,23 @@ async function scenario(name, dir) {
     const { createRuntimeCoordination } = await import('../src/runtime/runtime-coordination.js');
     const coordination = createRuntimeCoordination();
     const { initApiService, getProviderPoolManager } = await import('../src/services/service-manager.js');
-    await initApiService({ providerPools: {}, MODEL_PROVIDER: 'openai-codex-oauth' }, false, { coordination, persistenceEnabled: false });
+    const lateManager = ['late-manager', 'missing-manager'].includes(name);
+    const initializeManager = () => initApiService({ providerPools: {}, MODEL_PROVIDER: 'openai-codex-oauth' }, false, { coordination, persistenceEnabled: false });
+    if (!lateManager) await initializeManager();
     const { default: plugin } = await import('../src/plugins/api-potluck/index.js');
     const keys = await import('../src/plugins/api-potluck/key-manager.js');
     const { PluginManager } = await import('../src/core/plugin-manager.js');
+    if (lateManager) {
+        assert.equal(getProviderPoolManager(), null);
+        // A monthly-limited key makes init's republish resolve coordination before manager creation.
+        await keys.createKey('synthetic-startup', 100, { monthlyUsdLimit: 100 });
+    }
     await plugin.init({ API_POTLUCK_PERSIST_INTERVAL: name === 'timer-after-publish-fault' ? 15 : 60_000, API_POTLUCK_MAX_DIRTY_AGE: 60_000 });
+    if (lateManager) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getProviderPoolManager(), null);
+        if (name === 'late-manager') await initializeManager();
+    }
     const existing = JSON.parse(readFileSync('configs/api-potluck-keys.json', 'utf8')).keys;
     const id = Object.keys(existing)[0] || (await keys.createKey('synthetic-isolated', 100, { monthlyUsdLimit: 0 })).id;
     const manager = new PluginManager();
@@ -81,7 +93,45 @@ async function scenario(name, dir) {
     let report;
     let modelPlugin;
     try {
-        if (name === 'existing-baseline') {
+        if (lateManager) {
+            modelPlugin = (await import('../src/plugins/model-usage-stats/index.js')).default;
+            await modelPlugin.init({});
+            modelPlugin._enabled = true;
+            manager.plugins.set(modelPlugin.name, modelPlugin);
+            const { UsageEventStore } = await import('../src/runtime/usage-event-store.js');
+            const { RuntimeUsageProjector } = await import('../src/runtime/runtime-usage-projector.js');
+            const store = new UsageEventStore({ dbPath: process.env.USAGE_EVENT_DB_PATH });
+            const reservation = await reserve('synthetic-startup-request');
+            assert.ok(reservation.reservationId);
+            const content = makeEvent('synthetic-startup-content', 'synthetic-startup-request', 3, reservation.reservationId);
+            const completed = makeEvent('synthetic-startup-completed', 'synthetic-startup-request', 5, reservation.reservationId, 'onRequestCompleted');
+            let fatals = 0;
+            const projector = new RuntimeUsageProjector({ store,
+                executeProjectionBatch: (...args) => manager.executeUsageProjectionBatch(...args),
+                onFatalProjectionError() { fatals++; }
+            });
+            try {
+                await store.appendBatch([content, completed]);
+                await projector.schedule();
+                if (name === 'missing-manager') {
+                    assert.equal(fatals, 1);
+                    assert.match(projector.fatalError.message, /Potluck quota coordination unavailable/);
+                    assert.equal((await store.snapshot()).pending, 2);
+                    assert.equal(await tokens(), 0);
+                    assert.deepEqual(await quota(), { admitted: 0, reserved: 1 });
+                } else {
+                    assert.equal(fatals, 0, projector.fatalError?.stack);
+                    assert.equal((await store.snapshot()).pending, 0);
+                    assert.equal(await tokens(), 5);
+                    assert.equal((await keys.getKey(id)).totalUsage, 1);
+                    assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+                    assert.equal((await project([content, completed])).failed.length, 0);
+                    assert.equal(await tokens(), 5);
+                    assert.equal((await keys.getKey(id)).totalUsage, 1);
+                }
+                report = { scenario: name, fatalCalls: fatals, pending: (await store.snapshot()).pending, tokens: await tokens(), quota: await quota() };
+            } finally { await projector.close({ drain: false }); await store.close(); }
+        } else if (name === 'existing-baseline') {
             assert.equal(await tokens(), 100);
             const reservation = await reserve('synthetic-first-new-epoch');
             assert.equal((await project([makeEvent('synthetic-first-new', 'synthetic-first-new-epoch', 3, reservation.reservationId)])).failed.length, 0);
@@ -360,7 +410,7 @@ if (process.argv[2] === '--scenario') {
         await third;
         assert.equal(thirdRan, true);
     });
-    for (const name of ['existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
+    for (const name of ['late-manager', 'missing-manager', 'existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
         test(`real Potluck + SQLite + Redis: ${name}`, { skip: !available }, t => {
             const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
             t.after(() => rmSync(dir, { recursive: true }));

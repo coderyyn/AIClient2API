@@ -1,0 +1,71 @@
+import { beforeEach, afterEach, expect, jest, test } from '@jest/globals';
+
+let manager;
+let getterError;
+let importAttempts;
+let importFailures;
+let plugin;
+
+beforeEach(async () => {
+    jest.resetModules();
+    manager = null;
+    getterError = null;
+    importAttempts = 0;
+    importFailures = 0;
+    jest.doMock('../src/services/service-manager.js', () => {
+        importAttempts++;
+        if (importFailures-- > 0) throw new Error('synthetic import failure');
+        return { getProviderPoolManager() {
+            if (getterError) throw getterError;
+            return manager;
+        } };
+    });
+    plugin = (await import('../src/plugins/api-potluck/index.js')).default;
+});
+
+afterEach(() => {
+    jest.dontMock('../src/services/service-manager.js');
+    jest.restoreAllMocks();
+});
+
+const completed = () => plugin.hooks.onRequestCompleted({
+    requestId: 'synthetic-lifecycle', potluckQuotaReservationId: 'synthetic-reservation',
+    response: { httpStatus: 200 }
+});
+
+test('reads a late manager and each replacement instance through the cached module', async () => {
+    await completed();
+    const first = jest.fn().mockResolvedValue({ status: 'settled' });
+    manager = { coordination: { settlePotluckDailyQuota: first } };
+    await completed();
+    const second = jest.fn().mockResolvedValue({ status: 'already-settled' });
+    manager = { coordination: { settlePotluckDailyQuota: second } };
+    await completed();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith('synthetic-reservation');
+    expect(importAttempts).toBe(1);
+});
+
+test('failed imports surface and retry on the next call without a retry loop', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    importFailures = 1;
+    await completed();
+    expect(importAttempts).toBe(1);
+    expect(plugin.getRuntimeMetrics().finalizeErrors).toBe(1);
+    const settle = jest.fn().mockResolvedValue({ status: 'settled' });
+    manager = { coordination: { settlePotluckDailyQuota: settle } };
+    await completed();
+    expect(importAttempts).toBe(2);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(plugin.getRuntimeMetrics().finalizeErrors).toBe(1);
+});
+
+test('manager getter errors are surfaced rather than cached as an absent manager', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    getterError = new Error('synthetic manager getter failure');
+    await completed();
+    await completed();
+    expect(plugin.getRuntimeMetrics().finalizeErrors).toBe(2);
+    expect(warn.mock.calls.flat().join(' ')).toContain(getterError.message);
+    expect(importAttempts).toBe(1);
+});
