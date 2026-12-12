@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import requestContext from '../src/utils/context.js';
+import { getRequestAbortSignal, throwIfRequestAborted } from '../src/runtime/request-abort.js';
 
 const diagnosticsPage = readFileSync(new URL('../static/gpt-diagnostics.html', import.meta.url), 'utf8');
 
@@ -23,6 +25,30 @@ async function waitForRun(runner, runId) {
 }
 
 describe('GPT diagnostics safety and fingerprint inputs', () => {
+  test('background probes do not inherit the closed creator scope or one another', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'gpt-diag-context-'));
+    const controller = new AbortController(); controller.abort();
+    const stores = [];
+    const runner = await new GptDiagnosticsRunner({ dir,
+      providerManager: { findProviderByUuid: () => ({ MODEL_PROVIDER: 'openai-custom' }) },
+      adapterFactory: () => ({ generateContent: async (_model, body) => {
+        throwIfRequestAborted(getRequestAbortSignal(body));
+        const store = requestContext.getStore(); stores.push(store);
+        expect(store.potluckKeyConcurrencyLease).toBeUndefined();
+        expect(store.codexNoContentPolicy).toBeUndefined();
+        expect(store.requestId).toMatch(/^diag_/);
+        store.usage = 'synthetic probe state';
+        return { output_text:'synthetic' };
+      } })
+    }).init();
+    try {
+      const created = await requestContext.run({ requestId:'creator', providerLeaseScope:{abortController:controller},
+        codexNoContentPolicy:{sends:2},potluckKeyConcurrencyLease:{} },()=>runner.create({targets:[{providerUuid:'p'}]}));
+      const run = await waitForRun(runner,created.runId);
+      expect(run.status).toBe('completed'); expect(stores).toHaveLength(9);
+      expect(new Set(stores).size).toBe(9);
+    } finally { await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:50}); }
+  });
   test('advertises the fixed-model fingerprint budget and rejects removed tests without creating runs', async () => {
     const runner = new GptDiagnosticsRunner();
     expect(runner.capabilities()).toMatchObject({ testVersion: 'gpt-diagnostics-v4', maxTargets: 10,

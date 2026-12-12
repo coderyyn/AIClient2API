@@ -3,6 +3,9 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { analyzeModelTraceOutputs, loadModelTraceBank, modelTraceChallenges, MODELTRACE_BANK_VERSION } from './modeltrace.js';
 import { getRequestAttempts } from '../../utils/request-attempts.js';
+import requestContext from '../../utils/context.js';
+import { REQUEST_ABORT_SIGNAL } from '../../runtime/request-abort.js';
+import { closeProviderLeaseScope } from '../../runtime/provider-lease-scope.js';
 
 const TEST_VERSION = 'gpt-diagnostics-v4';
 const MAX_TARGETS = 10;
@@ -13,6 +16,12 @@ const TESTS = Object.freeze({
     modeltrace: Object.freeze({ label: 'ModelTrace', requestCount: modelTraceChallenges().length, maxOutputTokensPerRequest: 8192 })
 });
 const DEFAULT_TESTS = Object.keys(TESTS);
+function diagnosticAbort(reason) {
+    return Object.assign(new Error(reason === 'timeout' ? 'Diagnostic probe timed out' : 'Diagnostic run cancelled'), {
+        name: 'AbortError', code: reason === 'timeout' ? 'DIAGNOSTIC_TIMEOUT' : 'DIAGNOSTIC_CANCELLED',
+        statusCode: reason === 'timeout' ? 504 : 499, skipRetry: true, skipErrorCount: true
+    });
+}
 // 并发上限：全局与单凭据，避免单个凭据被瞬间打满触发上游限流。
 export const GLOBAL_CONCURRENCY = 8;
 export const PER_CREDENTIAL_CONCURRENCY = 3;
@@ -145,7 +154,8 @@ class DiagnosticStore {
 }
 
 export class GptDiagnosticsRunner {
-    constructor({ dir, retentionDays = 35, providerManager = null, adapterFactory = null, recordProbe = null } = {}) {
+    constructor({ dir, retentionDays = 35, providerManager = null, adapterFactory = null, recordProbe = null,
+        challengeTimeoutMs = CHALLENGE_TIMEOUT_MS } = {}) {
         this.store = new DiagnosticStore({ dir, retentionDays });
         this.providerManager = providerManager;
         this.adapterFactory = adapterFactory;
@@ -153,6 +163,8 @@ export class GptDiagnosticsRunner {
         this.queue = [];
         this.active = null;
         this.cancelled = new Set();
+        this.probeControllers = new Map();
+        this.challengeTimeoutMs = Number.isFinite(challengeTimeoutMs) && challengeTimeoutMs > 0 ? challengeTimeoutMs : CHALLENGE_TIMEOUT_MS;
     }
     async init() { await this.store.init(); return this; }
     capabilities() {
@@ -191,7 +203,7 @@ export class GptDiagnosticsRunner {
         run.artifactDir = path.join(this.store.dir, 'artifacts', safeId(run.runId));
         await this.store.save(run);
         this.queue.push(run.runId);
-        void this.pump();
+        this.schedulePump();
         return run;
     }
     list() { return this.store.list(); }
@@ -201,22 +213,28 @@ export class GptDiagnosticsRunner {
         if (!run) return null;
         if (!['queued', 'running'].includes(run.status)) return run;
         this.cancelled.add(id);
+        for (const controller of this.probeControllers.get(id) || []) controller.abort(diagnosticAbort('cancelled'));
         if (run.status === 'queued') { run.status = 'cancelled'; run.completedAt = new Date().toISOString(); await this.store.save(run); }
         return run;
+    }
+    schedulePump() {
+        // The create route returns 202 and closes its lease scope. No background
+        // work (including the next queued run) may retain that HTTP context.
+        requestContext.run({}, () => { void this.pump(); });
     }
     async pump() {
         if (this.active) return;
         const id = this.queue.shift();
         if (!id) return;
         const run = this.store.get(id);
-        if (!run || run.status !== 'queued') { this.cancelled.delete(id); void this.pump(); return; }
+        if (!run || run.status !== 'queued') { this.cancelled.delete(id); this.schedulePump(); return; }
         this.active = id;
         try {
-            await this.execute(run);
+            await requestContext.run({ diagnosticRunId: id }, () => this.execute(run));
         } catch (error) {
             run.status = 'failed'; run.error = error.message; run.completedAt = new Date().toISOString();
             await this.store.save(run).catch(() => {});
-        } finally { this.cancelled.delete(id); this.active = null; void this.pump(); }
+        } finally { this.cancelled.delete(id); this.probeControllers.delete(id); this.active = null; this.schedulePump(); }
     }
     async execute(run) {
         run.status = 'running'; run.startedAt = new Date().toISOString(); await this.store.save(run);
@@ -264,27 +282,43 @@ ${b.model}`) ?? 0));
         const credentialLimit = limits.credentials.get(target.providerUuid);
         const call = async (test, prompt) => {
             const maxTokens = TESTS[test].maxOutputTokensPerRequest;
-            return credentialLimit(() => limits.global(() => callOnce(test, prompt, maxTokens)));
+            return credentialLimit(() => limits.global(() => requestContext.run({}, () => callOnce(test, prompt, maxTokens))));
         };
         const callOnce = async (test, prompt, maxTokens) => {
-            if (this.cancelled.has(run.runId)) throw new Error('cancelled');
+            if (this.cancelled.has(run.runId)) throw diagnosticAbort('cancelled');
             const startedAt = new Date().toISOString();
             const requestId = `diag_${crypto.randomUUID()}`;
+            requestContext.set('requestId', requestId);
+            requestContext.set('diagnosticRunId', run.runId);
+            const controller = new AbortController();
+            if (!this.probeControllers.has(run.runId)) this.probeControllers.set(run.runId, new Set());
+            this.probeControllers.get(run.runId).add(controller);
             const requestBody = buildRequest(providerType, target.model, prompt, maxTokens);
             Object.defineProperty(requestBody, '_monitorRequestId', { value: requestId, writable: true, configurable: true, enumerable: false });
+            Object.defineProperty(requestBody, REQUEST_ABORT_SIGNAL, { value: controller.signal });
             let timeout;
+            let onAbort;
             let response;
+            let upstream;
             try {
                 response = await Promise.race([
-                    adapter.generateContent(target.model, requestBody),
                     new Promise((_, reject) => {
+                        onAbort = () => reject(controller.signal.reason);
+                        controller.signal.addEventListener('abort', onAbort, { once:true });
                         timeout = setTimeout(() => {
-                            reject(new Error(`Diagnostic ${test} timed out after ${CHALLENGE_TIMEOUT_MS / 1000} seconds`));
-                        }, CHALLENGE_TIMEOUT_MS);
+                            controller.abort(diagnosticAbort('timeout'));
+                        }, this.challengeTimeoutMs);
                         timeout.unref?.();
-                    })
-                ]).finally(() => clearTimeout(timeout));
+                    }),
+                    upstream = Promise.resolve().then(() => adapter.generateContent(target.model, requestBody))
+                ]);
             } catch (error) {
+                if (controller.signal.aborted) {
+                    // The adapter observes the same signal. Drain its rejection
+                    // before auditing/releasing this probe's context and slot.
+                    await upstream?.catch(() => {});
+                    error = controller.signal.reason;
+                }
                 const completedAt = new Date().toISOString();
                 const probe = { requestId, test, startedAt, completedAt, failed: true, error: error.code || error.name || 'Error' };
                 probes.push(probe);
@@ -294,10 +328,15 @@ ${b.model}`) ?? 0));
                     providerName: providerConfig.customName || null, model: target.model,
                     originalRequestBody: { model: target.model }, processedRequestBody: requestBody,
                     requestAttempts: getRequestAttempts(requestBody),
-                    response: { httpStatus: Number(error?.response?.status || 500), completed: false, durationMs: Math.max(0, Date.parse(completedAt) - Date.parse(startedAt)), errorCode: error.code || error.name },
+                    response: { httpStatus: Number(error?.response?.status || error.statusCode || error.status || 500), completed: false, durationMs: Math.max(0, Date.parse(completedAt) - Date.parse(startedAt)), errorCode: error.code || error.name },
                     errorClass: error.code || error.name || 'diagnostic_failure', usage: {}
                 });
                 throw error;
+            } finally {
+                clearTimeout(timeout);
+                controller.signal.removeEventListener('abort', onAbort);
+                this.probeControllers.get(run.runId)?.delete(controller);
+                await closeProviderLeaseScope(requestContext.getStore(), 'diagnostic_probe_finished');
             }
             const text = extractText(response);
             const model = responseModel(response);
@@ -329,11 +368,16 @@ ${b.model}`) ?? 0));
         };
         const output = { ...target, providerType, status: 'completed', probes, passiveSignals: [] };
         if (run.tests.includes('modeltrace') && bank) {
-            const values = await Promise.all(modelTraceChallenges().map(async challenge => {
+            const settled = await Promise.allSettled(modelTraceChallenges().map(async challenge => {
                 const value = await call('modeltrace', challenge.prompt);
                 return { text: value.text, expectedCount: challenge.expectedCount };
             }));
-            output.modelTrace = analyzeModelTraceOutputs(values, bank);
+            const failure = settled.find(item => item.status === 'rejected');
+            if (failure) {
+                output.status = this.cancelled.has(run.runId) ? 'cancelled' : 'failed';
+                output.error = failure.reason.message;
+                output.errorCode = failure.reason.code || failure.reason.name;
+            } else output.modelTrace = analyzeModelTraceOutputs(settled.map(item => item.value), bank);
         } else if (run.tests.includes('modeltrace')) {
             output.modelTrace = { valid: false, reason: 'candidate_bank_unavailable', bankVersion: MODELTRACE_BANK_VERSION };
             output.status = 'partial';

@@ -30,7 +30,7 @@ export function throwIfRequestAborted(signal) {
 
 export function getRequestAbortSignal(body, signal) {
     const signals = [body?.[REQUEST_ABORT_SIGNAL], signal,
-        requestContext.get('providerLeaseScope')?.abortController.signal].filter(Boolean);
+        requestContext.get('providerLeaseScope')?.abortController?.signal].filter(Boolean);
     return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 }
 

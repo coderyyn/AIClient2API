@@ -1,3 +1,4 @@
+import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import { validateMixedSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
@@ -65,6 +66,8 @@ export class OpenAIResponsesApiService {
     }
 
     async callApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
+        signal = getRequestAbortSignal(body, signal);
+        throwIfRequestAborted(signal);
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -77,6 +80,7 @@ export class OpenAIResponsesApiService {
                 method: 'post',
                 url: endpoint,
                 data: body,
+                ...(signal ? { signal } : {}),
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
@@ -91,8 +95,9 @@ export class OpenAIResponsesApiService {
         } catch (error) {
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
             await finishOpenAIQuotaAttempt(quotaTicket, error);
-            finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status || null,
+            finishRequestAttempt(attempt, { status: signal?.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null });
+            if (signal?.aborted) throw requestAbortedError(signal);
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             if (quotaTicket?.trial) throw error;
             const status = error.response?.status;
@@ -113,8 +118,8 @@ export class OpenAIResponsesApiService {
                 if (retryCount < maxRetries) {
                     const delay = baseDelay * Math.pow(2, retryCount);
                     logger.info(`[API] Received 429 (Too Many Requests). No Retry-After found. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    return this.callApi(endpoint, body, isRetry, retryCount + 1);
+                    await waitWithAbort(delay, signal);
+                    return this.callApi(endpoint, body, isRetry, retryCount + 1, signal);
                 }
             }
 
@@ -122,8 +127,8 @@ export class OpenAIResponsesApiService {
             if (status >= 500 && status < 600 && retryCount < maxRetries) {
                 const delay = baseDelay * Math.pow(2, retryCount);
                 logger.info(`[API] Received ${status} server error. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                await new Promise(resolve => setTimeout(resolve, delay));
-                return this.callApi(endpoint, body, isRetry, retryCount + 1);
+                await waitWithAbort(delay, signal);
+                return this.callApi(endpoint, body, isRetry, retryCount + 1, signal);
             }
 
             logger.error(`Error calling OpenAI Responses API (Status: ${status}):`, error.message);

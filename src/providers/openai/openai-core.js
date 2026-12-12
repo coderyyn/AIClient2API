@@ -1,3 +1,4 @@
+import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
 import axios from 'axios';
@@ -35,6 +36,8 @@ export class OpenAIApiService {
     }
 
     async callApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
+        signal = getRequestAbortSignal(body, signal);
+        throwIfRequestAborted(signal);
         const maxRetries = this.config.REQUEST_MAX_RETRIES || 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
@@ -43,12 +46,14 @@ export class OpenAIApiService {
                 method: 'post',
                 url: endpoint,
                 data: body,
+                ...(signal ? { signal } : {}),
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             return response.data;
         } catch (error) {
+            if (signal?.aborted) throw requestAbortedError(signal);
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             const status = error.response?.status;
             const data = error.response?.data;
@@ -73,8 +78,8 @@ export class OpenAIApiService {
                 if (retryCount < maxRetries) {
                     const delay = baseDelay * Math.pow(2, retryCount);
                     logger.info(`[OpenAI API] Received 429 (Too Many Requests). No Retry-After found. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    return this.callApi(endpoint, body, isRetry, retryCount + 1);
+                    await waitWithAbort(delay, signal);
+                    return this.callApi(endpoint, body, isRetry, retryCount + 1, signal);
                 }
             }
 
@@ -82,8 +87,8 @@ export class OpenAIApiService {
             if (status >= 500 && status < 600 && retryCount < maxRetries) {
                 const delay = baseDelay * Math.pow(2, retryCount);
                 logger.info(`[OpenAI API] Received ${status} server error. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                await new Promise(resolve => setTimeout(resolve, delay));
-                return this.callApi(endpoint, body, isRetry, retryCount + 1);
+                await waitWithAbort(delay, signal);
+                return this.callApi(endpoint, body, isRetry, retryCount + 1, signal);
             }
 
             // Handle network errors (ECONNRESET, ETIMEDOUT, etc.) with exponential backoff
@@ -91,8 +96,8 @@ export class OpenAIApiService {
                 const delay = baseDelay * Math.pow(2, retryCount);
                 const errorIdentifier = errorCode || errorMessage.substring(0, 50);
                 logger.info(`[OpenAI API] Network error (${errorIdentifier}). Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                await new Promise(resolve => setTimeout(resolve, delay));
-                return this.callApi(endpoint, body, isRetry, retryCount + 1);
+                await waitWithAbort(delay, signal);
+                return this.callApi(endpoint, body, isRetry, retryCount + 1, signal);
             }
 
             logger.error(`[OpenAI API] Error calling API (Status: ${status}, Code: ${errorCode}):`, errorMessage);
