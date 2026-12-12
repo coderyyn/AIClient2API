@@ -912,8 +912,11 @@ export class CodexConverter extends BaseConverter {
                     break;
                 case 'message':
                     if (Array.isArray(item.content)) {
-                        const contentItem = item.content.find(c => c.type === 'output_text');
-                        if (contentItem?.text) contentText = contentItem.text;
+                        for (const part of item.content) {
+                            if (part?.type === 'output_text' && typeof part.text === 'string') {
+                                contentText += part.text;
+                            }
+                        }
                     }
                     break;
                 case 'function_call':

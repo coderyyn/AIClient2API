@@ -639,6 +639,30 @@ test.each(['/v1/chat/completions','/v1/responses'])('cancel after a known failur
 });
 
 
+test.each(['completed','incomplete'].flatMap(status=>['','first '].map(prefix=>[status,prefix])))
+ ('unary Chat preserves every text part for %s with prefix "%s"',async(status,prefix)=>{
+ const f=await fixture({timeout:1000,upstream:({res})=>{
+  const record=completed('second');
+  record.type='response.'+status;
+  record.response.status=status;
+  if(status==='incomplete') record.response.incomplete_details={reason:'max_output_tokens'};
+  const item=record.response.output[0];
+  item.content.unshift({type:'output_text',text:prefix});
+  record.response.output.push({...item,id:'m2',content:[{type:'output_text',text:' last'}]});
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.end(frame(record));
+ }});
+ try{
+  const path='/v1/chat/completions';
+  const response=await post(f,path,source(path));
+  expect(response.status).toBe(200);
+  const payload=await response.json();
+  expect(payload.choices[0].message.content).toBe(prefix+'second last');
+  expect(payload.choices[0].finish_reason).toBe(status==='completed'?'stop':'length');
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+ }finally{await f.close();}
+});
+
 test.each(['/v1/chat/completions','/v1/responses'].flatMap(path =>
  ['reset','max_output_tokens','content_filter','other_reason','completed','empty'].map(kind=>[path,kind])))
  ('unary text incomplete %s %s preserves delivery and failure semantics',async(path,kind)=>{
