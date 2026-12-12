@@ -85,7 +85,10 @@ export function validateUsageSourceScope(scope, { approval, approvalHash }, inpu
                 || source.entries.filter(e => e.pending).length !== source.pending) fail('missing PEL entry');
             const excluded = approved.get(id);
             if (excluded) {
-                if (excluded.snapshotHash !== source.snapshotHash || !source.pending || source.lag !== 0
+                if (excluded.epochHash !== source.epochHash
+                    || source.epochHash === routing.activeEpochHash || source.epochHash === routing.nextEpochHash
+                    || routing.producerEpochHashes.includes(source.epochHash) || routing.recoveryEpochHashes.includes(source.epochHash)
+                    || excluded.snapshotHash !== source.snapshotHash || !source.pending || source.lag !== 0
                     || source.consumers.some(c => c.idleMs < 30000)
                     || source.entries.some(e => Math.max(Date.parse(e.createdAt), Date.parse(e.streamAt)) >= Date.parse(input.cutoff) - approval.retentionMs)) fail('quarantine changed, recent or active');
                 found.add(id); quarantined += source.pending;

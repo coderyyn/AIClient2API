@@ -45,6 +45,29 @@ function reapprove(f) {
     f.authority.approvalHash = digest(f.approval);
 }
 
+for (const epoch of ['synthetic-active', 'synthetic-next', 'another-retired']) {
+    test(`quarantine binds approval to actual source epoch: ${epoch}`, () => {
+        const f = scopedFixture();
+        for (const snapshot of f.evidence.sourceFence.scope.snapshots) {
+            const source = snapshot.sources[0];
+            source.streamHash = digest(`aiclient2api:${epoch}:runtime-hooks`);
+            source.epochHash = digest(epoch);
+            source.snapshotHash = sourceSnapshotHash(source);
+            // Keep a valid inventory without duplicate active streams.
+            if (epoch === 'synthetic-active') {
+                snapshot.sources = [source];
+                snapshot.streamCount = 1;
+            }
+        }
+        const actual = f.evidence.sourceFence.scope.snapshots[0].sources[0];
+        f.approval.approvedSources[0].streamHash = actual.streamHash;
+        f.approval.approvedSources[0].snapshotHash = actual.snapshotHash;
+        // Re-sign internally inconsistent approval; its epoch still claims retired.
+        reapprove(f);
+        assert.throws(() => prepareUsageProjectionManifest(f.evidence, f.authority), rejected);
+    });
+}
+
 test('v1 nonzero PEL and unknown quarantine never silently become zero', () => {
     const { evidence } = scopedFixture(); delete evidence.version; delete evidence.sourceFence.scope;
     for (const s of evidence.samples) { delete s.managedPending; delete s.quarantinedPending; }
