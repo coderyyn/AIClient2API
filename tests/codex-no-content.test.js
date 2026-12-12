@@ -29,11 +29,11 @@ const response=(events)=>({status:200,data:Readable.from(events.map(frame))});
 const overload=()=>({type:'response.failed',response:{status:'failed',output:[],error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
 afterEach(()=>{services.splice(0).forEach(s=>s.stopCacheCleanup());axios.request.mockReset();getCodexNoContentAlternative.mockReset();mockExecuteHook.mockReset();});
 
-test.each(['codex.rate_limits','response.metadata','codex.response.metadata','keepalive'])('known bounded %s prelude permits one explicit overload recovery',async type=>{
+test.each(['codex.rate_limits','response.metadata','codex.response.metadata','keepalive'])('known bounded %s prelude permits explicit overload alternative selection',async type=>{
  const body={input:'synthetic'};
  axios.request.mockResolvedValueOnce(response([{type,response:{id:'synthetic'}},overload()])).mockResolvedValueOnce(response([text()]));
- await expect(service('a',{CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body)).resolves.toBeDefined();
- expect(axios.request).toHaveBeenCalledTimes(2);expect(getRequestAttempts(body).map(a=>a.status)).toEqual(['error','success']);
+ await expect(service('a',{CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-luna',body)).rejects.toMatchObject({isCodexPreOutputOverload:true});
+ expect(axios.request).toHaveBeenCalledTimes(1);expect(getRequestAttempts(body).map(a=>a.status)).toEqual(['error']);
  expect(getRequestAttempts(body)[0]).toMatchObject({replayDisabled:false,noContentReplaySafety:'pre_output_overload'});
 });
 
@@ -73,7 +73,7 @@ test('legacy overload shared cap refuses second RPM debit and wire request',asyn
  const body={input:'synthetic'},s=service('a',{MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:1,CODEX_OVERLOAD_RETRY_DELAY_MS:0});
  const rpm=jest.spyOn(s,'consumeProviderRpm').mockResolvedValue(undefined);
  axios.request.mockResolvedValue(response([{type:'codex.rate_limits',response:{id:'synthetic'}},overload()]));
- await expect(s.generateContent('gpt-6-luna',body)).rejects.toMatchObject({code:'UPSTREAM_ATTEMPT_LIMIT_EXCEEDED'});
+ await expect(s.generateContent('gpt-6-luna',body)).rejects.toMatchObject({isCodexPreOutputOverload:true});
  expect(axios.request).toHaveBeenCalledTimes(1);expect(rpm).toHaveBeenCalledTimes(1);
 }));
 

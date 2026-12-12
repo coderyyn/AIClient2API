@@ -256,5 +256,6 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         attempt.noContentReplaySafety = unsafeReason || (valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
             : explicitOverload ? 'pre_output_overload' : 'no_output');
         policy.hasContent = valid; policy.replayDisabled = unsafe;
+        policy.preOutputOverload = explicitOverload && !valid && !unsafe;
     }
 }

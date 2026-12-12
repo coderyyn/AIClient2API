@@ -921,6 +921,15 @@ export class CodexApiService {
                         error.responseModel = selectedModel;
                     }
                     const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    // An eligible unary pool has one remaining send: prefer a different
+                    // canonical account through the existing immediate-only selector.
+                    // Strict and non-pool requests retain their own retry contracts.
+                    if (noContentPolicy?.preOutputOverload && fingerprintState.policy.retryPolicy !== 'strict'
+                        && !error.skipRetry && error.shouldSwitchCredential && overloadRetryMaxAttempts > 0
+                        && noContentPolicy.sends === 1 && !noContentPolicy.retried) {
+                        error.isCodexPreOutputOverload = true;
+                        throw error;
+                    }
                     if (!error.skipRetry && !imageEdit?.hasSeen520() && error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts
                         && this.strictOverloadHasBudget(error, fingerprintState)) {
                         overloadRetryCount += 1;

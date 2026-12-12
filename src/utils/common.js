@@ -3209,9 +3209,14 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
         }
-        if (error.isCodexNoContent) {
+        if (error.isCodexNoContent || error.isCodexPreOutputOverload) {
+            const originalOverload = error.isCodexPreOutputOverload ? error : null;
+            if (originalOverload?.recordProviderForNextRequest && pooluuid && CONFIG?._codexOverloadFailoverKey) {
+                codexOverloadFailoverStore.recordFailure(CONFIG._codexOverloadFailoverKey, pooluuid);
+            }
             await meterNoContentAttempts(requestBody, CONFIG, { model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
             if (!abortSignal.aborted && !res.headersSent && error.shouldSwitchCredential && !noContentPolicy.retried
+                && (!originalOverload || !error.skipRetry)
                 && hasUpstreamAttemptBudget(CONFIG, error, resolveRetryBudgetModel(retryContext, model))
                 && noContentPolicy.sends < 2 && remainingNoContentBudget(noContentPolicy) >= noContentPolicy.timeoutMs) {
                 noContentPolicy.retried = true;
@@ -3237,7 +3242,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         result.serviceConfig?.customName, retryContext, result.serviceConfig?.codexAccountKey,
                         result.serviceConfig?.codexEmail);
                 } catch (selectionError) {
-                    error = selectionError;
+                    error = originalOverload || selectionError;
                     getRequestAttempts(requestBody).at(-1).noContentRetryResult = selectionError.noContentReason || 'cancelled';
                 }
             }
