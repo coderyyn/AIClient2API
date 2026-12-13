@@ -57,11 +57,14 @@ test('200000-row API scan keeps main-thread timer delay below 100ms and WAL audi
     lifecycle.stage('fixture_start');
     const fixtureStarted = performance.now();
     expect(store.db.pragma('journal_mode', { simple: true })).toBe('wal');
-    const insert = store.db.prepare('INSERT INTO gpt_requests(event_id,request_id,timestamp,provider,payload_json) VALUES (?,?,?,?,?)');
+    const insert = store.db.prepare(`WITH RECURSIVE fixture(i) AS (
+        SELECT 0 UNION ALL SELECT i + 1 FROM fixture WHERE i < 199999
+    ) INSERT INTO gpt_requests(event_id,request_id,timestamp,provider,payload_json)
+        SELECT 'synthetic-' || i, 'synthetic-' || i, ?, ?, ? FROM fixture ORDER BY i`);
     const payload = JSON.stringify(event('synthetic'));
+    const timestamp = new Date(now).toISOString();
     store.db.transaction(() => {
-        for (let i = 0; i < 200000; i++) insert.run('synthetic-' + i, 'synthetic-' + i,
-            new Date(now).toISOString(), 'openaiResponses-custom', payload);
+        insert.run(timestamp, 'openaiResponses-custom', payload);
     })();
     lifecycle.stage('fixture_insert_end');
     // Controlled failure injection stays inside the original 30s fixture/test budget.
