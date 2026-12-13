@@ -798,13 +798,13 @@ export function isRegisteredProvider(provider) {
 }
 
 // 服务适配器工厂
-export function getServiceAdapter(config) {
+export function getServiceAdapter(config, { fresh = false } = {}) {
     const customNameDisplay = config.customName ? ` (${config.customName})` : '';
     logger.info(`[Adapter] getServiceAdapter, provider: ${config.MODEL_PROVIDER}, uuid: ${config.uuid}${customNameDisplay}`);
     const provider = config.MODEL_PROVIDER;
     const providerKey = getServiceInstanceKey(provider, config.uuid);
     
-    if (!serviceInstances[providerKey]) {
+    if (fresh || !serviceInstances[providerKey]) {
         let AdapterClass = adapterRegistry.get(provider);
         
         // 如果没找到精确匹配，尝试通过前缀查找 (例如 openai-custom-1 -> openai-custom)
@@ -818,6 +818,7 @@ export function getServiceAdapter(config) {
         }
         
         if (AdapterClass) {
+            if (fresh) return new AdapterClass(config);
             serviceInstances[providerKey] = new AdapterClass(config);
         } else {
             throw new Error(`Unsupported model provider: ${provider}`);

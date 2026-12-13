@@ -1,3 +1,4 @@
+import { validateOfficialDirectSend, stopOfficialDirectRetry, observeOfficialDirectOutput } from '../../services/openai-official-direct.js';
 import { prepareGpt63ApiRequest, applyGpt63ResponseTier } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
@@ -75,7 +76,10 @@ export class OpenAIResponsesApiService {
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
         await validateMixedSend(MIXED_KEY, this.config.uuid);
-        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid).catch(error => {
+            stopOfficialDirectRetry(error);
+            throw error;
+        });
         let attempt;
         try {
             attempt = await this._beginMixedAttempt(body, false, quotaTicket?.trial);
@@ -88,7 +92,9 @@ export class OpenAIResponsesApiService {
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
+            if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
+            observeOfficialDirectOutput(response.data);
             if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
                 throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
             }
@@ -98,11 +104,14 @@ export class OpenAIResponsesApiService {
                 upstreamResponseModel: response.data?.model || null });
             return response.data;
         } catch (error) {
+            const terminalOfficialDirect = stopOfficialDirectRetry(error);
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+            if (terminalOfficialDirect) stopOfficialDirectRetry(error, diagnostic);
             await finishOpenAIQuotaAttempt(quotaTicket, error);
             finishRequestAttempt(attempt, { status: signal?.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null });
             if (signal?.aborted) throw requestAbortedError(signal);
+            if (terminalOfficialDirect) throw error;
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             if (quotaTicket?.trial) throw error;
             const status = error.response?.status;
@@ -148,7 +157,10 @@ export class OpenAIResponsesApiService {
 
         // OpenAI 的流式请求需要将 stream 设置为 true
         await validateMixedSend(MIXED_KEY, this.config.uuid);
-        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid).catch(error => {
+            stopOfficialDirectRetry(error);
+            throw error;
+        });
         let attempt;
         let streamRequestBody = { ...body, stream: true };
         let outputStarted = false;
@@ -164,6 +176,7 @@ export class OpenAIResponsesApiService {
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
+            if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
@@ -176,6 +189,7 @@ export class OpenAIResponsesApiService {
                 let event;
                 try { event = JSON.parse(data); }
                 catch { throw streamFailure({ code: 'INVALID_UPSTREAM_STREAM' }); }
+                observeOfficialDirectOutput(event);
                 if (event.type === 'error' || event.type === 'response.failed' || event.type === 'response.incomplete' || event.error) {
                     throw streamFailure(event.error || event.response?.error || (event.type === 'error' ? event : null) || {
                         code: event.response?.incomplete_details?.reason || 'INCOMPLETE_UPSTREAM_STREAM'
@@ -208,14 +222,16 @@ export class OpenAIResponsesApiService {
             await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: 200 });
         } catch (error) {
+            const terminalOfficialDirect = stopOfficialDirectRetry(error);
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
+            if (terminalOfficialDirect) stopOfficialDirectRetry(error, diagnostic);
             await finishOpenAIQuotaAttempt(quotaTicket, error);
             finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null,
                 errorType: diagnostic?.type || null, errorMessage: diagnostic?.message || null });
             if (outputStarted || body.previous_response_id) error.shouldSwitchCredential = false;
             if (quotaTicket?.trial) throw error;
-            if (outputStarted || body.previous_response_id || error.isResponsesStreamFailure) throw error;
+            if (terminalOfficialDirect || outputStarted || body.previous_response_id || error.isResponsesStreamFailure) throw error;
             const status = error.response?.status;
             const data = error.response?.data;
             if (error.openaiQuotaHandled || ['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached'].includes(diagnostic?.code || data?.error?.code)) throw error;

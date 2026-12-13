@@ -1,3 +1,4 @@
+import { assertOfficialDirectReselection, officialDirectSelectionOptions, bindOfficialDirectSelection, assertOfficialDirectAdapter } from './openai-official-direct.js';
 import { noContentError, assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
 import { providerQueueError } from '../runtime/provider-weighted-queue.js';
@@ -1398,6 +1399,7 @@ function beginProviderSelection(store, options, config) {
 }
 
 export async function getApiService(config, requestedModel = null, options = {}) {
+    assertOfficialDirectReselection();
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
@@ -1435,7 +1437,9 @@ async function getApiServiceInternal(config, requestedModel = null, options = {}
     let serviceConfig = config;
     const isPoolable = PROVIDER_MAPPINGS.some(m => m.providerType === config.MODEL_PROVIDER);
     const providerFilterStartedAt = performance.now();
-    if (providerPoolManager && ((config.providerPools && config.providerPools[config.MODEL_PROVIDER]) || isPoolable)) {
+    if (providerPoolManager && ((config.providerPools && config.providerPools[config.MODEL_PROVIDER])
+        || (['openaiResponses-custom', 'openai-custom'].includes(config.MODEL_PROVIDER)
+            && providerPoolManager.providerStatus?.[config.MODEL_PROVIDER]?.length > 0) || isPoolable)) {
         const selectionDiagnostics = initializeSelectionDiagnostics(options.selectionDiagnostics || {});
         selectionDiagnostics.selectionStartedAt = providerFilterStartedAt;
         const groupSelection = await selectCodexKeyRoutedProvider(
@@ -1578,6 +1582,7 @@ export async function listCodex63Models(config, pool, service) {
  * @returns {Promise<Object>} Object containing service adapter and metadata
  */
 export async function getApiServiceWithFallback(config, requestedModel = null, options = {}) {
+    assertOfficialDirectReselection();
     const store = requestContext.getStore();
     const signal = getRequestAbortSignal(null, options.signal || options.abortSignal);
     throwIfRequestAborted(signal);
@@ -1644,6 +1649,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
 
     // 1. 鍓嶇疆璺敱瑙ｆ瀽
     const { effectiveProvider, actualModelName, entryModelReason, requestedEntryModel } = await _resolveEffectiveRouting(config, requestedModel, options);
+    options = { ...options, ...officialDirectSelectionOptions(config, effectiveProvider, actualModelName) };
     config.MODEL_PROVIDER = effectiveProvider;
 
     const requiresUltrafast = isCodexProviderType(effectiveProvider) &&
@@ -1691,6 +1697,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
     let selectedUuid = null;
     let actualModel = actualModelName;
     let selectedModelFallbackReason = null;
+    let officialDirectSelected = false;
     const selectionDiagnostics = initializeSelectionDiagnostics(options.selectionDiagnostics || {});
     selectionDiagnostics.selectionStartedAt = null;
     const routingOptions = {
@@ -1701,7 +1708,9 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
     selectionDiagnostics.selectionStartedAt = providerFilterStartedAt;
     
     const isPoolable = PROVIDER_MAPPINGS.some(m => m.providerType === config.MODEL_PROVIDER);
-    if (providerPoolManager && ((config.providerPools && config.providerPools[config.MODEL_PROVIDER]) || isPoolable)) {
+    if (providerPoolManager && ((config.providerPools && config.providerPools[config.MODEL_PROVIDER])
+        || (['openaiResponses-custom', 'openai-custom'].includes(config.MODEL_PROVIDER)
+            && providerPoolManager.providerStatus?.[config.MODEL_PROVIDER]?.length > 0) || isPoolable)) {
         // selectProviderWithFallback 鐜板湪鏄紓姝ョ殑锛屼娇鐢ㄩ摼寮忛攣纭繚骞跺彂瀹夊叏
         // 濡傛灉寮€鍚簡骞跺彂闄愬埗锛屽垯浣跨敤 acquireSlot 杩涜閫夋嫨鍜屽崰浣?
         const useAcquire = options.acquireSlot === true;
@@ -1860,6 +1869,11 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
             
             // 鍚堝苟閫変腑鐨勬彁渚涜€呴厤缃埌褰撳墠璇锋眰鐨?config 涓?
             serviceConfig = deepmerge(config, selectedProviderConfig);
+            if (['openaiResponses-custom', 'openai-custom'].includes(selectedType)) serviceConfig.MODEL_PROVIDER = selectedType;
+            officialDirectSelected = bindOfficialDirectSelection(
+                providerPoolManager, selectedType, fallbackModel || actualModelName,
+                selectedProviderConfig, routingOptions, serviceConfig, selectedResult.officialDirect === true, selectedResult.officialDirectFingerprint
+            );
             delete serviceConfig.providerPools;
             if (selectedType?.startsWith('openai-codex-oauth')) {
                 serviceConfig.CODEX_IMAGE_HELPER_MODEL = resolveCodexImageHelperModel(config, selectedProviderConfig);
@@ -1924,7 +1938,9 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
         }
     }
     assertAffinityProvider(actualProviderType);
-    const service = getServiceAdapter(serviceConfig);
+    const service = officialDirectSelected
+        ? getServiceAdapter(serviceConfig, { fresh: true }) : getServiceAdapter(serviceConfig);
+    if (officialDirectSelected) assertOfficialDirectAdapter(service, actualProviderType, serviceConfig);
     if (config._codexRouting) {
         config._codexRouting.hotShardApplied = selectionDiagnostics.hotShardApplied === true;
         config._codexRouting.keyQueueWaitMs = Number(selectionDiagnostics.keyQueueWaitMs || 0);

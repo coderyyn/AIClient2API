@@ -16,7 +16,8 @@ jest.mock('../src/utils/context.js', () => ({
     default: {
         run: jest.fn((_context, callback) => callback()),
         set: jest.fn(),
-        get: jest.fn()
+        get: jest.fn(),
+        getStore: jest.fn(() => ({}))
     }
 }));
 

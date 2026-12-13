@@ -16,6 +16,7 @@ import { isUIPath, isUIApiPath } from '../utils/ui-utils.js';
 import { handleAPIRequests } from '../services/api-manager.js';
 import { getApiService, getProviderStatus } from '../services/service-manager.js';
 import { getProviderPoolManager } from '../services/service-manager.js';
+import { captureOfficialDirectEntry, officialDirectFailureWithoutOutput, OFFICIAL_DIRECT_NO_OUTPUT_FAILURE } from '../services/openai-official-direct.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
 import { getRegisteredProviders, isRegisteredProvider } from '../providers/adapter.js';
 import { countTokensAnthropic } from '../utils/token-utils.js';
@@ -28,7 +29,7 @@ import { runtimeMetrics } from '../runtime/runtime-metrics.js';
 import { formatSuccessLog } from '../runtime/success-log.js';
 import { extractApiKey, hashKeyId } from '../edge-auth/edge-auth-service.js';
 import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
-import { getKeyEdgeAdmissionMode, getKeyAllowAnyPublicIp } from '../plugins/api-potluck/key-manager.js';
+import { getKeyEdgeAdmissionMode, getKeyAllowAnyPublicIp, getKeyConfigSyncState, isTrustedColdKeyValidation } from '../plugins/api-potluck/key-manager.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
 
@@ -306,7 +307,9 @@ export function createRequestHandler(config, providerPoolManager) {
                         ...network,
                         potluckKeyHash: auditContext.potluckKeyHash || currentConfig.potluckKeyHash || null,
                         mainlandPolicy: auditContext.mainlandPolicy || null,
-                        response,
+                        response: officialDirectFailureWithoutOutput(requestStore)
+                            ? { ...response, errorClass: 'official_direct_no_output_failure', [OFFICIAL_DIRECT_NO_OUTPUT_FAILURE]: true }
+                            : response,
                         runtime: runtimeCompletion || finalizeRuntime(response.httpStatus ?? 499),
                         requestAttempts: (auditContext.attempts || []).filter(attempt => attempt.imageEditSent !== false),
                         retryCount: auditContext.retryCount,
@@ -569,6 +572,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     
                     // Check if the first path segment matches a MODEL_PROVIDER and switch if it does
+                    let explicitPathProvider = null;
                     const pathSegments = path.split('/').filter(segment => segment.length > 0);
                     
                     if (pathSegments.length > 0) {
@@ -578,6 +582,7 @@ export function createRequestHandler(config, providerPoolManager) {
 
                         if (firstSegment && (isValidProvider || isAutoMode)) {
                             currentConfig.MODEL_PROVIDER = firstSegment;
+                            explicitPathProvider = firstSegment;
                             logger.info(`[Config] MODEL_PROVIDER overridden by path segment to: ${currentConfig.MODEL_PROVIDER}`);
                             pathSegments.shift();
                             path = '/' + pathSegments.join('/');
@@ -605,6 +610,22 @@ export function createRequestHandler(config, providerPoolManager) {
                         return;
                     }
                     
+                    const authenticatedKeyData = currentConfig.potluckKeyData;
+                    const authorizedKeyState = {
+                        epoch: authenticatedKeyData?.configSyncEpoch,
+                        revision: authenticatedKeyData?.configSyncRevision
+                    };
+                    captureOfficialDirectEntry(currentConfig, {
+                        header: modelProviderHeader, path: explicitPathProvider, normalizedPath: path
+                    }, () => {
+                        const live = getKeyConfigSyncState();
+                        return (typeof authorizedKeyState.epoch === 'string' && Number.isInteger(authorizedKeyState.revision)
+                            && live.epoch === authorizedKeyState.epoch && live.revision === authorizedKeyState.revision)
+                            || (authorizedKeyState.epoch === null && authorizedKeyState.revision === 0
+                                && currentConfig.potluckKeyData === authenticatedKeyData
+                                && isTrustedColdKeyValidation(authenticatedKeyData, currentConfig.potluckApiKey));
+                    });
+
                     // 2. 执行普通中间件（type!='auth' 的插件）
                     const middlewareResult = await pluginManager.executeMiddleware(req, res, requestUrl, currentConfig);
                     if (middlewareResult.handled) {

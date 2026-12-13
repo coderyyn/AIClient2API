@@ -52,7 +52,8 @@ beforeEach(async () => {
     getServiceAdapter.mockClear();
 });
 
-afterEach(() => {
+afterEach(async () => {
+    await (await import('../src/utils/provider-strategy.js')).flushSystemPromptPersistence();
     clearTimeout(manager?.saveTimer);
     manager?.pendingSaves?.clear();
     jest.clearAllMocks();

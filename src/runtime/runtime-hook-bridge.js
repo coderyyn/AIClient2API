@@ -1,3 +1,4 @@
+import { OFFICIAL_DIRECT_NO_OUTPUT_FAILURE } from '../services/openai-official-direct.js';
 import { extractUsage, mergeUsage, mergeAttemptUsage, billedAttemptMetadata, toWireUsage } from '../utils/usage-normalizer.js';
 import { createHash } from 'crypto';
 import { buildRequestFingerprint } from '../plugins/request-audit/fingerprint.js';
@@ -180,7 +181,9 @@ function compactMetadata(context = {}) {
             clientAborted: context.response.clientAborted,
             hasImageResult: context.response.hasImageResult,
             durationMs: Number.isFinite(Number(context.response.durationMs)) && Number(context.response.durationMs) >= 0 ? Number(context.response.durationMs) : undefined,
-            errorCode: context.response.errorCode
+            errorCode: context.response.errorCode,
+            ...(context.response[OFFICIAL_DIRECT_NO_OUTPUT_FAILURE] === true
+                ? { errorClass: 'official_direct_no_output_failure' } : {})
         } : undefined,
         runtime,
         outcome: context.outcome || null,

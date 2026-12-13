@@ -274,6 +274,39 @@ export function getKeyConfigSyncState() {
     return { epoch: keyConfigSyncEpoch, revision: keyConfigSyncRevision };
 }
 
+// Only validateKey can issue this process-local proof. It is never serialized,
+// copied onto request JSON, or keyed by a caller-supplied identifier.
+const validationAuthorizationSnapshots = new WeakMap();
+
+function validationAuthorizationPolicy(keyData) {
+    const { keyId, ...policy } = keyConfigSnapshot(keyData);
+    return JSON.stringify(policy);
+}
+function bindValidationAuthorization(result, source) {
+    if (keyConfigSyncEpoch !== null || keyConfigSyncRevision !== 0) return;
+    validationAuthorizationSnapshots.set(result, {
+        source, keyIdHash: crypto.createHash('sha256').update(String(source.id)).digest('hex'),
+        epoch: keyConfigSyncEpoch, revision: keyConfigSyncRevision,
+        policy: validationAuthorizationPolicy(source),
+        resultPolicy: validationAuthorizationPolicy(result)
+    });
+}
+
+export function isTrustedColdKeyValidation(result, apiKey) {
+    const snapshot = result && validationAuthorizationSnapshots.get(result);
+    if (!snapshot || snapshot.epoch !== null || snapshot.revision !== 0
+        || keyConfigSyncEpoch !== null || keyConfigSyncRevision !== 0
+        || result.configSyncEpoch !== null || result.configSyncRevision !== 0) return false;
+    const current = keyStore?.keys?.[apiKey];
+    return current === snapshot.source && current.id === result.id
+        && crypto.createHash('sha256').update(String(current.id)).digest('hex') === snapshot.keyIdHash
+        && current.enabled === true && result.enabled === true
+        && !current.manualLock && !result.manualLock
+        && current.routingMode === 'pool' && result.routingMode === 'pool'
+        && validationAuthorizationPolicy(current) === snapshot.policy
+        && validationAuthorizationPolicy(result) === snapshot.resultPolicy;
+}
+
 function keyConfigSnapshot(keyData) {
     const edgeAdmission = normalizeEdgeAdmissionConfig(keyData);
     return {
@@ -3327,6 +3360,7 @@ export async function validateKey(apiKey) {
         configSyncRevision: keyConfigSyncRevision,
         routingConfigRevision: keyConfigSyncRevision
     };
+    bindValidationAuthorization(validationKeyData, updated);
     if (updated.dailyLimit > 0 && updated.todayUsage >= updated.dailyLimit) {
         return { valid: false, reason: 'quota_exceeded', keyData: validationKeyData };
     }

@@ -1,3 +1,4 @@
+import { deniesOfficialDirectModel, allowsOfficialDirectModel, officialDirectAttemptOptions, isOfficialDirectBypassSelection, officialDirectSelectionFingerprint, withoutOfficialDirectSelection } from '../services/openai-official-direct.js';
 import { codexGroupLimits, codexCapacityError, recordCodexGroupRejection } from './openai/codex-group-limits.js';
 import { LocalProviderRpmLimiter, createProviderRpmError } from '../runtime/provider-rpm.js';
 import { codex63ConfigRejection, isGpt63Model, assertGpt63Speed, GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
@@ -1826,6 +1827,8 @@ export class ProviderPoolManager {
         }
         if (requestedModel) {
             candidates = candidates.filter(p => {
+                if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
+                if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
                 const supportedModels = getConfiguredSupportedModels(providerType, p.config);
                 if (supportedModels.length > 0) {
                     return supportedModels.includes(requestedModel);
@@ -2758,14 +2761,14 @@ export class ProviderPoolManager {
         if (concurrencyLimit <= 0) {
             state.activeCount++;
             this._recordLocalCodexGroup(provider, requestedModel);
-            return config;
+            return this._finishLocalKeyAcquisition(provider, requestedModel);
         }
 
         // 检查是否在并发限制内
         if (state.activeCount < concurrencyLimit) {
             state.activeCount++;
             this._recordLocalCodexGroup(provider, requestedModel);
-            return config;
+            return this._finishLocalKeyAcquisition(provider, requestedModel);
         }
 
         // 超过并发限制，尝试进入队列
@@ -2805,7 +2808,7 @@ export class ProviderPoolManager {
             // 获得信号后，增加活跃计数
             state.activeCount++;
             this._recordLocalCodexGroup(provider, requestedModel);
-            return config;
+            return this._finishLocalKeyAcquisition(provider, requestedModel);
         }
 
         // 队列也满了
@@ -2820,6 +2823,15 @@ export class ProviderPoolManager {
     /**
      * 释放提供商插槽
      */
+    async _finishLocalKeyAcquisition(provider, model) {
+        if (['openaiResponses-custom', 'openai-custom'].includes(provider.type) && requestContext.storage.getStore()) {
+            await registerProviderLease(getProviderLeaseScope(), {
+                release: () => { this._releaseLocalAccountSlot(provider.type, provider.config.uuid, provider); return true; }
+            }, { leaseId: `local-${crypto.randomUUID()}`, providerType: provider.type, uuid: provider.config.uuid }, model);
+        }
+        return provider.config;
+    }
+
     releaseAccountSlot(providerType, uuid) {
         if (!providerType || !uuid) return;
 
@@ -2829,9 +2841,14 @@ export class ProviderPoolManager {
             return released;
         }
         
-        const provider = this._findProvider(providerType, uuid);
-        if (!provider) return;
+        if (['openaiResponses-custom', 'openai-custom'].includes(providerType) && requestContext.storage.getStore()) {
+            return releaseProviderLease(providerType, uuid);
+        }
+        return this._releaseLocalAccountSlot(providerType, uuid);
+    }
 
+    _releaseLocalAccountSlot(providerType, uuid, provider = this._findProvider(providerType, uuid)) {
+        if (!provider) return;
         const state = provider.state;
         const localGroups = requestContext.get('localCodexGroups');
         const group = localGroups?.get(`${providerType}:${uuid}`)?.pop() || (!requestContext.storage.getStore() ? state.unscopedCodexGroups?.pop() : null);
@@ -3049,6 +3066,8 @@ export class ProviderPoolManager {
         // 如果指定了模型，则排除不支持该模型的提供商
         if (requestedModel) {
             const modelFilteredProviders = availableAndHealthyProviders.filter(p => {
+                if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
+                if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
                 const supportedModels = getConfiguredSupportedModels(providerType, p.config);
                 if (supportedModels.length > 0) {
                     return supportedModels.includes(requestedModel);
@@ -4714,6 +4733,27 @@ export class ProviderPoolManager {
      * 获取一个可用的提供商插槽，支持 Fallback 机制
      */
     async acquireSlotWithFallback(providerType, requestedModel = null, options = {}) {
+        const directOptions = officialDirectAttemptOptions(this, providerType, requestedModel, options);
+        if (directOptions) {
+            let directError = null;
+            try {
+                const config = await this.acquireSlot(providerType, requestedModel, directOptions);
+                if (config) return { config, actualProviderType: providerType, isFallback: false,
+                    officialDirect: isOfficialDirectBypassSelection(directOptions, config.uuid),
+                    officialDirectFingerprint: officialDirectSelectionFingerprint(directOptions, config.uuid) };
+            } catch (error) {
+                if (Number(error.status || error.statusCode || error.code) !== 429 || error.terminalProviderQueue) throw error;
+                directError = error;
+            }
+            // No upstream send occurred. Fallback retains its exact old lists.
+            const primaryDiagnostics = options.selectionDiagnostics ? { ...options.selectionDiagnostics } : null;
+            const fallback = await this.acquireSlotWithFallback(providerType, requestedModel, withoutOfficialDirectSelection(options));
+            if (fallback) return fallback;
+            if (primaryDiagnostics?.capacityExhausted) Object.assign(options.selectionDiagnostics, primaryDiagnostics);
+            if (directError) throw directError;
+            return null;
+        }
+        options = withoutOfficialDirectSelection(options);
         if (!providerType || typeof providerType !== 'string') {
             this._log('error', `Invalid providerType: ${providerType}`);
             return null;
@@ -4939,6 +4979,27 @@ export class ProviderPoolManager {
      * @returns {Promise<object|null>} An object containing the selected provider's configuration and the actual provider type used, or null if no healthy provider is found.
      */
     async selectProviderWithFallback(providerType, requestedModel = null, options = {}) {
+        const directOptions = officialDirectAttemptOptions(this, providerType, requestedModel, options);
+        if (directOptions) {
+            let directError = null;
+            try {
+                const config = await this.selectProvider(providerType, requestedModel, directOptions);
+                if (config) return { config, actualProviderType: providerType, isFallback: false,
+                    officialDirect: isOfficialDirectBypassSelection(directOptions, config.uuid),
+                    officialDirectFingerprint: officialDirectSelectionFingerprint(directOptions, config.uuid) };
+            } catch (error) {
+                if (Number(error.status || error.statusCode || error.code) !== 429 || error.terminalProviderQueue) throw error;
+                directError = error;
+            }
+            // No upstream send occurred. Fallback retains its exact old lists.
+            const primaryDiagnostics = options.selectionDiagnostics ? { ...options.selectionDiagnostics } : null;
+            const fallback = await this.selectProviderWithFallback(providerType, requestedModel, withoutOfficialDirectSelection(options));
+            if (fallback) return fallback;
+            if (primaryDiagnostics?.capacityExhausted) Object.assign(options.selectionDiagnostics, primaryDiagnostics);
+            if (directError) throw directError;
+            return null;
+        }
+        options = withoutOfficialDirectSelection(options);
         // 参数校验
         if (!providerType || typeof providerType !== 'string') {
             this._log('error', `Invalid providerType: ${providerType}`);

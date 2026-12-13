@@ -1,3 +1,4 @@
+import { validateOfficialDirectSend, stopOfficialDirectRetry } from '../../services/openai-official-direct.js';
 import { getRequestAttempts } from '../../utils/request-attempts.js';
 import { prepareGpt63ApiRequest, applyGpt63ResponseTier } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
@@ -8,7 +9,7 @@ import logger from '../../utils/logger.js';
 import * as http from 'http';
 import * as https from 'https';
 import { configureAxiosProxy, configureTLSSidecar, isTLSSidecarEnabledForProvider } from '../../utils/proxy-utils.js';
-import { isRetryableNetworkError, MODEL_PROVIDER, getRetryAfterMs } from '../../utils/common.js';
+import { isRetryableNetworkError, MODEL_PROVIDER, getRetryAfterMs, captureSafeUpstreamErrorDiagnostic } from '../../utils/common.js';
 
 // Assumed OpenAI API specification service for interacting with third-party models
 export class OpenAIApiService {
@@ -53,11 +54,17 @@ export class OpenAIApiService {
                 ...(endpoint.startsWith('/images/') ? { timeout: 300000, signal } : {})
             };
             this._applySidecar(axiosConfig);
+            if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             applyGpt63ResponseTier(getRequestAttempts(body).at(-1), response.data, body.model, body.service_tier || 'default');
             return response.data;
         } catch (error) {
+            const terminalOfficialDirect = stopOfficialDirectRetry(error);
             if (signal?.aborted) throw requestAbortedError(signal);
+            if (terminalOfficialDirect) {
+                stopOfficialDirectRetry(error, await captureSafeUpstreamErrorDiagnostic(error));
+                throw error;
+            }
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             const status = error.response?.status;
             const data = error.response?.data;
@@ -125,6 +132,7 @@ export class OpenAIApiService {
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
+            if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
@@ -155,6 +163,11 @@ export class OpenAIApiService {
                 }
             }
         } catch (error) {
+            const terminalOfficialDirect = stopOfficialDirectRetry(error);
+            if (terminalOfficialDirect) {
+                stopOfficialDirectRetry(error, await captureSafeUpstreamErrorDiagnostic(error));
+                throw error;
+            }
             const status = error.response?.status;
             const data = error.response?.data;
             const errorCode = error.code;

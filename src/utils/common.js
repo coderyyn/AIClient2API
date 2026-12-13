@@ -1,3 +1,4 @@
+import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
@@ -1271,7 +1272,7 @@ async function handleLocalProviderRpmFailure(error, args) {
             code: error.code, limit: error.details?.rpmLimit, used: error.details?.used,
             reason: error.details?.reason, retryAfterMs: error.retryAfterMs });
     }
-    if (!activeNoContentPolicy(requestBody) && (error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
+    if (!error.skipRetry && !activeNoContentPolicy(requestBody) && (error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
         try {
             const { getApiServiceWithFallback } = await import('../services/service-manager.js');
             const result = await getApiServiceWithFallback(retryContext.CONFIG, model, {
@@ -2392,6 +2393,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             if (deferClaudeStop) yield null;
         }
         for await (const nativeChunk of clientFrames()) {
+            observeOfficialDirectOutput(nativeChunk);
             // 检查客户端是否已断开连接
             if (clientDisconnected.value) {
                 logger.info('[Stream] Stopping iteration due to client disconnect');
@@ -2571,12 +2573,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         meteringAttempt.status = ['local_provider_rpm', 'local_provider_policy'].includes(error.origin)
             ? 'not_sent' : 'error';
         finishRequestAttempt(genericAttempt, {
-            status: abortSignal.aborted ? 'client_aborted' : 'error',
+            status: abortSignal.aborted ? 'client_aborted'
+                : error.code === 'OFFICIAL_OPENAI_ROUTE_CHANGED' ? 'not_sent' : 'error',
             ...requestAttemptFailureFields(error)
         });
         // The Codex adapter still returns 499 to its caller; retain any known
         // upstream failure solely for the account-state updates below.
         error = error.providerFailure || error;
+        const terminalOfficialDirect = stopOfficialDirectRetry(error);
         const upstreamLogDecision = getUpstreamErrorLogDecision(error, 'Server', toProvider, model);
         if (upstreamLogDecision.log) logger.error('\n[Server] Error during stream processing:', error.stack);
         logUpstreamResponse(error, 'Server', toProvider, model, upstreamLogDecision);
@@ -2725,7 +2729,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
         const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
             && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
-        const shouldSwitchNow = strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
+        const shouldSwitchNow = !terminalOfficialDirect && strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,
@@ -3113,6 +3117,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         Object.defineProperty(requestBody, REQUEST_ROUTING_MODE, { value: CONFIG?._codexRouting?.routingMode || CONFIG?.potluckKeyData?.routingMode || 'legacy', configurable: true });
         Object.defineProperty(requestBody, REQUEST_POOL_WAIT_ENABLED, { value: hasConfiguredCodexPoolWait(CONFIG), configurable: true });
         const nativeResponse = await service.generateContent(model, requestBody);
+        observeOfficialDirectOutput(nativeResponse);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
         const antigravityRequestModel = isAntigravityProvider(toProvider)
             ? normalizeResponseModelValue(requestBody?.model) || normalizeResponseModelValue(model)
@@ -3197,7 +3202,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         }
     } catch (error) {
         finishRequestAttempt(genericAttempt, {
-            status: abortSignal.aborted ? 'client_aborted' : 'error',
+            status: abortSignal.aborted ? 'client_aborted'
+                : error.code === 'OFFICIAL_OPENAI_ROUTE_CHANGED' ? 'not_sent' : 'error',
             ...requestAttemptFailureFields(error)
         });
         const noContentPolicy = activeNoContentPolicy(requestBody);
@@ -3256,6 +3262,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         // The Codex adapter still returns 499 to its caller; retain any known
         // upstream failure solely for the account-state updates below.
         error = error.providerFailure || error;
+        stopOfficialDirectRetry(error);
         const upstreamLogDecision = getUpstreamErrorLogDecision(error, 'Server', toProvider, model);
         if (String(toProvider || '').startsWith('openai-codex-oauth')) {
             if (upstreamLogDecision.log) logger.error('[Server] Codex unary request failed');
@@ -3684,6 +3691,19 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
             return { data: [] };
         };
 
+        const officialCatalog = endpointType === ENDPOINT_TYPE.OPENAI_MODEL_LIST
+            ? await getOfficialDirectModelList(CONFIG, providerPoolManager) : null;
+        if (officialCatalog) {
+            const customEntries = getCustomModelEntriesForProvider(CONFIG, CONFIG.MODEL_PROVIDER);
+            const officialIds = new Set(officialCatalog.data.map(item => item.id));
+            const visibleCatalog = appendCustomModelsToModelList(officialCatalog, customEntries, CONFIG.MODEL_PROVIDER, endpointType);
+            visibleCatalog.data = visibleCatalog.data.map(item => officialIds.has(item.id)
+                ? item : { ...item, catalog_source: 'configured_custom_model' });
+            res.writeHead(200, { 'Content-Type': 'application/json', 'X-Model-Catalog-Scope': 'selected-official-credential' });
+            res.end(JSON.stringify(visibleCatalog));
+            return;
+        }
+
         // --- 核心逻辑: auto 路由模式下的模型聚合 ---
         if (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO && providerPoolManager) {
             logger.info(`[ModelList] Aggregating models for 'auto' mode...`);
@@ -3845,7 +3865,13 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         throw new Error("Could not determine the model from the request.");
     }
     const clientRequestedModel = model;
-    prepareMixedRequest(CONFIG, model, originalRequestBody, requestPath,
+    const originalModelPrefix = typeof model === 'string' && model.includes(':') ? model.slice(0, model.indexOf(':')) : null;
+    const explicitOfficialProvider = ['openaiResponses-custom', 'openai-custom'].includes(originalModelPrefix)
+        && (CONFIG.providerPools?.[originalModelPrefix] || providerPoolManager?.providerStatus?.[originalModelPrefix]);
+    prepareOfficialDirectRequest(CONFIG, model, requestPath,
+        isImageGenerationRequest({ requestPath, model, body: originalRequestBody }), providerPoolManager);
+    prepareMixedRequest(explicitOfficialProvider ? { ...CONFIG, MODEL_PROVIDER: originalModelPrefix } : CONFIG,
+        model, originalRequestBody, requestPath,
         isImageGenerationRequest({ requestPath, model, body: originalRequestBody }));
     const auditContext = requestContext.get('requestAudit');
     if (auditContext && typeof auditContext === 'object') {
@@ -3856,6 +3882,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     const customModelConfig = getCustomModelConfig(model, CONFIG.MODEL_PROVIDER);
     CONFIG.customConfig = customModelConfig || null;
     if (customModelConfig) {
+        revokeOfficialDirectRequest();
         const customRouting = resolveCustomModelRouting(model, CONFIG.MODEL_PROVIDER, customModelConfig);
         logger.info(`[Custom Model] Resolved '${model}' to actual model '${customRouting.actualModel}'`);
         
@@ -3881,9 +3908,14 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // - service 缺失时（例如上游未预先注入）进行兜底选择
     // - 使用号池/AUTO 时按模型重选并支持 fallback
     // 注意：仅在号池场景开启 acquireSlot，占用并发名额或进入队列
+    const modelPrefix = typeof model === 'string' && model.includes(':') ? model.slice(0, model.indexOf(':')) : null;
+    const acquisitionProvider = modelPrefix && (CONFIG.providerPools?.[modelPrefix] || providerPoolManager?.providerStatus?.[modelPrefix])
+        ? modelPrefix : CONFIG.MODEL_PROVIDER;
     const shouldSelectByPool = Boolean(
         providerPoolManager &&
-        (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO || (CONFIG.providerPools && CONFIG.providerPools[CONFIG.MODEL_PROVIDER]))
+        (acquisitionProvider === MODEL_PROVIDER.AUTO || CONFIG.providerPools?.[acquisitionProvider]
+            || (['openaiResponses-custom', 'openai-custom'].includes(acquisitionProvider)
+                && providerPoolManager.providerStatus?.[acquisitionProvider]))
     );
     const selectionAbortController = createRequestLifecycleAbortController(req, res);
     const queueIdentity = CONFIG.potluckKeyData?.id || CONFIG.potluckApiKey || req.socket?.remoteAddress || 'anonymous';
@@ -4073,8 +4105,8 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // announce generated content and settle the customer's quota first. Keep
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
-    if (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved
-        && unaryDeliveryOutcome.state === 'failed') {
+    if (officialDirectFailureWithoutOutput() || (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved
+        && unaryDeliveryOutcome.state === 'failed')) {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.
         Object.assign(CONFIG, { fromProvider, toProvider, ...finalUsageAccount,
