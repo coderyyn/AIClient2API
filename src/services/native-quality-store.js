@@ -5,7 +5,7 @@ import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_W
 
 const encode = value => JSON.stringify(value);
 const decode = value => JSON.parse(value);
-const knownPolicies = ['native-sol-v1-count5-complete', QUALITY_POLICY];
+const knownPolicies = ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete', QUALITY_POLICY];
 // runWindow also appends generic gaps to retired identities. These contain no
 // execution evidence and describe coverage, not the policy used for a sample.
 const isPolicyPlaceholder = result => ['missing', 'error', 'cancelled'].includes(result.kind)
@@ -115,7 +115,7 @@ export class NativeQualityStore {
             'PROXY_GEO_UNVERIFIED', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'CAPACITY_UNAVAILABLE', 'CANCELLED',
             'INVALID_REQUEST', 'TIMEOUT', 'TRANSPORT_REJECTED', 'TRANSPORT_ERROR',
             'RESPONSE_TOO_LARGE', 'INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT',
-            'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'COORDINATION_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_UNAVAILABLE',
+            'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS', 'COORDINATION_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_UNAVAILABLE',
             'PROVIDER_RPM_LIMIT_EXCEEDED', 'AUTH_REQUIRED', 'QUOTA_UNKNOWN', 'QUOTA_EXHAUSTED', 'QUOTA_STALE',
             'UNHEALTHY', 'SOL_DISABLED', 'DISABLED', 'IDENTITY_CONFLICT', 'INVALID_TARGET', 'COOLDOWN'].includes(result.reason)) safe.reason = result.reason;
         if (['not_sent','dispatch_failed','invalid','complete','unknown'].includes(result.stage)) safe.stage = result.stage;

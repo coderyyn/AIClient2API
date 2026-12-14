@@ -5,7 +5,7 @@ import { analyzeModelTraceOutputs, modelTraceChallenges } from '../plugins/reque
 
 export const QUALITY_MODEL = 'gpt-6-sol';
 export const QUALITY_WINDOW_MS = 3 * 60 * 60 * 1000;
-export const QUALITY_POLICY = 'native-sol-v2-count10-normalized-complete';
+export const QUALITY_POLICY = 'native-sol-v3-count10-filter1-exact-guards-complete';
 export const QUALITY_TRANSPORT_LIMITS = Object.freeze({ outputTokenTarget: 8192, hardOutputTokenLimit: null,
     clientTimeoutMs: 180000, responseByteLimit: 2097152, retries: 0 });
 export const QUALITY_BANK_HASH = '1c2cb74d372f9f0f30d0dabbb7b7a838660d2f769a88d0c8489e4c662e088c21';
@@ -74,7 +74,19 @@ export async function loadQualityBank() {
 }
 
 export const QUALITY_NUMBER_FORMATS = Object.freeze(['plain', 'array', 'fence', 'fence_array']);
-export const QUALITY_DIAGNOSTIC_DETAILS = Object.freeze(['NUMBER_EMPTY', 'NUMBER_FORMAT', 'NUMBER_RANGE', 'NUMBER_COUNT', 'OUTPUT_ENCODING', 'WIRE_DELTA_MISMATCH', 'WIRE_OUTPUT_SHAPE']);
+export const QUALITY_DIAGNOSTIC_DETAILS = Object.freeze(['NUMBER_EMPTY', 'NUMBER_FORMAT', 'NUMBER_RANGE', 'NUMBER_RANGE_LIMIT', 'NUMBER_RANGE_ADJACENT', 'NUMBER_COUNT', 'NUMBER_CONSTANT', 'NUMBER_PERIODIC', 'OUTPUT_ENCODING', 'WIRE_DELTA_MISMATCH', 'WIRE_OUTPUT_SHAPE']);
+// All three challenges have at least 265 effective values at the count floor.
+// These guards concern long outputs only, not ordinary local repetitions.
+const LONG_SEQUENCE_MIN = 256;
+export function hasRepeatedQualityOutput(normalizedTexts) {
+    const seen = new Set();
+    for (const text of normalizedTexts) {
+        if (typeof text !== 'string' || text.split(' ').length < LONG_SEQUENCE_MIN) continue;
+        if (seen.has(text)) return true;
+        seen.add(text);
+    }
+    return false;
+}
 const trimQualitySpace = value => {
     const space = c => c === ' ' || c === '\t' || c === '\r' || c === '\n';
     let from = 0, to = value.length;
@@ -120,9 +132,22 @@ export function inspectQualityNumbers(text, expectedCount) {
         }
     }
     result.observedCount = tokens.length;
-    if (tokens.some(token => token.length > 3 || Number(token) < 1 || Number(token) > 355)) return fail('NUMBER_RANGE');
-    if (!Number.isSafeInteger(expectedCount) || expectedCount < 1 || Math.abs(tokens.length - expectedCount) * 10 > expectedCount) return fail('NUMBER_COUNT');
-    const numbers = tokens.map(Number);
+    // Finish lexical validation before considering any range filtering. Four
+    // digits are never salvageable, even if the numeric value would fit a budget.
+    if (tokens.some(token => token.length > 3)) return fail('NUMBER_RANGE');
+    const raw = tokens.map(Number), numbers = raw.filter(number => number >= 1 && number <= 355);
+    result.effectiveCount = numbers.length;
+    result.removedCount = raw.length - numbers.length;
+    if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) return fail('NUMBER_COUNT');
+    if (result.removedCount > Math.floor(expectedCount / 100)) return fail('NUMBER_RANGE_LIMIT');
+    if (raw.some((number, i) => (number === 0 || number > 355) && i > 0 && (raw[i - 1] === 0 || raw[i - 1] > 355))) return fail('NUMBER_RANGE_ADJACENT');
+    if ([raw.length, numbers.length].some(count => Math.abs(count - expectedCount) * 10 > expectedCount)) return fail('NUMBER_COUNT');
+    if (numbers.length >= LONG_SEQUENCE_MIN) {
+        if (numbers.every(number => number === numbers[0])) return fail('NUMBER_CONSTANT');
+        for (let period = 2; period <= 8; period++) {
+            if (numbers.every((number, i) => number === numbers[i % period])) return fail('NUMBER_PERIODIC');
+        }
+    }
     return { ...result, numbers, normalizedText: numbers.join(' ') };
 }
 
@@ -134,7 +159,7 @@ export function strictQualityNumbers(text, expectedCount) {
 export function safeQualityDiagnostic(value) {
     if (!value || typeof value !== 'object') return {};
     const safe = {};
-    for (const key of ['expectedCount', 'observedCount']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 2097152) safe[key] = value[key];
+    for (const key of ['expectedCount', 'observedCount', 'effectiveCount', 'removedCount']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 2097152) safe[key] = value[key];
     for (const key of ['elapsedMs', 'transportMs']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 86400000) safe[key] = value[key];
     if (QUALITY_NUMBER_FORMATS.includes(value.format)) safe.format = value.format;
     if (QUALITY_DIAGNOSTIC_DETAILS.includes(value.detail)) safe.detail = value.detail;
@@ -149,6 +174,7 @@ export function scoreQualitySamples(samples, bank) {
     if (ordered.some((s, i) => !s || s.wireComplete !== true || s.model !== QUALITY_MODEL
         || s.bankHash !== QUALITY_BANK_HASH || s.policy !== QUALITY_POLICY
         || !inspected[i].numbers)) return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
+    if (hasRepeatedQualityOutput(inspected.map(sample => sample.normalizedText))) return { kind: 'invalid', reason: 'DUPLICATE_OUTPUTS' };
     const result = analyzeModelTraceOutputs(inspected.map((sample, i) => ({ text: sample.normalizedText, expectedCount: challenges[i].expectedCount })), bank);
     const probability = result.closedSetProbability;
     const margin = probability - (result.results?.[1]?.probability || 0);

@@ -45,7 +45,7 @@ test.after(() => {
 
 test('C4 strict number guard rejects malformed, out of range and count failures', () => {
     for (const count of [265, 280, 294, 308, 323]) assert.ok(strictQualityNumbers(text(count), 294));
-    for (const value of [text(264), text(324), `Answer: ${text(294)}`, text(294) + ' 999', '-' + text(294), text(294) + '.', '0 ' + text(294), '[1,2]']) assert.equal(strictQualityNumbers(value, 294), null);
+    for (const value of [text(264), text(324), `Answer: ${text(294)}`, text(294) + ' 1000', '-' + text(294), text(294) + '.', '0 0 ' + text(294), '[1,2]']) assert.equal(strictQualityNumbers(value, 294), null);
 });
 
 test('v2 accepts only finite lossless numeric formats and exposes bounded failure evidence', () => {
@@ -59,8 +59,8 @@ test('v2 accepts only finite lossless numeric formats and exposes bounded failur
     for (const value of ['1,,2', '1, ,2', '1;', ';1', '[1,2', '[[1,2]]', '1. 2.', '1.0 2', '1e2 2', '+1 2', '-1 2',
         '1/2', '1:2', '2026-12-14', '01 2', '① 2', '1\v2', '1\f2', 'answer 1 2', '1 2 end', '```js\n1 2\n```', '```\n1 2',
         '```\n1 2\n```\n```\n1 2\n```', '1\u00002', '1 2\ufffd']) assert.equal(strictQualityNumbers(value, 2), null, JSON.stringify(value));
-    assert.equal(inspectQualityNumbers('1 356', 2).detail, 'NUMBER_RANGE');
-    assert.equal(inspectQualityNumbers('1 0', 2).detail, 'NUMBER_RANGE');
+    assert.equal(inspectQualityNumbers('1 356', 2).detail, 'NUMBER_RANGE_LIMIT');
+    assert.equal(inspectQualityNumbers('1 0', 2).detail, 'NUMBER_RANGE_LIMIT');
     assert.equal(inspectQualityNumbers(text(264), 294).detail, 'NUMBER_COUNT');
     assert.equal(inspectQualityNumbers('1\ufffd', 1).detail, 'OUTPUT_ENCODING');
     for (const expected of [294,311,329]) for (const count of [Math.ceil(expected * .9), Math.floor(expected * 1.1)]) assert.ok(strictQualityNumbers(text(count), expected));
@@ -68,6 +68,80 @@ test('v2 accepts only finite lossless numeric formats and exposes bounded failur
     assert.equal(inspectQualityNumbers(' '.repeat(1000000) + 'bad', 294).detail, 'NUMBER_FORMAT');
     assert.ok(performance.now() - start < 2000, 'large malformed input must not cause pathological regex backtracking');
     assert.equal(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, 180000);
+});
+
+test('v3 only removes bounded isolated 0/356–999 after full lexical validation, preserving order and duplicates', () => {
+    for (const [expected, limit] of [[294, 2], [311, 3], [329, 3]]) {
+        const raw = text(expected).split(' ');
+        const positions = limit === 2 ? [0, expected - 1] : [0, 150, expected - 1];
+        positions.forEach((position, i) => { raw[position] = ['0', '356', '999'][i]; });
+        raw[10] = raw[11]; // A legitimate repeated value stays in the scored sequence.
+        const result = inspectQualityNumbers(raw.join(' '), expected);
+        assert.deepEqual(result.numbers, raw.map(Number).filter(n => n >= 1 && n <= 355));
+        assert.equal(result.normalizedText, raw.filter(n => Number(n) >= 1 && Number(n) <= 355).join(' '));
+        assert.equal(result.observedCount, expected); assert.equal(result.effectiveCount, expected - limit); assert.equal(result.removedCount, limit);
+        const over = [...raw]; over[40] = '400';
+        assert.equal(inspectQualityNumbers(over.join(' '), expected).detail, 'NUMBER_RANGE_LIMIT');
+        const adjacent = text(expected).split(' '); adjacent[0] = '0'; adjacent[1] = '999';
+        assert.equal(inspectQualityNumbers(adjacent.join(' '), expected).detail, 'NUMBER_RANGE_ADJACENT');
+        const adjacentEnd = text(expected).split(' '); adjacentEnd[expected - 2] = '356'; adjacentEnd[expected - 1] = '999';
+        assert.equal(inspectQualityNumbers(adjacentEnd.join(' '), expected).detail, 'NUMBER_RANGE_ADJACENT');
+        for (const bad of ['1000', '9999', '-1', '1.0', '00', 'private-output', '', '+356', '3e2']) {
+            const malformed = [...raw]; malformed[12] = bad;
+            const inspected = inspectQualityNumbers(malformed.join(','), expected);
+            assert.equal(inspected.numbers, undefined, bad);
+            assert.equal(inspected.detail, /^\d{4}$/.test(bad) ? 'NUMBER_RANGE' : 'NUMBER_FORMAT', bad);
+        }
+    }
+    const allLexical = inspectQualityNumbers(`999 ${text(294)} private-output`, 294);
+    assert.equal(allLexical.detail, 'NUMBER_FORMAT'); assert.equal(allLexical.observedCount, undefined);
+});
+
+test('v3 enforces both raw and effective count bounds, including their exact edges', () => {
+    for (const expected of [294, 311, 329]) {
+        const low = Math.ceil(expected * .9), high = Math.floor(expected * 1.1);
+        const lowRaw = text(low).split(' '); lowRaw[0] = '0';
+        const below = inspectQualityNumbers(lowRaw.join(' '), expected);
+        assert.equal(below.detail, 'NUMBER_COUNT'); assert.equal(below.observedCount, low); assert.equal(below.effectiveCount, low - 1);
+        const above = inspectQualityNumbers(`0 ${text(high)}`, expected);
+        assert.equal(above.detail, 'NUMBER_COUNT'); assert.equal(above.observedCount, high + 1); assert.equal(above.effectiveCount, high);
+        const atLow = inspectQualityNumbers(`0 ${text(low)}`, expected);
+        assert.equal(atLow.effectiveCount, low); assert.ok(atLow.numbers);
+        const atHigh = inspectQualityNumbers(`0 ${text(high - 1)}`, expected);
+        assert.equal(atHigh.observedCount, high); assert.ok(atHigh.numbers);
+    }
+});
+
+test('v3 exact long-sequence guards reject constants and full short cycles, without broad similarity or arithmetic bans', () => {
+    const repeat = (count, period) => Array.from({ length: count }, (_, i) => i % period + 1);
+    assert.equal(inspectQualityNumbers(Array(294).fill(1).join(' '), 294).detail, 'NUMBER_CONSTANT');
+    for (let period = 2; period <= 8; period++) {
+        const numbers = repeat(294, period);
+        assert.equal(inspectQualityNumbers(numbers.join(' '), 294).detail, 'NUMBER_PERIODIC');
+        numbers[200] = 355;
+        assert.ok(inspectQualityNumbers(numbers.join(' '), 294).numbers, 'one differing value is not an exact full cycle');
+    }
+    assert.ok(inspectQualityNumbers(repeat(294, 9).join(' '), 294).numbers);
+    assert.ok(inspectQualityNumbers(text(294), 294).numbers, 'arithmetic sequences remain allowed');
+    assert.ok(inspectQualityNumbers('1 1 1 1 1 1', 6).numbers, 'short local sequences are outside the exact guard');
+    assert.equal(inspectQualityNumbers(`0 ${Array(294).fill(1).join(' ')}`, 294).detail, 'NUMBER_CONSTANT');
+});
+
+test('v3 scorer sees exactly manually filtered values, and rejects any pair of identical normalized long outputs', async () => {
+    const bank = await loadQualityBank();
+    const samples = [294, 311, 329].map((count, index) => ({ challengeId: `modeltrace-${index + 1}`, text: text(count), wireComplete: true,
+        model: QUALITY_MODEL, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY }));
+    const raw = samples.map(sample => ({ ...sample, text: `0 ${sample.text} 999` }));
+    assert.deepEqual(scoreQualitySamples(raw, bank), scoreQualitySamples(samples, bank));
+    for (const pair of [[0, 1], [0, 2], [1, 2]]) {
+        const repeated = samples.map(s => ({ ...s }));
+        repeated[pair[0]].text = `0 ${text(300)}`;
+        repeated[pair[1]].text = `\x60\x60\x60json\n[${text(300).replaceAll(' ', '，')}]\n\x60\x60\x60`;
+        assert.deepEqual(scoreQualitySamples(repeated, bank), { kind: 'invalid', reason: 'DUPLICATE_OUTPUTS' });
+    }
+    const almost = samples.map(s => ({ ...s, text: text(300) }));
+    almost[1].text += ' 7'; almost[2].text += ' 8';
+    assert.notEqual(scoreQualitySamples(almost, bank).kind, 'invalid');
 });
 
 test('normalization and scorer use exactly the same three number sequences', async () => {

@@ -1249,6 +1249,8 @@
 .native-quality-job-row small { display: block; font-size: .765rem; line-height: 1.6; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .native-quality-step { display: grid; grid-template-columns: 3.15rem minmax(0,1fr); gap: 4px; font-size: .8rem; padding: 8px 10px; border-radius: 6px; line-height: 1.55; background: var(--bg-secondary); }
 .native-quality-step > div:first-child { color: var(--text-secondary); }
+.native-quality-step .native-quality-metric { display: inline-block; white-space: nowrap; font-style: normal; }
+.native-quality-step small { text-wrap: pretty; }
 .native-quality-step strong { color: var(--warning-color); font-weight: 600; }
 .native-quality-step[data-ok="true"] strong { color: var(--success-color); }
 .native-quality-choice input { width: 18px; height: 18px; flex-shrink: 0; accent-color: #007951; }

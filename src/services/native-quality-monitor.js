@@ -10,7 +10,7 @@ import { ManualQuality, recentManual, recoverManual } from './native-quality-man
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
-import { QUALITY_WINDOW_MS, QUALITY_MODEL, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic } from './native-quality-policy.js';
+import { QUALITY_WINDOW_MS, QUALITY_MODEL, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
 
 let activeMonitor = null;
 export const getNativeQualityMonitor = () => activeMonitor;
@@ -263,13 +263,16 @@ export class NativeQualityMonitor {
                     dispatched++;
                 });
                 await guard();
+                if (hasRepeatedQualityOutput([...samples.map(s => s.text), sample.text])) {
+                    throw Object.assign(qualityError('DUPLICATE_OUTPUTS'), { diagnostic: sample.diagnostic });
+                }
                 samples.push(sample);
                 diagnostic = { ...diagnostic, ...safeQualityDiagnostic(sample.diagnostic), stage: 'complete' };
                 claim(challenge, 'complete');
             } catch (error) {
                 const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
-                        : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT'].includes(error.code) ? 'invalid' : 'error';
+                        : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS'].includes(error.code) ? 'invalid' : 'error';
                 const stage = kind === 'invalid' ? 'invalid' : sent ? 'dispatch_failed' : 'not_sent';
                 diagnostic = { ...diagnostic, ...safeQualityDiagnostic(error.diagnostic), reason: error.code, stage };
                 outcome ||= { kind, reason: error.code, stage };

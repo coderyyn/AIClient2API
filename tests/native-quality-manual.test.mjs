@@ -7,6 +7,8 @@ import { NativeQualityMonitor } from '../src/services/native-quality-monitor.js'
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { qualityOperator } from '../src/services/native-quality-operator.js';
 import { qualityWindow, QUALITY_WINDOW_MS as W } from '../src/services/native-quality-policy.js';
+import { QUALITY_MODEL, scoreQualitySamples, loadQualityBank } from '../src/services/native-quality-policy.js';
+import { NativeQualityTransport } from '../src/services/native-quality-transport.js';
 import { manualRecord } from '../src/services/native-quality-manual.js';
 
 const env = { RUNTIME_WORKER_ROLE: 'control', RUNTIME_MULTI_WORKER_ENABLED: 'true', NATIVE_QUALITY_MONITOR_TARGET: os.hostname(),
@@ -172,6 +174,53 @@ test('later pre-send failure stays not_sent and persists only finite per-questio
     assert.equal(result.diagnostics[1].reason, 'CAPACITY_UNAVAILABLE'); assert.ok(Number.isSafeInteger(result.diagnostics[1].elapsedMs));
     assert.doesNotMatch(JSON.stringify(result), /raw-private-output|"text"/);
     assert.equal(counts.calls, 1); assert.equal(store.db.prepare('SELECT COUNT(*) n FROM observations').get().n, 0);
+});
+
+for (const scenario of ['valid-filtered', 'constant', 'periodic', 'duplicate']) test(`v3 manual and auto share real parsing, first diagnostics and first-failure stopping: ${scenario}`, async t => {
+    const { monitor: m, ready, counts, store, rows, advance } = harness(t, 1);
+    rows[0].credentials = { access_token: 'synthetic-only', account_id: 'synthetic-account' };
+    m.loadBank = loadQualityBank; m.score = scoreQualitySamples;
+    const transport = new NativeQualityTransport({ sidecar: { getBaseUrl: () => 'http://127.0.0.1:9' }, send: async (_, { onDispatch }) => {
+        onDispatch(); counts.calls++;
+        const max = scenario === 'duplicate' ? 2 : scenario === 'valid-filtered' ? 3 : 1;
+        const count = scenario === 'duplicate' ? 300 : [294, 311, 329][(counts.calls - 1) % max];
+        const values = Array.from({ length: count }, (_, i) => scenario === 'constant' ? 1 : scenario === 'periodic' ? i % 8 + 1 : i % 355 + 1);
+        const text = `0 ${values.join(' ')} 999`;
+        return `data: ${JSON.stringify({ type: 'response.completed', response: { model: QUALITY_MODEL, status: 'completed',
+            output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }] } })}\n\n`;
+    } });
+    transport.verify = async () => ({ proxy: { url: 'http://127.0.0.1:9' }, privatePipe: false });
+    m.transport = transport;
+    const job = await ready(); m.manual.start(job); await m.running;
+    const manual = manualRecord(store, job.taskId).accounts[0].result;
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM observations').get().n, 0);
+    advance(W); await m.tick();
+    const automatic = store.summary(m.now()).identities[0].records[0];
+    for (const result of [manual, automatic]) {
+        assert.equal(result.diagnostics[0].observedCount, (scenario === 'duplicate' ? 300 : 294) + 2);
+        assert.equal(result.diagnostics[0].effectiveCount, scenario === 'duplicate' ? 300 : 294);
+        assert.equal(result.diagnostics[0].removedCount, 2);
+        assert.doesNotMatch(JSON.stringify(result), /synthetic-only|synthetic-account|"text"|"numbers"|"normalizedText"/);
+        if (scenario === 'valid-filtered') {
+            assert.equal(result.completed, 3); assert.equal(result.dispatched, 3);
+            assert.ok(['matched', 'mismatch', 'low_confidence'].includes(result.kind));
+            result.diagnostics.forEach((row, index) => {
+                assert.equal(row.observedCount, [294, 311, 329][index] + 2);
+                assert.equal(row.effectiveCount, [294, 311, 329][index]); assert.equal(row.removedCount, 2);
+            });
+        } else {
+            assert.equal(result.kind, 'invalid');
+            assert.equal(result.dispatched, scenario === 'duplicate' ? 2 : 1);
+            assert.equal(result.diagnostics.length, result.dispatched);
+            if (scenario === 'duplicate') assert.equal(result.reason, 'DUPLICATE_OUTPUTS');
+            else assert.equal(result.diagnostics[0].detail, scenario === 'constant' ? 'NUMBER_CONSTANT' : 'NUMBER_PERIODIC');
+        }
+    }
+    const expectedCalls = scenario === 'valid-filtered' ? 6 : scenario === 'duplicate' ? 4 : 2;
+    assert.equal(counts.calls, expectedCalls); assert.equal(counts.released, expectedCalls);
+    const claims = store.db.prepare('SELECT status FROM claims ORDER BY challenge').all().map(r => r.status);
+    assert.deepEqual(claims, scenario === 'valid-filtered' ? ['complete', 'complete', 'complete']
+        : scenario === 'duplicate' ? ['complete', 'invalid', 'missing'] : ['invalid', 'missing', 'missing']);
 });
 
 test('a lost manual lease acknowledgement blocks further admission and never authorizes a replay', async t => {

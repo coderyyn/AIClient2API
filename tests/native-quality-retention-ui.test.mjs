@@ -359,18 +359,48 @@ test('v2 diagnostics are bounded, rendered honestly, and cannot persist raw outp
     const html = qualityCardHtml({ history: {}, records: [p(0, 'invalid', undefined, safe)] });
     assert.match(html, /第 2 题/); assert.match(html, /数量 270\/311/); assert.match(html, /数量偏差超过 10%/);
     assert.match(html, /总耗时 2.5 秒/); assert.match(html, /请求耗时 2.0 秒/);
+    assert.match(html, /剔除未知/); assert.doesNotMatch(html, /剔除 0/);
     assert.doesNotMatch(html, /private-raw/);
     const panel = qualityPanelHtml({ retention: [], transportLimits: { clientTimeoutMs: 180000 } });
     assert.match(panel, /180 秒/); assert.match(panel, /全部历史策略/); assert.match(panel, /不代表当前策略单独保持率/);
 });
 
-test('policy upgrade preserves historical baseline and counts separate historical segments without rewriting observations', () => {
+test('v3 finite original/effective/removed counts and exact rejection reasons render without exposing any sequence', () => {
+    const db = store();
+    const safe = db.safeResult({ kind: 'invalid', stage: 'invalid', reason: 'DUPLICATE_OUTPUTS', dispatched: 2, completed: 1, diagnostics: [
+        { challengeIndex: 1, stage: 'complete', observedCount: 302, effectiveCount: 300, removedCount: 2, expectedCount: 294,
+            numbers: [123], normalizedText: 'private-sequence', raw: 'private-sequence' },
+        { challengeIndex: 2, stage: 'invalid', reason: 'DUPLICATE_OUTPUTS', observedCount: 300, effectiveCount: 300, removedCount: 0, expectedCount: 311 },
+        { challengeIndex: 3, effectiveCount: Infinity, removedCount: -1, expectedCount: 2097153, detail: 'private-sequence' }
+    ] });
+    assert.equal(safe.reason, 'DUPLICATE_OUTPUTS');
+    assert.deepEqual(safe.diagnostics[2], { challengeIndex: 3 });
+    assert.doesNotMatch(JSON.stringify(safe), /private-sequence|numbers|normalizedText|raw/);
+    const html = qualityCardHtml({ history: {}, records: [p(0, 'invalid', undefined, safe)] });
+    assert.match(html, /原始 302 · 有效 300\/294 · 剔除 2/);
+    assert.match(html, /原始 300 · 有效 300\/311 · 剔除 0/);
+    assert.match(html, /跨题数列完全相同/); assert.doesNotMatch(html, /private-sequence/);
+    for (const [detail, label] of [['NUMBER_RANGE', '整数超出 1–355'], ['NUMBER_RANGE_LIMIT', '越界整数超过 1% 上限'],
+        ['NUMBER_RANGE_ADJACENT', '越界整数相邻'], ['NUMBER_CONSTANT', '长数列全部相同'], ['NUMBER_PERIODIC', '长数列完全重复短周期']]) {
+        const result = db.safeResult({ kind: 'invalid', diagnostics: [{ challengeIndex: 1, detail }] });
+        assert.match(qualityCardHtml({ history: {}, records: [p(0, 'invalid', undefined, result)] }), new RegExp(label));
+    }
+    // New metadata reuses the existing wrapping, minmax grid at every width.
+    const css = fs.readFileSync(new URL('../static/components/section-usage.css', import.meta.url), 'utf8');
+    assert.match(css, /\.native-quality-choice, \.native-quality-job-row\s*\{[^}]*overflow-wrap: anywhere/);
+    assert.match(css, /\.native-quality-step\s*\{[^}]*grid-template-columns: 3\.15rem minmax\(0,1fr\)/);
+    const source = fs.readFileSync(new URL('../static/app/native-quality-monitor.js', import.meta.url), 'utf8');
+    assert.match(source, /const summary = diagnostics\.length \? \[resultReasons\[result\?\.reason\], resultCount\(result\)\]/);
+    assert.match(source, /value\.split\(' · '\)\.map\(item => `<i class="native-quality-metric">\$\{escape\(item\)\}<\/i>`\)/);
+});
+
+for (const historicalPolicy of ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete']) test(`v3 preserves ${historicalPolicy} baseline and gaps without rewriting observations`, () => {
     const db = store();
     const old = { id: 'policy-old', uuid: 'u', generation: 'g', segment: 'old', accountHash: 'a' };
     const current = { ...old, id: 'policy-new', segment: 'new' };
     db.register(old, at(0));
     for (let i = 0; i < 12; i++) {
-        db.db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(old.id, start + i * W, at(i), JSON.stringify({ kind: 'matched', prediction: QUALITY_MODEL, policy: 'native-sol-v1-count5-complete' }));
+        db.db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(old.id, start + i * W, at(i), JSON.stringify({ kind: 'matched', prediction: QUALITY_MODEL, policy: historicalPolicy }));
     }
     const before = db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id);
     db.register(current, at(12));
@@ -380,9 +410,8 @@ test('policy upgrade preserves historical baseline and counts separate historica
     assert.equal(snapshot.retentionScope, 'all_historical_segments');
     assert.equal(snapshot.identities.find(i => i.id === old.id).history.baselineAt, at(1));
     assert.equal(snapshot.identities.find(i => i.id === current.id).history.baselineAt, null);
-    assert.deepEqual(snapshot.identities.find(i => i.id === old.id).policies, ['native-sol-v1-count5-complete']);
+    assert.deepEqual(snapshot.identities.find(i => i.id === old.id).policies, [historicalPolicy]);
     assert.equal(currentQualityIdentity(snapshot, 'u').id, current.id);
-    const historicalPolicy = 'native-sol-v1-count5-complete';
     // Simulate pre-fix gap records already stamped by the new service version.
     for (const [index, kind] of [[13, 'missing'], [14, 'error'], [15, 'cancelled']]) {
         db.db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(old.id, start + index * W, at(index), JSON.stringify({ kind, policy: snapshot.policy }));

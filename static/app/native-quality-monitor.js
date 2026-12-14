@@ -86,9 +86,9 @@ const fingerprint = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a
 const taskIdPattern = /^[a-f0-9-]{36}$/;
 const taskStates = { running: '检测中', finished: '已结束', cancelled: '已取消', failed_unknown: '结果未知', abandoned_unknown: '结果未知' };
 const skipReasons = { DISABLED: '账号已停用', AUTH_REQUIRED: '登录失效', QUOTA_EXHAUSTED: '额度已用完', COOLDOWN: '冷却中', UNHEALTHY: '账号暂不可用', ACCOUNT_UNAVAILABLE: '账号暂不可用', SOL_DISABLED: '检测模型不可用', INVALID_TARGET: '接口不符合检测条件', QUOTA_UNKNOWN: '额度未知', QUOTA_STALE: '额度数据已过期', IDENTITY_DRIFT: '账号身份已变化', IDENTITY_CONFLICT: '账号身份冲突' };
-const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
+const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', DUPLICATE_OUTPUTS: '跨题数列完全相同', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
 const resultStages = { not_sent: '未发送', dispatch_failed: '发送失败', invalid: '结果无效', complete: '已完成', unknown: '阶段未知' };
-const diagnosticDetails = { NUMBER_EMPTY: '数列为空', NUMBER_FORMAT: '数列格式不符', NUMBER_RANGE: '整数超出 1–355', NUMBER_COUNT: '数量偏差超过 10%', OUTPUT_ENCODING: '输出含无效编码', WIRE_DELTA_MISMATCH: '流片段与终态文本不一致', WIRE_OUTPUT_SHAPE: '响应输出结构不符' };
+const diagnosticDetails = { NUMBER_EMPTY: '数列为空', NUMBER_FORMAT: '数列格式不符', NUMBER_RANGE: '整数超出 1–355', NUMBER_RANGE_LIMIT: '越界整数超过 1% 上限', NUMBER_RANGE_ADJACENT: '越界整数相邻', NUMBER_COUNT: '原始或有效数量偏差超过 10%', NUMBER_CONSTANT: '长数列全部相同', NUMBER_PERIODIC: '长数列完全重复短周期', OUTPUT_ENCODING: '输出含无效编码', WIRE_DELTA_MISMATCH: '流片段与终态文本不一致', WIRE_OUTPUT_SHAPE: '响应输出结构不符' };
 const numberFormats = { plain: '纯数列', array: '扁平数组', fence: '数字代码围栏', fence_array: '围栏内数组' };
 const diagnosticRows = result => (Array.isArray(result?.diagnostics) ? result.diagnostics : []).slice(0, 3)
     .filter(row => row && Number.isInteger(row.challengeIndex) && row.challengeIndex >= 1 && row.challengeIndex <= 3);
@@ -98,7 +98,10 @@ function questionInfo(row) {
     return {
         label: `第 ${row.challengeIndex} 题`,
         status: diagnosticDetails[row.detail] || resultReasons[row.reason] || resultStages[row.stage] || '未知',
-        count: count(row.observedCount) && count(row.expectedCount) ? `数量 ${row.observedCount}/${row.expectedCount}` : '',
+        count: count(row.observedCount) && count(row.expectedCount)
+            ? count(row.effectiveCount) && count(row.removedCount)
+                ? `原始 ${row.observedCount} · 有效 ${row.effectiveCount}/${row.expectedCount} · 剔除 ${row.removedCount}`
+                : `数量 ${row.observedCount}/${row.expectedCount} · 剔除未知` : '',
         times: [numberFormats[row.format], ms(row.elapsedMs) ? `总耗时 ${(row.elapsedMs / 1000).toFixed(1)} 秒` : '',
             ms(row.transportMs) ? `请求耗时 ${(row.transportMs / 1000).toFixed(1)} 秒` : ''].filter(Boolean).join(' · ')
     };
@@ -117,16 +120,18 @@ function jobRowHtml(row, name) {
     const state = result ? row.status === 'skipped' ? '跳过' : kinds[result.kind] || '结果未知'
         : row.status === 'running' ? '检测中' : '排队中';
     const diagnostics = diagnosticRows(result);
-    const summary = diagnostics.length ? resultCount(result) : resultInfo(result);
+    const summary = diagnostics.length ? [resultReasons[result?.reason], resultCount(result)].filter(Boolean).join(' · ') : resultInfo(result);
     // Keep names separate from per-question metadata on small screens.
     return `<div class="native-quality-job-row">
         <b>${escape(name)}</b><span>${escape(state)}</span>
         ${summary ? `<small>${escape(summary)}</small>` : ''}
         ${diagnostics.map(step => {
             const info = questionInfo(step);
+            const metrics = value => value.split(' · ').map(item => `<i class="native-quality-metric">${escape(item)}</i>`).join(' · ');
             return `<div class="native-quality-step" data-ok="${step.stage === 'complete'}">
-                <div>${escape(info.label)}</div><div><strong>${escape(info.status)}</strong>${info.count ? ` · ${escape(info.count)}` : ''}
-                ${info.times ? `<small>${escape(info.times)}</small>` : ''}</div></div>`;
+                <div>${escape(info.label)}</div><div><strong>${escape(info.status)}</strong>
+                ${info.count ? `<div>${metrics(info.count)}</div>` : ''}
+                ${info.times ? `<small>${metrics(info.times)}</small>` : ''}</div></div>`;
         }).join('')}
     </div>`;
 }
