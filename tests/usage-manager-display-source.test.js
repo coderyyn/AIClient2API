@@ -6,7 +6,8 @@ describe('usage manager display source regressions', () => {
         const source = fs.readFileSync(path.join(process.cwd(), 'static/app/usage-manager.js'), 'utf8').replace(/\r\n/g, '\n');
         const css = fs.readFileSync(path.join(process.cwd(), 'static/components/section-usage.css'), 'utf8').replace(/\r\n/g, '\n');
 
-        expect(source).toContain("group.className = 'usage-provider-group is-full-width collapsed'");
+        expect(source).toContain('group.className = `usage-provider-group is-full-width');
+        expect(css).toMatch(/\.codex-compact-group\s+\.usage-cards-grid\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/s);
         expect(source).toContain('antigravity-model-availability-summary');
         expect(source).toContain('quotaExhaustedCount');
         expect(source).toContain('credentialUnavailableCount');
@@ -15,6 +16,41 @@ describe('usage manager display source regressions', () => {
         expect(css).toMatch(/\.usage-provider-groups\s*\{[^}]*grid-template-columns:\s*1fr;/s);
         expect(css).toContain('.antigravity-model-availability-summary');
         expect(css).toContain('.antigravity-model-availability-row');
+    });
+
+    test('Codex starts expanded, other providers start collapsed, and local refresh preserves either state', () => {
+        const source = fs.readFileSync(path.join(process.cwd(), 'static/app/usage-manager.js'), 'utf8').replace(/\r\n/g, '\n');
+        const classExpression = source.match(/group\.className = ([^\n]+);/)?.[1];
+        const refreshFunction = source.match(/function updateSingleProviderGroup\(providerType, providerData\) \{[\s\S]*?\n\}/)?.[0];
+        expect(classExpression).toBeTruthy();
+        expect(refreshFunction).toBeTruthy();
+        const classesFor = new Function('providerType', `return ${classExpression};`);
+        const providerTypes = ['openai-codex-oauth', 'gemini-antigravity', 'openaiResponses-custom', 'openai-custom'];
+        const makeGroup = names => {
+            const classes = new Set(names.split(/\s+/));
+            return { classList: {
+                contains: name => classes.has(name),
+                toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name)
+            } };
+        };
+        for (const providerType of providerTypes) {
+            const defaults = makeGroup(classesFor(providerType));
+            expect(defaults.classList.contains('is-full-width')).toBe(true);
+            expect(defaults.classList.contains('collapsed')).toBe(providerType !== 'openai-codex-oauth');
+            expect(defaults.classList.contains('codex-compact-group')).toBe(providerType === 'openai-codex-oauth');
+            for (const collapsed of [false, true]) {
+                const existingGroup = makeGroup(collapsed ? 'collapsed' : '');
+                const newGroup = makeGroup(classesFor(providerType));
+                const container = { querySelector: () => existingGroup, replaceChild: jest.fn() };
+                const refresh = new Function('document', 'createProviderGroup', 'mountNativeQuality', 'getAuthHeaders',
+                    `${refreshFunction}; return updateSingleProviderGroup;`)(
+                    { getElementById: () => container }, () => newGroup, jest.fn(), () => ({})
+                );
+                refresh(providerType, { instances: [{ uuid: 'synthetic' }] });
+                expect(container.replaceChild).toHaveBeenCalledWith(newGroup, existingGroup);
+                expect(newGroup.classList.contains('collapsed')).toBe(collapsed);
+            }
+        }
     });
 
     test('provider header shows Gemini model availability before the success count', () => {
