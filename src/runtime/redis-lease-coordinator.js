@@ -36,6 +36,7 @@ local lease_id = ARGV[2]
 local ttl_ms = tonumber(ARGV[3])
 local worker_id = ARGV[4]
 local candidates = cjson.decode(ARGV[5])
+local diagnostic_only = ARGV[17] == 'native-quality-once'
 local affinity_token = ARGV[8] or ''
 local affinity_key = affinity_token ~= '' and (KEYS[1] .. ':affinity:' .. affinity_token) or nil
 local affinity_provider_key = affinity_key and redis.call('GET', affinity_key) or nil
@@ -110,6 +111,9 @@ for _, candidate in ipairs(candidates) do
     group_active = redis.call('ZCARD', group_key)
   end
   local group_allowed = group_limit <= 0 or group_active < group_limit
+  -- The monitor never enters a weighted queue. A target with business work is
+  -- unavailable, and queued business work anywhere in this fleet takes priority.
+  if diagnostic_only and active > 0 then group_allowed = false end
   if not group_allowed then table.insert(blocked_groups, candidate) end
   if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
@@ -190,6 +194,10 @@ if mixed_scope ~= '' then
   local seq = redis.call('HINCRBY', mixed_key, '_sequence', 1)
   redis.call('HSET', mixed_key, best.key, seq)
   redis.call('EXPIRE', mixed_key, 86400)
+end
+if diagnostic_only then
+  local debit = cjson.decode(rpm_status({best.rpmHash,tostring(best.rpmLimit or 0),'consume',lease_id,best.limitGroup or '',tostring(best.groupRpmLimit or 0)}))
+  if not debit.allowed then return cjson.encode({rpmBlocked=true,retryAfterMs=debit.retryAfterMs}) end
 end
 if best.probeHash and best.probeHash ~= '' then
   local probe_key = KEYS[1] .. ':model-probe:' .. best.probeHash
@@ -995,6 +1003,41 @@ export class RedisLeaseCoordinator {
         await this._checkRedisMemoryPressure();
         if (!this.bootId || !this.ready || this.recovering) await this.synchronize();
         if (!this.ready || this.recovering) throw new CoordinationUnavailableError('Runtime coordination is recovering');
+    }
+
+    // Internal monitor admission: exact target, no queue, no affinity/fallback,
+    // total + nonLuna capacity and RPM debit in one Lua transaction. Never refund
+    // RPM, including cancellation or an unknown network outcome.
+    async acquireNativeQuality(candidate) {
+        const observedBoot = candidate.qualityBoot || this.bootId;
+        if (!this.ready || this.recovering || !observedBoot || candidate.providerType !== 'openai-codex-oauth') {
+            throw new CoordinationUnavailableError();
+        }
+        await this._checkRedisMemoryPressure();
+        const args = this._providerAcquireArgs([{ ...candidate, limitGroup: 'nonLuna',
+            concurrencyLimit: Number(candidate.concurrencyLimit) || 1,
+            groupConcurrencyLimit: Number(candidate.groupConcurrencyLimit) || 1,
+            probeRequired: false }], { requestedModel: 'gpt-6-sol' });
+        args[6] = observedBoot;
+        args.push('native-quality-once');
+        const raw = await this._eval('native-quality-acquire-v1', `local function rpm_status(ARGV) ${PROVIDER_RPM_SCRIPT} end\n${ACQUIRE_SCRIPT}`, args);
+        const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (result?.coordinationRestarted) {
+            if (!candidate.qualityBoot) { this.ready = false; this.recovering = true; }
+            throw new CoordinationUnavailableError();
+        }
+        if (!result?.leaseId) return null;
+        this._adoptProviderLease(result, args);
+        this.activeLeases.get(result.leaseId).qualityBoot = observedBoot;
+        return result;
+    }
+
+    async renewNativeQuality(leaseId) {
+        const lease = this.activeLeases.get(leaseId);
+        if (!this.ready || this.recovering || !lease || lease.limitGroup !== 'nonLuna') return false;
+        return Number(await this._eval('native-quality-renew-v1', `
+            if redis.call('GET', KEYS[1] .. ':recovery:boot') ~= ARGV[6] then return 0 end
+            ${RENEW_SCRIPT}`, [leaseId, String(this.leaseTtlMs), String(Date.now()), '', '', lease.qualityBoot])) === 1;
     }
 
     _providerAcquireArgs(candidates, options = {}, leaseId = randomUUID()) {

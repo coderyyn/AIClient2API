@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
+import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
+
+// Run only against the task-owned network=none Redis container, from another
+// task-owned container sharing its network namespace. No host/production URL.
+if (process.env.NATIVE_QUALITY_ISOLATED_REDIS !== 'true') throw new Error('isolated Redis required');
+const client = new RedisRespClient({ host: '127.0.0.1', port: 6379 });
+const epoch = `native-quality-synthetic-${randomUUID()}`;
+const coordinator = new RedisLeaseCoordinator({ redis: client, epoch, providerRpmNamespace: `${epoch}:rpm`, workerId: 'synthetic-control' });
+const type = 'openai-codex-oauth';
+const candidate = { providerType: type, uuid: 'synthetic-credential', concurrencyLimit: 2, groupConcurrencyLimit: 1, rpmLimit: 3, groupRpmLimit: 2, limitGroup: 'nonLuna' };
+const rpmHash = createHash('sha256').update(`${type}:${candidate.uuid}`).digest('hex');
+const rpmWindow = `${coordinator.providerRpmNamespace}:${rpmHash}:window`;
+const groupWindow = `${coordinator.providerRpmNamespace}:${rpmHash}:nonLuna:window`;
+await coordinator.synchronize();
+// Simulate elapsed cold-start safety time in this private synthetic store only.
+await client.command(['SET', `${coordinator.providerRpmNamespace}:epoch`, Date.now() - 60001]);
+test.after(async () => {
+    for (const lease of [...coordinator.activeLeases.keys()]) await coordinator.release(lease);
+    await client.close();
+});
+async function resetRpm() {
+    // Clearing only windows intentionally trips the production lost-window
+    // safety guard. Reset the entire synthetic target fixture together.
+    await client.command(['DEL', rpmWindow, groupWindow,
+        `${coordinator.providerRpmNamespace}:${rpmHash}:last-send`, `${coordinator.providerRpmNamespace}:${rpmHash}:nonLuna:last-send`]);
+    await client.command(['SET', `${coordinator.providerRpmNamespace}:epoch`, Date.now() - 60001]);
+}
+
+test('C3 100 simultaneous diagnostic claims grant one target, debit RPM once', async () => {
+    const results = await Promise.all(Array.from({ length: 100 }, () => coordinator.acquireNativeQuality(candidate)));
+    const leases = results.filter(Boolean);
+    assert.equal(leases.length, 1);
+    assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 1);
+    assert.equal(Number(await client.command(['ZCARD', groupWindow])), 1);
+    assert.equal(await coordinator.renewNativeQuality(leases[0].leaseId), true);
+    await coordinator.release(leases[0].leaseId);
+    assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 1, 'release must not refund RPM');
+});
+test('C3 global business waiters have priority, no queue or debit for monitor', async () => {
+    await resetRpm();
+    const waiting = `${coordinator.namespace}:weighted:${coordinator.bootId}:openai-codex-oauth:waiting`;
+    await client.command(['ZADD', waiting, Date.now() + 60000, 'synthetic-business-waiter']);
+    assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 0);
+    await client.command(['DEL', waiting]);
+});
+test('C3 active business work blocks diagnostic without changing business lease', async () => {
+    const business = await coordinator.acquire([{ ...candidate, rpmLimit: 0, groupRpmLimit: 0 }], { requestedModel: 'gpt-6-sol' });
+    assert.ok(business?.leaseId);
+    assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.equal(await coordinator.renew(business.leaseId), true);
+    await coordinator.release(business.leaseId);
+});
+test('C3 nonLuna RPM is shared with business and cancellation never refunds', async () => {
+    const a = await coordinator.acquireNativeQuality(candidate); assert.ok(a); await coordinator.release(a.leaseId);
+    const b = await coordinator.acquireNativeQuality(candidate); assert.ok(b); await coordinator.release(b.leaseId);
+    assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.equal(Number(await client.command(['ZCARD', groupWindow])), 2);
+    assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 2);
+});
+test('control borrows a live execution boot without joining or advancing the business recovery quorum', async () => {
+    await resetRpm();
+    const observer = new RedisLeaseCoordinator({ redis: client, epoch, providerRpmNamespace: coordinator.providerRpmNamespace, workerId: 'control-only' });
+    const key = coordinator.namespace + ':recovery:workers';
+    const members = await client.command(['SCARD', key]);
+    const params = { ...candidate, uuid: 'control-lease', qualityBoot: coordinator.bootId };
+    await assert.rejects(observer.acquireNativeQuality({ ...params, qualityBoot: 'stale' }), /coordination/i);
+    const lease = await observer.acquireNativeQuality(params);
+    assert.ok(lease);
+    try {
+        assert.equal(await observer.renewNativeQuality(lease.leaseId), true);
+        assert.equal(observer.bootId, null);
+        assert.equal(await client.command(['SCARD', key]), members);
+    } finally { assert.equal(await observer.release(lease.leaseId), true); }
+});
+
+test('C3 lost boot/coordination invalidates monitor renewal before any further send', async () => {
+    // A fresh synthetic target avoids the exhausted group above.
+    const lease = await coordinator.acquireNativeQuality({ ...candidate, uuid: 'synthetic-second' });
+    assert.ok(lease);
+    await client.command(['SET', `${coordinator.namespace}:recovery:boot`, 'synthetic-other-boot']);
+    assert.equal(await coordinator.renewNativeQuality(lease.leaseId), false);
+    await assert.rejects(coordinator.acquireNativeQuality({ ...candidate, uuid: 'synthetic-third' }), /coordination/i);
+    assert.equal(coordinator.ready, false);
+    await coordinator.release(lease.leaseId);
+});

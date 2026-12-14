@@ -1,0 +1,488 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawnSync } from 'node:child_process';
+import { NativeQualityStore } from '../src/services/native-quality-store.js';
+import { NativeQualityMonitor, qualityFormalTarget } from '../src/services/native-quality-monitor.js';
+import { qualityOperator } from '../src/services/native-quality-operator.js';
+import { qualityHttpOnce, parseQualityWire, qualityRequest, readQualityIdentity, discoverQualityIdentities, qualityProviderAllowed, NativeQualityTransport } from '../src/services/native-quality-transport.js';
+import { QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_WINDOW_MS as W, qualityWindow, qualityHash, qualityHistory, qualityRetention, strictQualityNumbers, loadQualityBank, scoreQualitySamples } from '../src/services/native-quality-policy.js';
+import { qualityCardHtml, qualityPanelHtml } from '../static/app/native-quality-monitor.js';
+import { beginRequestAttempt, finishRequestAttempt } from '../src/utils/request-attempts.js';
+import requestContext from '../src/utils/context.js';
+
+const temporary = fs.mkdtempSync(path.join(process.env.NATIVE_QUALITY_TEST_TEMP || os.tmpdir(), 'native-quality-fixtures-'));
+const originalCwd = process.cwd();
+process.chdir(temporary);
+fs.mkdirSync(path.join(temporary, 'configs'));
+fs.writeFileSync(path.join(temporary, 'configs', 'usage-cache.json'), JSON.stringify({ timestamp: new Date().toISOString(), providers: {
+    'openai-codex-oauth': { instances: ['synthetic-one', 'synthetic-two', 'synthetic-a'].map(uuid => ({ uuid, usageObservedAt: new Date().toISOString(), usage: {
+        summary: { plan: 'pro' }, items: [{ id: 'primary_window', windowKind: 'short', scope: 'general', percent: 0 },
+            { id: 'secondary_window', windowKind: 'weekly', scope: 'general', percent: 0 }] } })) }
+} }));
+const stores = [];
+const store = () => { const value = new NativeQualityStore(fs.mkdtempSync(path.join(temporary, 'store-'))); stores.push(value); return value; };
+const slot = qualityWindow(Date.now());
+const env = { RUNTIME_WORKER_ROLE: 'control', RUNTIME_MULTI_WORKER_ENABLED: 'true', NATIVE_QUALITY_MONITOR_TARGET: os.hostname(),
+    NATIVE_QUALITY_MONITOR_RELEASE: '1'.repeat(40), RUNTIME_DEPLOYMENT_EPOCH: 'synthetic-release' };
+const identity = (suffix = 'a') => ({ id: qualityHash(suffix), accountHash: qualityHash(`account-${suffix}`), subjectHash: qualityHash(`subject-${suffix}`),
+    credentialHash: qualityHash(`token-${suffix}`), generation: `generation-${suffix}`, segment: qualityHash('segment'), uuid: `synthetic-${suffix}`,
+    uuids: [`synthetic-${suffix}`], config: { uuid: `synthetic-${suffix}`, concurrencyLimit: 2 } });
+const observation = (window, kind = 'matched', prediction = QUALITY_MODEL) => ({ window, at: window + 1000, kind, prediction });
+const text = count => Array.from({ length: count }, (_, i) => i % 355 + 1).join(' ');
+const complete = (count = 294, extra = {}) => ({ type: 'response.completed', response: { model: QUALITY_MODEL, status: 'completed',
+    output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: text(count) }] }], ...extra } });
+const wire = event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+test.after(() => {
+    for (const entry of stores) if (entry.db.open) entry.close();
+    process.chdir(originalCwd);
+    // The isolated verification driver removes this owned fixture tree using
+    // native PowerShell after checking its resolved absolute path.
+});
+
+test('C4 strict number guard rejects malformed, out of range and count failures', () => {
+    for (const count of [280, 294, 308]) assert.ok(strictQualityNumbers(text(count), 294));
+    for (const value of [text(279), text(309), `Answer: ${text(294)}`, text(294) + ' 999', '-' + text(294), text(294) + '.', '0 ' + text(294), '[1,2]']) assert.equal(strictQualityNumbers(value, 294), null);
+});
+test('C4 only original complete Sol wire terminals, no synthesis or refusal', () => {
+    assert.equal(parseQualityWire(wire(complete())).wireComplete, true);
+    assert.equal(parseQualityWire(wire(complete()).replaceAll('\n', '\r\n')).model, QUALITY_MODEL);
+    for (const value of [wire(complete()).trimEnd(), wire(complete(294, { model: 'other' })), wire(complete(294, { status: 'incomplete' })),
+        wire(complete(294, { incomplete_details: { reason: 'max_output_tokens' } })), wire({ type: 'response.output_text.done', text: text(294) }),
+        wire({ type: 'response.failed' }), wire(complete()) + wire(complete()), wire(complete(294, { output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: 'no' }] }] }))]) {
+        assert.throws(() => parseQualityWire(value));
+    }
+});
+test('C4 pinned built-in bank and three uniform samples mandatory', async () => {
+    const bank = await loadQualityBank();
+    assert.equal(bank.models.length, 16);
+    assert.equal(scoreQualitySamples([], bank).kind, 'missing');
+    const samples = [294, 311, 329].map((n, i) => ({ challengeId: `modeltrace-${i + 1}`, text: text(n), wireComplete: true, model: QUALITY_MODEL, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY }));
+    const result = scoreQualitySamples(samples, bank);
+    assert.ok(['matched', 'mismatch', 'low_confidence'].includes(result.kind));
+    for (const change of [{ wireComplete: false }, { model: null }, { policy: 'other' }, { bankHash: 'other' }, { text: '1 2' }]) {
+        assert.equal(scoreQualitySamples([{ ...samples[0], ...change }, ...samples.slice(1)], bank).kind, 'invalid');
+    }
+    assert.equal(scoreQualitySamples([samples[0], samples[0], samples[2]], bank).kind, 'missing');
+});
+test('C4 real scorer enforces probability/margin and distinguishes synthetic Sol/other/unknown', () => {
+    const syntheticBank = beta => ({ models: [{ id: QUALITY_MODEL }, { id: 'synthetic-other' }],
+        robust: { hellinger: { feature_mean: Array(355).fill(0), feature_scale: Array(355).fill(1), centroids: [Array(355).fill(1), Array(355).fill(-1)] } },
+        calibration: { '3': { beta } } });
+    const samples = [294, 311, 329].map((n, i) => ({ challengeId: `modeltrace-${i + 1}`, text: text(n), wireComplete: true, model: QUALITY_MODEL, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY }));
+    assert.equal(scoreQualitySamples(samples, syntheticBank(100)).kind, 'matched');
+    const other = syntheticBank(100); other.models.reverse();
+    assert.equal(scoreQualitySamples(samples, other).kind, 'mismatch');
+    assert.equal(scoreQualitySamples(samples, syntheticBank(.01)).kind, 'low_confidence');
+});
+test('C4 contradictory wire model, tool/refusal item and altered final text are invalid', () => {
+    for (const prefix of [
+        { type: 'response.created', response: { model: 'synthetic-other' } },
+        { type: 'response.output_item.added', item: { type: 'function_call' } },
+        { type: 'response.content_part.added', part: { type: 'refusal' } },
+        { type: 'response.output_text.delta', delta: 'altered' }
+    ]) assert.throws(() => parseQualityWire(wire(prefix) + wire(complete())));
+    assert.equal(parseQualityWire(wire({ type: 'response.output_text.delta', delta: text(294) }) + wire(complete())).wireComplete, true);
+});
+test('C5 durable claims before send and cross-process duplicates denied', () => {
+    const db = store(); db.bindOwner('owner', slot);
+    assert.equal(db.claimWindow(slot, 'owner', slot), true);
+    assert.equal(db.preclaim('identity', slot, ['1', '2', '3'], 'owner', slot), true);
+    assert.equal(db.preclaim('identity', slot, ['1', '2', '3'], 'owner', slot), false);
+    const source = `import {NativeQualityStore} from ${JSON.stringify(new URL('../src/services/native-quality-store.js', import.meta.url).href)};
+        const db=new NativeQualityStore(${JSON.stringify(db.directory)}); console.log(JSON.stringify({owner:db.bindOwner('other',${slot}),claim:db.preclaim('identity',${slot},['1','2','3'],'owner',${slot})})); db.close();`;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', source], { encoding: 'utf8', env: { ...process.env, HTTP_PROXY: '', HTTPS_PROXY: '' } });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { owner: false, claim: false });
+    assert.equal(db.summary(slot).reservedUnknown, 3);
+    assert.equal(db.claimWindow(slot, 'owner', slot), false);
+});
+test('C5 ownership expires, old writer fenced; unknown attempt is never replenished', () => {
+    const db = store(); db.bindOwner('old', slot, 10); db.preclaim('a', slot, ['1', '2', '3'], 'old', slot);
+    assert.equal(db.bindOwner('new', slot + 11), true);
+    assert.throws(() => db.preclaim('b', slot, ['1', '2', '3'], 'old', slot + 12), /OWNER_LOST/);
+    assert.equal(db.preclaim('a', slot, ['1', '2', '3'], 'new', slot + 12), false);
+});
+test('C5 operator default disabled, target/version bound, candidate cannot enable', () => {
+    const db = store(); let time = slot + 1000;
+    const monitor = new NativeQualityMonitor({ store: db, env, now: () => time }).start();
+    assert.equal(monitor.enabled(), false);
+    assert.throws(() => qualityOperator(db, 'enable', { env, now: time, target: os.hostname(), release: env.NATIVE_QUALITY_MONITOR_RELEASE }), /FORMAL_ACTIVATION_DENIED/);
+    const options = { env, now: time, target: os.hostname(), release: env.NATIVE_QUALITY_MONITOR_RELEASE, legacyQuiesced: true };
+    assert.throws(() => qualityOperator(db, 'enable', { ...options, env: { ...env, NATIVE_QUALITY_MONITOR_CANDIDATE: 'true' } }), /FORMAL_ACTIVATION_DENIED/);
+    assert.equal(qualityOperator(db, 'enable', options).effectiveFrom, slot + W);
+    assert.equal(monitor.enabled(), true);
+    qualityOperator(db, 'pause', options);
+    assert.equal(monitor.enabled(), false);
+    const masterEnv = { ...env }; delete masterEnv.RUNTIME_WORKER_ROLE; delete masterEnv.RUNTIME_MULTI_WORKER_ENABLED;
+    assert.equal(qualityOperator(db, 'enable', { ...options, env: masterEnv }).enabled, true, 'plain container CLI binds the actual control process');
+    qualityOperator(db, 'pause', options);
+    clearInterval(monitor.timer); db.releaseOwner(monitor.token);
+});
+test('C5 copied enabled state or restart does not grant runtime authority', () => {
+    const db = store(); const first = new NativeQualityMonitor({ store: db, env }).start();
+    db.set('control', { enabled: true, nonce: 'copied', effectiveFrom: slot });
+    assert.equal(first.enabled(), false);
+    clearInterval(first.timer); db.releaseOwner(first.token);
+    const restarted = new NativeQualityMonitor({ store: db, env }).start();
+    assert.equal(restarted.enabled(), false);
+    assert.notEqual(first.binding.nonce, restarted.binding.nonce);
+    clearInterval(restarted.timer); db.releaseOwner(restarted.token);
+});
+test('C2 read-only synthetic OAuth identity, expiry and conflict rejection', async () => {
+    const file = path.join(temporary, 'synthetic-credential.json');
+    const token = jwt => `synthetic.${Buffer.from(JSON.stringify(jwt)).toString('base64url')}.synthetic`;
+    const jwt = { sub: 'synthetic-subject', exp: Date.now() / 1000 + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-account' } };
+    const creds = { access_token: token(jwt), account_id: 'synthetic-account', expired: new Date(Date.now() + 3600000).toISOString() };
+    fs.writeFileSync(file, JSON.stringify(creds));
+    const c = { uuid: 'synthetic-one', isHealthy: true, lastKnownCodexPlan: 'pro', CODEX_OAUTH_CREDS_FILE_PATH: file };
+    const got = await readQualityIdentity(c);
+    assert.equal(got.credentials.access_token, creds.access_token);
+    assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(creds));
+    assert.equal(qualityProviderAllowed({ ...c, notSupportedModels: [QUALITY_MODEL] }), false);
+    assert.equal(qualityProviderAllowed({ ...c, isDisabled: true }), false);
+    assert.equal(qualityProviderAllowed({ ...c, CODEX_BASE_URL: 'https://elsewhere.invalid' }), false);
+    const manager = { providerStatus: { 'openai-codex-oauth': [{ config: c }, { config: { ...c } }] } };
+    assert.equal((await discoverQualityIdentities(manager)).identities.length, 1);
+    manager.providerStatus['openai-codex-oauth'][1].config.uuid = 'synthetic-two';
+    assert.equal((await discoverQualityIdentities(manager)).identities.length, 0, 'different UUIDs cannot prove a shared account capacity owner');
+    manager.providerStatus['openai-codex-oauth'][1].config._runtimeState = { generation: 'other-generation' };
+    assert.equal((await discoverQualityIdentities(manager)).identities.length, 0);
+    fs.writeFileSync(file, JSON.stringify({ ...creds, access_token: token({ ...jwt, exp: 1 }) }));
+    await assert.rejects(readQualityIdentity(c), /IDENTITY_UNPROVEN/);
+});
+test('C2 dedicated preparation pins Sol without mutating Luna-only account', () => {
+    const item = identity(); item.config = { ...item.config, codexGpt6Model: 'gpt-6-luna', identity: 'fixed', identityVersion: '0.175.0' };
+    item.credentials = { access_token: 'synthetic-token', account_id: 'synthetic-account' };
+    const before = JSON.stringify(item.config);
+    const request = qualityRequest(item, { prompt: 'synthetic-numeric-challenge' }, { url: 'http://127.0.0.1:9' });
+    assert.equal(request.body.model, QUALITY_MODEL);
+    assert.equal(request.body.max_output_tokens, undefined);
+    assert.equal(request.headers['x-codex-routing-hint'], 'model=gpt-6-sol');
+    assert.equal(JSON.stringify(item.config), before);
+});
+test('C1 real loopback HTTP 307 never follows redirect or replays', async () => {
+    let sends = 0;
+    const server = http.createServer((req, res) => { sends++; req.resume(); res.writeHead(307, { Location: '/again' }); res.end(); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        await assert.rejects(qualityHttpOnce(`http://127.0.0.1:${server.address().port}`, { headers: {}, body: {} }), /TRANSPORT_REJECTED/);
+        assert.equal(sends, 1);
+    } finally { await new Promise(resolve => server.close(resolve)); }
+});
+test('C1 real loopback incomplete body is rejected; original complete stream accepted', async () => {
+    let broken = false, sends = 0;
+    const server = http.createServer((req, res) => {
+        sends++; req.resume(); res.writeHead(200, { 'X-Aiclient-Quality-Transport': 'once-v1' });
+        if (broken) { res.write(wire(complete())); setImmediate(() => res.destroy()); }
+        else res.end(wire(complete()));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const url = `http://127.0.0.1:${server.address().port}`;
+        assert.equal(parseQualityWire(await qualityHttpOnce(url, { headers: {}, body: {} })).wireComplete, true);
+        broken = true;
+        await assert.rejects(qualityHttpOnce(url, { headers: {}, body: {} }), /TRANSPORT_ERROR|INCOMPLETE_WIRE/);
+        assert.equal(sends, 2);
+    } finally { await new Promise(resolve => server.close(resolve)); }
+});
+test('C1 external sidecar URL blocked before creating a request', () => {
+    assert.throws(() => qualityHttpOnce('https://elsewhere.invalid', {}), /SIDECAR_REQUIRED/);
+});
+
+function harness({ fail = false, block = false, accounts = 3 } = {}) {
+    const db = store(); let time = slot + 1000, sends = 0, active = 0, maximum = 0, released = 0;
+    const seen = new Set(), items = Array.from({ length: accounts }, (_, i) => identity(String(i)));
+    const manager = { coordination: { acquireNativeQuality: async c => ({ leaseId: c.uuid }), renewNativeQuality: async () => true,
+        release: async () => { released++; } } };
+    let release;
+    const barrier = block ? new Promise(resolve => { release = resolve; }) : Promise.resolve();
+    const transport = { verify: async () => ({ proxy: { url: 'http://127.0.0.1:9' } }), execute: async (item, challenge, signal, before) => {
+        assert.equal(db.db.prepare('SELECT COUNT(*) count FROM claims WHERE identity=?').get(item.id).count, 3);
+        assert.equal(seen.has(item.id), false); seen.add(item.id); active++; maximum = Math.max(maximum, active); sends++;
+        try { await before(); await barrier; signal.throwIfAborted(); if (fail) throw new Error('synthetic-upstream-failure');
+            return { challengeId: challenge.id }; }
+        finally { active--; seen.delete(item.id); }
+    } };
+    const monitor = new NativeQualityMonitor({ store: db, manager, env, now: () => time, fleetReady: () => true, transport,
+        loadBank: async () => ({}), discover: async () => ({ identities: items, failures: [], conflicts: [] }), score: () => ({ kind: 'matched', prediction: QUALITY_MODEL }) }).start();
+    db.set('control', { enabled: true, nonce: monitor.binding.nonce, effectiveFrom: slot + W });
+    return { db, monitor, items, advance: () => {
+        // Model the real five-second scheduler heartbeat while advancing a fake
+        // clock; jumping 3h without renewal correctly loses the 180s owner lease.
+        for (let elapsed = 0; elapsed < W; elapsed += 60000) { time += 60000; assert.equal(db.renewOwner(monitor.token, time), true); }
+    }, stats: () => ({ sends, maximum, released }), release };
+}
+test('C3/C5 per-identity serial, bounded global concurrency, same budget manual/auto', async () => {
+    const h = harness();
+    assert.equal((await h.monitor.tick()).outcome, 'next_window'); h.advance();
+    assert.equal((await h.monitor.tick({ manual: true })).outcome, 'finished');
+    assert.deepEqual(h.stats(), { sends: 9, maximum: 2, released: 9 });
+    assert.equal((await h.monitor.tick()).outcome, 'window_already_claimed');
+    assert.equal(h.db.summary(slot + W).identities.length, 3);
+    await h.monitor.stop();
+});
+test('C1 no retries/fallback after a failed challenge, all reservations remain spent', async () => {
+    const h = harness({ fail: true, accounts: 2 }); h.advance(); await h.monitor.tick();
+    assert.equal(h.stats().sends, 2);
+    assert.equal(h.db.db.prepare('SELECT COUNT(*) count FROM claims').get().count, 6);
+    assert.equal(h.db.summary(slot + W).reservedUnknown, 0);
+    await h.monitor.stop();
+});
+test('C5 pause stops admission, cancels current send and releases before completion', async () => {
+    const h = harness({ block: true, accounts: 2 }); h.advance();
+    const running = h.monitor.tick(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await h.monitor.tick()).outcome, 'overlap_rejected');
+    const pause = h.monitor.pause(); h.release(); await pause; await running;
+    assert.equal(h.monitor.enabled(), false);
+    assert.equal(h.stats().sends, 2);
+    assert.equal(h.stats().released, 2);
+    await h.monitor.stop();
+});
+test('C5 ambiguous durable preclaim error causes zero physical sends', async () => {
+    const h = harness({ accounts: 1 }); h.advance(); h.db.preclaim = () => { throw new Error('synthetic-unknown-write'); };
+    await h.monitor.tick(); assert.equal(h.stats().sends, 0); await h.monitor.stop();
+});
+test('C3 missing coordination/explicit candidate opt-out produces no sends', async () => {
+    const h = harness(); h.advance(); h.monitor.fleetReady = () => false;
+    assert.equal((await h.monitor.tick()).outcome, 'coordination_unavailable');
+    h.monitor.env = { ...env, NATIVE_QUALITY_MONITOR_CANDIDATE: 'true' };
+    assert.equal((await h.monitor.tick()).outcome, 'disabled'); assert.equal(h.stats().sends, 0);
+    await h.monitor.stop();
+});
+test('C2 strong transport gate refuses unavailable sidecar or identity/proxy drift before send', async () => {
+    let sends = 0;
+    const item = identity();
+    item.config = { ...item.config, isHealthy: true, lastKnownCodexPlan: 'pro', _runtimeState: { generation: item.generation } };
+    const manager = { providerStatus: { 'openai-codex-oauth': [{ config: item.config }] } };
+    const transport = new NativeQualityTransport({ manager, sidecar: { isReady: () => false }, readIdentity: async () => ({ ...item, id: 'changed' }), send: async () => { sends++; } });
+    await assert.rejects(transport.verify(item), /IDENTITY_DRIFT/);
+    transport.readIdentity = async () => item;
+    await assert.rejects(transport.verify(item), /VERIFIED_PROXY_REQUIRED/);
+    assert.equal(sends, 0);
+});
+test('C5 restart skips the abandoned window and retains ambiguous reservations as unknown', () => {
+    const db = store(); db.bindOwner('crashed', slot, 10); db.claimWindow(slot, 'crashed', slot); db.preclaim('a', slot, ['1','2','3'], 'crashed', slot);
+    const monitor = new NativeQualityMonitor({ store: db, env, now: () => slot + 180001 }).start();
+    assert.equal(db.db.prepare('SELECT status FROM windows WHERE slot=?').get(slot).status, 'abandoned_unknown');
+    assert.equal(db.summary(slot).reservedUnknown, 3);
+    assert.equal(monitor.enabled(), false);
+    clearInterval(monitor.timer); db.releaseOwner(monitor.token);
+});
+test('C6 generation-bound business deltas idempotent and cutoff freezes at first mismatch', () => {
+    const db = store(), item = identity(); db.register(item, slot);
+    db.observation(item.id, slot, slot + 1000, { kind: 'matched', prediction: QUALITY_MODEL });
+    db.observation(item.id, slot + W, slot + W + 1000, { kind: 'matched', prediction: QUALITY_MODEL });
+    db.observation(item.id, slot + 2 * W, slot + 2 * W + 1000, { kind: 'mismatch', prediction: 'other' });
+    const monitor = new NativeQualityMonitor({ store: db });
+    const attempt = { attemptId: 'synthetic-event', providerType: 'openai-codex-oauth', providerUuid: item.uuid, qualityGeneration: item.generation,
+        qualitySegment: item.segment, outboundModel: QUALITY_MODEL, status: 'success', completedAt: new Date(slot + W + 2000).toISOString(), qualityUsage: { input: 100, output: 20, cached: 50 } };
+    const message = { eventId: 'synthetic-envelope', hookName: 'onRequestCompleted', createdAt: new Date(slot + 3 * W).toISOString(), args: [{ requestAttempts: [attempt] }] };
+    monitor.observeRuntimeMessage(message); monitor.observeRuntimeMessage(message);
+    monitor.observeRuntimeMessage({ ...message, eventId: 'other-envelope' });
+    monitor.observeRuntimeMessage({ ...message, eventId: 'stale-envelope', args: [{ requestAttempts: [{ ...attempt, attemptId: 'stale', qualityGeneration: 'stale' }] }] });
+    monitor.observeRuntimeMessage({ ...message, eventId: 'other-channel', args: [{ requestAttempts: [{ ...attempt, attemptId: 'other', providerType: 'other' }] }] });
+    const result = db.summary(slot + 3 * W).identities[0];
+    assert.equal(result.exposure.requests, 1); assert.equal(result.exposure.input, 100); assert.equal(result.exposure.cached, 50);
+    assert.equal(result.exposure.cutoff, slot + 2 * W + 1000); assert.equal(result.exposure.coverage, 'unknown');
+    assert.equal(db.db.prepare('SELECT COUNT(*) count FROM business').get().count, 1);
+});
+test('C6 immutable request incarnation captured before a later config change', () => {
+    requestContext.run({ providerRuntimeBindings: new Map([['openai-codex-oauth/synthetic', 'original-generation']]) }, () => {
+        const attempt = beginRequestAttempt({}, { providerType: 'openai-codex-oauth', providerUuid: 'synthetic' });
+        requestContext.get('providerRuntimeBindings').set('openai-codex-oauth/synthetic', 'next-generation');
+        finishRequestAttempt(attempt, { status: 'success' });
+        assert.equal(attempt.qualityGeneration, 'original-generation');
+    });
+});
+test('two adjacent baseline/confirmation/recovery, gaps break streaks and recurrence retained', () => {
+    const records = [observation(slot), observation(slot + W)];
+    assert.equal(qualityHistory(records).state, 'normal');
+    records.push(observation(slot + 2 * W, 'mismatch', 'other'));
+    const first = qualityHistory(records).firstAnomalyAt;
+    assert.equal(qualityHistory(records).state, 'pending');
+    records.push(observation(slot + 3 * W, 'mismatch', 'other'));
+    assert.equal(qualityHistory(records).state, 'anomalous');
+    records.push(observation(slot + 4 * W), observation(slot + 5 * W));
+    assert.equal(qualityHistory(records).state, 'recovered');
+    records.push(observation(slot + 6 * W, 'missing'), observation(slot + 7 * W, 'mismatch', 'other'));
+    assert.equal(qualityHistory(records).state, 'pending');
+    records.push(observation(slot + 8 * W, 'mismatch', 'other'));
+    assert.equal(qualityHistory(records).recurrences, 1); assert.equal(qualityHistory(records).firstAnomalyAt, first);
+    records.push(observation(slot + 9 * W, 'missing'), observation(slot + 10 * W, 'mismatch', 'other'), observation(slot + 11 * W, 'mismatch', 'other'));
+    assert.equal(qualityHistory(records).recurrences, 1, 'missing alone is not a confirmed recovery');
+    assert.equal(qualityHistory([observation(slot), observation(slot + 2 * W)]).baselineAt, null);
+});
+test('matured 24h/72h/7d denominators retain exited/unknown and recovered first anomaly', () => {
+    const start = slot - 70 * W;
+    const records = Array.from({ length: 66 }, (_, i) => observation(start + i * W));
+    const normal = { records, history: qualityHistory(records) };
+    const exitedRecords = records.slice(0, 2), exited = { records: exitedRecords, history: qualityHistory(exitedRecords) };
+    const recoveredRecords = records.slice();
+    recoveredRecords[3] = observation(start + 3 * W, 'mismatch', 'other');
+    recoveredRecords[4] = observation(start + 4 * W, 'mismatch', 'other');
+    const recovered = { records: recoveredRecords, history: qualityHistory(recoveredRecords) };
+    assert.equal(recovered.history.firstAnomalyAt, recoveredRecords[3].at);
+    assert.equal(recovered.history.confirmedAt, recoveredRecords[4].at);
+    assert.equal(recovered.history.recoveredAt, recoveredRecords[6].at);
+    assert.equal(recovered.history.recoveryCount, 1);
+    assert.equal(recovered.history.uninterrupted, false);
+
+    // An unrelated cached summary cannot turn all-matching observations into an anomaly.
+    for (const row of qualityRetention([{ records, history: recovered.history }], slot)) {
+        assert.equal(row.retained, 1);
+        assert.equal(row.anomalous, 0);
+    }
+    const excluded = { records, history: qualityHistory(records, { cohort: 'excluded' }) };
+    for (const row of qualityRetention([normal, exited, recovered, excluded], slot)) {
+        assert.equal(row.matured, 3); assert.equal(row.retained, 1); assert.equal(row.anomalous, 1); assert.equal(row.unknown, 1);
+    }
+});
+test('durable whitelist excludes raw text, email, credentials, addresses and arbitrary errors', () => {
+    const db = store(), item = identity(); db.register(item, slot);
+    db.observation(item.id, slot, slot, { kind: 'error', text: 'synthetic-raw', email: 'synthetic@example.invalid', proxy: 'http://127.0.0.1:9', token: 'synthetic-secret' });
+    const stored = db.db.prepare('SELECT result FROM observations').get().result;
+    assert.doesNotMatch(stored, /synthetic-raw|example|127\.0|synthetic-secret/);
+    assert.throws(() => db.annotate(item.uuid, { cohort: 'watch', label: '<script>' }), /INVALID_ANNOTATION/);
+    db.annotate(item.uuid, { cohort: 'watch', label: '合成观察', priorFluctuation: true });
+    assert.equal(db.summary(slot).identities[0].history.annotation.priorFluctuation, true);
+});
+test('UI Chinese states, accessible tables and escaped annotations preserve account actions', () => {
+    const db = store(), item = identity(); db.register(item, slot);
+    const snapshot = db.summary(slot);
+    const html = qualityCardHtml({ ...snapshot.identities[0], history: { ...snapshot.identities[0].history, annotation: { label: '<script>' } } });
+    assert.match(html, /&lt;script&gt;/); assert.doesNotMatch(html, /<script>/);
+    assert.match(html, /质量指纹/); assert.match(html, /<summary>/); assert.match(html, /近期质量观测/);
+    assert.match(qualityPanelHtml({ enabled: false, ...snapshot }), /data-quality-action="trigger" disabled/);
+    assert.match(qualityPanelHtml(snapshot), /覆盖未知/);
+});
+
+test('C6 contiguous per-source sequence plus quiescent watermark certifies only its observed range', () => {
+    const db = store();
+    db.set('coverageSession', { startedAt: slot });
+    const heartbeat = { workerId: 'synthetic-worker', boot: 'synthetic-boot', sequence: 0, pending: 0, startedAt: slot,
+        at: slot + 100, inFlight: 0, pendingHooks: 0, spooled: 0, dropped: 0, pendingEvicted: 0, pendingExpired: 0 };
+    db.recordFleetWatermarks([heartbeat], slot + 100);
+    const stamp = { workerId: heartbeat.workerId, boot: heartbeat.boot, sequence: 1, startedAt: slot, at: slot + 200 };
+    db.recordBusiness([], { id: 'synthetic-source-1', at: slot + 200, stamp });
+    db.recordFleetWatermarks([{ ...heartbeat, sequence: 1, at: slot + 500 }], slot + 500);
+    assert.equal(db.businessCoverageFor(slot + 100, slot + 400, slot + 500), true);
+    assert.equal(db.businessCoverageFor(slot, slot + 400, slot + 500), false, 'no backdated coverage');
+    db.recordFleetWatermarks([{ ...heartbeat, sequence: 1, at: slot + 600, inFlight: 1 }], slot + 600);
+    assert.equal(db.businessCoverageFor(slot + 100, slot + 400, slot + 600), false);
+    db.recordFleetWatermarks([{ ...heartbeat, sequence: 2, at: slot + 700 }], slot + 700);
+    assert.equal(db.businessCoverageFor(slot + 100, slot + 400, slot + 700), false, 'missing completion cannot be hidden by heartbeat');
+});
+test('C6 source gaps, source restart, stale heartbeat and manual labels cannot manufacture coverage', () => {
+    const db = store(); db.set('coverageSession', { startedAt: slot });
+    const heartbeat = { workerId: 'synthetic-worker', boot: 'synthetic-boot', sequence: 0, pending: 0, startedAt: slot,
+        at: slot + 100, inFlight: 0, pendingHooks: 0, spooled: 0, dropped: 0, pendingEvicted: 0, pendingExpired: 0 };
+    db.recordFleetWatermarks([heartbeat], slot + 100);
+    db.recordBusiness([], { id: 'synthetic-gap-3', at: slot + 300, stamp: { ...heartbeat, sequence: 3 } });
+    db.recordFleetWatermarks([{ ...heartbeat, sequence: 3, at: slot + 500 }], slot + 500);
+    assert.equal(db.businessCoverageFor(slot + 100, slot + 400, slot + 500), false);
+    assert.equal(db.businessCoverageFor(slot + 300, slot + 400, slot + 500), true);
+    assert.equal(db.businessCoverageFor(slot + 300, slot + 400, slot + 20000), false);
+    db.recordFleetWatermarks([{ ...heartbeat, boot: 'new-synthetic-boot', at: slot + 600 }], slot + 600);
+    assert.equal(db.businessCoverageFor(slot + 300, slot + 400, slot + 600), false);
+});
+test('controller recovers a crashed owner only after expiry, leaving old claims spent and scheduling disabled', async () => {
+    const { startNativeQualityMonitor, getNativeQualityMonitor, stopNativeQualityMonitor } = await import('../src/services/native-quality-monitor.js');
+    const seed = store(), path = seed.directory, begin = Date.now();
+    assert.equal(seed.bindOwner('crashed-control', begin, 350), true);
+    seed.claimWindow(slot, 'crashed-control', begin);
+    seed.preclaim('same', slot, ['1','2','3'], 'crashed-control', begin);
+    seed.set('control', { enabled: true, nonce: 'old-process', effectiveFrom: slot });
+    const environment = { ...env, NATIVE_QUALITY_MONITOR_STORE: path };
+    try {
+        assert.equal(startNativeQualityMonitor({env:environment, manager:{}}), null);
+        assert.equal(getNativeQualityMonitor(), null);
+        const until = Date.now() + 4000;
+        while (!getNativeQualityMonitor() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 60));
+        const resumed=getNativeQualityMonitor();
+        assert.ok(resumed);
+        assert.equal(resumed.enabled(),false);
+        assert.equal(seed.db.prepare('SELECT status FROM windows WHERE slot=?').get(slot).status,'abandoned_unknown');
+        assert.equal(seed.db.prepare('SELECT count(*) n FROM claims').get().n,3);
+        assert.equal((await resumed.tick()).outcome,'disabled');
+    } finally { await stopNativeQualityMonitor(); }
+});
+test('pending startup is cancelled by shutdown and cannot acquire a released store later', async () => {
+    const { startNativeQualityMonitor, getNativeQualityMonitor, stopNativeQualityMonitor } = await import('../src/services/native-quality-monitor.js');
+    const seed=store();seed.bindOwner('busy',Date.now(),250);
+    startNativeQualityMonitor({env:{...env,NATIVE_QUALITY_MONITOR_STORE:seed.directory},manager:{}});
+    await stopNativeQualityMonitor();seed.releaseOwner('busy');
+    await new Promise(resolve=>setTimeout(resolve,400));
+    assert.equal(getNativeQualityMonitor(),null);
+    assert.equal(seed.db.prepare('SELECT count(*) n FROM owner').get().n,0);
+});
+test('cached paid quota cannot authorize expired, downgraded, stale or unbound identities',async()=>{
+    const {qualityUsageAllowed} = await import('../src/services/native-quality-transport.js');
+    const c={uuid:'sample',isHealthy:true};
+    const cache=props=>({timestamp:new Date().toISOString(),providers:{'openai-codex-oauth':{instances:[{uuid:c.uuid,usageObservedAt:new Date().toISOString(),usage:{summary:{plan:'pro'}},...props}]}}});
+    assert.equal(qualityUsageAllowed(c,cache({}),'one'),true);
+    for(const props of [{staleUsage:true},{subscriptionExpired:true},{subscriptionStatus:'expired'},{success:false},
+        {lastRefreshError:'subscription_downgrade'},{codexAccountId:'two'},{subscription_active_until:'2020-01-01T00:00:00Z'}]){
+        assert.equal(qualityUsageAllowed(c,cache(props),'one'),false);
+    }
+    assert.equal(qualityUsageAllowed(c,null,'one'),false);
+    const stale=cache({});stale.providers['openai-codex-oauth'].staleUsage=true;
+    assert.equal(qualityUsageAllowed(c,stale,'one'),false);
+});
+test('changed capacity after lease stops the physical send without refund or repeat',async()=>{
+    const h=harness({accounts:1});h.advance();
+    let admitted, sent=0;
+    h.monitor.manager.coordination.acquireNativeQuality=async c=>{admitted=c;return {leaseId:'first'};};
+    h.monitor.transport.verify=async(item)=>({proxy:{url:'http://127.0.0.1:9'},fresh:{config:{...item.config,rpmLimit:admitted?1:100}}});
+    h.monitor.transport.execute=async(_i,_q,_s,guard)=>{await guard();sent++;};
+    try {
+        await h.monitor.tick();
+        assert.equal(admitted.rpmLimit,100);
+        assert.equal(sent,0);
+        assert.equal(h.stats().released,1);
+        assert.equal((await h.monitor.tick()).outcome,'window_already_claimed');
+    } finally {await h.monitor.stop();}
+});
+
+test('UUID conflict rejects every participant including duplicate-first order',async()=>{
+    for (const seq of ['aa','aab','aba','baa','abb','bab','bba']) {
+        const entries=Array.from(seq,name=>({config:{uuid:'synthetic-one',isHealthy:true,name}}));
+        const result=await discoverQualityIdentities({providerStatus:{'openai-codex-oauth':entries}},async cfg=>({
+            ...identity(cfg.name),uuid:cfg.uuid,uuids:[cfg.uuid]}));
+        assert.equal(result.identities.length,seq==='aa'?1:0,seq);
+    }
+});
+test('incomplete challenge stops after the first physical response and leaves the entire slot spent',async()=>{
+    const h=harness({accounts:1});h.advance();
+    const item=h.items[0];item.config={...item.config,identity:'fixed',identityVersion:'0.175.0',session:'off'};
+    item.credentials={access_token:'synthetic-token',account_id:'synthetic-account'};
+    let calls=0;
+    const t=new NativeQualityTransport({manager:h.monitor.manager,sidecar:{getBaseUrl:()=> 'http://127.0.0.1:1'},
+        send:async()=>{calls++;return wire(complete(3));}});
+    t.verify=async()=>({fresh:item,proxy:{url:'http://127.0.0.1:9'}});
+    h.monitor.transport=t;
+    try{
+        await h.monitor.tick();assert.equal(calls,1);
+        assert.equal(h.db.db.prepare("SELECT count(*) n FROM claims WHERE status='invalid'").get().n,1);
+        assert.equal(h.db.db.prepare("SELECT count(*) n FROM claims WHERE status='missing'").get().n,2);
+        assert.equal((await h.monitor.tick()).outcome,'window_already_claimed');
+    }finally{await h.monitor.stop();}
+});
+
+test('refreshing a different account cannot renew stale quota evidence',async()=>{
+    const {qualityUsageAllowed}=await import('../src/services/native-quality-transport.js');
+    const now=Date.UTC(2026,10,25), fresh=new Date(now).toISOString(), old=new Date(now-3600001).toISOString();
+    const entry=(uuid,usageObservedAt)=>({uuid,usageObservedAt,usage:{summary:{plan:'pro'}}});
+    for(const stale of [old, new Date(now+1).toISOString(), 'bad',null]) {
+        const cache={timestamp:fresh,providers:{'openai-codex-oauth':{instances:[entry('a',stale),entry('b',fresh)]}}};
+        assert.equal(qualityUsageAllowed({uuid:'a'},cache,null,now),false);
+        assert.equal(qualityUsageAllowed({uuid:'b'},cache,null,now),true);
+        delete cache.providers['openai-codex-oauth'].instances[0].usageObservedAt;
+        assert.equal(qualityUsageAllowed({uuid:'a'},cache,null,now),false);
+        cache.providers['openai-codex-oauth'].instances[0].lastSuccessfulUsageAt=fresh;
+        assert.equal(qualityUsageAllowed({uuid:'a'},cache,null,now),true);
+    }
+});

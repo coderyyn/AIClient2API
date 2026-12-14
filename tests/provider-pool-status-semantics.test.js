@@ -52,6 +52,18 @@ afterEach(() => {
 });
 
 describe('provider status update semantics', () => {
+    test.each([true, false])('cold start retains saved scheduling counts and timestamps, disabled=%s', isDisabled => {
+        const type = 'openai-codex-oauth';
+        const saved = { uuid: 'saved-schedule', usageCount: 7, errorCount: 1, isHealthy: false, isDisabled,
+            lastErrorMessage: 'synthetic error', lastUsed: '2026-08-25T06:51:47.000Z',
+            lastErrorTime: '2026-08-25T06:00:00.000Z' };
+        const manager = new ProviderPoolManager({ [type]: [{ ...saved }, { uuid: 'empty' }] },
+            { logLevel: 'error', persistenceEnabled: false });
+        managers.push(manager);
+        expect(manager.providerStatus[type][0].config).toMatchObject(saved);
+        expect(manager.providerStatus[type][1].config).toMatchObject({ usageCount: 0, errorCount: 0, isHealthy: true });
+    });
+
     test('cold start preserves a persisted lastSuccessTime', () => {
         const manager = new ProviderPoolManager({
             'gemini-antigravity': [{

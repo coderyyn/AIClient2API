@@ -82,13 +82,20 @@ beforeEach(()=>{mockHooks.length=0;mockCoordinationManager=null;jest.clearAllMoc
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
 
-test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirror keeps account, model and channel boundaries',async path=>{
+// Exercise the cold adapter on the production default before the short
+// loopback deadline. The first require/socket setup is host dependent.
+// Keep both original 60ms paths and their exact retry/attribution checks.
+async function checkOverloadMirror(path, cold = false) {
  const f=await fixture({upstream:(wire,n)=>{
   wire.res.writeHead(200,{'content-type':'text/event-stream'});
   const failed=overload();
   wire.res.end(n===1?[{type:'response.created',response:{id:'synthetic',model,status:'in_progress',output:[]}},
    {type:'error',sequence_number:2,error:{...failed.response.error}},failed].map(frame).join(''):frame(completed()));
  }});
+ if (cold) {
+  delete f.config.CODEX_NO_CONTENT_TIMEOUT_MS;
+  f.adapters.forEach(a=>{delete a.codexApiService.config.CODEX_NO_CONTENT_TIMEOUT_MS;});
+ }
  f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
  try {
   const res=await post(f,path,source(path));expect(res.status).toBe(200);await res.text();
@@ -97,7 +104,11 @@ test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirro
   expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
   expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({noContentReplaySafety:'pre_output_overload',replayDisabled:false});
  } finally {await f.close();}
-});
+}
+test('cold adapter preserves the complete overload pair with the default production deadline',
+ async()=>checkOverloadMirror('/v1/chat/completions',true));
+test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirror keeps account, model and channel boundaries',
+ async path=>checkOverloadMirror(path));
 
 test.each([
  ['prior-envelope',true],['combined',true],['different-model',false],['unknown-header',false],

@@ -36,6 +36,8 @@ import { CODEX_FINGERPRINT_AUDIT_SYNC_TYPE, applyRemoteCodexFingerprintAudit } f
 import { runtimeImageCapacity } from '../runtime/runtime-image-capacity.js';
 import { buildKeyConfigSyncAck } from '../runtime/multi-worker-runtime.js';
 import { getPricingDiagnostics } from '../plugins/api-potluck/cost-estimator.js';
+import { startNativeQualityMonitor, getNativeQualityMonitor, stopNativeQualityMonitor, qualityFleetReady, validateQualityFleetWatermarks } from './native-quality-monitor.js';
+import { qualityBusinessSourceSnapshot } from '../runtime/native-quality-business-source.js';
 
 /**
  * @license
@@ -209,6 +211,17 @@ const runtimeHookConsumer = new RuntimeEventConsumer({
     appendBatch: async messages => {
         if (!usageEventStore) throw new Error('Usage event store is not initialized');
         const result = await usageEventStore.appendBatch(messages);
+        for (const message of messages) {
+            try { getNativeQualityMonitor()?.observeRuntimeMessage(message); }
+            catch {
+                // Keep monitoring failures outside the business acknowledgement.
+                const monitor = getNativeQualityMonitor();
+                if (monitor) {
+                    monitor.lastError = 'BUSINESS_INPUT_UNAVAILABLE';
+                    try { monitor.store.inputGap(Date.now(), '', null); } catch { monitor.coverageLost = true; }
+                }
+            }
+        }
         usageEventStoreSnapshot = await usageEventStore.snapshot();
         return result;
     },
@@ -325,6 +338,8 @@ function buildRuntimeMetricsSnapshot() {
         gptMixedRoutingEnabled: CONFIG.GPT_MIXED_ROUTING_ENABLED === true,
         imageCapacity: runtimeImageCapacity.snapshot(),
         pricingDiagnostics: getPricingDiagnostics(),
+        nativeQualityBusinessSource: qualityBusinessSourceSnapshot(),
+        nativeQualityProviderRevision: getProviderPoolManager()?.providerConfigRevision,
         providerCoordination: getProviderPoolManager()?.coordination?.getStatus?.() || null,
         codexQuotaFilter: getProviderPoolManager()?.getCodexQuotaFilterMetrics?.() || null,
         antigravityAvailability: getProviderPoolManager()?.getAntigravityAvailabilityMetrics?.() || null,
@@ -418,6 +433,8 @@ async function stopBackgroundServices() {
             failures.push(failure);
         }
     };
+
+    await stopOne('native quality monitor', stopNativeQualityMonitor);
 
     await stopOne('usage cache auto refresh', async () => {
         const service = usageCacheAutoRefreshService;
@@ -842,6 +859,21 @@ async function startServer() {
         }
         // 服务器完全启动后,执行初始健康检查
         const poolManager = getProviderPoolManager();
+        if (RUNTIME_WORKER_ROLE === 'control' && poolManager) {
+            startNativeQualityMonitor({ manager: poolManager,
+                fleetBoot: () => masterBacklog.qualityFleet?.redisBoot,
+                fleetReady: () => {
+                    const fleet = masterBacklog.qualityFleet;
+                    return validateQualityFleetWatermarks(fleet, { epoch: runtimeCoordination?.epoch })
+                        && poolManager.providerConfigRevision === fleet.sync?.currentRevision
+                        && qualityFleetReady({
+                            coordination: { epoch: runtimeCoordination.epoch, bootId: fleet.redisBoot,
+                                ready: runtimeCoordination.ready, recovering: runtimeCoordination.recovering },
+                            sync: fleet.sync, fleet
+                        });
+                }
+            });
+        }
         if (!IS_EXECUTION_WORKER && poolManager) {
             providerRefreshRecoveryService = startProviderRefreshRecoveryService(poolManager);
             antigravityCooldownProbeService = new AntigravityCooldownProbeService(CONFIG, poolManager).start();
@@ -986,8 +1018,16 @@ const shutdownHandlers = registerWorkerShutdownHandlers({
         if (message.type === 'runtime_backlog' && RUNTIME_WORKER_ROLE === 'control') {
             masterBacklog = {
                 value: Math.max(0, Number(message.backlog) || 0),
-                receivedAt: Date.now()
+                receivedAt: Date.now(),
+                qualityFleet: { ...message.qualityFleet, receivedAt: Date.now() }
             };
+            const fleet = masterBacklog.qualityFleet;
+            const valid = validateQualityFleetWatermarks(fleet, { epoch: runtimeCoordination?.epoch });
+            const monitor = getNativeQualityMonitor();
+            const covered = valid && !monitor?.coverageLost && message.backlog === 0 && fleet.controlIdle === true
+                && fleet.controlAt <= Date.now() && Date.now() - fleet.controlAt <= 15000;
+            try { monitor?.store.recordFleetWatermarks(covered ? fleet.sources : [], Date.now(), fleet.controlAt); }
+            catch { if (monitor) monitor.lastError = 'BUSINESS_WATERMARK_UNAVAILABLE'; }
             return true;
         }
         if (message.type === 'provider_state' && message.event) {

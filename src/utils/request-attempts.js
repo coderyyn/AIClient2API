@@ -14,6 +14,10 @@ export function beginRequestAttempt(requestBody = {}, fields = {}) {
         status: 'started',
         ...fields
     };
+    if (attempt.providerType === 'openai-codex-oauth' && !Object.hasOwn(fields, 'qualityGeneration')) {
+        const generation = requestContext.get('providerRuntimeBindings')?.get(`openai-codex-oauth/${attempt.providerUuid}`);
+        if (generation) attempt.qualityGeneration = generation;
+    }
     requestBody[ATTEMPTS_KEY].push(attempt);
     const auditLifecycle = requestContext.get('requestAudit');
     if (auditLifecycle && typeof auditLifecycle === 'object') {

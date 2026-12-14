@@ -8,6 +8,7 @@ import { assertVerifiedCodexProxy, CODEX_PROXY_SNAPSHOT } from '../../utils/prox
 import { rewriteProxyTimeContext } from './codex-proxy-time-context.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import axios from 'axios';
+import { qualityBusinessUsage, qualityGeneration, qualitySegment } from '../../services/native-quality-policy.js';
 import { providerRpmState, createProviderRpmError } from '../../runtime/provider-rpm.js';
 import logger from '../../utils/logger.js';
 import crypto from 'crypto';
@@ -546,9 +547,15 @@ export class CodexApiService {
         return state;
     }
 
-    requestAttemptPolicy(state, finalModel) {
+    requestAttemptPolicy(state, finalModel, headers = null) {
         const group = codexGroupLimits(finalModel, state.policy.config, {}, { finalModel: true });
-        return { codexPolicy: summarizeCodexPolicy(state.policy), codexGroupLimit: {
+        // A wait for RPM can cross a credential refresh or reassignment. Bind
+        // this attempt to the already prepared outbound identity.
+        const generation = headers
+            ? qualityGeneration(headers['chatgpt-account-id'], headers.authorization?.replace(/^Bearer /, ''))
+            : qualityGeneration(this.accountId, this.accessToken);
+        return { qualityGeneration: generation,
+            qualitySegment: qualitySegment(state.policy), codexPolicy: summarizeCodexPolicy(state.policy), codexGroupLimit: {
             group: group.limitGroup, concurrencyLimit: group.groupConcurrencyLimit, rpmLimit: group.groupRpmLimit, allowed: true
         } };
     }
@@ -876,6 +883,7 @@ export class CodexApiService {
                     finishRequestAttempt(attempt, {
                         status: 'success',
                         ...(noContentPolicy?.retried ? { noContentRetryResult: 'succeeded' } : {}),
+                        qualityUsage: qualityBusinessUsage(parsed),
                         httpStatus: Number(response?.status || 200),
                         upstreamResponseModel
                     });
@@ -1077,7 +1085,7 @@ export class CodexApiService {
                 await this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy);
                 throwIfRequestAborted(requestAbortSignal);
                 const attempt = beginRequestAttempt(requestBody, {
-                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel),
+                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel, headers),
                     providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                     providerUuid: this.config.uuid || null,
                     plannedModel: selectedModel,
@@ -1166,6 +1174,7 @@ export class CodexApiService {
                     finishRequestAttempt(attempt, {
                         status: 'success',
                         httpStatus: Number(response?.status || 200),
+                        qualityUsage: qualityBusinessUsage(responseSnapshot),
                         upstreamResponseModel: responseSnapshot?.model || null
                     });
                     return;

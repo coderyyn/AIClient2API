@@ -1128,3 +1128,53 @@
 .codex-collapsed-timing { display: flex; flex-wrap: wrap; gap: .15rem .5rem; width: 100%; min-width: 0; font-size: .65rem; color: var(--text-secondary); }
 .codex-collapsed-timing span, .codex-official-key-summary { max-width: 100%; overflow-wrap: anywhere; }
 .codex-official-key-summary { font-size: .75rem; color: var(--text-secondary); }
+
+.native-quality-panel { width: 100%; min-width: 0; padding: 1rem; border: 1px solid var(--border-color); border-radius: .6rem; background: var(--bg-secondary); color: var(--text-primary); }
+.native-quality-panel p, .native-quality-details p { font-size: .8rem; line-height: 1.6; color: var(--text-secondary); }
+.native-quality-heading, .native-quality-annotation { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.native-quality-heading strong { margin-right: auto; }
+.native-quality-badge { font-size: .7rem; padding: .15rem .4rem; border: 1px solid var(--border-color); border-radius: .3rem; white-space: normal; }
+.native-quality-details { margin-block: .6rem; padding: .5rem; border: 1px solid var(--border-color); border-radius: .4rem; min-width: 0; }
+.native-quality-details summary { cursor: pointer; font-weight: 600; }
+.native-quality-details dl { display: grid; grid-template-columns: minmax(5rem, 1fr) minmax(0, 3fr); gap: .4rem; font-size: .8rem; }
+.native-quality-details dd { margin: 0; overflow-wrap: anywhere; }
+.native-quality-records, .native-quality-retention { max-width: 100%; overflow-x: auto; }
+.native-quality-panel table, .native-quality-details table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+.native-quality-panel th, .native-quality-panel td, .native-quality-details th, .native-quality-details td { text-align: left; padding: .45rem; border-bottom: 1px solid var(--border-color); }
+.native-quality-annotation label { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; font-size: .8rem; }
+.native-quality-annotation input, .native-quality-annotation select { max-width: 100%; min-width: 0; background: var(--bg-primary); color: var(--text-primary); border: 1px solid var(--border-color); padding: .3rem; }
+.native-quality-feedback { display: block; margin-top: .4rem; font-size: .8rem; }
+@media (max-width: 600px) {
+    .native-quality-panel { padding: .65rem; }
+    .native-quality-details dl { grid-template-columns: 1fr; }
+    .native-quality-heading strong { width: 100%; }
+    .native-quality-annotation label { width: 100%; }
+    .native-quality-annotation input:not([type="checkbox"]) { width: 100%; }
+}
+
+/* Keep the quality question and uncertainty readable beside existing usage actions. */
+.native-quality-panel { margin-bottom: .75rem; }
+.native-quality-panel, .native-quality-account { overflow-wrap: anywhere; }
+.native-quality-heading { align-items: center; row-gap: .6rem; }
+.native-quality-heading strong { font-size: 1rem; line-height: 1.5; }
+.native-quality-heading button { min-height: 2rem; }
+.native-quality-retention td, .native-quality-retention th { vertical-align: middle; }
+.native-quality-retention th:first-child, .native-quality-retention td:first-child { white-space: nowrap; }
+.native-quality-retention strong { color: var(--text-primary); }
+.native-quality-definition { margin: .5rem 0; }
+.native-quality-continuous { display: flex; flex-wrap: wrap; gap: .3rem .7rem; }
+.native-quality-continuous strong { color: var(--text-primary); font-size: .95rem; }
+.native-quality-subdetails { margin: .5rem 0; padding: .35rem 0; border-top: 1px solid var(--border-color); min-width: 0; }
+.native-quality-subdetails summary { font-size: .8rem; line-height: 1.6; }
+.native-quality-subdetails ul { padding-left: 1.2rem; font-size: .8rem; line-height: 1.7; }
+.native-quality-records td:first-child { white-space: nowrap; }
+.native-quality-account .native-quality-details dl { grid-template-columns: minmax(4.5rem, 1fr) minmax(0, 2fr); }
+.native-quality-annotation { padding-top: .6rem; border-top: 1px solid var(--border-color); }
+@media (max-width: 600px) {
+    .native-quality-retention th, .native-quality-retention td { font-size: .72rem; padding: .35rem .2rem; }
+    .native-quality-heading { gap: .4rem; }
+    .native-quality-heading strong { font-size: .95rem; }
+    .native-quality-heading button { flex: 1 1 auto; }
+    .native-quality-account .native-quality-details dl { grid-template-columns: 5rem minmax(0, 1fr); }
+    .native-quality-annotation label { align-items: center; }
+}

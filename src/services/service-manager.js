@@ -356,7 +356,7 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
     const { keyRouting } = context;
     const useAcquire = options.acquireSlot === true;
     const selectFromPool = selectionOptions => useAcquire
-        ? providerPoolManager.acquireSlotWithFallback(providerType, requestedModel, selectionOptions)
+        ? providerPoolManager.acquireSlotWithFallback(providerType, requestedModel, { ...selectionOptions, skipUsageCount: true })
         : providerPoolManager.selectProviderWithFallback(providerType, requestedModel, {
             ...selectionOptions,
             skipUsageCount: true
@@ -1779,7 +1779,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
                     return providerPoolManager.acquireSlotWithFallback(
                         config.MODEL_PROVIDER,
                         actualModelName,
-                        selectionOptions
+                        { ...selectionOptions, skipUsageCount: true }
                     );
                 }
                 return providerPoolManager.selectProviderWithFallback(

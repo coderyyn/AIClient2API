@@ -1,4 +1,5 @@
 import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary } from './codex-egress-ui.js';
+import { mountNativeQuality } from './native-quality-monitor.js';
 // 用量管理模块
 
 import { showToast, escapeHtml, getBaseProviderConfigs } from './utils.js';
@@ -351,6 +352,7 @@ function updateSingleInstanceCard(providerType, instanceData) {
         const newCard = createInstanceUsageCard(instanceData, providerType);
         newCard.classList.toggle('collapsed', isCollapsed);
         grid.replaceChild(newCard, targetCard);
+        mountNativeQuality(container, getAuthHeaders);
     }
 }
 
@@ -1028,6 +1030,7 @@ function updateSingleProviderGroup(providerType, providerData) {
         container.appendChild(newGroup);
         // 这里简化处理，实际可能需要根据 displayOrder 重新排序
     }
+    mountNativeQuality(container, getAuthHeaders);
 }
 
 /**
@@ -1052,6 +1055,7 @@ function renderUsageData(data, container) {
     if (!data?.providers || Object.keys(data.providers).length === 0) {
         container.classList.remove('usage-provider-groups');
         container.innerHTML = `<div class="usage-empty"><p>${t('usage.noData')}</p></div>`;
+        mountNativeQuality(container, getAuthHeaders);
         return;
     }
 
@@ -1066,6 +1070,7 @@ function renderUsageData(data, container) {
     displayOrder.forEach(type => {
         if (groupedProviders[type]) container.appendChild(createProviderGroup(type, groupedProviders[type]));
     });
+    mountNativeQuality(container, getAuthHeaders);
 }
 
 /**

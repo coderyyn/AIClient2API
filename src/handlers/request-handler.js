@@ -26,6 +26,7 @@ import { ensureRequestId } from '../utils/request-id.js';
 import { handleGrokAssetsProxy } from '../utils/grok-assets-proxy.js';
 import { instrumentResponseForAudit } from '../utils/request-audit-lifecycle.js';
 import { runtimeMetrics } from '../runtime/runtime-metrics.js';
+import { beginQualityCompletion } from '../runtime/native-quality-business-source.js';
 import { formatSuccessLog } from '../runtime/success-log.js';
 import { extractApiKey, hashKeyId } from '../edge-auth/edge-auth-service.js';
 import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
@@ -282,6 +283,8 @@ export function createRequestHandler(config, providerPoolManager) {
                 if(mainlandRequired(currentConfig))currentConfig.REQUEST_AUDIT_NETWORK_METADATA_ENABLED=true;
                 runtimeRequest.setMetadata({ providerType: currentConfig.MODEL_PROVIDER });
                 const auditLifecycle = instrumentResponseForAudit(res, async ({ normalizedPath, response, errorClass }) => {
+                    const qualityCompletion = beginQualityCompletion(requestStore.requestAudit?.attempts || []);
+                    try {
                     if (requestStore.ioCapture) {
                         try {
                             const observed = (requestStore.requestAudit.attempts || []).filter(attempt => attempt.imageEditSent !== false);
@@ -312,6 +315,7 @@ export function createRequestHandler(config, providerPoolManager) {
                             : response,
                         runtime: runtimeCompletion || finalizeRuntime(response.httpStatus ?? 499),
                         requestAttempts: (auditContext.attempts || []).filter(attempt => attempt.imageEditSent !== false),
+                        qualityBusinessStamp: qualityCompletion?.stamp(),
                         retryCount: auditContext.retryCount,
                         providerRpmRejections: auditContext.providerRpmRejections || [],
                         providerQueueWaitMs: auditContext.providerQueueWaitMs || 0,
@@ -321,6 +325,7 @@ export function createRequestHandler(config, providerPoolManager) {
                         ...(terminal.failure ? { failure: terminal.failure } : {}),
                         errorClass: terminal.errorClass || errorClass
                     });
+                    } finally { qualityCompletion?.finish(); }
                 }, { autoFinalize: false });
                 res.setHeader('X-Request-ID', requestId);
                 

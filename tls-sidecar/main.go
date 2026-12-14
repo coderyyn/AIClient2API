@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -186,6 +188,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("/internal/native-quality", handleQualityProxy)
 	mux.HandleFunc("/", handleProxy)
 
 	srv := &http.Server{
@@ -224,6 +227,24 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 // ──────────────── Proxy Handler ────────────────
 
 func handleProxy(w http.ResponseWriter, r *http.Request) {
+	proxyRequest(w, r, false)
+}
+
+// This separate loopback-only endpoint is the trusted no-replay signal. It is
+// never inferred from forwarded client headers, request bodies or model names.
+func handleQualityProxy(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	target, parseErr := url.Parse(r.Header.Get(headerTarget))
+	if err != nil || !net.ParseIP(host).IsLoopback() || r.Method != http.MethodPost || parseErr != nil ||
+		target.Scheme != "https" || target.Host != "chatgpt.com" || target.Path != "/backend-api/codex/responses" ||
+		target.RawQuery != "" || target.User != nil || r.Header.Get(headerProxy) == "" {
+		http.Error(w, `{"error":"quality transport denied"}`, http.StatusForbidden)
+		return
+	}
+	proxyRequest(w, r, true)
+}
+
+func proxyRequest(w http.ResponseWriter, r *http.Request, singleSend bool) {
 	targetURL := r.Header.Get(headerTarget)
 	if targetURL == "" {
 		http.Error(w, `{"error":"missing X-Target-Url header"}`, http.StatusBadRequest)
@@ -250,7 +271,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	// 403 关键修复：彻底清理所有非浏览器标头，严格保持小写
 	for key, vals := range r.Header {
 		lk := strings.ToLower(key)
-		if lk == strings.ToLower(headerTarget) || lk == strings.ToLower(headerProxy) {
+		if lk == strings.ToLower(headerTarget) || lk == strings.ToLower(headerProxy) || strings.HasPrefix(lk, "x-aiclient-quality-") {
 			continue
 		}
 		// 移除所有代理、本地网络特征标头，防止 Cloudflare 识别
@@ -273,9 +294,17 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Execute via uTLS RoundTripper
-	rt := getOrCreateRT(proxyURL)
-	resp, err := rt.RoundTrip(outReq)
+	var resp *http.Response
+	if singleSend {
+		resp, err = qualityRoundTripOnce(outReq, proxyURL)
+	} else {
+		resp, err = getOrCreateRT(proxyURL).RoundTrip(outReq)
+	}
 	if err != nil {
+		if singleSend {
+			http.Error(w, `{"error":"quality transport failed"}`, http.StatusBadGateway)
+			return
+		}
 		log.Printf("[TLS-Sidecar] RoundTrip error → %s: %v", parsed.Host, err)
 		http.Error(w, fmt.Sprintf(`{"error":"upstream request failed: %s"}`, err), http.StatusBadGateway)
 		return
@@ -284,9 +313,15 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Copy response headers
 	for key, vals := range resp.Header {
+		if strings.HasPrefix(strings.ToLower(key), "x-aiclient-quality-") {
+			continue
+		}
 		for _, v := range vals {
 			w.Header().Add(key, v)
 		}
+	}
+	if singleSend {
+		w.Header().Set("X-Aiclient-Quality-Transport", "once-v1")
 	}
 	w.WriteHeader(resp.StatusCode)
 
@@ -297,7 +332,9 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				log.Printf("[TLS-Sidecar] Write error: %v", writeErr)
+				if !singleSend {
+					log.Printf("[TLS-Sidecar] Write error: %v", writeErr)
+				}
 				return
 			}
 			if canFlush {
@@ -306,7 +343,9 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				log.Printf("[TLS-Sidecar] Read error: %v", readErr)
+				if !singleSend {
+					log.Printf("[TLS-Sidecar] Read error: %v", readErr)
+				}
 				// Headers/body may already be flushed. Abort the connection (or H2
 				// stream) so a truncated upstream is not completed successfully.
 				panic(http.ErrAbortHandler)
@@ -314,6 +353,129 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+type qualityResponseBody struct {
+	io.ReadCloser
+	conn net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (b *qualityResponseBody) Close() error {
+	b.once.Do(func() { close(b.done); b.ReadCloser.Close(); b.conn.Close() })
+	return nil
+}
+
+// No cached H2 connection and no http.Transport retry path. ClientConn.RoundTrip
+// itself submits one H2 stream; HTTP/1 writes one request on one fresh socket.
+// A failed/GOAWAY/refused stream is returned, never re-dialed or replayed.
+func qualityRoundTripOnce(req *http.Request, proxyURL string) (*http.Response, error) {
+	addr := req.URL.Host
+	if !strings.Contains(addr, ":") {
+		addr += ":443"
+	}
+	conn, err := dialQualityUTLS(req.Context(), addr, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(95 * time.Second)
+	if d, ok := req.Context().Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-req.Context().Done():
+			conn.Close()
+		case <-done:
+		}
+	}()
+	var resp *http.Response
+	if conn.ConnectionState().NegotiatedProtocol == "h2" {
+		t := &http2.Transport{StrictMaxConcurrentStreams: true}
+		var cc *http2.ClientConn
+		cc, err = t.NewClientConn(conn)
+		if err == nil {
+			resp, err = cc.RoundTrip(req)
+		}
+	} else {
+		err = req.Write(conn)
+		if err == nil {
+			resp, err = http.ReadResponse(bufio.NewReader(conn), req)
+		}
+	}
+	if err != nil {
+		close(done)
+		conn.Close()
+		return nil, err
+	}
+	resp.Body = &qualityResponseBody{ReadCloser: resp.Body, conn: conn, done: done}
+	return resp, nil
+}
+
+// Diagnostic proxy setup validates CONNECT status exactly, including TLS to an
+// HTTPS proxy. It has no direct-network fallback. The business dialer is intact.
+func dialQualityUTLS(ctx context.Context, addr, proxyURL string) (*utls.UConn, error) {
+	parsed, err := url.Parse(proxyURL)
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("quality proxy required")
+	}
+	var raw net.Conn
+	if parsed.Scheme == "http" || parsed.Scheme == "https" {
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		raw, err = dialer.DialContext(ctx, "tcp", parsed.Host)
+		if err != nil {
+			return nil, err
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		raw.SetDeadline(deadline)
+		baseConn := raw
+		stop := context.AfterFunc(ctx, func() { baseConn.Close() })
+		defer stop()
+		if parsed.Scheme == "https" {
+			tlsProxy := tls.Client(raw, &tls.Config{ServerName: parsed.Hostname(), MinVersion: tls.VersionTLS12})
+			if err = tlsProxy.HandshakeContext(ctx); err != nil {
+				raw.Close()
+				return nil, err
+			}
+			raw = tlsProxy
+		}
+		connect := &http.Request{Method: "CONNECT", URL: &url.URL{Opaque: addr}, Host: addr, Header: make(http.Header)}
+		if parsed.User != nil {
+			password, _ := parsed.User.Password()
+			connect.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(parsed.User.Username()+":"+password)))
+		}
+		if err = connect.Write(raw); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		response, readErr := http.ReadResponse(bufio.NewReader(raw), connect)
+		if readErr != nil || response.StatusCode != http.StatusOK {
+			raw.Close()
+			return nil, fmt.Errorf("quality proxy CONNECT denied")
+		}
+	} else if parsed.Scheme == "socks5" || parsed.Scheme == "socks5h" {
+		raw, err = dialViaProxy(ctx, "tcp", addr, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, fmt.Errorf("quality proxy scheme unsupported")
+	}
+	host, _, _ := net.SplitHostPort(addr)
+	conn := utls.UClient(raw, &utls.Config{ServerName: host, NextProtos: []string{"h2", "http/1.1"}}, utls.HelloChrome_120)
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err = conn.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	conn.SetDeadline(time.Time{})
+	return conn, nil
 }
 
 // ──────────────── uTLS Dial ────────────────

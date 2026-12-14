@@ -9,6 +9,7 @@ import * as auth from '../ui-modules/auth.js';
 import * as configApi from '../ui-modules/config-api.js';
 import * as providerApi from '../ui-modules/provider-api.js';
 import * as usageApi from '../ui-modules/usage-api.js';
+
 import * as pluginApi from '../ui-modules/plugin-api.js';
 import * as uploadConfigApi from '../ui-modules/upload-config-api.js';
 import * as systemApi from '../ui-modules/system-api.js';
@@ -111,6 +112,11 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
             }));
             return true;
         }
+    }
+
+    if (pathParam.startsWith('/api/native-quality')) {
+        const { handleNativeQualityApi } = await import('../ui-modules/native-quality-api.js');
+        if (await handleNativeQualityApi(method, pathParam, req, res, providerPoolManager)) return true;
     }
 
     // 文件上传API

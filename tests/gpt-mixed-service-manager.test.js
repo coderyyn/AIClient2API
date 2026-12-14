@@ -60,6 +60,25 @@ afterEach(async () => {
     fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test('reserving a Codex slot counts no success until completion and then counts exactly once', async () => {
+    config.GPT_MIXED_ROUTING_ENABLED = false;
+    const active = manager.providerStatus[MIXED_CODEX][0].config;
+    const initial = active.usageCount;
+    const store = {};
+    await requestContext.run(store, async () => {
+        try {
+            const result = await getApiServiceWithFallback(config, 'gpt-6-luna', { acquireSlot: true });
+            expect(result.actualProviderType).toBe(MIXED_CODEX);
+            expect(active.usageCount).toBe(initial);
+            manager.markProviderRequestSucceeded(MIXED_CODEX, result.serviceConfig);
+            expect(active.usageCount).toBe(initial + 1);
+        } finally {
+            await closeProviderLeaseScope(store);
+        }
+    });
+    expect(manager.coordination.release).toHaveBeenCalledTimes(1);
+});
+
 test('normal selection constructs the actual adapter and retries across types without identity leakage or lease leakage', async () => {
     const store = {};
     await requestContext.run(store, async () => {

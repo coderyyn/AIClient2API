@@ -1,3 +1,4 @@
+import { qualityFleetPacket } from './native-quality-business-source.js';
 import { randomBytes } from 'node:crypto';
 import http from 'http';
 import path from 'path';
@@ -834,6 +835,8 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
                     const control = workers.get('control-1');
                     if (control?.child.connected) control.child.send({
                         type: 'runtime_backlog',
+                        qualityFleet: qualityFleetPacket({ workers, ready, metrics: workerMetrics,
+                            expected: topology.executionWorkers, epoch, providerAcks: providerConfigAcks, keyAcks: potluckKeyConfigAcks }),
                         backlog: getPersistenceBacklog(aggregateWorkerMetrics(workerMetrics)).total
                     });
                 }

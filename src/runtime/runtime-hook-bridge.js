@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { buildRequestFingerprint } from '../plugins/request-audit/fingerprint.js';
 import { compactAntigravitySourceAvailability } from '../utils/gemini-diagnostics.js';
 import { getRequestAttempts } from '../utils/request-attempts.js';
+import { compactQualityBusinessStamp } from './native-quality-business-source.js';
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../providers/openai/codex-fingerprint.js';
 
 function hashSecret(value, length = 32) {
@@ -157,6 +158,7 @@ function compactMetadata(context = {}) {
         requestAttempts: Array.isArray(context.requestAttempts)
             ? context.requestAttempts
             : getRequestAttempts(context.processedRequestBody),
+        qualityBusinessStamp: compactQualityBusinessStamp(context.qualityBusinessStamp),
         codexEvidence: context.processedRequestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY] ? {
             upstreamResponseModel: context.processedRequestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel || null,
             // [turn-state-disabled 2026-09-23] turnStateCacheOutcome: context.processedRequestBody[CODEX_FINGERPRINT_CONTEXT_KEY].turnStateCacheOutcome || null,

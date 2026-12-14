@@ -2475,7 +2475,7 @@ export class ProviderPoolManager {
 
     /**
      * Initializes the status for each provider in the pools.
-     * Initially, all providers are considered healthy and have zero usage.
+     * Preserve saved scheduling history on startup. Only new providers use the defaults.
      * @param {boolean} syncFromConfig - 是否强制从配置同步统计数据（不保留内存中的旧数据）
      */
     initializeProviderStatus(syncFromConfig = false) {
@@ -2513,17 +2513,8 @@ export class ProviderPoolManager {
                     providerConfig.isDisabled = providerConfig.isArchived === true || (providerConfig.isDisabled !== undefined ? providerConfig.isDisabled : false);
                     
                     // --- V3: 统计数据管理 ---
-                    if (isColdStart && !syncFromConfig) {
-                        // 冷启动：清空所有统计数据，确保重启后计数重置
-                        providerConfig.lastUsed = null;
-                        providerConfig.lastSuccessTime = providerConfig.lastSuccessTime || null;
-                        providerConfig.lastHealthStateTime = providerConfig.lastHealthStateTime || null;
-                        providerConfig.usageCount = 0;
-                        providerConfig.errorCount = 0;
-                        // providerConfig.lastErrorTime = null;
-                        // providerConfig.lastErrorMessage = null;
-                    } else if (syncFromConfig) {
-                        // 强制同步：从配置中恢复统计数据
+                    if (isColdStart || syncFromConfig) {
+                        // 冷启动和显式同步均保留已落盘的计数与时间。
                         providerConfig.lastUsed = providerConfig.lastUsed || null;
                         providerConfig.lastSuccessTime = providerConfig.lastSuccessTime || null;
                         providerConfig.lastHealthStateTime = providerConfig.lastHealthStateTime || null;

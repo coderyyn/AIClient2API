@@ -1,0 +1,355 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { QUALITY_WINDOW_MS as W, QUALITY_MODEL, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
+import { NativeQualityStore } from '../src/services/native-quality-store.js';
+import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
+import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity } from '../static/app/native-quality-monitor.js';
+const start = Date.UTC(2026, 10, 1), at = i => start + i * W + 500;
+const p = (i, kind = 'matched', prediction = kind === 'matched' ? QUALITY_MODEL : 'other', extra = {}) => ({ window: start + i * W, at: at(i), kind, prediction, ...extra });
+const series = text => [...text].map((c, i) => p(i, c === 's' ? 'matched' : c === 'a' ? 'mismatch' : c === 'l' ? 'low_confidence' : 'missing'));
+const identity = records => ({ records, history: qualityHistory(records) });
+const rate = (records, hours = 24, now = start + 80 * W) => qualityRetention([identity(records)], now).find(r => r.hours === hours);
+const temporary = fs.mkdtempSync(path.join(process.env.NATIVE_QUALITY_TEST_TEMP || os.tmpdir(), 'retention-ui-'));
+const stores = [];
+const store = () => { const db = new NativeQualityStore(fs.mkdtempSync(path.join(temporary, 'store-'))); stores.push(db); return db; };
+test.after(() => { for (const db of stores) if (db.db.open) db.close(); });
+
+test('segment ignores unrelated revision, usage and availability, tracks actual request conditions', () => {
+    const config = { uuid: 'local', identity: 'fixed', identityVersion: '0.175.0', session: 'off', retryPolicy: 'strict', isHealthy: true };
+    const changed = { ...config, providerConfigRevision: 9, _runtimeState: { policyRevision: 9 } };
+    const segment = c => qualitySegment(createCodexEgressPolicy(c));
+    assert.equal(segment(config), segment(changed));
+    assert.equal(segment(config), segment({ ...changed, isHealthy: false, usageCount: 12, lastUsed: 900 }));
+    assert.equal(segment(config), segment({ ...config, CODEX_VERSION: 'unused', CODEX_USER_AGENT: 'unused' }));
+    for (const change of [{ identity: 'legacy' }, { identityVersion: '0.169.0' }, { session: 'mapped' }, { retryPolicy: 'legacy' }, { timeContext: 'native' }, { CODEX_ORIGINATOR: 'codex_exec' }, { MAX_UPSTREAM_ATTEMPTS_PER_REQUEST: 7 }, { TLS_SIDECAR_PROXY_URL: 'http://synthetic.invalid:4' }]) assert.notEqual(segment(config), segment({ ...config, ...change }));
+    assert.match(segment(config), /^[a-f0-9]{64}$/);
+    assert.equal(segment(config), segment({ ...config, CODEX_HIGH_RETRY_MAX_UPSTREAM_ATTEMPTS: 99 }));
+    const legacy = { identity: 'legacy' };
+    assert.equal(segment(legacy), segment({ ...legacy, CODEX_VERSION: '0.177.3', CODEX_ORIGINATOR: 'codex-tui', CODEX_BETA_FEATURES: 'remote_compaction_v2', MAX_UPSTREAM_ATTEMPTS_PER_REQUEST: 3, CREDENTIAL_SWITCH_MAX_RETRIES: 2 }));
+});
+
+test('real business attempt metadata and diagnostic policy use the same segment function', async () => {
+    const { CodexApiService } = await import('../src/providers/openai/codex-core.js');
+    const config = { identity: 'fixed', identityVersion: '0.175.0', retryPolicy: 'strict', session: 'mapped' };
+    const policy = createCodexEgressPolicy(config);
+    const business = CodexApiService.prototype.requestAttemptPolicy.call({}, { policy }, QUALITY_MODEL);
+    assert.equal(business.qualitySegment, qualitySegment(createCodexEgressPolicy({ ...config })));
+    const legacy = createCodexEgressPolicy({ identity: 'legacy' });
+    const resolved = CodexApiService.prototype.resolveClientIdentity.call({}, QUALITY_MODEL, () => undefined, legacy);
+    assert.equal(qualitySegment(legacy), qualitySegment(createCodexEgressPolicy({ identity: 'legacy', CODEX_VERSION: resolved.version,
+        CODEX_USER_AGENT: resolved.userAgent, CODEX_ORIGINATOR: resolved.originator, CODEX_BETA_FEATURES: resolved.betaFeatures })));
+});
+
+test('same effective inputs produce same business/diagnostic marker and changed pool route segments', () => {
+    const file = path.join(temporary, 'synthetic-pools.json');
+    const entry = { id: 'local-proxy', url: 'http://synthetic.invalid:3', expectedIp: '', enabled: true };
+    fs.writeFileSync(file, JSON.stringify([entry]));
+    // The pool format is the same as production; only private synthetic bytes are used.
+    const config = { identity: 'fixed', PROXY_ID: entry.id, PROXY_POOLS_FILE_PATH: file };
+    const segment = () => qualitySegment(createCodexEgressPolicy(config));
+    const before = segment();
+    assert.equal(before, qualitySegment(createCodexEgressPolicy({ ...config }, { CODEX_IMAGE_HELPER_MODEL: 'irrelevant' })));
+    fs.writeFileSync(file, JSON.stringify([{ ...entry, url: 'http://synthetic.invalid:5' }]));
+    assert.notEqual(before, segment());
+});
+
+test('isolated candidate cannot borrow confirmation from a much later pair', () => {
+    const records = series('ssassssssssaa');
+    const h = qualityHistory(records);
+    assert.equal(h.firstAnomalyAt, at(2));
+    assert.equal(h.firstCandidateConfirmedAt, null);
+    assert.equal(h.firstPairedAnomalyAt, at(11));
+    assert.equal(h.confirmedAt, at(12));
+    assert.equal(rate(records).unknown, 1);
+    assert.equal(rate(records).anomalous, 0);
+    assert.equal(rate(records, 72).anomalous, 1);
+});
+
+test('confirmation must be adjacent, same attribution, valid, complete and known by deadline', () => {
+    for (const middle of ['missing', 'invalid', 'low_confidence', 'error', 'cancelled', 'capacity']) {
+        const records = [p(0), p(1), p(2, 'mismatch'), p(3, middle), p(4, 'mismatch')];
+        assert.equal(qualityHistory(records).confirmedAt, null, middle);
+    }
+    assert.equal(qualityHistory([p(0), p(1), p(2, 'mismatch', 'other-a'), p(3, 'mismatch', 'other-b')]).confirmedAt, null);
+    assert.equal(qualityHistory([p(0), p(1), p(2, 'mismatch'), p(4, 'mismatch')]).confirmedAt, null);
+    assert.equal(qualityHistory([p(0), p(1), p(2, 'mismatch'), p(3, 'mismatch', 'other', { probability: .94 })]).confirmedAt, null);
+    assert.equal(qualityHistory([p(0), p(1), p(2, 'mismatch'), p(3, 'mismatch', QUALITY_MODEL)]).confirmedAt, null);
+});
+
+test('24h candidate before deadline with confirmation afterwards remains unknown at 24h', () => {
+    const records = [...series('sssssssss'), p(9, 'mismatch'), p(10, 'mismatch')];
+    assert.equal(rate(records).unknown, 1);
+    assert.equal(rate(records).anomalous, 0);
+    assert.equal(rate(records, 72).anomalous, 1);
+    const within = [...series('ssssssss'), p(8, 'mismatch'), p(9, 'mismatch')];
+    assert.equal(rate(within).anomalous, 1);
+});
+
+test('late sample in final UTC slot never certifies earlier cutoff', () => {
+    const records = series('ssssssssss');
+    records[9] = p(9, 'matched', QUALITY_MODEL, { at: start + 10 * W - 1 });
+    assert.equal(rate(records).unknown, 1);
+    assert.equal(rate(records).retained, 0);
+    assert.equal(rate(series('ssssssssss')).retained, 1);
+    assert.equal(rate(series('ssssssssss'), 24, at(9) - 1).matured, 0);
+    assert.equal(rate(series('ssssssssss'), 24, at(9)).matured, 1);
+});
+
+test('future samples and delayed terminals cannot establish baseline or retroactive pair', () => {
+    assert.equal(qualityHistory([p(0), p(1)], {}, at(1) - 1).baselineAt, null);
+    const records = [p(0), p(1), p(2, 'mismatch'), p(3, 'mismatch', 'other', { at: at(5) })];
+    assert.equal(qualityHistory(records).confirmedAt, null);
+    assert.equal(rate(records).unknown, 1);
+});
+
+test('gap breaks uninterrupted claim and continuous duration, but preserves initial baseline', () => {
+    const records = series('ssss?ss');
+    const h = qualityHistory(records);
+    assert.equal(h.state, 'normal'); assert.equal(h.baselineAt, at(1));
+    assert.equal(h.uninterrupted, false); assert.equal(h.continuousNormalFrom, at(5));
+    assert.equal(h.continuousNormalMs, W); assert.equal(h.lastGap.kind, 'missing');
+    assert.equal(rate(records).unknown, 1);
+    const stale = qualityHistory(records, {}, start + 10 * W);
+    assert.equal(stale.state, 'unknown'); assert.equal(stale.continuousNormalMs, null);
+});
+
+test('gap and two normal observations cannot rewrite recovery without newly confirmed abnormality', () => {
+    const records = series('ssaaa?sss?sss');
+    const first = qualityHistory(records.slice(0, 9)), final = qualityHistory(records);
+    assert.equal(first.recoveredAt, at(7)); assert.equal(final.recoveredAt, at(7));
+    assert.equal(final.recoveryCount, 1); assert.equal(final.recurrences, 0);
+    const recurrent = qualityHistory([...records, p(13, 'mismatch'), p(14, 'mismatch'), p(15), p(16)]);
+    assert.equal(recurrent.recurrences, 1); assert.equal(recurrent.recoveryCount, 2);
+    assert.equal(recurrent.firstAnomalyAt, at(2)); assert.equal(recurrent.episodes[0].recoveredAt, at(7));
+});
+
+test('missing without confirmed recovery is not a recurrence', () => {
+    const h = qualityHistory(series('ssa a?aa'.replaceAll(' ', '')));
+    assert.equal(h.recurrences, 0); assert.equal(h.recoveryCount, 0);
+});
+
+test('sorts observations; conflicting duplicates conservatively invalidate their window', () => {
+    assert.equal(qualityHistory([p(1), p(0)]).baselineAt, at(1));
+    assert.equal(qualityHistory([p(0), p(1), p(1)]).baselineAt, at(1));
+    assert.equal(qualityHistory([p(0), p(1), p(1, 'mismatch')]).baselineAt, null);
+    assert.equal(qualityHistory([]).state, 'unknown');
+});
+
+test('mature denominators preserve exits, gaps, recovered failures and explicit exclusions', () => {
+    const records = Array.from({ length: 62 }, (_, i) => p(i));
+    const recovered = records.map(r => ({ ...r })); recovered[3] = p(3, 'mismatch'); recovered[4] = p(4, 'mismatch');
+    const exited = identity(records.slice(0, 2));
+    const excluded = { records, history: qualityHistory(records, { cohort: 'excluded', label: 'Test-1' }) };
+    const excluded2 = { records, history: qualityHistory(records, { cohort: 'excluded', label: 'Test-2' }) };
+    const inputs = [identity(records), identity(recovered), exited, excluded, excluded2];
+    for (const row of qualityRetention(inputs, at(65))) {
+        assert.equal(row.matured, 3); assert.equal(row.retained, 1); assert.equal(row.anomalous, 1); assert.equal(row.unknown, 1);
+        assert.equal(row.coverage, 2 / 3); assert.equal(row.retention, 1 / 3);
+    }
+    for (const row of qualityRetention([], at(65))) assert.equal(row.retention, null);
+});
+
+test('cannot import claims in history or annotations as observed confirmation', () => {
+    const records = series('ssssssssss');
+    const forged = { records, history: { ...qualityHistory(records), firstAnomalyAt: at(2), confirmedAt: at(3) } };
+    assert.equal(qualityRetention([forged], at(20))[0].retained, 1);
+});
+
+test('business exposure includes earliest event, never starts at the later normal baseline', () => {
+    const db = store(), item = { id: 'local', accountHash: 'synthetic', generation: 'one', segment: 'segment', uuid: 'local' };
+    db.register(item, at(0));
+    db.observation(item.id, start + W, at(1), { kind: 'matched', prediction: QUALITY_MODEL });
+    db.observation(item.id, start + 2 * W, at(2), { kind: 'matched', prediction: QUALITY_MODEL });
+    db.observation(item.id, start + 3 * W, at(3), { kind: 'mismatch', prediction: 'other' });
+    const event = (i, n) => ({ id: `event-${i}`, identity: item.id, at: at(i), input: n, output: n, cached: 0 });
+    db.recordBusiness([event(-1, 3), event(1, 5), event(4, 9)], { id: 'envelope', at: at(5) });
+    let row = db.summary(at(5)).identities[0];
+    assert.equal(row.exposure.from, at(-1)); assert.equal(row.exposure.requests, 2); assert.equal(row.exposure.input, 8);
+    assert.equal(row.exposure.cutoff, at(3)); assert.equal(row.exposure.coverage, 'unknown');
+    db.observation(item.id, start + 4 * W, at(4), { kind: 'mismatch', prediction: 'other' });
+    row = db.summary(at(5)).identities[0]; assert.equal(row.exposure.cutoff, at(3));
+    db.annotate('local', { cohort: 'watch', label: '合成标签', priorFluctuation: true });
+    row = db.summary(at(5)).identities[0]; assert.equal(row.history.annotation.label, '合成标签');
+    assert.equal(row.history.firstCandidateConfirmedAt, at(4));
+});
+
+function fleet(db, ids = ['one'], time = start + 100, extra = {}) {
+    db.set('coverageSession', { startedAt: start });
+    db.recordFleetWatermarks(ids.map(workerId => ({ workerId, boot: 'boot', sequence: 0, pending: 0, inFlight: 0,
+        pendingHooks: 0, spooled: 0, dropped: 0, pendingEvicted: 0, pendingExpired: 0, startedAt: start, at: time, ...extra })), time);
+}
+test('single-source complete synthetic range can be covered; pre-monitoring range is unknown', () => {
+    const db = store(); fleet(db); fleet(db, ['one'], start + 500);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 500), true);
+    assert.equal(db.businessCoverageFor(start, start + 400, start + 500), false);
+});
+test('source disappearance, duplication, missing fields and clock anomalies cannot certify whole fleet', () => {
+    const db = store(); fleet(db, ['one', 'two', 'three']);
+    fleet(db, ['one', 'two'], start + 500);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 500), false);
+    fleet(db, ['one', 'two', 'three'], start + 600);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 600), true);
+    fleet(db, ['one', 'one', 'three'], start + 700);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 700), false);
+    for (const change of [{ at: start + W }, { startedAt: start + 200 }, { pendingHooks: undefined }, { sequence: -1 }, { at: undefined }]) {
+        fleet(db, ['one', 'two', 'three'], start + 800, change);
+        assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 800), false, JSON.stringify(change));
+    }
+    fleet(db, ['one', 'two', 'three'], start + W);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 900), false);
+    assert.equal(db.businessCoverageFor(start + 400, start + 100, start + 900), false);
+    db.recordFleetWatermarks([null, {}], start + 900);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 900), false);
+    db.recordFleetWatermarks([], start + 900);
+    assert.equal(db.businessCoverageFor(start + 100, start + 400, start + 900), false);
+});
+
+test('latest account selects current generation and latest observation, never arbitrary array tail', () => {
+    const old = { generation: 'old', segment: 'x', records: [p(10)], lastSeen: at(19) };
+    const latest = { generation: 'new', segment: 'y', records: [p(12)], lastSeen: at(12) };
+    assert.equal(selectQualityIdentity([latest, old]), latest);
+    assert.equal(selectQualityIdentity([latest, old], 'old'), old);
+    assert.equal(selectQualityIdentity([latest, old], 'missing'), undefined);
+});
+
+test('Chinese compact detail is escaped; historical cards are read only and unknown is explicit', () => {
+    const item = { ...identity(series('ssss?ss')), generation: 'synthetic', segment: 'a'.repeat(64), uuids: ['local'], exposure: { requests: 0, input: 0, output: 0, cached: 0, coverage: 'unknown' } };
+    item.history.annotation = { label: '<script>', cohort: 'watch' };
+    const html = qualityCardHtml(item);
+    assert.match(html, /有证据的连续正常时长/); assert.match(html, /&lt;script&gt;/); assert.match(html, /零条事件也不代表零业务/);
+    assert.doesNotMatch(html, /2026-11-01T/);
+    assert.match(html, /<form/); assert.doesNotMatch(qualityCardHtml(item, { editable: false }), /<form/);
+    const panel = qualityPanelHtml({ enabled: true, identities: [item], retention: [] });
+    assert.doesNotMatch(panel, /<form/); assert.match(panel, /统计估计，非模型真值/);
+    assert.match(qualityPanelHtml({ enabled: true, running: true }), /data-quality-action="trigger" disabled/);
+    assert.match(qualityCardHtml({ records: [], history: {}, exposure: {} }), /未知 · 尚无观测/);
+    const allUnknown = qualityPanelHtml({ retention: [{ hours: 24, matured: 1, retained: 0, anomalous: 0, unknown: 1, retention: 0, coverage: 0 }] });
+    assert.match(allUnknown, /<td>未知<br>0.0%/);
+    const partial = qualityPanelHtml({ retention: [{ hours: 24, matured: 4, retained: 1, anomalous: 1, unknown: 2, retention: .25, coverage: .5 }] });
+    assert.match(partial, /25.0–75.0%/);
+});
+
+test('monitor annotations and evidence gaps stay with the subject and the observed range', () => {
+    const db=store();fleet(db);fleet(db,['one'],start+500);
+    const original={id:'a',generation:'first',uuid:'same',segment:'s1',accountHash:'a'};
+    db.register(original,start+110);db.annotate('same',{cohort:'watch',label:'first'});
+    db.register({...original,id:'b',generation:'second',accountHash:'b'},start+120);
+    assert.throws(()=>db.annotate('same',{generation:'first',cohort:'excluded'}),/IDENTITY_DRIFT/);
+    db.annotate('same',{generation:'second',cohort:'excluded',label:'second'});
+    const result=db.summary(start+500).identities;
+    assert.equal(result[0].history.annotation.label,'first');
+    assert.equal(result[1].history.annotation.label,'second');
+    db.inputGap(start+270,'b');db.inputGap(start+460,'a');
+    assert.equal(db.businessCoverageFor(start+110,start+400,start+500,'a'),true);
+    assert.equal(db.businessCoverageFor(start+110,start+400,start+500,'b'),false);
+    assert.equal(db.businessCoverageFor(start+110,start+480,start+500,'a'),false);
+    db.inputGap(start+190);
+    assert.equal(db.businessCoverageFor(start+110,start+400,start+500,'a'),false);
+});
+
+test('late unlocated business completions and stale control samples cannot prove an empty range', async () => {
+    const {NativeQualityMonitor} = await import('../src/services/native-quality-monitor.js');
+    const db=store();
+    const now=start+800, id='a';
+    const item={id,accountHash:'a',generation:'incarnation',segment:'s',uuid:'uuid-a'};
+    const values=[{workerId:'one',boot:'boot',sequence:0,pending:0,inFlight:0,pendingHooks:0,spooled:0,dropped:0,pendingEvicted:0,pendingExpired:0,at:start+100,startedAt:start}];
+    db.set('coverageSession',{startedAt:start});
+    db.recordFleetWatermarks(values,start+100,start+100);db.register(item,start+200);
+    values[0].at=now;
+    db.recordFleetWatermarks(values,now,start+250);
+    assert.equal(db.businessCoverageFor(start+200,start+300,now,id),false);
+    db.recordFleetWatermarks(values,now,start+700);
+    assert.equal(db.businessCoverageFor(start+200,start+300,now,id),true);
+    const monitor=Object.assign(Object.create(NativeQualityMonitor.prototype),{store:db,now:()=>start+700});
+    monitor.observeRuntimeMessage({hookName:'onRequestCompleted',eventId:'lost-terminal',createdAt:new Date(start+250).toISOString(),sourceWorkerId:'one',
+        args:[{qualityBusinessStamp:{boot:'boot',sequence:1,workerId:'one',startedAt:start,at:start+250},
+            requestAttempts:[{providerType:'openai-codex-oauth',providerUuid:'uuid-a',qualityGeneration:item.generation,qualitySegment:'s',
+                attemptId:'synthetic',status:'success',outboundModel:'gpt-6-sol',qualityUsage:{input:1,output:1,cached:0}}]}]});
+    values[0].sequence=1;
+    db.recordFleetWatermarks(values,now,start+700);
+    assert.equal(db.businessCoverageFor(start+200,start+300,now,id),false);
+    assert.equal(db.businessCoverageFor(start+200,start+300,now,'unrelated'),true);
+    values[0].at=start+16000;
+    db.recordFleetWatermarks(values,start+16000,start+700);
+    assert.equal(db.businessCoverageFor(start+200,start+300,start+16000,'unrelated'),false);
+});
+test('two consecutive valid observations can establish a baseline after earlier variability without discarding it', () => {
+    const records=series('asssssssssssss');
+    const history=qualityHistory(records);
+    assert.equal(history.baselineAt,at(2));
+    assert.equal(history.firstAnomalyAt,at(0));
+    assert.equal(history.firstAfterBaseline,null);
+    assert.equal(rate(records).retained,1);
+    assert.equal(qualityHistory(records,{cohort:'excluded'}).baselineAt,null);
+    const recurrent=series('aassssaa'+'s'.repeat(10));
+    const h=qualityHistory(recurrent);
+    assert.equal(h.baselineAt,at(3));
+    assert.equal(h.firstAfterBaseline,at(6));
+    assert.equal(rate(recurrent).anomalous,1);
+    assert.equal(h.recurrences,1);
+});
+
+test('historical UUID aliases must not capture a replacement account label', () => {
+    const db=store();
+    const a={id:'a',accountHash:'a',generation:'agen',segment:'same',uuid:'u'};
+    db.register(a,at(1));db.annotate('u',{cohort:'watch',label:'A'});
+    db.register({id:'b',accountHash:'b',generation:'bgen',segment:'same',uuid:'u'},at(2));
+    db.register({...a,uuid:'v'},at(2));
+    db.annotate('u',{generation:'bgen',cohort:'excluded',label:'B'});
+    assert.equal(db.get('current:u'),'bgen');
+    const entries=db.summary(at(3)).identities;
+    assert.equal(entries[0].history.annotation.label,'A');
+    assert.equal(entries[1].history.annotation.label,'B');
+});
+
+import {currentQualityIdentity} from '../static/app/native-quality-monitor.js';
+test('excluded subject retains cohort across both UUID and policy change, later owner is independent',()=>{
+    const db=store();
+    const account={id:'alpha',uuid:'u',generation:'subject-1',segment:'old',accountHash:'alpha'};
+    db.register(account,at(0));
+    db.annotate('u',{cohort:'excluded',label:'Test-1'});
+    db.register({...account,id:'beta',generation:'subject-2',segment:'other',accountHash:'beta'},at(1));
+    db.register({...account,id:'alpha2',uuid:'v',segment:'new'},at(1));
+    for(let i=1;i<13;i++){
+        db.observation('beta',start+i*W,at(i),{kind:'mismatch',prediction:'other'});
+        db.observation('alpha2',start+i*W,at(i)+10,{kind:'matched',prediction:QUALITY_MODEL});
+        db.observation('alpha',start+i*W,at(i)+50,{kind:'matched',prediction:QUALITY_MODEL});
+    }
+    const snapshot=db.summary(at(13));
+    assert.equal(snapshot.retention[0].matured,0);
+    const a=currentQualityIdentity(snapshot,'v'),b=currentQualityIdentity(snapshot,'u');
+    assert.equal(a.segment,'new');assert.equal(a.history.annotation.label,'Test-1');
+    assert.equal(a.history.baselineAt,null);assert.equal(a.history.annotation.cohort,'excluded');
+    assert.equal(b.generation,'subject-2');assert.equal(b.history.state,'anomalous');
+    assert.notEqual(b.history.annotation.cohort,'excluded');
+    assert.equal(currentQualityIdentity({...snapshot,currentBindings:{}},'u'),undefined);
+    db.annotate('u',{cohort:'watch',generation:'subject-2',label:'second'});
+    assert.equal(currentQualityIdentity(db.summary(at(13)),'v').history.annotation.label,'Test-1');
+});
+test('first historical exposure remains fixed while the later normal cohort accumulates its own exposure',()=>{
+    const db=store(),item={id:'a',uuid:'u',generation:'subject',segment:'s',accountHash:'a'};
+    db.register(item,at(0)-1);
+    for(let i=0;i<7;i++){
+        db.observation('a',start+i*W,at(i),[1,5,6].includes(i)?{kind:'mismatch',prediction:'other'}:{kind:'matched',prediction:QUALITY_MODEL});
+        db.recordBusiness([{id:'b'+i,identity:'a',at:at(i)+1,input:2,output:1,cached:1}],{id:'m'+i,at:at(i)+2});
+    }
+    for (const i of [2,4,6,10]) {
+        const row=db.summary(at(i)).identities[0];
+        assert.equal(row.exposure.requests,1);
+        assert.equal(row.exposure.cutoff,at(1));
+        if(i>5) {assert.equal(row.afterBaselineExposure.requests,2);assert.equal(row.afterBaselineExposure.cutoff,at(5));}
+    }
+});
+test('live binding check never substitutes a previous account or another policy for the card',async()=>{
+    const {NativeQualityMonitor}=await import('../src/services/native-quality-monitor.js');
+    const snapshot={identities:[{generation:'a',segment:'s',uuids:['u']}],currentBindings:{u:{generation:'a',segment:'s'}}};
+    for(const [fresh,expected] of [[{uuid:'u',generation:'a',segment:'s'},true],[{uuid:'u',generation:'a',segment:'moved'},false],
+        [{uuid:'u',generation:'b',segment:'s'},false],[null,false]]){
+        const view=await NativeQualityMonitor.prototype.currentStatus.call({status:()=>structuredClone(snapshot),
+            discover:async()=>({identities:fresh?[fresh]:[]})});
+        assert.equal(Boolean(currentQualityIdentity(view,'u')),expected);
+    }
+});
