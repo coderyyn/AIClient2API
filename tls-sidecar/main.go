@@ -366,6 +366,8 @@ type qualityResponseBody struct {
 	once sync.Once
 }
 
+const qualityRequestTimeout = 185 * time.Second
+
 func (b *qualityResponseBody) Close() error {
 	b.once.Do(func() { close(b.done); b.ReadCloser.Close(); b.conn.Close() })
 	return nil
@@ -383,7 +385,7 @@ func qualityRoundTripOnce(req *http.Request, proxyURL string) (*http.Response, e
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(95 * time.Second)
+	deadline := time.Now().Add(qualityRequestTimeout)
 	if d, ok := req.Context().Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}

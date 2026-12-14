@@ -5,9 +5,9 @@ import { analyzeModelTraceOutputs, modelTraceChallenges } from '../plugins/reque
 
 export const QUALITY_MODEL = 'gpt-6-sol';
 export const QUALITY_WINDOW_MS = 3 * 60 * 60 * 1000;
-export const QUALITY_POLICY = 'native-sol-v1-count5-complete';
+export const QUALITY_POLICY = 'native-sol-v2-count10-normalized-complete';
 export const QUALITY_TRANSPORT_LIMITS = Object.freeze({ outputTokenTarget: 8192, hardOutputTokenLimit: null,
-    clientTimeoutMs: 90000, responseByteLimit: 2097152, retries: 0 });
+    clientTimeoutMs: 180000, responseByteLimit: 2097152, retries: 0 });
 export const QUALITY_BANK_HASH = '1c2cb74d372f9f0f30d0dabbb7b7a838660d2f769a88d0c8489e4c662e088c21';
 export const qualityHash = value => createHash('sha256').update(String(value)).digest('hex');
 // Private monitoring identity, independent of scheduling, provider UUIDs and
@@ -73,22 +73,83 @@ export async function loadQualityBank() {
     return JSON.parse(bytes);
 }
 
+export const QUALITY_NUMBER_FORMATS = Object.freeze(['plain', 'array', 'fence', 'fence_array']);
+export const QUALITY_DIAGNOSTIC_DETAILS = Object.freeze(['NUMBER_EMPTY', 'NUMBER_FORMAT', 'NUMBER_RANGE', 'NUMBER_COUNT', 'OUTPUT_ENCODING', 'WIRE_DELTA_MISMATCH', 'WIRE_OUTPUT_SHAPE']);
+const trimQualitySpace = value => {
+    const space = c => c === ' ' || c === '\t' || c === '\r' || c === '\n';
+    let from = 0, to = value.length;
+    while (from < to && space(value[from])) from++;
+    while (to > from && space(value[to - 1])) to--;
+    return value.slice(from, to);
+};
+
+// Deliberately finite syntax, with linear scans only. Never salvage a longest
+// numeric substring or use broad Unicode normalization (e.g. circled numbers).
+export function inspectQualityNumbers(text, expectedCount) {
+    const result = { expectedCount };
+    const fail = detail => ({ ...result, detail });
+    // Three challenges need at most 361 three-digit integers. Bound syntax
+    // overhead before split so a 2 MiB wire cannot allocate a huge token array.
+    if (typeof text !== 'string' || text.length > 16384) return fail('NUMBER_FORMAT');
+    if (text.includes('\uFFFD')) return fail('OUTPUT_ENCODING');
+    let value = trimQualitySpace(text.replace(/[０-９]/g, c => String(c.charCodeAt(0) - 0xFF10))
+        .replace(/[，、]/g, ',').replace(/；/g, ';').replace(/[\u3000\u00a0]/g, ' ')
+        .replace(/\r\n/g, '\n'));
+    if (!value) return fail('NUMBER_EMPTY');
+    let fenced = false, array = false;
+    if (value.startsWith('```')) {
+        const line = value.indexOf('\n');
+        if (line < 0 || !['```', '```json', '```text'].includes(value.slice(0, line)) || !value.endsWith('\n```')) return fail('NUMBER_FORMAT');
+        value = trimQualitySpace(value.slice(line + 1, -4));
+        fenced = true;
+    }
+    if (value.startsWith('[')) {
+        if (!value.endsWith(']')) return fail('NUMBER_FORMAT');
+        value = trimQualitySpace(value.slice(1, -1));
+        array = true;
+    }
+    result.format = fenced ? array ? 'fence_array' : 'fence' : array ? 'array' : 'plain';
+    if (!value) return fail('NUMBER_EMPTY');
+    const groups = value.split(/[,;]/), tokens = [];
+    for (const group of groups) {
+        const trimmed = trimQualitySpace(group);
+        if (!trimmed) return fail('NUMBER_FORMAT'); // Empty elements are never numbers.
+        for (const token of trimmed.split(/[ \t\r\n]+/)) {
+            if (!/^[0-9]+$/.test(token) || token.length > 1 && token[0] === '0') return fail('NUMBER_FORMAT');
+            tokens.push(token);
+        }
+    }
+    result.observedCount = tokens.length;
+    if (tokens.some(token => token.length > 3 || Number(token) < 1 || Number(token) > 355)) return fail('NUMBER_RANGE');
+    if (!Number.isSafeInteger(expectedCount) || expectedCount < 1 || Math.abs(tokens.length - expectedCount) * 10 > expectedCount) return fail('NUMBER_COUNT');
+    const numbers = tokens.map(Number);
+    return { ...result, numbers, normalizedText: numbers.join(' ') };
+}
+
 export function strictQualityNumbers(text, expectedCount) {
-    if (typeof text !== 'string' || !/^\s*[1-9]\d*(?:[\s,，]+[1-9]\d*)*\s*$/.test(text)) return null;
-    const numbers = text.trim().split(/[\s,，]+/).map(Number);
-    if (numbers.some(n => !Number.isSafeInteger(n) || n < 1 || n > 355)
-        || Math.abs(numbers.length - expectedCount) > expectedCount * 0.05) return null;
-    return numbers;
+    return inspectQualityNumbers(text, expectedCount).numbers || null;
+}
+
+// Reused at the durable boundary, never copy an error or sample object wholesale.
+export function safeQualityDiagnostic(value) {
+    if (!value || typeof value !== 'object') return {};
+    const safe = {};
+    for (const key of ['expectedCount', 'observedCount']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 2097152) safe[key] = value[key];
+    for (const key of ['elapsedMs', 'transportMs']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 86400000) safe[key] = value[key];
+    if (QUALITY_NUMBER_FORMATS.includes(value.format)) safe.format = value.format;
+    if (QUALITY_DIAGNOSTIC_DETAILS.includes(value.detail)) safe.detail = value.detail;
+    return safe;
 }
 
 export function scoreQualitySamples(samples, bank) {
     const challenges = qualityChallenges();
     if (samples.length !== 3 || new Set(samples.map(s => s.challengeId)).size !== 3) return { kind: 'missing', reason: 'THREE_REQUIRED' };
     const ordered = challenges.map(c => samples.find(s => s.challengeId === c.id));
+    const inspected = ordered.map((sample, i) => inspectQualityNumbers(sample?.text, challenges[i].expectedCount));
     if (ordered.some((s, i) => !s || s.wireComplete !== true || s.model !== QUALITY_MODEL
         || s.bankHash !== QUALITY_BANK_HASH || s.policy !== QUALITY_POLICY
-        || !strictQualityNumbers(s.text, challenges[i].expectedCount))) return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
-    const result = analyzeModelTraceOutputs(ordered.map((s, i) => ({ text: s.text, expectedCount: challenges[i].expectedCount })), bank);
+        || !inspected[i].numbers)) return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
+    const result = analyzeModelTraceOutputs(inspected.map((sample, i) => ({ text: sample.normalizedText, expectedCount: challenges[i].expectedCount })), bank);
     const probability = result.closedSetProbability;
     const margin = probability - (result.results?.[1]?.probability || 0);
     if (!result.valid || result.usedOutputs !== 3 || !Number.isFinite(probability) || probability < 0.95 || margin < 0.90) {

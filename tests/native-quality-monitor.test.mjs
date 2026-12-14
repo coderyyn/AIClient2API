@@ -9,7 +9,7 @@ import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { NativeQualityMonitor, qualityFormalTarget } from '../src/services/native-quality-monitor.js';
 import { qualityOperator } from '../src/services/native-quality-operator.js';
 import { qualityHttpOnce, parseQualityWire, qualityRequest, readQualityIdentity, discoverQualityIdentities, qualityProviderAllowed, NativeQualityTransport } from '../src/services/native-quality-transport.js';
-import { QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_WINDOW_MS as W, qualityWindow, qualityHash, qualityHistory, qualityRetention, strictQualityNumbers, loadQualityBank, scoreQualitySamples } from '../src/services/native-quality-policy.js';
+import { QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_TRANSPORT_LIMITS, QUALITY_WINDOW_MS as W, qualityWindow, qualityHash, qualityHistory, qualityRetention, strictQualityNumbers, inspectQualityNumbers, loadQualityBank, scoreQualitySamples } from '../src/services/native-quality-policy.js';
 import { qualityCardHtml, qualityPanelHtml } from '../static/app/native-quality-monitor.js';
 import { beginRequestAttempt, finishRequestAttempt } from '../src/utils/request-attempts.js';
 import requestContext from '../src/utils/context.js';
@@ -44,8 +44,37 @@ test.after(() => {
 });
 
 test('C4 strict number guard rejects malformed, out of range and count failures', () => {
-    for (const count of [280, 294, 308]) assert.ok(strictQualityNumbers(text(count), 294));
-    for (const value of [text(279), text(309), `Answer: ${text(294)}`, text(294) + ' 999', '-' + text(294), text(294) + '.', '0 ' + text(294), '[1,2]']) assert.equal(strictQualityNumbers(value, 294), null);
+    for (const count of [265, 280, 294, 308, 323]) assert.ok(strictQualityNumbers(text(count), 294));
+    for (const value of [text(264), text(324), `Answer: ${text(294)}`, text(294) + ' 999', '-' + text(294), text(294) + '.', '0 ' + text(294), '[1,2]']) assert.equal(strictQualityNumbers(value, 294), null);
+});
+
+test('v2 accepts only finite lossless numeric formats and exposes bounded failure evidence', () => {
+    const full = text(294).replace(/[0-9]/g, c => String.fromCharCode(0xFF10 + Number(c))).replaceAll(' ', '、');
+    for (const [value, format] of [[text(294), 'plain'], [full, 'plain'], [`[${full}]`, 'array'],
+        [`\`\`\`\n${full}\n\`\`\``, 'fence'], [`\`\`\`json\n[${full}]\n\`\`\``, 'fence_array'],
+        [text(294).replaceAll(' ', '；\n'), 'plain']]) {
+        const result = inspectQualityNumbers(value, 294);
+        assert.equal(result.normalizedText, text(294)); assert.equal(result.format, format); assert.equal(result.observedCount, 294);
+    }
+    for (const value of ['1,,2', '1, ,2', '1;', ';1', '[1,2', '[[1,2]]', '1. 2.', '1.0 2', '1e2 2', '+1 2', '-1 2',
+        '1/2', '1:2', '2026-12-14', '01 2', '① 2', '1\v2', '1\f2', 'answer 1 2', '1 2 end', '```js\n1 2\n```', '```\n1 2',
+        '```\n1 2\n```\n```\n1 2\n```', '1\u00002', '1 2\ufffd']) assert.equal(strictQualityNumbers(value, 2), null, JSON.stringify(value));
+    assert.equal(inspectQualityNumbers('1 356', 2).detail, 'NUMBER_RANGE');
+    assert.equal(inspectQualityNumbers('1 0', 2).detail, 'NUMBER_RANGE');
+    assert.equal(inspectQualityNumbers(text(264), 294).detail, 'NUMBER_COUNT');
+    assert.equal(inspectQualityNumbers('1\ufffd', 1).detail, 'OUTPUT_ENCODING');
+    for (const expected of [294,311,329]) for (const count of [Math.ceil(expected * .9), Math.floor(expected * 1.1)]) assert.ok(strictQualityNumbers(text(count), expected));
+    const start = performance.now();
+    assert.equal(inspectQualityNumbers(' '.repeat(1000000) + 'bad', 294).detail, 'NUMBER_FORMAT');
+    assert.ok(performance.now() - start < 2000, 'large malformed input must not cause pathological regex backtracking');
+    assert.equal(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, 180000);
+});
+
+test('normalization and scorer use exactly the same three number sequences', async () => {
+    const bank = await loadQualityBank();
+    const samples = [294,311,329].map((count, index) => ({ challengeId: `modeltrace-${index+1}`, text: text(count), wireComplete: true, model: QUALITY_MODEL, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY }));
+    const decorated = samples.map(sample => ({ ...sample, text: '```json\n[' + sample.text.replaceAll(' ', '，') + ']\n```' }));
+    assert.deepEqual(scoreQualitySamples(decorated, bank), scoreQualitySamples(samples, bank));
 });
 test('C4 only original complete Sol wire terminals, no synthesis or refusal', () => {
     assert.equal(parseQualityWire(wire(complete())).wireComplete, true);
@@ -86,6 +115,10 @@ test('C4 contradictory wire model, tool/refusal item and altered final text are 
         { type: 'response.output_text.delta', delta: 'altered' }
     ]) assert.throws(() => parseQualityWire(wire(prefix) + wire(complete())));
     assert.equal(parseQualityWire(wire({ type: 'response.output_text.delta', delta: text(294) }) + wire(complete())).wireComplete, true);
+    for (const output of [[null], [{ type: 'message', role: 'assistant', status: 'completed', content: [null] }]]) {
+        assert.throws(() => parseQualityWire(wire(complete(294, { output }))), error => error.code === 'INVALID_OUTPUT' && error.diagnostic.detail === 'WIRE_OUTPUT_SHAPE');
+    }
+    assert.throws(() => parseQualityWire('data: null\n\n'), { code: 'INVALID_WIRE' });
 });
 test('C5 durable claims before send and cross-process duplicates denied', () => {
     const db = store(); db.bindOwner('owner', slot);
@@ -192,6 +225,41 @@ test('C1 real loopback incomplete body is rejected; original complete stream acc
 });
 test('C1 external sidecar URL blocked before creating a request', () => {
     assert.throws(() => qualityHttpOnce('https://elsewhere.invalid', {}), /SIDECAR_REQUIRED/);
+});
+
+test('HTTP total deadline and cancellation retain their causes with one request and no replay', async () => {
+    let sends = 0, dispatches = 0;
+    const sockets = new Set();
+    const server = http.createServer((req, res) => { sends++; req.resume(); res.writeHead(200, { 'X-Aiclient-Quality-Transport': 'once-v1' }); res.write('data: '); });
+    server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    try {
+        await assert.rejects(qualityHttpOnce(url, { headers: {}, body: {}, timeoutMs: 50, onDispatch: () => dispatches++ }), { code: 'TIMEOUT' });
+        const controller = new AbortController();
+        const pending = qualityHttpOnce(url, { headers: {}, body: {}, signal: controller.signal, timeoutMs: 1000, onDispatch: () => dispatches++ });
+        const timer = setTimeout(() => controller.abort(), 50);
+        try { await assert.rejects(pending, { code: 'CANCELLED' }); } finally { clearTimeout(timer); }
+        await assert.rejects(qualityHttpOnce(url, { headers: {}, body: {}, signal: AbortSignal.abort(), onDispatch: () => dispatches++ }));
+        assert.equal(sends, 2); assert.equal(dispatches, 2);
+    } finally { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('transport validates full wire then normalizes and returns only finite diagnostics', async () => {
+    const item = identity(); item.credentials = { access_token: 'synthetic', account_id: 'synthetic' };
+    let sends = 0;
+    const event = complete(); event.response.output[0].content[0].text = `[${text(294).replaceAll(' ', '，')}]`;
+    const transport = new NativeQualityTransport({ sidecar: { getBaseUrl: () => 'http://127.0.0.1:9' }, send: async () => { sends++; return wire(event); } });
+    transport.verify = async () => ({ proxy: { url: 'http://127.0.0.1:9' }, privatePipe: false });
+    const got = await transport.execute(item, { id: 'modeltrace-1', prompt: 'synthetic', expectedCount: 294 }, new AbortController().signal, async () => {});
+    assert.equal(got.text, text(294)); assert.equal(got.diagnostic.format, 'array'); assert.equal(got.diagnostic.observedCount, 294);
+    event.response.output[0].content[0].text = text(264);
+    await assert.rejects(transport.execute(item, { id: 'modeltrace-1', prompt: 'synthetic', expectedCount: 294 }, new AbortController().signal, async () => {}), error => {
+        assert.equal(error.code, 'INVALID_OUTPUT'); assert.equal(error.diagnostic.detail, 'NUMBER_COUNT');
+        assert.equal(error.diagnostic.observedCount, 264); assert.ok(Number.isSafeInteger(error.diagnostic.transportMs));
+        assert.doesNotMatch(JSON.stringify(error.diagnostic), /text|synthetic/); return true;
+    });
+    assert.equal(sends, 2);
 });
 
 function harness({ fail = false, block = false, accounts = 3 } = {}) {

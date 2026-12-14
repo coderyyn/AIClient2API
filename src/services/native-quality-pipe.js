@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { qualityError } from './native-quality-policy.js';
+import { qualityError, QUALITY_TRANSPORT_LIMITS } from './native-quality-policy.js';
 
 export const qualityExecutable = fileURLToPath(new URL(
     process.platform === 'win32' ? '../../tls-sidecar/tls-sidecar.exe' : '../../tls-sidecar/tls-sidecar', import.meta.url));
@@ -10,7 +10,7 @@ const LIMIT = 2 * 1024 * 1024;
 // The business TLS switch does not control this private, per-challenge pipe.
 // The child receives no process credentials, arbitrary command or proxy env.
 // Keep stdin open: an orphan observes EOF and cancels its outbound connection.
-export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch, binary = qualityExecutable, timeoutMs = 90000 }) {
+export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch, binary = qualityExecutable, timeoutMs = QUALITY_TRANSPORT_LIMITS.clientTimeoutMs }) {
     signal?.throwIfAborted();
     const data = Buffer.from(JSON.stringify({ headers, body }) + '\n');
     if (data.length > 256 * 1024) throw qualityError('INVALID_REQUEST');

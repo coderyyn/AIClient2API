@@ -58,7 +58,7 @@ export function qualityCardHtml(identity, { editable = true, uuid } = {}) {
         <details class="native-quality-subdetails"><summary>近期质量观测（UTC 窗口）</summary>
         <div class="native-quality-records" role="region" aria-label="近期质量观测" tabindex="0"><table><thead><tr><th>UTC 窗口</th><th>结果 / 归因模型</th><th>权重 / 分差</th></tr></thead><tbody>
         ${records.slice(-8).reverse().map(r => `<tr><td>${escape(utcSlot(r.window))}</td><td>${escape(kinds[r.kind] || '未知')}<br>${escape(r.prediction || '—')}${resultInfo(r) ? `<br><small>${escape(resultInfo(r))}</small>` : ''}</td><td>${Number.isFinite(r.probability) && Number.isFinite(r.margin) ? `${(r.probability * 100).toFixed(1)}% / ${(r.margin * 100).toFixed(1)}%` : '—'}</td></tr>`).join('') || '<tr><td colspan="3">暂无观测</td></tr>'}</tbody></table></div>
-        <p>代际 ${escape(identity.generation)} · 分段 ${escape((identity.segment || '').slice(0, 12))}</p></details>
+        <p>代际 ${escape(identity.generation)} · 分段 ${escape((identity.segment || '').slice(0, 12))} · 策略 ${escape(identity.policies?.join(' / ') || '历史未标明')}</p></details>
         ${editable ? `<form class="native-quality-annotation" data-quality-subject="${escape(identity.generation)}" data-quality-segment="${escape(identity.segment)}" data-quality-uuid="${escape(uuid || identity.uuids?.[0])}"><label>私有标签 <input name="label" maxlength="32" value="${escape(annotation.label || '')}"></label>
         <label>队列 <select name="cohort">${[['unassigned','未分组'],['normal-control','正常对照'],['excluded','排除正常基线'],['watch','单列观察']].map(([v,l]) => `<option value="${v}"${annotation.cohort === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
         <label><input type="checkbox" name="priorFluctuation"${annotation.priorFluctuation ? ' checked' : ''}>曾波动</label><button type="submit" class="btn btn-sm">保存标签</button></form>` : '<p>历史只读；可在当前账号卡片编辑标签。</p>'}</details>`;
@@ -70,14 +70,14 @@ function qualityReportHtml(snapshot) {
         ${snapshot.releaseUncertain ? '<p role="alert">上次检测尚未结束确认，已暂停新检测，请刷新查看。</p>' : ''}
         <div class="native-quality-retention" role="region" aria-label="成熟队列保持率" tabindex="0"><table><thead><tr><th>基线后</th><th>保持范围<br>覆盖率</th><th>保持 / 异常 / 未知</th><th>成熟分母</th></tr></thead><tbody>
         ${rows.map(r => `<tr><td>${r.hours === 168 ? '7天' : `${r.hours}小时`}</td><td>${retentionText(r)}<br>${r.coverage == null ? '未知' : (r.coverage * 100).toFixed(1) + '%'}</td><td>${r.retained} / ${r.anomalous} / <strong>${r.unknown}</strong></td><td>${r.matured}</td></tr>`).join('') || '<tr><td colspan="4">尚无成熟队列</td></tr>'}</tbody></table></div>
-        <p class="native-quality-definition">分母：已到时限的正常基线账号分段，退出仍保留。未知计入分母，显示可能保持范围；全未知不报零。</p>
+        <p class="native-quality-definition">分母：全部历史策略中已到时限的正常基线账号分段，退出仍保留；同一账号不同策略分段分别计数。总体及队列汇总不代表当前策略单独保持率，请按策略分段查看。未知计入分母，显示可能保持范围；全未知不报零。</p>
         <details class="native-quality-details"><summary>历史与单列账号 · 只读</summary>
         ${(snapshot.identities || []).map(i => qualityCardHtml(i, { editable: false })).join('') || '<p>尚无本服务观测；不导入历史。</p>'}</details>
         <details class="native-quality-details"><summary>按策略分段与队列查看</summary><div class="native-quality-records" tabindex="0"><table><thead><tr><th>分段 / 队列</th><th>时限</th><th>保持 / 异常 / 未知</th></tr></thead><tbody>
-        ${[...(snapshot.segments || []).map(s => ({ key: s.segment.slice(0, 12), retention: s.retention })), ...(snapshot.cohorts || []).map(s => ({ key: ({ 'prior-fluctuation': '曾波动', watch: '单列观察', excluded: '排除对照', 'normal-control': '正常对照', unassigned: '未分组' }[s.cohort] || s.cohort), retention: s.retention }))]
+        ${[...(snapshot.segments || []).map(s => ({ key: `${s.segment.slice(0, 12)} · ${s.policies?.join(' / ') || '历史未标明'}`, retention: s.retention })), ...(snapshot.cohorts || []).map(s => ({ key: ({ 'prior-fluctuation': '曾波动', watch: '单列观察', excluded: '排除对照', 'normal-control': '正常对照', unassigned: '未分组' }[s.cohort] || s.cohort), retention: s.retention }))]
             .flatMap(s => s.retention.map(r => `<tr><td>${escape(s.key)}</td><td>${r.hours === 168 ? '7天' : r.hours + '小时'}</td><td>${r.retained} / ${r.anomalous} / ${r.unknown}</td></tr>`)).join('') || '<tr><td colspan="3">暂无分段观测</td></tr>'}</tbody></table></div></details>
         <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时固定 UTC 窗口；每号最多 3 条，不补发。有效终态且连续两轮同归因才建立基线、确认异常或恢复；缺测、无效、低置信度打断连续性。</p>
-        <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。输出 token 无上游硬上限，本地限制 90 秒和 2 MiB。</p></details>
+        <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。当前策略输出 token 无上游硬上限，每题客户端限制 180 秒和 2 MiB，发题前最多等待空闲容量 180 秒；旧记录沿用当时策略。</p></details>
         ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}`;
 }
 
@@ -88,9 +88,47 @@ const taskStates = { running: '检测中', finished: '已结束', cancelled: '�
 const skipReasons = { DISABLED: '账号已停用', AUTH_REQUIRED: '登录失效', QUOTA_EXHAUSTED: '额度已用完', COOLDOWN: '冷却中', UNHEALTHY: '账号暂不可用', ACCOUNT_UNAVAILABLE: '账号暂不可用', SOL_DISABLED: '检测模型不可用', INVALID_TARGET: '接口不符合检测条件', QUOTA_UNKNOWN: '额度未知', QUOTA_STALE: '额度数据已过期', IDENTITY_DRIFT: '账号身份已变化', IDENTITY_CONFLICT: '账号身份冲突' };
 const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
 const resultStages = { not_sent: '未发送', dispatch_failed: '发送失败', invalid: '结果无效', complete: '已完成', unknown: '阶段未知' };
+const diagnosticDetails = { NUMBER_EMPTY: '数列为空', NUMBER_FORMAT: '数列格式不符', NUMBER_RANGE: '整数超出 1–355', NUMBER_COUNT: '数量偏差超过 10%', OUTPUT_ENCODING: '输出含无效编码', WIRE_DELTA_MISMATCH: '流片段与终态文本不一致', WIRE_OUTPUT_SHAPE: '响应输出结构不符' };
+const numberFormats = { plain: '纯数列', array: '扁平数组', fence: '数字代码围栏', fence_array: '围栏内数组' };
+const diagnosticRows = result => (Array.isArray(result?.diagnostics) ? result.diagnostics : []).slice(0, 3)
+    .filter(row => row && Number.isInteger(row.challengeIndex) && row.challengeIndex >= 1 && row.challengeIndex <= 3);
+function questionInfo(row) {
+    const ms = value => Number.isSafeInteger(value) && value >= 0 && value <= 86400000;
+    const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 2097152;
+    return {
+        label: `第 ${row.challengeIndex} 题`,
+        status: diagnosticDetails[row.detail] || resultReasons[row.reason] || resultStages[row.stage] || '未知',
+        count: count(row.observedCount) && count(row.expectedCount) ? `数量 ${row.observedCount}/${row.expectedCount}` : '',
+        times: [numberFormats[row.format], ms(row.elapsedMs) ? `总耗时 ${(row.elapsedMs / 1000).toFixed(1)} 秒` : '',
+            ms(row.transportMs) ? `请求耗时 ${(row.transportMs / 1000).toFixed(1)} 秒` : ''].filter(Boolean).join(' · ')
+    };
+}
+function resultCount(result) {
+    return Number.isInteger(result?.dispatched) && Number.isInteger(result?.completed)
+        ? `已发送 ${result.dispatched}/3 · 完成 ${result.completed}/3` : '';
+}
 function resultInfo(result) {
     if (!result) return '';
-    return [resultStages[result.stage], resultReasons[result.reason], Number.isInteger(result.dispatched) && Number.isInteger(result.completed) ? `已发送 ${result.dispatched}/3 · 完成 ${result.completed}/3` : ''].filter(Boolean).join(' · ');
+    const details = diagnosticRows(result).map(questionInfo).map(v => [v.label, v.status, v.count, v.times].filter(Boolean).join(' · '));
+    return [resultStages[result.stage], resultReasons[result.reason], resultCount(result), ...details].filter(Boolean).join(' · ');
+}
+function jobRowHtml(row, name) {
+    const result = row.result;
+    const state = result ? row.status === 'skipped' ? '跳过' : kinds[result.kind] || '结果未知'
+        : row.status === 'running' ? '检测中' : '排队中';
+    const diagnostics = diagnosticRows(result);
+    const summary = diagnostics.length ? resultCount(result) : resultInfo(result);
+    // Keep names separate from per-question metadata on small screens.
+    return `<div class="native-quality-job-row">
+        <b>${escape(name)}</b><span>${escape(state)}</span>
+        ${summary ? `<small>${escape(summary)}</small>` : ''}
+        ${diagnostics.map(step => {
+            const info = questionInfo(step);
+            return `<div class="native-quality-step" data-ok="${step.stage === 'complete'}">
+                <div>${escape(info.label)}</div><div><strong>${escape(info.status)}</strong>${info.count ? ` · ${escape(info.count)}` : ''}
+                ${info.times ? `<small>${escape(info.times)}</small>` : ''}</div></div>`;
+        }).join('')}
+    </div>`;
 }
 let pendingTaskId = null;
 const pointerKey = 'native-quality-manual-task';
@@ -178,7 +216,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (!dialog.open) dialog.showModal();
     };
     const progressHtml = job => `<p class="native-quality-notice">手测 · ${escape(taskStates[job.status] || '状态未知')} · 已完成 ${job.accounts.filter(row => row.result).length} / ${job.accounts.length} 个 · 最多 ${job.maxRequests} 次请求</p>
-        ${job.accounts.map(row => `<div class="native-quality-job-row"><b>${escape(nameFor(row.uuid))}</b><span>${escape(row.result ? row.status === 'skipped' ? '跳过：' + (skipReasons[row.result.reason] || '原因未提供') : kinds[row.result.kind] || '结果未知' : row.status === 'running' ? '检测中' : '排队中')}${resultInfo(row.result) ? `<br><small>${escape(resultInfo(row.result))}</small>` : ''}</span></div>`).join('')}
+        ${job.accounts.map(row => jobRowHtml(row, nameFor(row.uuid))).join('')}
         <p>手测结果独立保存，自动检测历史及保持率不变。</p><footer class="native-quality-dialog-footer"><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>${job.status === 'running' ? `<button type="button" class="btn" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余检测'}</button>` : ''}</footer>`;
     const showProgress = () => task ? put('手动检测', progressHtml(task), 'progress') : put('手动检测', '<p role="status">任务状态未知，请刷新查看。不会重复提交检测。</p><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>', 'progress');
     const draw = (value, message = '') => {

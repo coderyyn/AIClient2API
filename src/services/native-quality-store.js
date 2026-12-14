@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
-import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_WINDOW_MS, QUALITY_POLICY, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_TRANSPORT_LIMITS, qualityError } from './native-quality-policy.js';
+import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_WINDOW_MS, QUALITY_POLICY, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_TRANSPORT_LIMITS, qualityError, safeQualityDiagnostic } from './native-quality-policy.js';
 
 const encode = value => JSON.stringify(value);
 const decode = value => JSON.parse(value);
@@ -111,6 +111,16 @@ export class NativeQualityStore {
         if (typeof result.prediction === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(result.prediction)) safe.prediction = result.prediction;
         for (const key of ['probability', 'margin']) if (Number.isFinite(result[key])) safe[key] = result[key];
         for (const key of ['observedOutputTokens', 'maxObservedOutputTokens']) if (Number.isSafeInteger(result[key]) && result[key] >= 0) safe[key] = result[key];
+        if (Array.isArray(result.diagnostics)) {
+            const seen = new Set();
+            safe.diagnostics = result.diagnostics.slice(0, 3).flatMap(value => {
+                if (!value || !Number.isInteger(value.challengeIndex) || value.challengeIndex < 1 || value.challengeIndex > 3 || seen.has(value.challengeIndex)) return [];
+                seen.add(value.challengeIndex);
+                const enums = this.safeResult({ kind: 'error', reason: value.reason, stage: value.stage });
+                return [{ challengeIndex: value.challengeIndex, ...safeQualityDiagnostic(value),
+                    ...(enums.reason ? { reason: enums.reason } : {}), ...(enums.stage ? { stage: enums.stage } : {}) }];
+            });
+        }
         return safe;
     }
     observation(identity, slot, at, result) {
@@ -224,13 +234,15 @@ export class NativeQualityStore {
                     coverage: this.businessCoverageFor(from, to, now, row.id)
                         && (result.requests === 0 || result.allKnown === 1) ? 'known' : 'unknown' };
             };
-            return { id: row.id, uuids: decode(row.uuids), generation: row.generation, segment: row.segment,
+            const policies = [...new Set(records.map(record => record.policy).filter(policy => ['native-sol-v1-count5-complete', QUALITY_POLICY].includes(policy)))];
+            return { id: row.id, uuids: decode(row.uuids), generation: row.generation, segment: row.segment, policies,
                 firstSeen: row.firstSeen, lastSeen: row.lastSeen, history, records,
                 exposure: exposureFor(Math.min(row.firstSeen, earliest ?? row.firstSeen), cutoff),
                 afterBaselineExposure: history.baselineAt === null ? null
                     : exposureFor(history.baselineAt, history.firstAfterBaseline ?? now) };
         });
         const segments = [...new Set(identities.map(i => i.segment))].map(segment => ({ segment,
+            policies: [...new Set(identities.filter(i => i.segment === segment).flatMap(i => i.policies))],
             retention: qualityRetention(identities.filter(i => i.segment === segment), now) }));
         const cohortKey = i => i.history.annotation?.priorFluctuation
             || (i.history.baselineAt !== null && i.history.firstAnomalyAt !== null && i.history.firstAnomalyAt < i.history.baselineAt)
@@ -243,7 +255,7 @@ export class NativeQualityStore {
                 currentBindings[uuid] = { generation: item.generation, segment: item.segment };
             }
         }
-        return { currentBindings, at: now, model: QUALITY_MODEL, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH, estimatesOnly: true, transportLimits: QUALITY_TRANSPORT_LIMITS, segments, cohorts,
+        return { currentBindings, at: now, model: QUALITY_MODEL, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH, estimatesOnly: true, retentionScope: 'all_historical_segments', transportLimits: QUALITY_TRANSPORT_LIMITS, segments, cohorts,
             identities, retention: qualityRetention(identities, now), businessCoverage: {
                 known: identities.length > 0 && identities.every(i => i.exposure.coverage === 'known'),
                 reason: 'PER_SOURCE_SEQUENCE_AND_QUIESCENT_WATERMARK_REQUIRED', at: this.get('fleetWatermarks')?.at || null },

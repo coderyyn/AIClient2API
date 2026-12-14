@@ -10,7 +10,7 @@ import { ManualQuality, recentManual, recoverManual } from './native-quality-man
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
-import { QUALITY_WINDOW_MS, QUALITY_MODEL, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank } from './native-quality-policy.js';
+import { QUALITY_WINDOW_MS, QUALITY_MODEL, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic } from './native-quality-policy.js';
 
 let activeMonitor = null;
 export const getNativeQualityMonitor = () => activeMonitor;
@@ -216,9 +216,12 @@ export class NativeQualityMonitor {
             return manual ? progress(challenges.indexOf(item), state) : this.store.claimResult(identity.id, slot, item.id, state);
         };
         const samples = [];
+        const diagnostics = [];
         let dispatched = 0;
         let outcome = null;
         for (const challenge of challenges) {
+            const started = performance.now();
+            let diagnostic = { challengeIndex: challenges.indexOf(challenge) + 1, expectedCount: challenge.expectedCount, stage: 'not_sent' };
             let sent = false;
             let lease = null, renewTimer = null;
             const guards = new Set();
@@ -261,12 +264,15 @@ export class NativeQualityMonitor {
                 });
                 await guard();
                 samples.push(sample);
+                diagnostic = { ...diagnostic, ...safeQualityDiagnostic(sample.diagnostic), stage: 'complete' };
                 claim(challenge, 'complete');
             } catch (error) {
                 const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
                         : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT'].includes(error.code) ? 'invalid' : 'error';
-                outcome ||= { kind, reason: error.code, stage: kind === 'invalid' ? 'invalid' : dispatched ? 'dispatch_failed' : 'not_sent' };
+                const stage = kind === 'invalid' ? 'invalid' : sent ? 'dispatch_failed' : 'not_sent';
+                diagnostic = { ...diagnostic, ...safeQualityDiagnostic(error.diagnostic), reason: error.code, stage };
+                outcome ||= { kind, reason: error.code, stage };
                 claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind);
                 for (const pending of challenges.slice(challenges.indexOf(challenge) + 1)) {
                     claim(pending, 'missing');
@@ -277,6 +283,7 @@ export class NativeQualityMonitor {
             } finally {
                 clearInterval(renewTimer);
                 await Promise.allSettled([...guards]);
+                diagnostics.push({ ...diagnostic, elapsedMs: Math.round(performance.now() - started) });
                 signal.removeEventListener('abort', cancel);
                 if (lease?.leaseId) {
                     try {
@@ -294,7 +301,7 @@ export class NativeQualityMonitor {
             }
         }
         const tokens = samples.map(s => s.outputTokens).filter(Number.isSafeInteger);
-        const result = { ...(outcome || this.score(samples, bank)), dispatched, completed: samples.length,
+        const result = { ...(outcome || this.score(samples, bank)), dispatched, completed: samples.length, diagnostics,
             ...(tokens.length ? { observedOutputTokens: tokens.reduce((a, b) => a + b, 0), maxObservedOutputTokens: Math.max(...tokens) } : {}) };
         result.stage ||= result.kind === 'invalid' ? 'invalid' : 'complete';
         if (!manual) this.store.observation(identity.id, slot, this.now(), result);

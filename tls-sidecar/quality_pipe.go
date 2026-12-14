@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // No listener and no generic proxy in this mode. One command consumes one
@@ -39,7 +38,7 @@ func runQualityPipe(in io.Reader, out io.Writer) int {
 		msg.Headers["authorization"] == "" || msg.Headers["chatgpt-account-id"] == "" {
 		return 5
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), qualityRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qualityPipeTarget, bytes.NewReader(msg.Body))
 	if err != nil {

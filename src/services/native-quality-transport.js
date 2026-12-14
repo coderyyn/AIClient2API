@@ -11,7 +11,7 @@ import { getTLSSidecar } from '../utils/tls-sidecar.js';
 import { getCachedCodexUsageInstance, readFreshUsageCacheSync } from '../utils/codex-plan.js';
 import { getCodexTokenQuotaStatus } from '../providers/provider-pool-manager.js';
 import { isTLSSidecarEnabledForProvider } from '../utils/proxy-utils.js';
-import { qualityHash, qualityGeneration, qualitySegment, strictQualityNumbers, qualityError, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY } from './native-quality-policy.js';
+import { qualityHash, qualityGeneration, qualitySegment, inspectQualityNumbers, safeQualityDiagnostic, qualityError, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_TRANSPORT_LIMITS } from './native-quality-policy.js';
 
 const TYPE = 'openai-codex-oauth';
 const TARGET = 'https://chatgpt.com/backend-api/codex/responses';
@@ -208,6 +208,7 @@ export function qualityRequest(identity, challenge, proxy) {
 }
 
 export function parseQualityWire(wire) {
+    const invalidOutput = () => Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_OUTPUT_SHAPE' } });
     let terminal = null, count = 0;
     let deltas = '', sawDeltas = false;
     wire = typeof wire === 'string' ? wire.replace(/\r\n/g, '\n') : wire;
@@ -218,14 +219,15 @@ export function parseQualityWire(wire) {
         if (!data || data === '[DONE]') continue;
         let event;
         try { event = JSON.parse(data); } catch { throw qualityError('INVALID_WIRE'); }
+        if (!event || typeof event !== 'object' || Array.isArray(event)) throw qualityError('INVALID_WIRE');
         if (terminal) throw qualityError('POST_TERMINAL_EVENT');
         if (event.response?.model && event.response.model !== QUALITY_MODEL) throw qualityError('INVALID_TERMINAL');
         if (event.type === 'response.output_text.delta') {
-            if (typeof event.delta !== 'string') throw qualityError('INVALID_OUTPUT');
+            if (typeof event.delta !== 'string') throw invalidOutput();
             deltas += event.delta; sawDeltas = true;
         }
         if (event.item && !['message', 'reasoning'].includes(event.item.type)
-            || event.part?.type === 'refusal' || event.item?.status === 'incomplete') throw qualityError('INVALID_OUTPUT');
+            || event.part?.type === 'refusal' || event.item?.status === 'incomplete') throw invalidOutput();
         if (['error', 'response.failed', 'response.incomplete', 'response.refusal.delta', 'response.refusal.done'].includes(event.type)) throw qualityError('INVALID_TERMINAL');
         if (event.type === 'response.completed') { terminal = event.response; count += 1; }
     }
@@ -233,33 +235,33 @@ export function parseQualityWire(wire) {
         || terminal.error || terminal.incomplete_details || !Array.isArray(terminal.output) || !terminal.output.length) throw qualityError('INVALID_TERMINAL');
     const texts = [];
     for (const item of terminal.output) {
-        if (item.type === 'reasoning') continue;
-        if (item.type !== 'message' || item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content)) throw qualityError('INVALID_OUTPUT');
+        if (item?.type === 'reasoning') continue;
+        if (item?.type !== 'message' || item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content)) throw invalidOutput();
         for (const part of item.content) {
-            if (part.type !== 'output_text' || typeof part.text !== 'string') throw qualityError('INVALID_OUTPUT');
+            if (part?.type !== 'output_text' || typeof part.text !== 'string') throw invalidOutput();
             texts.push(part.text);
         }
     }
     if (!texts.length) throw qualityError('EMPTY_OUTPUT');
-    if (sawDeltas && deltas !== texts.join('')) throw qualityError('INVALID_OUTPUT');
+    if (sawDeltas && deltas !== texts.join('')) throw Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_DELTA_MISMATCH' } });
     return { text: texts.join(''), model: terminal.model, wireComplete: true,
-        outputTokens: Number(terminal.usage?.output_tokens) || null, limit: 'upstream_token_cap_unavailable_local_90s_2MiB' };
+        outputTokens: Number(terminal.usage?.output_tokens) || null, limit: 'upstream_token_cap_unavailable_local_180s_2MiB' };
 }
 
 // Node HTTP does no redirect/auth/body retries. One request, one new socket,
 // bounded bytes/time. Raw data and error bodies remain in this local scope only.
-export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeoutMs = 90000 }) {
+export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeoutMs = QUALITY_TRANSPORT_LIMITS.clientTimeoutMs }) {
     const parsed = new URL(url);
     if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') throw qualityError('SIDECAR_REQUIRED');
     return new Promise((resolve, reject) => {
-        let bytes = 0, chunks = [];
+        let bytes = 0, chunks = [], failure = null;
         const request = http.request(parsed, { method: 'POST', headers, agent: false, signal }, response => {
             if (response.statusCode !== 200 || response.headers['x-aiclient-quality-transport'] !== 'once-v1') {
                 response.destroy(); reject(qualityError('TRANSPORT_REJECTED')); return;
             }
             response.on('data', chunk => {
                 bytes += chunk.length;
-                if (bytes > 2 * 1024 * 1024) request.destroy(qualityError('RESPONSE_TOO_LARGE'));
+                if (bytes > 2 * 1024 * 1024) { failure ||= 'RESPONSE_TOO_LARGE'; request.destroy(qualityError(failure)); }
                 else chunks.push(chunk);
             });
             response.on('end', () => {
@@ -267,11 +269,11 @@ export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeou
                 else resolve(Buffer.concat(chunks).toString('utf8'));
                 chunks = [];
             });
-            response.on('error', () => reject(qualityError('TRANSPORT_ERROR')));
+            response.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : failure || 'TRANSPORT_ERROR')));
         });
-        const timer = setTimeout(() => request.destroy(qualityError('TIMEOUT')), timeoutMs);
+        const timer = setTimeout(() => { failure ||= 'TIMEOUT'; request.destroy(qualityError(failure)); }, timeoutMs);
         request.on('close', () => clearTimeout(timer));
-        request.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : 'TRANSPORT_ERROR')));
+        request.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : failure || 'TRANSPORT_ERROR')));
         try {
             signal?.throwIfAborted();
             onDispatch?.();
@@ -311,11 +313,21 @@ export class NativeQualityTransport {
         await beforeSend();
         signal?.throwIfAborted();
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
-        const wire = privatePipe
-            ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary, onDispatch })
-            : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch });
-        const parsed = parseQualityWire(wire);
-        if (!strictQualityNumbers(parsed.text, challenge.expectedCount)) throw qualityError('INVALID_OUTPUT');
-        return { ...parsed, challengeId: challenge.id, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH };
+        const started = performance.now();
+        try {
+            const wire = privatePipe
+                ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary, onDispatch })
+                : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch });
+            const parsed = parseQualityWire(wire);
+            const inspected = inspectQualityNumbers(parsed.text, challenge.expectedCount);
+            const diagnostic = safeQualityDiagnostic({ ...inspected, transportMs: Math.round(performance.now() - started) });
+            if (!inspected.numbers) throw Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic });
+            return { ...parsed, text: inspected.normalizedText, diagnostic, challengeId: challenge.id, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH };
+        } catch (error) {
+            // Counts/enums only. Raw output stays within this request scope.
+            error.diagnostic = safeQualityDiagnostic({ ...error.diagnostic, expectedCount: challenge.expectedCount,
+                transportMs: Math.round(performance.now() - started) });
+            throw error;
+        }
     }
 }

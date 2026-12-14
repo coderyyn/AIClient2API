@@ -155,6 +155,25 @@ test('no dispatch, transport failure, incomplete answer and exhausted budget rem
     assert.equal(counts.released,3);
 });
 
+test('later pre-send failure stays not_sent and persists only finite per-question diagnostics', async t => {
+    const { monitor: m, ready, counts, store } = harness(t, 1);
+    let attempts = 0;
+    m.transport.execute = async (_, q, signal, guard, dispatch) => {
+        if (++attempts === 2) throw Object.assign(new Error('raw-private-output'), { code: 'CAPACITY_UNAVAILABLE',
+            diagnostic: { detail: 'raw-private-output', text: 'raw-private-output', observedCount: -1, transportMs: 3 } });
+        await guard(); dispatch(); counts.calls++;
+        return { outputTokens: 9, diagnostic: { observedCount: 294, expectedCount: 294, format: 'array', transportMs: 2, text: 'raw-private-output' } };
+    };
+    const job = await ready(); m.manual.start(job); await m.running;
+    const result = manualRecord(store, job.taskId).accounts[0].result;
+    assert.equal(result.stage, 'not_sent'); assert.equal(result.dispatched, 1); assert.equal(result.completed, 1);
+    assert.equal(result.diagnostics.length, 2); assert.equal(result.diagnostics[0].stage, 'complete');
+    assert.equal(result.diagnostics[0].observedCount, 294); assert.equal(result.diagnostics[1].stage, 'not_sent');
+    assert.equal(result.diagnostics[1].reason, 'CAPACITY_UNAVAILABLE'); assert.ok(Number.isSafeInteger(result.diagnostics[1].elapsedMs));
+    assert.doesNotMatch(JSON.stringify(result), /raw-private-output|"text"/);
+    assert.equal(counts.calls, 1); assert.equal(store.db.prepare('SELECT COUNT(*) n FROM observations').get().n, 0);
+});
+
 test('a lost manual lease acknowledgement blocks further admission and never authorizes a replay', async t => {
     const { monitor:m, ready, coord, counts, store } = harness(t,1);
     coord.release=async()=>false;
@@ -202,7 +221,7 @@ test('a second challenge denied before dispatch preserves the first physical sen
     const result = manualRecord(store,job.taskId).accounts[0].result;
     assert.equal(result.dispatched,1);
     assert.equal(result.completed,1);
-    assert.equal(result.stage,'dispatch_failed');
+    assert.equal(result.stage,'not_sent');
 });
 
 test('manual claim rechecks confirmation under the database writer lock', async t => {

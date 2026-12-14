@@ -1243,6 +1243,14 @@
 .native-quality-choice, .native-quality-job-row { display: flex; align-items: center; gap: .65rem; padding: 14px 0; border-bottom: 1px solid var(--border-color); font-size: .85rem; overflow-wrap: anywhere; }
 .native-quality-choice b, .native-quality-job-row b { min-width: 0; overflow-wrap: anywhere; }
 .native-quality-choice small, .native-quality-job-row span { margin-left: auto; color: var(--text-secondary); font-size: .78rem; text-align: right; }
+.native-quality-job-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 12px; }
+.native-quality-job-row > b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.native-quality-job-row > small, .native-quality-step { grid-column: 1 / -1; }
+.native-quality-job-row small { display: block; font-size: .765rem; line-height: 1.6; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.native-quality-step { display: grid; grid-template-columns: 3.15rem minmax(0,1fr); gap: 4px; font-size: .8rem; padding: 8px 10px; border-radius: 6px; line-height: 1.55; background: var(--bg-secondary); }
+.native-quality-step > div:first-child { color: var(--text-secondary); }
+.native-quality-step strong { color: var(--warning-color); font-weight: 600; }
+.native-quality-step[data-ok="true"] strong { color: var(--success-color); }
 .native-quality-choice input { width: 18px; height: 18px; flex-shrink: 0; accent-color: #007951; }
 .native-quality-choice:has(input:disabled) { color: var(--text-secondary); }
 .native-quality-dialog-footer { position: sticky; bottom: -22px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: .6rem; align-items: center; background: var(--bg-primary); padding: 14px 0 20px; font-size: .8rem; border-top: 1px solid var(--border-color); }

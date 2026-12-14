@@ -346,6 +346,43 @@ test('historical UUID aliases must not capture a replacement account label', () 
 });
 
 import {currentQualityIdentity} from '../static/app/native-quality-monitor.js';
+
+test('v2 diagnostics are bounded, rendered honestly, and cannot persist raw output or arbitrary fields', () => {
+    const db = store();
+    const safe = db.safeResult({ kind: 'invalid', reason: 'INVALID_OUTPUT', stage: 'invalid', diagnostics: [
+        { challengeIndex: 1, stage: 'complete', expectedCount: 294, observedCount: 294, elapsedMs: 1500, transportMs: 1000, format: 'array', text: 'private-raw' },
+        { challengeIndex: 2, stage: 'invalid', reason: 'INVALID_OUTPUT', detail: 'NUMBER_COUNT', expectedCount: 311, observedCount: 270, elapsedMs: 2500, transportMs: 2000, raw: 'private-raw' },
+        { challengeIndex: 3, stage: 'private-raw', reason: 'private-raw', detail: 'private-raw', format: 'private-raw', observedCount: -1, elapsedMs: Infinity, transportMs: 86400001 }
+    ], text: 'private-raw' });
+    assert.doesNotMatch(JSON.stringify(safe), /private-raw|"text"|"raw"/);
+    assert.deepEqual(safe.diagnostics[2], { challengeIndex: 3 });
+    const html = qualityCardHtml({ history: {}, records: [p(0, 'invalid', undefined, safe)] });
+    assert.match(html, /第 2 题/); assert.match(html, /数量 270\/311/); assert.match(html, /数量偏差超过 10%/);
+    assert.match(html, /总耗时 2.5 秒/); assert.match(html, /请求耗时 2.0 秒/);
+    assert.doesNotMatch(html, /private-raw/);
+    const panel = qualityPanelHtml({ retention: [], transportLimits: { clientTimeoutMs: 180000 } });
+    assert.match(panel, /180 秒/); assert.match(panel, /全部历史策略/); assert.match(panel, /不代表当前策略单独保持率/);
+});
+
+test('policy upgrade preserves historical baseline and counts separate historical segments without rewriting observations', () => {
+    const db = store();
+    const old = { id: 'policy-old', uuid: 'u', generation: 'g', segment: 'old', accountHash: 'a' };
+    const current = { ...old, id: 'policy-new', segment: 'new' };
+    db.register(old, at(0));
+    for (let i = 0; i < 12; i++) {
+        db.db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(old.id, start + i * W, at(i), JSON.stringify({ kind: 'matched', prediction: QUALITY_MODEL, policy: 'native-sol-v1-count5-complete' }));
+    }
+    const before = db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id);
+    db.register(current, at(12));
+    db.observation(current.id, start + 12 * W, at(12), { kind: 'matched', prediction: QUALITY_MODEL });
+    const snapshot = db.summary(at(13));
+    assert.deepEqual(db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id), before);
+    assert.equal(snapshot.retentionScope, 'all_historical_segments');
+    assert.equal(snapshot.identities.find(i => i.id === old.id).history.baselineAt, at(1));
+    assert.equal(snapshot.identities.find(i => i.id === current.id).history.baselineAt, null);
+    assert.deepEqual(snapshot.identities.find(i => i.id === old.id).policies, ['native-sol-v1-count5-complete']);
+    assert.equal(currentQualityIdentity(snapshot, 'u').id, current.id);
+});
 test('excluded subject retains cohort across both UUID and policy change, later owner is independent',()=>{
     const db=store();
     const account={id:'alpha',uuid:'u',generation:'subject-1',segment:'old',accountHash:'alpha'};
