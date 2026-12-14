@@ -30,15 +30,15 @@ export async function drainRuntimeHookTransport({
     waitForProjectionRefresh = null,
     onUsageEventStoreSnapshot = null
 } = {}) {
-    await batcher?.close?.({ timeoutMs: batcherTimeoutMs });
+    assertDrained('batcher', await batcher?.close?.({ timeoutMs: batcherTimeoutMs }));
 
     const bridgeResult = await bridge?.drain?.({ timeoutMs: bridgeTimeoutMs });
     assertDrained('bridge', bridgeResult);
 
-    await stream?.flushSpool?.();
-    await projector?.drain?.({ timeoutMs: projectorTimeoutMs });
+    assertDrained('spool', await stream?.flushSpool?.());
+    assertDrained('projector', await projector?.drain?.({ timeoutMs: projectorTimeoutMs }));
     await waitForProjectionRefresh?.();
-    await projector?.close?.({ drain: false, timeoutMs: projectorTimeoutMs });
+    assertDrained('projector close', await projector?.close?.({ drain: false, timeoutMs: projectorTimeoutMs }));
 
     let usageEventStoreSnapshot = null;
     if (usageEventStore) {

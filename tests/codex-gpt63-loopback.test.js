@@ -6,6 +6,7 @@ import { CodexConverter } from '../src/converters/strategies/CodexConverter.js';
 import { EventEmitter } from 'node:events';
 import requestContext from '../src/utils/context.js';
 import { getRequestAttempts } from '../src/utils/request-attempts.js';
+import { officialCredentialFingerprint, effectiveOfficialConfig } from '../src/services/openai-official-direct.js';
 import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
 import { handleUnaryRequest } from '../src/utils/common.js';
 
@@ -98,13 +99,17 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
         await key.generateContent(model, { model, input: 'synthetic', tools: [{ type: 'clock' }], reasoning: persistent });
         expect(captured.at(-1).body.reasoning).toEqual(persistent);
 
+        const mixedConfig = { GPT_MIXED_ROUTING_ENABLED: true, potluckKeyData: { routingMode: 'pool' } };
+        const live = { ...key.config, uuid: 'synthetic-key', supportedModels: [model, `${model}-fast`] };
+        const mixedKey = new OpenAIResponsesApiService(live);
+        const capturedBinding = { generation: null, fingerprint: officialCredentialFingerprint('openaiResponses-custom', effectiveOfficialConfig(mixedConfig, live)) };
         for (const requested of [model, `${model}-fast`]) {
-            await requestContext.run({ gptMixedState: { selection: { providerType: 'openaiResponses-custom', uuid: 'synthetic-key', model: requested },
-                manager: { _findProvider: () => ({ config: { supportedModels: [model, `${model}-fast`] } }) } } }, async () => {
+            await requestContext.run({ gptMixedState: { config: mixedConfig, captured: capturedBinding, selection: { providerType: 'openaiResponses-custom', uuid: 'synthetic-key', model: requested },
+                manager: { globalConfig: mixedConfig, _findProvider: () => ({ config: live }) } } }, async () => {
                 const body = { model: requested, service_tier: 'priority', input: 'synthetic' };
                 const res = new EventEmitter();
                 res.writeHead = jest.fn(); res.setHeader = jest.fn(); res.end = () => { res.writableEnded = true; };
-                await handleUnaryRequest(res, key, requested, body, 'openaiResponses-custom', 'openaiResponses-custom',
+                await handleUnaryRequest(res, mixedKey, requested, body, 'openaiResponses-custom', 'openaiResponses-custom',
                     'none', null, null, 'synthetic-key', null, { CONFIG: { _monitorRequestId: 'synthetic-billing' } });
                 expect(getRequestAttempts(body).at(-1)).toMatchObject({ status: 'success', outboundModel: model, serviceTier: 'priority' });
                 expect(captured.at(-1).body).toMatchObject({ model, service_tier: 'priority' });
@@ -116,7 +121,7 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
 
                 responseTier = 'default';
                 const downgraded = { model: requested, service_tier: 'priority', input: 'synthetic' };
-                await key.generateContent(requested, downgraded);
+                await mixedKey.generateContent(requested, downgraded);
                 expect(captured.at(-1).body.service_tier).toBe('priority');
                 expect(getRequestAttempts(downgraded).at(-1).serviceTier).toBe('default');
                 const downgradedAudit = buildRequestAuditEvent({ model: requested, processedRequestBody: downgraded,
@@ -124,7 +129,7 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
                 expect(downgradedAudit.request.billingModel).toBe(model);
                 expect(downgradedAudit.cost.usd).toBeCloseTo(0.008, 10);
                 const streamed = { model: requested, service_tier: 'priority', input: 'synthetic' };
-                for await (const event of key.generateContentStream(requested, streamed)) expect(event.type).toBe('response.completed');
+                for await (const event of mixedKey.generateContentStream(requested, streamed)) expect(event.type).toBe('response.completed');
                 expect(getRequestAttempts(streamed).at(-1).serviceTier).toBe('default');
                 responseTier = undefined;
             });

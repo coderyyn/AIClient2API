@@ -1,7 +1,10 @@
+import { runtimeBinding, runtimeStateScope } from '../runtime/provider-runtime-state.js';
+import { applyObservedHealthRecovery } from '../runtime/provider-health-causality.js';
 import { randomUUID } from 'node:crypto';
 import requestContext from '../utils/context.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
 
+const quotaTickets = new WeakSet();
 export const OPENAI_QUOTA_PROVIDER = 'openaiResponses-custom';
 export const QUOTA_RETRY_MS = 24 * 60 * 60 * 1000;
 export const QUOTA_EXHAUSTED_CODES = new Set(['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached']);
@@ -28,18 +31,41 @@ function unavailable() {
 
 // Redis stores a revisioned tombstone after recovery, so a stale config cannot
 // reintroduce the old cooldown. Standalone mode uses the canonical pool object.
+const quotaKey = config => runtimeStateScope(config) ? `${config.uuid}:${runtimeStateScope(config)}` : config.uuid;
+function currentIdentity(manager, config) {
+    if (manager.protectedRuntime && !runtimeBinding(config)) return false;
+    const live = manager._findProvider?.(OPENAI_QUOTA_PROVIDER, config.uuid)?.config;
+    return !runtimeBinding(config) || Boolean(live && !live.isArchived && runtimeBinding(live) === runtimeBinding(config));
+}
 async function snapshot(manager, config) {
-    if (!manager.coordination) return config.openaiQuotaRecovery || null;
-    let state = await manager.coordination.getOpenAIQuotaState(config.uuid);
-    if (!state && config.openaiQuotaRecovery) {
-        await manager.coordination.compareOpenAIQuotaState(config.uuid, null, config.openaiQuotaRecovery);
-        state = await manager.coordination.getOpenAIQuotaState(config.uuid);
+    config = { ...config, _runtimeState: config._runtimeState && structuredClone(config._runtimeState) };
+    if (!currentIdentity(manager, config)) throw unavailable();
+    if (!manager.coordination) return manager._findProvider?.(OPENAI_QUOTA_PROVIDER, config.uuid)?.config.openaiQuotaRecovery || config.openaiQuotaRecovery || null;
+    if (manager.protectedRuntime) {
+        const status = manager.coordination.getStatus?.();
+        if (!status?.ready || status.recovering || !status.bootId || !status.instance || status.rosterRevision < 1) throw unavailable();
     }
+    let state = await manager.coordination.getOpenAIQuotaState(quotaKey(config));
+    const local = config.openaiQuotaRecovery;
+    if (state && local && state.version === local.version
+        && (state.phase !== local.phase || state.recoveryAt !== local.recoveryAt || (state.revision ?? 0) !== (local.revision ?? 0))) throw unavailable();
+    if (state && local && state.version !== local.version) {
+        const left = local.revision ?? (manager.protectedRuntime ? NaN : 0), right = state.revision ?? (manager.protectedRuntime ? NaN : 0);
+        if (!Number.isSafeInteger(left) || !Number.isSafeInteger(right) || right <= left) throw unavailable();
+    }
+    if (!state && config.openaiQuotaRecovery) {
+        await manager.coordination.compareOpenAIQuotaState(quotaKey(config), null, config.openaiQuotaRecovery);
+        state = await manager.coordination.getOpenAIQuotaState(quotaKey(config));
+    }
+    if (!currentIdentity(manager, config)) throw unavailable();
     return state;
 }
 
 function mirror(manager, config, state) {
-    if (!state) return;
+    if (!state || !currentIdentity(manager, config)) return;
+    const captured = config;
+    const live = manager._findProvider?.(OPENAI_QUOTA_PROVIDER, config.uuid)?.config;
+    if (live && runtimeBinding(config) === runtimeBinding(live)) config = live;
     if (Number(state.revision || 0) < Number(config.openaiQuotaRecovery?.revision || 0)) return;
     config.openaiQuotaRecovery = state;
     config.lastHealthStateTime = state.updatedAt;
@@ -52,37 +78,46 @@ function mirror(manager, config, state) {
             ? 'OpenAI quota exhausted; waiting for a scheduled business attempt'
             : 'OpenAI quota recovery attempt did not succeed';
     } else {
-        config.errorCount = 0;
-        config.lastErrorTime = null;
-        config.lastErrorMessage = null;
+        // The Redis CAS proves the quota transition, not observation of an
+        // unrelated failure that arrived while this operation was in flight.
+        if (config._runtimeState) applyObservedHealthRecovery(config, captured, { ...config, errorCount: 0,
+            lastErrorTime: null, lastErrorMessage: null });
+        else Object.assign(config, { errorCount: 0, lastErrorTime: null, lastErrorMessage: null });
         config.lastSuccessTime = state.updatedAt;
     }
     manager._debouncedSave?.(OPENAI_QUOTA_PROVIDER);
 }
 
 async function compare(manager, config, expected, state) {
+    config = { ...config, _runtimeState: config._runtimeState && structuredClone(config._runtimeState) };
+    if (!currentIdentity(manager, config)) return false;
     state.revision = Number(expected?.revision || 0) + 1;
     const changed = manager.coordination
-        ? await manager.coordination.compareOpenAIQuotaState(config.uuid, expected?.version || null, state)
-        : (config.openaiQuotaRecovery?.version || null) === (expected?.version || null);
+        ? await manager.coordination.compareOpenAIQuotaState(quotaKey(config), expected?.version || null, state)
+        : ((manager._findProvider?.(OPENAI_QUOTA_PROVIDER, config.uuid)?.config || config).openaiQuotaRecovery?.version || null) === (expected?.version || null);
+    if (!currentIdentity(manager, config)) return false;
     if (changed) mirror(manager, config, state);
     else mirror(manager, config, await snapshot(manager, config));
     return changed;
 }
 
-export async function beginOpenAIQuotaAttempt(uuid, manager) {
+export async function beginOpenAIQuotaAttempt(uuid, manager, captured = null) {
     if (!uuid) return null;
     manager ||= requestContext.get('gptMixedState')?.manager;
     if (!manager) {
         const services = await import('./service-manager.js');
         manager = services.getProviderPoolManager();
     }
-    const config = manager?._findProvider?.(OPENAI_QUOTA_PROVIDER, uuid)?.config
+    const liveConfig = manager?._findProvider?.(OPENAI_QUOTA_PROVIDER, uuid)?.config
         || manager?.providerStatus?.[OPENAI_QUOTA_PROVIDER]?.find(item => item.config?.uuid === uuid)?.config;
-    if (!config) return null;
+    if (!liveConfig) return null;
+    const config = { ...liveConfig, _runtimeState: liveConfig._runtimeState && structuredClone(liveConfig._runtimeState) };
+    if (manager.protectedRuntime && !captured?._runtimeState?.generation) throw unavailable();
+    if (captured && runtimeBinding(config) !== runtimeBinding(captured)) throw unavailable();
     if (config.isDisabled || config.isArchived) throw unavailable();
     const state = await snapshot(manager, config);
-    const ticket = { manager, config, state, trial: false, settled: false };
+    const ticket = { manager, config: { ...config, _runtimeState: config._runtimeState && structuredClone(config._runtimeState) }, state, trial: false, settled: false };
+    quotaTickets.add(ticket);
     if (!state || state.phase === 'normal') return ticket;
     const now = Date.now();
     if (state.phase === 'blocked' || state.recoveryAt === null || state.recoveryAt > now) throw unavailable();
@@ -96,6 +131,8 @@ export async function beginOpenAIQuotaAttempt(uuid, manager) {
     attempts.add(uuid);
     requestContext.set('openaiQuotaAttempted', attempts);
     ticket.state = claimed;
+    const claimedConfig = manager._findProvider?.(OPENAI_QUOTA_PROVIDER, uuid)?.config;
+    if (claimedConfig) ticket.config = { ...claimedConfig, _runtimeState: structuredClone(claimedConfig._runtimeState) };
     ticket.trial = true;
     if (requestContext.get('runtimeRequest')) {
         const tickets = requestContext.get('openaiQuotaTickets') || [];
@@ -114,6 +151,7 @@ export async function finishOpenAIQuotaAttempt(ticket, error = null) {
     }
     ticket.settled = true;
     const { manager, config, state, trial } = ticket;
+    if (!currentIdentity(manager, config)) return;
     const detail = error?._safeUpstreamErrorDiagnostic || error?.response?.data?.error || {};
     const exhausted = QUOTA_EXHAUSTED_CODES.has(String(detail.code || detail.type || error?.code || '').toLowerCase())
         || detail.type === 'insufficient_quota';
@@ -140,6 +178,7 @@ export async function finishOpenAIQuotaAttempt(ticket, error = null) {
 
 // A manual generation probe may confirm recovery before the scheduled business retry.
 export async function probeOpenAIKey(manager, config, adapter) {
+    const captured = manager.captureProviderConfig?.(config) || { ...config, _runtimeState: structuredClone(config._runtimeState) };
     const previous = await snapshot(manager, config);
     const identity = [config.OPENAI_API_KEY, config.OPENAI_BASE_URL, config.lastHealthStateTime];
     const stillCurrent = () => {
@@ -182,7 +221,7 @@ export async function probeOpenAIKey(manager, config, adapter) {
         phase: 'normal', version: randomUUID(), updatedAt: new Date().toISOString(), recoveryAt: null
     });
     if (!recovered) return { success: false, model, error: '凭据状态已变化' };
-    manager.markProviderHealthCheckSucceeded(OPENAI_QUOTA_PROVIDER, config, model);
+    manager.markProviderHealthCheckSucceeded(OPENAI_QUOTA_PROVIDER, captured, model);
     return { success: true, model };
 }
 
@@ -193,4 +232,12 @@ export async function completeOpenAIQuotaBusiness(store, response, errorClass) {
             && !response.clientAborted && !errorClass && !store.requestAudit?.terminal?.failure;
         await finishOpenAIQuotaAttempt(ticket, successful ? null : new Error('Business request did not complete successfully'));
     }
+}
+
+
+export function isCurrentOpenAIQuotaTrial(ticket, manager, uuid) {
+    if (!ticket || !quotaTickets.has(ticket) || !ticket.trial || ticket.settled || ticket.manager !== manager || ticket.config.uuid !== uuid) return false;
+    const live = manager._findProvider(OPENAI_QUOTA_PROVIDER, uuid)?.config;
+    return Boolean(live && runtimeBinding(live) === runtimeBinding(ticket.config)
+        && live.openaiQuotaRecovery?.phase === 'attempting' && live.openaiQuotaRecovery.version === ticket.state.version);
 }

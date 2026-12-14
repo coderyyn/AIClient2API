@@ -312,7 +312,7 @@ export class GrokApiService {
             // await this.getUsageLimits(); return Promise.resolve();
             const poolManager = getProviderPoolManager();
             if (poolManager && this.uuid) {
-                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_WEB, this.uuid);
+                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_WEB, this.uuid, this.config);
             }
             return true;
         } catch (error) {

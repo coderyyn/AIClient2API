@@ -1,3 +1,4 @@
+import { getExactTextRoutingPrice } from '../plugins/api-potluck/cost-estimator.js';
 import crypto from 'node:crypto';
 import requestContext from './context.js';
 
@@ -39,7 +40,10 @@ export function getRequestAttempts(requestBody = {}) {
     return Array.isArray(requestBody?.[ATTEMPTS_KEY]) ? requestBody[ATTEMPTS_KEY] : [];
 }
 
-export function tieredCodexBillingModel(outboundModel, tier) {
+export function tieredCodexBillingModel(outboundModel, tier, exactOfficialCatalog = false) {
+    if (exactOfficialCatalog && ['default', 'auto', 'priority', 'fast', 'ultrafast'].includes(tier)) {
+        return getExactTextRoutingPrice(outboundModel, tier)?.billingModel || null;
+    }
     if (!/^gpt-6\.(?:2-(?:astra|sol)|3-astra)$/.test(outboundModel)) return null;
     if (tier === 'ultrafast') return `${outboundModel}-ultrafast`;
     return ['priority', 'fast'].includes(tier) ? `${outboundModel}-fast` : outboundModel;

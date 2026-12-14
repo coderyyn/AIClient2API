@@ -433,6 +433,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
             logger.info(`[Config] Loaded provider pools from ${currentConfig.PROVIDER_POOLS_FILE_PATH}`);
         } catch (error) {
             logger.error(`[Config Error] Failed to load provider pools from ${currentConfig.PROVIDER_POOLS_FILE_PATH}: ${error.message}`);
+            if (process.env.RUNTIME_MULTI_WORKER_ENABLED === 'true') throw error;
             currentConfig.providerPools = {};
         }
     } else {

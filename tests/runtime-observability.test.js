@@ -316,6 +316,7 @@ describe('runtime observability baseline', () => {
             requests: { total: 12, success: 11, failed: 1, byWorker: { 'execution-1': 5, 'execution-2': 7 }, byKind: { model: 10, image: 2 } },
             stages: { byWorker: {} },
             output: { bytes: 300, backpressureMs: 10 },
+            providerState: { pending: 0, pendingTypes: 0 },
             hooks: { pending: 0, spooled: 0, spoolBytes: 0, dropped: 0, backpressured: 0, consumerLag: 0, oldestPendingAgeMs: 0, available: true, unavailableWorkers: [], byWorker: {} },
             usageLedger: {
                 events: 0,
@@ -703,6 +704,7 @@ describe('runtime observability baseline', () => {
         expect(getPersistenceBacklog(aggregate)).toEqual({
             total: 9,
             hooks: 7,
+            providerState: 0,
             usageLedger: 9
         });
     });

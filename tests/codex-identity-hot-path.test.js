@@ -1,4 +1,7 @@
 import { afterEach, jest } from '@jest/globals';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
 
 jest.mock('../src/providers/adapter.js', () => ({
@@ -11,8 +14,11 @@ jest.mock('../src/ui-modules/event-broadcast.js', () => ({ broadcastEvent: jest.
 
 const TYPE = 'openai-codex-oauth';
 const UUID = 'test-provider-uuid';
+const directories = [];
+const managers = [];
 
 function createManager(config = {}, options = {}) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'identity-hot-synthetic-')); directories.push(directory);
     const manager = new ProviderPoolManager({
         [TYPE]: [{
             uuid: UUID,
@@ -23,8 +29,10 @@ function createManager(config = {}, options = {}) {
     }, {
         persistenceEnabled: true,
         saveDebounceTime: 60_000,
+        globalConfig: { PROVIDER_POOLS_FILE_PATH: path.join(directory, 'pools.json') },
         ...options
     });
+    managers.push(manager);
     if (manager.saveTimer) clearTimeout(manager.saveTimer);
     manager.saveTimer = null;
     manager.pendingSaves.clear();
@@ -34,6 +42,8 @@ function createManager(config = {}, options = {}) {
 
 describe('Codex identity request hot path', () => {
     afterEach(() => {
+        for (const manager of managers.splice(0)) { clearTimeout(manager.saveTimer); clearTimeout(manager.stateEventTimer); }
+        for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true });
         jest.restoreAllMocks();
     });
     test('1,000 matching observations do not schedule persistence or revisions', async () => {

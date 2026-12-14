@@ -247,7 +247,7 @@ suite('Codex weighted queue with real Redis', () => {
             'openaiResponses-custom':[{type:'openaiResponses-custom',uuid:'official',config:{uuid:'official',isHealthy:true,supportedModels:[model]},state:{activeCount:0}}]
         };
         const manager=Object.assign(Object.create(ProviderPoolManager.prototype),{
-            coordination:workers[0],providerStatus:providers,
+            coordination:workers[0],providerStatus:providers,unprovenRuntimeProviders:new Set(),
             _hydrateCodexPoolSnapshot:async()=>{},_getHealthyProvidersForType:async type=>providers[type],
             _getMixedProviderPoolConfig:()=>({name:'fixture',candidateProviders:Object.keys(providers)}),
             _orderCoordinatedCandidates:candidates=>candidates,

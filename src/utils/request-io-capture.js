@@ -417,9 +417,16 @@ export function attachCapture(res, { store, handle }) {
     };
 }
 
+const nativeSendGuards = new WeakMap();
+export function bindCapturedRequestGuard(config, guard) {
+    nativeSendGuards.set(config, guard);
+}
 export async function sendCapturedRequest(client, config) {
     const capture = requestContext.get('ioCapture');
-    if (!capture) return client.request(config);
+    if (!capture) {
+        nativeSendGuards.get(config)?.();
+        return client.request(config);
+    }
     const attempt = capture.attempt(config);
     function observe(response) {
         if (!response) {
@@ -440,6 +447,7 @@ export async function sendCapturedRequest(client, config) {
         }
     }
     try {
+        nativeSendGuards.get(config)?.();
         const response = await client.request(config);
         observe(response);
         return response;

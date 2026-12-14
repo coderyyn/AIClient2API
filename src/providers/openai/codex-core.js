@@ -1885,7 +1885,7 @@ export class CodexApiService {
             // 刷新成功，重置 PoolManager 中的刷新状态并标记为健康
             const poolManager = getProviderPoolManager();
             if (poolManager && this.uuid) {
-                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.uuid);
+                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.uuid, this.config);
             }
             logger.info('[Codex] Token refreshed successfully');
         } catch (error) {

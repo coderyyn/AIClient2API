@@ -322,7 +322,9 @@ export function buildRequestAuditEvent(context = {}) {
     const plannedModel = context._modelRouting?.actualModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
-    const billingModel = tieredCodexBillingModel(outboundModel, lastAttempt?.serviceTier)
+    const mixedPricingModel = context._modelRouting?.gptMixed?.selectedProviderType === 'openaiResponses-custom'
+        ? context.usagePricingModel : null;
+    const billingModel = mixedPricingModel || tieredCodexBillingModel(outboundModel, lastAttempt?.serviceTier)
         || (lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel);
     const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });
     const hasExtendedRouting = [

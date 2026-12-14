@@ -174,9 +174,8 @@ test('HTTP Responses entry serves 6.2 Sol via the official adapter when all eigh
             output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }] }));
     });
     await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-    getServiceAdapter.mockImplementationOnce(cfg => new OpenAIResponsesApiService({
-        ...cfg, OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/v1`, OPENAI_API_KEY: 'fixture'
-    }));
+    Object.assign(manager.providerStatus[MIXED_KEY][0].config, { OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/v1`, OPENAI_API_KEY: 'fixture' });
+    getServiceAdapter.mockImplementationOnce(cfg => new OpenAIResponsesApiService(cfg));
     const server = http.createServer((req, res) => requestContext.run({}, async () => {
         try {
             await handleAPIRequests(req.method, req.url, req, res, { ...config }, null, manager, null);

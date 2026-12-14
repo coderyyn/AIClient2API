@@ -31,7 +31,7 @@ const quota = () => Object.assign(new Error('Model quota exhausted'), {
 function manager() {
     // Exercise the real fallback method without timers, persistence or live credentials.
     return Object.assign(Object.create(ProviderPoolManager.prototype), {
-        globalConfig: {}, providerStatus: { [primary]: [{}], [backup]: [{}] },
+        globalConfig: {}, unprovenRuntimeProviders: new Set(), providerStatus: { [primary]: [{}], [backup]: [{}] },
         fallbackChain: {}, modelFallbackMapping: {}, _log: jest.fn(),
         _isAntigravityElasticRoutingEligible: jest.fn(() => false),
         _getHealthyProvidersForType: jest.fn(function(type) { return this.providerStatus[type] || []; }),

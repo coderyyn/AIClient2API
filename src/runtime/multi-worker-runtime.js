@@ -1,3 +1,4 @@
+import { providerTransitionRelay } from './provider-transition.js';
 import { qualityFleetPacket } from './native-quality-business-source.js';
 import { randomBytes } from 'node:crypto';
 import http from 'http';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { createRuntimeProxyHandler } from './runtime-proxy.js';
 import { resolveWorkerTopology } from './worker-topology.js';
 import { usageProjectionChildEnvironment } from './usage-projection-authority.js';
+import { freshRuntimeFleet, createFleetSafetyTracker, completePersistenceSamples } from './runtime-safety-proof.js';
 // [turn-state-disabled 2026-09-23] import { handleCodexTurnStateIpcMessage } from '../providers/openai/codex-turn-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -114,10 +116,26 @@ export function getPersistenceBacklog(metrics = {}) {
         nonNegativeNumber(ledger.projectionLag)
     );
     return {
-        total: Math.max(hookBacklog, usageLedgerBacklog),
+        total: Math.max(hookBacklog, usageLedgerBacklog) + nonNegativeNumber(metrics.providerState?.pending) + nonNegativeNumber(metrics.providerState?.pendingTypes)
+            + nonNegativeNumber(metrics.providerState?.redisPending) + nonNegativeNumber(metrics.providerState?.failed) + nonNegativeNumber(metrics.providerState?.redisFailed),
+        providerState: nonNegativeNumber(metrics.providerState?.pending) + nonNegativeNumber(metrics.providerState?.pendingTypes)
+            + nonNegativeNumber(metrics.providerState?.redisPending) + nonNegativeNumber(metrics.providerState?.failed) + nonNegativeNumber(metrics.providerState?.redisFailed),
         hooks: hookBacklog,
         usageLedger: usageLedgerBacklog
     };
+}
+
+// The control process alone merges/deduplicates mutations. Other execution
+// processes only see the durable authority response, including source ACKs.
+export function relayProviderStateMessage(workers, role, message) {
+    if (message?.type !== 'provider_state') return false;
+    if (role === 'execution' && !message.event?.authority) {
+        const control = workers.get('control-1');
+        if (control?.child.connected) control.child.send(message);
+    } else if (role === 'control' && message.event?.authority) {
+        for (const worker of workers.values()) if (worker.role === 'execution' && !worker.terminated && worker.child.connected) worker.child.send(message);
+    }
+    return true;
 }
 
 const CODEX_QUOTA_METRIC_FIELDS = [
@@ -149,6 +167,7 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
         requests: { total: 0, success: 0, failed: 0, byWorker: {}, byKind: {} },
         stages: { byWorker: {} },
         output: { bytes: 0, backpressureMs: 0 },
+        providerState: { pending: 0, pendingTypes: 0 },
         hooks: { pending: 0, spooled: 0, spoolBytes: 0, dropped: 0, backpressured: 0, consumerLag: 0, oldestPendingAgeMs: 0, available: true, unavailableWorkers: [], byWorker: {} },
         usageLedger: {
             events: 0,
@@ -338,6 +357,11 @@ export function aggregateWorkerMetrics(workerSnapshots = new Map()) {
         result.output.bytes += Number(snapshot?.output?.bytes || 0);
         result.output.backpressureMs += Number(snapshot?.output?.backpressureMs || 0);
         result.inFlight += Number(snapshot?.inFlight || 0);
+        result.providerState.pending += nonNegativeNumber(snapshot?.providerState?.pending);
+        result.providerState.pendingTypes += nonNegativeNumber(snapshot?.providerState?.pendingTypes);
+        for (const field of ['activeWrites', 'redisPending', 'redisFailed', 'failed']) {
+            if (snapshot?.providerState?.[field] !== undefined) result.providerState[field] = (result.providerState[field] || 0) + nonNegativeNumber(snapshot.providerState[field]);
+        }
         if (snapshot?.hooks) {
             result.hooks.byWorker[workerId] = snapshot.hooks;
             if (snapshot.hooks.outboundPending !== undefined || snapshot.hooks.streamPending !== undefined) {
@@ -583,13 +607,14 @@ export async function shutdownWorkerStages({
     wait = delay => new Promise(resolve => setTimeout(resolve, delay)),
     drainTimeoutMs = 30000
 } = {}) {
-    await closeProxy();
-    await stopRole('execution');
+    const failures = [];
+    try { await closeProxy(); } catch (error) { failures.push(error); }
+    try { await stopRole('execution'); } catch (error) { failures.push(error); }
     const deadline = Date.now() + drainTimeoutMs;
     while (Number(getBacklog?.() || 0) > 0 && Date.now() < deadline) await wait(50);
     const remainingBacklog = Number(getBacklog?.() || 0);
-    await stopRole('control');
-    return { drained: remainingBacklog === 0, remainingBacklog };
+    try { await stopRole('control'); } catch (error) { failures.push(error); }
+    return { drained: remainingBacklog === 0 && failures.length === 0, remainingBacklog };
 }
 
 export function createProviderConfigAckTracker() {
@@ -679,7 +704,8 @@ export function createKeyConfigAckTracker() {
     };
 }
 
-export function startMultiWorkerRuntime({ env = process.env, args = process.argv.slice(2), logger = console } = {}) {
+export function startMultiWorkerRuntime({ env = process.env, args = process.argv.slice(2), logger = console,
+    workerEntrypoint = workerScript, workerStopTimeoutMs = 30000, hookDrainTimeoutMs = 30000, exit = code => process.exit(code) } = {}) {
     env = usageProjectionChildEnvironment(env);
     const topology = resolveWorkerTopology(env);
     const networkSecret = randomBytes(32).toString('hex');
@@ -697,11 +723,25 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
     let latestPotluckKeyConfigEvent = null;
     let latestCodexRuntimeConfigEvent = null;
     const ready = new Set();
+    const transitions = providerTransitionRelay(workers, topology.executionWorkers, ready);
     let shuttingDown = false;
+    const terminationReceipts = new Map();
+    const runtimeFailures = [];
+    const observeSafety = createFleetSafetyTracker();
+    let fleetSafety = { ready: false, reasons: ['NO_FLEET_SAMPLES'], observedRounds: 0 };
+    const fleetId = randomBytes(16).toString('hex');
+    let rosterRevision = 0;
+    const publishRoster = () => {
+        const members = Object.fromEntries([...workers].map(([id, worker]) => [id, worker.boot]));
+        if (Object.keys(members).length !== topology.executionWorkers + 1) return;
+        const message = { type: 'runtime_roster', members, revision: ++rosterRevision, fleetId };
+        for (const worker of workers.values()) if (worker.child.connected) worker.child.send(message);
+    };
 
     const spawnWorker = (role, index, port) => {
         const id = role === 'control' ? 'control-1' : `execution-${index + 1}`;
-        const child = fork(workerScript, [...args, '--host', '127.0.0.1', '--port', String(port)], {
+        const boot = randomBytes(16).toString('hex');
+        const child = fork(workerEntrypoint, [...args, '--host', '127.0.0.1', '--port', String(port)], {
             stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
             env: {
                 ...env,
@@ -709,12 +749,26 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
                 RUNTIME_NETWORK_SECRET: networkSecret,
                 RUNTIME_WORKER_ROLE: role,
                 RUNTIME_WORKER_ID: id,
+                RUNTIME_WORKER_INSTANCE: boot,
+                RUNTIME_FLEET_ID: fleetId,
+                RUNTIME_EXECUTION_WORKERS: String(topology.executionWorkers),
                 RUNTIME_DEPLOYMENT_EPOCH: epoch
             }
         });
-        workers.set(id, { id, role, port, child });
+        workers.set(id, { id, role, port, child, boot });
+        publishRoster();
         child.on('message', message => {
             if (!isCurrentWorkerInstance(workers, id, child)) return;
+            if (transitions.receive(id, role, message)) return;
+            if (message?.type === 'shutdown_receipt') {
+                const sample = message.snapshot?.runtimeSample;
+                if (sample?.boot === boot && sample.workerId === id) {
+                    workers.get(id).terminated = true;
+                    terminationReceipts.set(id, { boot, code: message.code, snapshot: message.snapshot });
+                    workerMetrics.set(id, message.snapshot);
+                } else runtimeFailures.push({ id, boot, reason: 'INVALID_TERMINATION_RECEIPT' });
+                return;
+            }
             // [turn-state-disabled 2026-09-23] Turn-State 跨 worker 缓存 IPC 中继停用
             // if (message?.type === 'codex_turn_state_request') {
             //     const result = handleCodexTurnStateIpcMessage(message) || {};
@@ -723,6 +777,15 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
             // }
             if (message?.type === 'ready') {
                 ready.add(id);
+                if (role === 'control') {
+                    // A restart can read a durable revision > 0 before the
+                    // first administrative change. Do not seed from an ACK.
+                    const revision = message.providerConfigRevision;
+                    if (Number.isSafeInteger(revision) && revision >= 0) {
+                        const slots = [...workers.values()].filter(worker => worker.role === 'execution').map(worker => worker.id);
+                        providerConfigAcks.notePublished(revision, slots);
+                    }
+                }
                 if (role === 'execution') {
                     providerConfigAcks.acknowledge(id, Number(message.providerConfigRevision || 0));
                     potluckKeyConfigAcks.acknowledge(
@@ -759,11 +822,11 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
                 const target = workers.get(message.sourceWorkerId);
                 if (target?.child.connected) target.child.send(message);
             }
-            if (message?.type === 'provider_state') {
-                for (const worker of workers.values()) {
-                    if (worker.child !== child && worker.child.connected) worker.child.send(message);
-                }
+            if (message?.type === 'provider_state' && role === 'execution') {
+                const expectedSource = workerMetrics.get(id)?.providerStateSource;
+                if (!expectedSource || message.event?.source !== expectedSource) return;
             }
+            relayProviderStateMessage(workers, role, message);
             if (message?.type === 'provider_identity_discovered' && role === 'execution') {
                 const control = workers.get('control-1');
                 if (control?.child.connected) control.child.send(message);
@@ -829,12 +892,17 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
                 });
             }
             if (message?.type === 'runtime_metrics' && message.snapshot) {
+                const sample = message.snapshot.runtimeSample, previous = workerMetrics.get(id)?.runtimeSample;
+                if (sample?.boot !== boot || sample.workerId !== id || sample.epoch !== epoch
+                    || !Number.isSafeInteger(sample.sequence) || sample.sequence <= (previous?.sequence || 0)) return;
                 workerMetrics.set(id, message.snapshot);
+                fleetSafety = observeSafety(freshRuntimeFleet({ snapshots: workerMetrics, instances: workers, expectedExecution: topology.executionWorkers, epoch }));
                 if (Date.now() - lastBacklogBroadcastAt >= 5000) {
                     lastBacklogBroadcastAt = Date.now();
                     const control = workers.get('control-1');
                     if (control?.child.connected) control.child.send({
                         type: 'runtime_backlog',
+                        safety: fleetSafety,
                         qualityFleet: qualityFleetPacket({ workers, ready, metrics: workerMetrics,
                             expected: topology.executionWorkers, epoch, providerAcks: providerConfigAcks, keyAcks: potluckKeyConfigAcks }),
                         backlog: getPersistenceBacklog(aggregateWorkerMetrics(workerMetrics)).total
@@ -843,21 +911,33 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
                 // A metrics snapshot is emitted immediately before the explicit ready message.
                 // Treat it as equivalent readiness evidence so a lost IPC ready frame cannot
                 // leave a successfully restarted worker stuck in "starting" forever.
-                ready.add(id);
             }
         });
         child.on('exit', (code, signal) => {
             if (!isCurrentWorkerInstance(workers, id, child)) return;
+            transitions.exit(id);
             ready.delete(id);
             workers.delete(id);
-            workerMetrics.delete(id);
+            const receipt = terminationReceipts.get(id);
+            if (code !== 0 || signal || !receipt || receipt.boot !== boot || receipt.code !== 0) {
+                runtimeFailures.push({ id, boot, code, signal, reason: 'WORKER_EXIT_UNPROVEN' });
+            }
+            if (!shuttingDown) workerMetrics.delete(id);
             providerConfigAcks.remove(id);
             rawCaptureConfigAcks.remove(id);
             potluckKeyConfigAcks.remove(id);
             if (!shuttingDown) {
                 logger.error?.(`[Runtime] ${id} exited code=${code} signal=${signal}; restarting`);
-                setTimeout(() => spawnWorker(role, index, port), 1000).unref?.();
+                setTimeout(() => { if (!shuttingDown) spawnWorker(role, index, port); }, 1000).unref?.();
             }
+        });
+        child.on('disconnect', () => {
+            if (isCurrentWorkerInstance(workers, id, child) && !terminationReceipts.has(id)) runtimeFailures.push({ id, boot, reason: 'WORKER_DISCONNECTED' });
+        });
+        child.on('error', error => {
+            const receipt = terminationReceipts.get(id);
+            if (receipt?.boot === boot && receipt.code === 0 && ['EPIPE','ERR_IPC_CHANNEL_CLOSED'].includes(error.code)) return;
+            runtimeFailures.push({ id, boot, reason: 'WORKER_ERROR', code: error.code || null });
         });
         return child;
     };
@@ -884,7 +964,9 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
         const countryReady = !requiredCountry || (enabledPolicies.length === topology.executionWorkers + 1 && enabledPolicies.every(x => x.available && x.sha256 === enabledPolicies[0].sha256));
         const cloudPolicies=enabledPolicies.map(p=>p.alibabaAllowlist).filter(p=>p?.enabled);
         const alibabaAllowlistReady=cloudPolicies.length===0||(cloudPolicies.length===topology.executionWorkers+1&&cloudPolicies.every(p=>p.available&&!p.lastError&&p.sha256===cloudPolicies[0].sha256));
-        const topologyReady = ready.size === topology.executionWorkers + 1 && countryReady;
+        const fresh = freshRuntimeFleet({ snapshots: workerMetrics, instances: workers, expectedExecution: topology.executionWorkers, epoch });
+        const safety = { ...fresh, ready: fresh.ready && fleetSafety.ready, observedRounds: fleetSafety.observedRounds };
+        const topologyReady = ready.size === topology.executionWorkers + 1 && countryReady && safety.ready && runtimeFailures.length === 0;
         return {
             status: resolveRuntimeHealthStatus({ topologyReady, metrics }),
             epoch,
@@ -892,10 +974,14 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
             executionWorkers: [...workers.values()].filter(worker => worker.role === 'execution').length,
             readyWorkers: ready.size,
             coordination: 'redis',
-            leaseRecovery: 'ready',
+            leaseRecovery: safety.ready ? 'ready' : 'unknown',
+            safety,
+            runtimeFailures: [...runtimeFailures],
+            terminationReceipts: Object.fromEntries(terminationReceipts),
             gptMixedRouting: { enabled: mixedEnabled, ready: mixedReady, workers: mixedWorkers },
             mainlandPolicy: { required:requiredCountry, ready:countryReady, alibabaAllowlistReady, workers:countryWorkers },
-            persistenceBacklog: getPersistenceBacklog(metrics).total,
+            persistenceBacklog: completePersistenceSamples(workerMetrics, topology.executionWorkers + 1) ? getPersistenceBacklog(metrics).total : null,
+            persistenceBacklogKnown: completePersistenceSamples(workerMetrics, topology.executionWorkers + 1),
             persistenceBacklogByLayer: getPersistenceBacklog(metrics),
             providerConfig: providerConfigAcks.snapshot([...workers.values()].filter(worker => worker.role === 'execution').map(worker => worker.id)),
             rawCapture: rawCaptureConfigAcks.snapshot([...workers.values()].filter(worker => worker.role === 'execution').map(worker => worker.id)),
@@ -922,6 +1008,9 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
     proxy.requestTimeout = 0;
     proxy.headersTimeout = 60000;
     proxy.keepAliveTimeout = 65000;
+    proxy.on('request', (_request, response) => {
+        response.once('finish', () => { if (shuttingDown) proxy.closeIdleConnections?.(); });
+    });
     proxy.listen(publicPort, env.RUNTIME_PUBLIC_HOST || '0.0.0.0', () => {
         logger.info?.(`[Runtime] Public proxy listening on ${publicPort}; control=1 execution=${topology.executionWorkers} epoch=${epoch}`);
     });
@@ -929,24 +1018,52 @@ export function startMultiWorkerRuntime({ env = process.env, args = process.argv
     const shutdown = async exitCode => {
         if (shuttingDown) return;
         shuttingDown = true;
+        for (const worker of workers.values()) {
+            if (worker.child.connected) worker.child.send({ type: 'quiesce' });
+            else runtimeFailures.push({ id: worker.id, reason: 'QUIESCE_DISCONNECTED' });
+        }
         const stopRole = async role => {
             const exits = [...workers.values()].filter(worker => worker.role === role).map(worker => new Promise(resolve => {
-                const timeout = setTimeout(() => { worker.child.kill('SIGKILL'); resolve(); }, 30000);
-                worker.child.once('exit', () => { clearTimeout(timeout); resolve(); });
+                const timeout = setTimeout(() => { runtimeFailures.push({ id: worker.id, reason: 'WORKER_STOP_TIMEOUT' }); worker.child.kill('SIGKILL'); }, workerStopTimeoutMs);
+                worker.child.once('exit', (code, signal) => { clearTimeout(timeout); resolve({ id: worker.id, code, signal }); });
                 if (worker.child.connected) worker.child.send({ type: 'shutdown', phase: role === 'execution' ? 'drain' : 'persist' });
-                else worker.child.kill('SIGTERM');
+                else { runtimeFailures.push({ id: worker.id, reason: 'STOP_DISCONNECTED' }); worker.child.kill('SIGTERM'); }
             }));
             await Promise.allSettled(exits);
         };
         const result = await shutdownWorkerStages({
-            closeProxy: () => new Promise(resolve => proxy.close(resolve)),
+            closeProxy: () => new Promise(resolve => {
+                const timer = setTimeout(() => {
+                    runtimeFailures.push({ reason: 'PROXY_DRAIN_TIMEOUT' });
+                    proxy.closeAllConnections?.(); resolve();
+                }, workerStopTimeoutMs);
+                proxy.close(() => { clearTimeout(timer); resolve(); });
+                proxy.closeIdleConnections?.();
+            }),
             stopRole,
+            drainTimeoutMs: hookDrainTimeoutMs,
             getBacklog: () => {
-                return getPersistenceBacklog(aggregateWorkerMetrics(workerMetrics)).total;
+                return completePersistenceSamples(workerMetrics, topology.executionWorkers + 1)
+                    ? getPersistenceBacklog(aggregateWorkerMetrics(workerMetrics)).total : Number.POSITIVE_INFINITY;
             }
         });
+        const finalSnapshots = new Map([...terminationReceipts].map(([slot, receipt]) => [slot, receipt.snapshot]));
+        const complete = completePersistenceSamples(finalSnapshots, topology.executionWorkers + 1);
+        const finalBacklog = complete ? getPersistenceBacklog(aggregateWorkerMetrics(finalSnapshots)).total : null;
+        const clean = complete && finalBacklog === 0 && [...terminationReceipts.values()].every(r => {
+            const state = r.snapshot.providerState;
+            return r.code === 0 && !state.failed && [state.pending,state.pendingTypes,state.activeWrites,
+                state.redisPending,state.redisFailed].every(value => value === 0);
+        });
+        if (!clean) {
+            runtimeFailures.push({ reason: 'FINAL_PERSISTENCE_UNPROVEN', finalBacklog });
+            result.drained = false;
+            result.remainingBacklog = finalBacklog;
+        }
         if (!result.drained) logger.error?.(`[Runtime] Hook drain timed out with backlog=${result.remainingBacklog}`);
-        process.exit(exitCode);
+        const finalCode = exitCode || !result.drained || runtimeFailures.length ? 1 : 0;
+        logger[finalCode ? 'error' : 'info']?.(`[Runtime] SHUTDOWN_RECEIPT ${JSON.stringify({ code: finalCode, ...result, runtimeFailures, workers: Object.fromEntries(terminationReceipts) })}`);
+        exit(finalCode);
     };
     process.on('SIGTERM', () => shutdown(0));
     process.on('SIGINT', () => shutdown(0));

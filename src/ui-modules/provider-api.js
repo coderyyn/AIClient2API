@@ -1,3 +1,4 @@
+import { withProviderTransition } from '../runtime/provider-transition.js';
 import { createCodexEgressPolicy, summarizeCodexPolicy } from '../providers/openai/codex-egress-policy.js';
 import { providerRpmState, CODEX_RPM_PROVIDER } from '../runtime/provider-rpm.js';
 import { assertCodexProxyBinding } from '../utils/proxy-pool-store.js';
@@ -32,6 +33,7 @@ import { applyNewProviderConcurrencyDefaults } from '../utils/provider-concurren
 function sanitizeProviderData(provider, maskSensitive = false) {
     if (!provider || typeof provider !== 'object') return provider;
     const sanitized = { ...provider };
+    delete sanitized._runtimeState;
     
     // 1. 过滤敏感字段（API Keys, Tokens 等）
     if (maskSensitive) {
@@ -152,7 +154,9 @@ async function persistProviderStatusToFile(currentConfig, providerPoolManager) {
         for (const type in providerPoolManager.providerStatus) {
             providerPools[type] = providerPoolManager.providerStatus[type].map(provider => provider.config);
         }
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { action: 'sync', runtimeOnly: true });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         return filePath;
     });
 }
@@ -163,7 +167,7 @@ function isAuthHealthCheckError(errorMessage = '') {
 }
 
 async function runProviderHealthCheck(providerPoolManager, providerType, providerStatus) {
-    const providerConfig = providerStatus.config;
+    const providerConfig = providerPoolManager.captureProviderConfig?.(providerStatus.config) || providerStatus.config;
 
     try {
         // 对于管理模型列表的提供商，如果配置了支持的模型，从中挑选一个用于健康检查
@@ -538,6 +542,7 @@ export async function handleAddProvider(req, res, currentConfig, providerPoolMan
 async function _handleAddProvider(req, res, currentConfig, providerPoolManager, body) {
     try {
         const { providerType, providerConfig } = body;
+        if (providerConfig) delete providerConfig._runtimeState;
 
         if (!providerType || !providerConfig) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -587,12 +592,14 @@ async function _handleAddProvider(req, res, currentConfig, providerPoolManager, 
         ));
         if (usesManagedModelList(providerType)) {
             filteredConfig.supportedModels = normalizeModelIds(filteredConfig.supportedModels);
-            filteredConfig.notSupportedModels = [];
+            if (Object.hasOwn(filteredConfig, 'notSupportedModels')) filteredConfig.notSupportedModels = normalizeModelIds(filteredConfig.notSupportedModels);
         }
         providerPools[providerType].push(filteredConfig);
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'add', changedUuids: [filteredConfig.uuid] });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] Added new provider to ${providerType}: ${providerConfig.uuid}`);
 
         // Update provider pool manager if available
@@ -654,6 +661,7 @@ export async function handleUpdateProvider(req, res, currentConfig, providerPool
 async function _handleUpdateProvider(req, res, currentConfig, providerPoolManager, providerType, providerUuid, body) {
     try {
         const { providerConfig } = body;
+        if (providerConfig) delete providerConfig._runtimeState;
 
         if (!providerConfig) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -703,7 +711,7 @@ async function _handleUpdateProvider(req, res, currentConfig, providerPoolManage
         }
         if (usesManagedModelList(providerType) && Object.hasOwn(filteredConfig, 'supportedModels')) {
             filteredConfig.supportedModels = normalizeModelIds(filteredConfig.supportedModels);
-            filteredConfig.notSupportedModels = [];
+            if (Object.hasOwn(filteredConfig, 'notSupportedModels')) filteredConfig.notSupportedModels = normalizeModelIds(filteredConfig.notSupportedModels);
         }
         
         const updatedProvider = {
@@ -724,7 +732,9 @@ async function _handleUpdateProvider(req, res, currentConfig, providerPoolManage
         providerPools[providerType][providerIndex] = updatedProvider;
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'update', changedUuids: [providerUuid] });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] Updated provider ${providerUuid} in ${providerType}`);
         invalidateServiceAdapter(providerType, providerUuid);
 
@@ -761,8 +771,8 @@ async function _handleUpdateProvider(req, res, currentConfig, providerPoolManage
  */
 export async function handleDeleteProvider(req, res, currentConfig, providerPoolManager, providerType, providerUuid) {
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
-    return withFileLock(filePath, () => _handleDeleteProvider(req, res, currentConfig, providerPoolManager, providerType, providerUuid)).catch(err => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+    return withProviderTransition(providerPoolManager, providerType, [providerUuid], () => withFileLock(filePath, () => _handleDeleteProvider(req, res, currentConfig, providerPoolManager, providerType, providerUuid))).catch(err => {
+        res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'File operation failed: ' + err.message } }));
         return true;
     });
@@ -803,7 +813,9 @@ async function _handleDeleteProvider(req, res, currentConfig, providerPoolManage
         }
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'delete', changedUuids: [providerUuid] });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] Deleted provider ${providerUuid} from ${providerType}`);
         invalidateServiceAdapter(providerType, providerUuid);
 
@@ -884,7 +896,9 @@ async function _handleDisableEnableProvider(req, res, currentConfig, providerPoo
         provider.isDisabled = action === 'disable';
         
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] ${action === 'disable' ? 'Disabled' : 'Enabled'} provider ${providerUuid} in ${providerType}`);
 
         // Update provider pool manager if available
@@ -920,13 +934,17 @@ async function _handleDisableEnableProvider(req, res, currentConfig, providerPoo
  */
 export async function handleResetProviderHealth(req, res, currentConfig, providerPoolManager, providerType) {
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
-    return withFileLock(filePath, () => _handleResetProviderHealth(req, res, currentConfig, providerPoolManager, providerType)).catch(err => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+    const targets = (providerPoolManager?.providerStatus?.[providerType] || [])
+        .filter(({ config }) => !config.isArchived && (!config.isHealthy || config.needsRefresh || config.errorCount > 0))
+        .map(({ uuid }) => uuid);
+    return withProviderTransition(providerPoolManager, providerType, targets, () => withFileLock(filePath,
+        () => _handleResetProviderHealth(req, res, currentConfig, providerPoolManager, providerType, targets))).catch(err => {
+        res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'File operation failed: ' + err.message } }));
         return true;
     });
 }
-async function _handleResetProviderHealth(req, res, currentConfig, providerPoolManager, providerType) {
+async function _handleResetProviderHealth(req, res, currentConfig, providerPoolManager, providerType, targets) {
     try {
         const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
         
@@ -950,8 +968,31 @@ async function _handleResetProviderHealth(req, res, currentConfig, providerPoolM
             }
         }
 
-        // 2. 执行重置逻辑
-        if (providerPoolManager && providerPoolManager.providerStatus[providerType]) {
+        // In protected mode, publish only the file that was read back. Do
+        // not mutate the live generation before the write has succeeded.
+        if (providerPoolManager?.protectedRuntime) {
+            const rows = providerPools[providerType];
+            if (!rows?.length || !providerPoolManager.providerStatus[providerType]) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: { message: 'No providers found for this type' } }));
+                return true;
+            }
+            const changedUuids = targets.filter(uuid => {
+                const live = providerPoolManager._findProvider(providerType, uuid)?.config;
+                return live && !live.isArchived && (!live.isHealthy || live.needsRefresh || live.errorCount > 0);
+            });
+            totalCount = rows.length;
+            resetCount = changedUuids.length;
+            if (resetCount) {
+                providerPoolManager.mergeProviderPoolsForWrite(providerPools, { providerType, action: 'reset_health', changedUuids });
+                await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+                if (JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) {
+                    throw new Error('Provider policy readback mismatch');
+                }
+                publishProviderType(providerPoolManager, providerPools, providerType, 'reset_health', changedUuids);
+                currentConfig.providerPools = providerPools;
+            }
+        } else if (providerPoolManager && providerPoolManager.providerStatus[providerType]) {
             // 如果管理器存在，优先使用管理器的方法
             const pool = providerPoolManager.providerStatus[providerType];
             totalCount = pool.length;
@@ -993,12 +1034,10 @@ async function _handleResetProviderHealth(req, res, currentConfig, providerPoolM
             });
         }
 
-        // 3. 立即保存到文件，不依赖管理器的防抖保存，确保“重置”操作的即时性
-        await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
-        
-        // 4. 同步更新 currentConfig 引用
-        if (currentConfig) {
-            currentConfig.providerPools = providerPools;
+        if (!providerPoolManager?.protectedRuntime) {
+            providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'sync', runtimeOnly: true });
+            await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+            if (currentConfig) currentConfig.providerPools = providerPools;
         }
 
         logger.info(`[UI API] Reset health status for type ${providerType}: ${resetCount}/${totalCount} nodes reset`);
@@ -1035,8 +1074,8 @@ async function _handleResetProviderHealth(req, res, currentConfig, providerPoolM
  */
 export async function handleDeleteUnhealthyProviders(req, res, currentConfig, providerPoolManager, providerType) {
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
-    return withFileLock(filePath, () => _handleDeleteUnhealthyProviders(req, res, currentConfig, providerPoolManager, providerType)).catch(err => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+    return withProviderTransition(providerPoolManager, providerType, (providerPoolManager?.providerStatus?.[providerType] || []).filter(row => !row.config.isArchived && !row.config.isHealthy).map(row => row.uuid), () => withFileLock(filePath, () => _handleDeleteUnhealthyProviders(req, res, currentConfig, providerPoolManager, providerType))).catch(err => {
+        res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'File operation failed: ' + err.message } }));
         return true;
     });
@@ -1090,7 +1129,9 @@ async function _handleDeleteUnhealthyProviders(req, res, currentConfig, provider
         }
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'delete_unhealthy', changedUuids: unhealthyProviders.map(p => p.uuid) });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] Deleted ${unhealthyProviders.length} unhealthy providers from ${providerType}`);
 
         // Update provider pool manager if available
@@ -1127,7 +1168,14 @@ async function _handleDeleteUnhealthyProviders(req, res, currentConfig, provider
 /**
  * 批量刷新特定提供商类型的所有不健康节点的 UUID
  */
+function rejectProtectedUuidRotation(res) {
+    res.writeHead(409, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'PROVIDER_SCOPE_CONFLICT',
+        message: 'Provider UUID is bound to live quota and capacity. Reauthorize the account without changing its UUID.' } }));
+    return true;
+}
 export async function handleRefreshUnhealthyUuids(req, res, currentConfig, providerPoolManager, providerType) {
+    if (providerPoolManager?.protectedRuntime) return rejectProtectedUuidRotation(res);
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
     return withFileLock(filePath, () => _handleRefreshUnhealthyUuids(req, res, currentConfig, providerPoolManager, providerType)).catch(err => {
         res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1188,7 +1236,9 @@ async function _handleRefreshUnhealthyUuids(req, res, currentConfig, providerPoo
         }
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'refresh_unhealthy_uuids' });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
         logger.info(`[UI API] Refreshed UUIDs for ${refreshedProviders.length} unhealthy providers in ${providerType}`);
 
         // Update provider pool manager if available
@@ -1264,7 +1314,7 @@ export async function handleHealthCheck(req, res, currentConfig, providerPoolMan
         // 执行健康检测（检查所有未禁用的 unhealthy providers）
         const results = [];
         for (const providerStatus of unhealthyProviders) {
-            const providerConfig = providerStatus.config;
+            const providerConfig = providerPoolManager.captureProviderConfig?.(providerStatus.config) || providerStatus.config;
             
             // 跳过已禁用的节点
             if (providerConfig.isArchived || providerConfig.isDisabled) {
@@ -1357,8 +1407,9 @@ export async function handleHealthCheck(req, res, currentConfig, providerPoolMan
 
             // 更新当前 providerType 的所有节点
             currentPools[providerType] = providerPoolManager.providerStatus[providerType].map(ps => ps.config);
-
+            providerPoolManager.mergeProviderPoolsForWrite(currentPools, { action: 'sync', runtimeOnly: true });
             await atomicWriteFile(filePath, JSON.stringify(currentPools, null, 2), 'utf-8');
+            if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(currentPools)) throw new Error('Provider policy readback mismatch');
         });
 
         const successCount = results.filter(r => r.success === true).length;
@@ -1598,7 +1649,15 @@ export async function handleQuickLinkProvider(req, res, currentConfig, providerP
         const successCount = results.filter(r => r.success).length;
         if (successCount > 0) {
             await withFileLock(poolsFilePath, async () => {
+                const latest = existsSync(poolsFilePath) ? JSON.parse(readFileSync(poolsFilePath, 'utf8')) : {};
+                for (const item of linkedProviders) {
+                    latest[item.providerType] ||= [];
+                    if (!latest[item.providerType].some(provider => provider.uuid === item.provider.uuid)) latest[item.providerType].push(item.provider);
+                }
+                providerPools = latest;
+                providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { action: 'quick_link' });
                 await atomicWriteFile(poolsFilePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+                if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(poolsFilePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
                 return poolsFilePath;
             });
 
@@ -1607,7 +1666,6 @@ export async function handleQuickLinkProvider(req, res, currentConfig, providerP
             const uniqueTypes = [...new Set(linkedProviders.map(lp => lp.providerType))];
             for (const type of uniqueTypes) {
                 publishProviderType(providerPoolManager, providerPools, type, 'quick_link', linkedProviders.filter(item => item.providerType === type).map(item => item.provider?.uuid).filter(Boolean));
-                providerPoolManager.resetAllHealthInType(type);
             }
         }
 
@@ -1664,6 +1722,7 @@ export async function handleQuickLinkProvider(req, res, currentConfig, providerP
  * 刷新特定提供商的UUID
  */
 export async function handleRefreshProviderUuid(req, res, currentConfig, providerPoolManager, providerType, providerUuid) {
+    if (providerPoolManager?.protectedRuntime) return rejectProtectedUuidRotation(res);
     if (rejectArchivedProvider(res, currentConfig, providerPoolManager, providerType, providerUuid)) return true;
     const filePath = currentConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
     return withFileLock(filePath, () => _handleRefreshProviderUuid(req, res, currentConfig, providerPoolManager, providerType, providerUuid)).catch(err => {
@@ -1707,7 +1766,9 @@ async function _handleRefreshProviderUuid(req, res, currentConfig, providerPoolM
         providerPools[providerType][providerIndex].uuid = newUuid;
 
         // Save to file
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'refresh_uuid' });
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf-8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
 
         logger.info(`[UI API] Refreshed UUID for provider in ${providerType}: ${oldUuid} -> ${newUuid}`);
         invalidateServiceAdapter(providerType, oldUuid);
@@ -1749,18 +1810,20 @@ export async function handleArchiveProviders(req, res, currentConfig, providerPo
         const body = uuid ? null : await getRequestBody(req);
         const uuids = uuid ? [uuid] : body?.uuids;
         const filePath = getProviderPoolsFilePath(currentConfig);
-        const result = await withCredentialLifecycleLock(() => withFileLock(filePath, async () => {
+        const result = await withCredentialLifecycleLock(() => withProviderTransition(providerPoolManager, providerType, uuids, () => withFileLock(filePath, async () => {
             const pools = JSON.parse(readFileSync(filePath, 'utf8'));
             const providers = buildArchiveUpdate(pools[providerType] || [], uuids, action, getCredentialArchiveBindings(providerType));
             pools[providerType] = providers;
+            providerPoolManager?.mergeProviderPoolsForWrite?.(pools, { providerType, action, changedUuids: uuids });
             await atomicWriteFile(filePath, JSON.stringify(pools, null, 2), 'utf-8');
+            if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(readFileSync(filePath, 'utf8'))) !== JSON.stringify(pools)) throw new Error('Provider policy readback mismatch');
             currentConfig.providerPools = pools;
-            const sync = providerPoolManager?.publishProviderConfig(providerType, providers, { action, changedUuids: uuids });
+            const sync = providerPoolManager?.publishProviderConfig(providerType, pools[providerType], { action, changedUuids: uuids });
             for (const id of uuids) invalidateServiceAdapter(providerType, id);
             broadcastEvent('config_update', { action, providerType, timestamp: new Date().toISOString() });
             return { success: true, saved: true, revision: sync?.revision || null,
                 runtimeSync: providerPoolManager?.configEventSink ? 'pending' : 'applied' };
-        }));
+        })));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
     } catch (error) {

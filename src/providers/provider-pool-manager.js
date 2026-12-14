@@ -1,3 +1,9 @@
+import { providerHeld } from '../runtime/provider-transition.js';
+import { allowsMixedCatalogModel } from '../services/gpt-mixed-catalog.js';
+import { applyObservedHealthRecovery, ensureHealthCausality, noteHealthFailure } from '../runtime/provider-health-causality.js';
+import { ensureRuntimeState, restoreRuntimeCounter, rotateRuntimeState, runtimeSnapshot, runtimeBinding, runtimeStateScope, recordRuntimeChange, mergeRuntimeEvent, mergeRuntimeSnapshot, mergeProviderPolicy, credentialChanged, validateProtectedProviderPools } from '../runtime/provider-runtime-state.js';
+import { assertRuntimeAdmission } from '../runtime/provider-runtime-admission.js';
+import { validateRuntimePools, validateRuntimeMetadata, validateProviderRuntime, validateRuntimeEvent, safeCount, stateError } from '../runtime/provider-state-validation.js';
 import { deniesOfficialDirectModel, allowsOfficialDirectModel, officialDirectAttemptOptions, isOfficialDirectBypassSelection, officialDirectSelectionFingerprint, withoutOfficialDirectSelection } from '../services/openai-official-direct.js';
 import { codexGroupLimits, codexCapacityError, recordCodexGroupRejection } from './openai/codex-group-limits.js';
 import { LocalProviderRpmLimiter, createProviderRpmError } from '../runtime/provider-rpm.js';
@@ -32,7 +38,7 @@ import { getProviderLeaseScope, registerProviderLease, releaseProviderLease } fr
 import { acquireWithProviderQueue } from '../runtime/provider-concurrency-queue.js';
 import { SmoothWeightedRoundRobin } from './smooth-weighted-round-robin.js';
 import { performance } from 'node:perf_hooks';
-import { createProviderStateEvent, applyProviderStateEvent, mergeQuotaState } from '../runtime/provider-state-event.js';
+import { mergeQuotaState } from '../runtime/provider-state-event.js';
 import { matchesModelFamily } from './openai/codex-model-routing.js';
 import { ANTIGRAVITY_ELASTIC_MODEL_ORDER, ANTIGRAVITY_ELASTIC_SOURCE_MODEL } from './antigravity-model-order.js';
 import { getNextQuotaResetTime } from '../utils/quota-reset-time.js';
@@ -572,9 +578,16 @@ export class ProviderPoolManager {
         // 添加防抖机制，避免频繁的文件 I/O 操作
         this.saveDebounceTime = options.saveDebounceTime ?? 10000; // 默认10秒批量落盘
         this.saveTimer = null;
+        this.pendingPolicySaves = new Map();
         this.pendingSaves = new Set(); // 记录待保存的 providerType
+        this.activeSaveTypes = new Set();
+        this.statePersistenceFailure = null;
+        this.localAcquisitionOwners = new WeakMap();
         this.coordination = options.coordination || null;
         this.persistenceEnabled = process.env.RUNTIME_WORKER_ROLE !== 'execution' && options.persistenceEnabled !== false;
+        this.protectedRuntime = process.env.RUNTIME_MULTI_WORKER_ENABLED === 'true';
+        validateRuntimePools(this.providerPools, { allowMissing: !this.protectedRuntime });
+        if (this.protectedRuntime) assertRuntimeAdmission(this.providerPools, options.runtimeAdmission);
         this.localCodexRpm = new LocalProviderRpmLimiter();
         this.stateEventSink = options.stateEventSink || null;
         this.configEventSink = options.configEventSink || null;
@@ -582,8 +595,14 @@ export class ProviderPoolManager {
         this.providerConfigRevision = Number(options.providerConfigRevision || 0);
         this.serviceAdapterFactory = options.serviceAdapterFactory || getServiceAdapter;
         this.pendingStateEvents = new Map();
+        this.runtimeSource = crypto.randomUUID();
+        this.runtimeBaselines = new Map();
+        this.runtimeBaselineGenerations = new Map();
+        this.runtimeBootstrapTypes = new Set();
+        this.unprovenRuntimeProviders = new Set();
         this.providerStateEventTimes = new Map();
         this.stateEventTimer = null;
+        this.stateAckWaiters = new Set();
         this.providerIdentityConflicts = 0;
         
         // Fallback 链配置
@@ -982,6 +1001,7 @@ export class ProviderPoolManager {
      * @param {boolean} force 
      */
     async refreshNode(providerType, uuid, force = true) {
+        if (!this.isSelectableRuntime(providerType, uuid)) return false;
         const provider = this._findProvider(providerType, uuid);
         if (provider?.config.isArchived) return false;
         if (provider) {
@@ -1118,6 +1138,7 @@ export class ProviderPoolManager {
      * @private
      */
     _enqueueRefresh(providerType, providerStatus, force = false) {
+        if (!this.isSelectableRuntime(providerType, providerStatus.uuid)) return;
         if (this.refreshShutdownRequested) {
             this._log('debug', `Ignoring refresh enqueue for ${providerType} during shutdown.`);
             return;
@@ -1220,6 +1241,7 @@ export class ProviderPoolManager {
      * @private
      */
     _enqueueRefreshImmediate(providerType, providerStatus, force = false) {
+        if (!this.isSelectableRuntime(providerType, providerStatus.uuid)) return;
         if (this.refreshShutdownRequested) {
             this._log('debug', `Ignoring immediate refresh enqueue for ${providerType} during shutdown.`);
             return;
@@ -1433,8 +1455,13 @@ export class ProviderPoolManager {
      */
     async _refreshNodeToken(providerType, providerStatus, force = false) {
         const current = this._findProvider(providerType, providerStatus.uuid);
-        if (!current || current.config.isArchived || current.config.isDisabled) return false;
+        if (!current || current.config.isArchived || current.config.isDisabled
+            || !this.isSelectableRuntime(providerType, providerStatus.uuid)
+            || runtimeBinding(providerStatus.config) !== runtimeBinding(current.config)) return false;
         const config = current.config;
+        const refreshGeneration = runtimeBinding(config);
+        const stillCurrent = () => this.isSelectableRuntime(providerType, config.uuid)
+            && refreshGeneration === runtimeBinding(this._findProvider(providerType, config.uuid)?.config);
         let refreshFence = null;
         let refreshFenceTimer = null;
 
@@ -1445,6 +1472,7 @@ export class ProviderPoolManager {
                 this.refreshTaskTimeoutMs + 30000
             );
             if (refreshFence === null) {
+                if (!stillCurrent()) return false;
                 this._log('warn', `Token refresh already owned by another worker for ${this._getDisplayName(config)}; retrying after fence TTL`);
                 config.lastRefreshAttemptTime = Date.now();
                 this._scheduleRefreshRetryAfterFence(providerType, providerStatus);
@@ -1459,22 +1487,13 @@ export class ProviderPoolManager {
             refreshFenceTimer.unref?.();
         }
         
-        // 检查刷新次数是否已达上限（最大5次）
-        const currentRefreshCount = config.refreshCount || 0;
-        if (currentRefreshCount >= 5 && !force) {
-            this._log('warn', `Node ${this._getDisplayName(config)} has reached maximum refresh count (5), marking as unhealthy`);
-            // 标记为不健康
-            this.markProviderUnhealthyImmediately(providerType, config, 'Maximum refresh count (5) reached');
-            return;
-        }
-        
-        // 添加5秒内的随机等待时间，避免并发刷新时的冲突
-        // const randomDelay = Math.floor(Math.random() * 5000);
-        // this._log('info', `Starting token refresh for node ${this._getDisplayName(config)} (${providerType}) with ${randomDelay}ms delay`);
-        // await new Promise(resolve => setTimeout(resolve, randomDelay));
-
         try {
-            if (this._findProvider(providerType, config.uuid)?.config.isArchived) return false;
+            if (!stillCurrent() || this._findProvider(providerType, config.uuid)?.config.isArchived) return false;
+            const currentRefreshCount = config.refreshCount || 0;
+            if (currentRefreshCount >= 5 && !force) {
+                this.markProviderUnhealthyImmediately(providerType, config, 'Maximum refresh count (5) reached');
+                return;
+            }
             // 增加刷新计数
             config.refreshCount = currentRefreshCount + 1;
 
@@ -1511,6 +1530,7 @@ export class ProviderPoolManager {
                     throw staleError;
                 }
 
+                if (!stillCurrent()) return false;
                 const duration = Date.now() - startTime;
                 
                 // 只有在真正执行了刷新操作时，才更新 lastRefreshTime
@@ -1547,6 +1567,7 @@ export class ProviderPoolManager {
             }
 
         } catch (error) {
+            if (!stillCurrent()) return false;
             this._log('error', `Token refresh failed for node ${this._getDisplayName(config)}: ${error.message}`);
             
             // 记录错误信息
@@ -1801,7 +1822,7 @@ export class ProviderPoolManager {
         } else {
             const availableProviders = this.providerStatus[providerType] || [];
             candidates = availableProviders.filter(p =>
-                p.config.isHealthy && !(p.config.isArchived || p.config.isDisabled) && !p.config.needsRefresh
+                this.isSelectableRuntime(providerType, p.uuid) && p.config.isHealthy && !(p.config.isArchived || p.config.isDisabled) && !p.config.needsRefresh
             );
 
             if (Array.isArray(options.allowedProviderUuids)) {
@@ -1821,12 +1842,18 @@ export class ProviderPoolManager {
             }
         }
 
+        candidates = candidates.filter(p => this.isSelectableRuntime(providerType, p.uuid));
         if (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true && isCodexProviderType(providerType)
             && isMixedTextModel(requestedModel) && !isLunaModel(requestedModel)) {
             candidates = candidates.filter(p => p.config.codexAllowNonLuna !== false);
         }
         if (requestedModel) {
             candidates = candidates.filter(p => {
+                const original = options.originalModel || (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true
+                    ? requestContext.get('gptRequestPolicy')?.originalModel : null) || requestedModel;
+                if (p.config.notSupportedModels?.some(model => [requestedModel, original,
+                    String(requestedModel).replace(/-(?:fast|ultrafast)$/i, ''), String(original).replace(/-(?:fast|ultrafast)$/i, '')].includes(model))) return false;
+                if (allowsMixedCatalogModel(providerType, p.config, requestedModel, options)) return true;
                 if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
                 if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
                 const supportedModels = getConfiguredSupportedModels(providerType, p.config);
@@ -2123,7 +2150,7 @@ export class ProviderPoolManager {
 
         this._log('info', `Mixed pool ${mixedPool.name} selected ${selected.type}: ${this._getDisplayName(selected.config)}${requestedModel ? ` for model: ${requestedModel}` : ''}`);
         return {
-            config: selected.config,
+            config: this.captureProviderConfig(selected.config, selected.type),
             actualProviderType: selected.type,
             isFallback: false,
             isMixedPool: true
@@ -2158,6 +2185,7 @@ export class ProviderPoolManager {
             const coordinatedCandidates = ordered.map((provider, index) => ({
                 providerType: provider.type,
                 uuid: provider.uuid || provider.config?.uuid,
+                ...(isAntigravityProviderType(provider.type) ? { cooldownGeneration: runtimeStateScope(provider.config) } : {}),
                 rpmLimit: provider.config?.rpmLimit ?? 0,
                 ...(isCodexProviderType(provider.type) ? codexGroupLimits(requestedModel, provider.config, this.globalConfig) : {}),
                 concurrencyLimit: parseInt(provider.config?.concurrencyLimit || 0),
@@ -2165,6 +2193,7 @@ export class ProviderPoolManager {
                 preferred: hasStickyAffinity && index === 0,
                 probeRequired: false
             }));
+            const selectedGenerations = new Map(ordered.map(provider => [`${provider.type}/${provider.uuid}`, runtimeBinding(provider.config)]));
             const leaseStartedAt = performance.now();
             const lease = hasStickyAffinity
                 ? await this._acquireCoordinatedLease(coordinatedCandidates, {
@@ -2177,14 +2206,14 @@ export class ProviderPoolManager {
             accumulateRoutingWait('credentialLeaseWaitMs', leaseWaitMs);
             if (!lease) return null;
             const selected = this._findProvider(lease.providerType, lease.uuid);
-            if (!selected || selected.config.isArchived || selected.config.isDisabled) {
+            if (!selected || !this.isSelectableRuntime(lease.providerType, lease.uuid) || selected.config.isArchived || selected.config.isDisabled || selectedGenerations.get(`${lease.providerType}/${lease.uuid}`) !== runtimeBinding(selected.config)) {
                 await this.coordination.release(lease.leaseId);
                 return null;
             }
             await registerProviderLease(leaseScope, this.coordination, lease, requestedModel);
             selected.config.lastUsed = new Date().toISOString();
             return {
-                config: selected.config,
+                config: this.captureProviderConfig(selected.config, selected.type),
                 actualProviderType: selected.type,
                 isFallback: false,
                 isMixedPool: true
@@ -2201,7 +2230,7 @@ export class ProviderPoolManager {
         if (!acquiredConfig) return null;
         this._log('info', `Mixed pool ${mixedPool.name} acquired ${selected.type}: ${this._getDisplayName(acquiredConfig)}${requestedModel ? ` for model: ${requestedModel}` : ''}`);
         return {
-            config: acquiredConfig,
+            config: this.captureProviderConfig(acquiredConfig, selected.type),
             actualProviderType: selected.type,
             isFallback: false,
             isMixedPool: true
@@ -2219,13 +2248,13 @@ export class ProviderPoolManager {
         if (concurrencyLimit <= 0) {
             state.activeCount++;
             this._recordLocalCodexGroup(provider, options.requestedModel);
-            return config;
+            return this.captureProviderConfig(config, provider.type);
         }
 
         if (state.activeCount < concurrencyLimit) {
             state.activeCount++;
             this._recordLocalCodexGroup(provider, options.requestedModel);
-            return config;
+            return this.captureProviderConfig(config, provider.type);
         }
 
         if (options.skipCredentialQueue !== true && queueLimit > 0 && state.waitingCount < queueLimit) {
@@ -2252,7 +2281,7 @@ export class ProviderPoolManager {
             } finally {
                 state.waitingCount--;
             }
-            if (config.isArchived || config.isDisabled) return null;
+            if (config.isArchived || config.isDisabled || runtimeBinding(config) !== runtimeBinding(this._findProvider(provider.type, config.uuid)?.config)) return null;
             this._assertLocalCodexCapacity(provider, options.requestedModel);
             if (isCodexProviderType(provider.type)) {
                 const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
@@ -2261,7 +2290,7 @@ export class ProviderPoolManager {
 
             state.activeCount++;
             this._recordLocalCodexGroup(provider, options.requestedModel);
-            return config;
+            return this.captureProviderConfig(config, provider.type);
         }
 
         this._log('warn', `[Concurrency] Node ${this._getDisplayName(config)} full capacity (${state.activeCount}/${concurrencyLimit}, queue: ${state.waitingCount}/${queueLimit}), returning 429`);
@@ -2450,6 +2479,37 @@ export class ProviderPoolManager {
      * 查找指定的 provider
      * @private
      */
+    isSelectableRuntime(type, uuid) {
+        return !this.unprovenRuntimeProviders.has(type + '/' + uuid) && !providerHeld(this,type,uuid);
+    }
+
+    _findProviderForUpdate(providerType, captured) {
+        if (providerHeld(this, providerType, captured?.uuid)) return null;
+        const provider = this._findProvider(providerType, captured?.uuid);
+        const binding = captured?._runtimeState?.generation
+            || requestContext.get('providerRuntimeBindings')?.get(`${providerType}/${captured?.uuid}`);
+        return provider && !provider.config.isArchived && (!this.protectedRuntime || binding)
+            && (!binding || binding === runtimeBinding(provider.config)) ? provider : null;
+    }
+
+    captureProviderConfig(config, providerType = null) {
+        if (config._runtimeState) ensureHealthCausality(config);
+        const captured = { ...config, _runtimeState: structuredClone(config._runtimeState) };
+        if (providerType && requestContext.storage.getStore()) {
+            const bindings = requestContext.get('providerRuntimeBindings') || new Map();
+            bindings.set(`${providerType}/${config.uuid}`, runtimeBinding(config));
+            requestContext.set('providerRuntimeBindings', bindings);
+            const captures = requestContext.get('providerRuntimeCaptures') || new Map();
+            captures.set(`${providerType}/${config.uuid}`, { uuid: config.uuid, _runtimeState: structuredClone(captured._runtimeState) });
+            requestContext.set('providerRuntimeCaptures', captures);
+        }
+        return captured;
+    }
+
+    getCapturedProviderConfig(providerType, uuid) {
+        return structuredClone(requestContext.get('providerRuntimeCaptures')?.get(`${providerType}/${uuid}`) || { uuid });
+    }
+
     _findProvider(providerType, uuid) {
         if (!providerType || !uuid) {
             this._log('error', `Invalid parameters: providerType=${providerType}, uuid=${uuid}`);
@@ -2508,6 +2568,13 @@ export class ProviderPoolManager {
                     // 尝试从旧状态中恢复活跃请求计数和队列，避免重载配置时重置并发限制
                     const existing = oldStatus.find(p => p.uuid === providerConfig.uuid);
 
+                    if (!providerConfig._runtimeState?.generation) {
+                        this.runtimeBootstrapTypes.add(providerType);
+                        if (process.env.RUNTIME_WORKER_ROLE === 'execution') this.unprovenRuntimeProviders.add(`${providerType}/${providerConfig.uuid}`);
+                    }
+                    ensureRuntimeState(providerType, providerConfig);
+                    if (isColdStart && !this.protectedRuntime) restoreRuntimeCounter(providerConfig);
+                    this.providerConfigRevision = Math.max(this.providerConfigRevision, providerConfig._runtimeState.policyRevision || 0);
                     // Ensure initial health and usage stats are present in the config
                     providerConfig.isHealthy = providerConfig.isHealthy !== undefined ? providerConfig.isHealthy : true;
                     providerConfig.isDisabled = providerConfig.isArchived === true || (providerConfig.isDisabled !== undefined ? providerConfig.isDisabled : false);
@@ -2544,10 +2611,10 @@ export class ProviderPoolManager {
                     const persistedNeedsRefresh = providerConfig.needsRefresh !== undefined ? providerConfig.needsRefresh : false;
                     const persistedRefreshCount = providerConfig.refreshCount !== undefined ? providerConfig.refreshCount : 0;
                     if (isColdStart && (persistedNeedsRefresh || persistedRefreshCount > 0)) {
-                        this._log('info', `Resetting stale refresh state for provider ${this._getDisplayName(providerConfig)} (${providerType}) on startup.`);
+                        this._log('info', `Retaining saved refresh state for provider ${this._getDisplayName(providerConfig)} (${providerType}) on startup.`);
                     }
-                    providerConfig.needsRefresh = isColdStart ? false : persistedNeedsRefresh;
-                    providerConfig.refreshCount = isColdStart ? 0 : persistedRefreshCount;
+                    providerConfig.needsRefresh = persistedNeedsRefresh;
+                    providerConfig.refreshCount = persistedRefreshCount;
                     
                     // 优化2: 简化 lastErrorTime 处理逻辑
                     providerConfig.lastErrorTime = providerConfig.lastErrorTime instanceof Date
@@ -2562,9 +2629,10 @@ export class ProviderPoolManager {
                     providerConfig.providerWeight = getProviderWeight(providerConfig);
                     delete providerConfig.weight;
 
+                    const beforeColdRepair = runtimeSnapshot(providerConfig);
                     // Quota exhaustion is bucket-scoped and must not leave a
                     // persisted Codex credential looking auth-unhealthy.
-                    if (isCodexProviderType(providerType)
+                    if (!this.protectedRuntime && isCodexProviderType(providerType)
                         && (!providerConfig.isArchived && providerConfig.isDisabled !== true)
                         && providerConfig.isHealthy === false
                         && isCodexQuotaExhaustionMessage(providerConfig.lastErrorMessage)) {
@@ -2574,6 +2642,8 @@ export class ProviderPoolManager {
                         providerConfig.lastErrorMessage = null;
                         providerConfig.scheduledRecoveryTime = null;
                         providerConfig.lastHealthStateTime = new Date().toISOString();
+                        if (this.persistenceEnabled) recordRuntimeChange(providerType, providerConfig,
+                            beforeColdRepair, this.runtimeSource, this.providerConfigRevision);
                         this._log('info', `Repaired persisted Codex quota-only health state for ${this._getDisplayName(providerConfig)}`);
                     }
 
@@ -2588,14 +2658,23 @@ export class ProviderPoolManager {
                         }
                     });
                 } catch (nodeError) {
+                    if (nodeError.code === 'PROVIDER_STATE_UNPROVEN' || this.protectedRuntime) throw nodeError;
                     logger.error(`[ProviderPoolManager] Error initializing node for ${providerType}: ${nodeError.message}`);
                 }
             });
             
-            // 确保初始化时的默认值补全也能写盘
-            this._debouncedSave(providerType);
+            // Rebuilding/synchronizing is not a business operation. Never derive
+            // a new local contribution from an authoritative snapshot.
+            if (!syncFromConfig) this._debouncedSave(providerType, { publishStateEvent: false });
         }
         this._log('info', `Initialized provider statuses: ok (maxErrorCount: ${this.maxErrorCount})`);
+        for (const [type, entries] of Object.entries(this.providerStatus)) {
+            for (const item of entries) {
+                this.runtimeBaselines.set(`${type}/${item.uuid}`, runtimeSnapshot(item.config));
+                this.runtimeBaselineGenerations.set(`${type}/${item.uuid}`, runtimeBinding(item.config));
+            }
+        }
+
     }
 
     /**
@@ -2697,6 +2776,7 @@ export class ProviderPoolManager {
             const candidates = ordered.map((provider, index) => ({
                     providerType,
                     uuid: provider.uuid || provider.config?.uuid,
+                    ...(isAntigravityProviderType(providerType) ? { cooldownGeneration: runtimeStateScope(provider.config) } : {}),
                     rpmLimit: provider.config?.rpmLimit ?? 0,
                 ...(isCodexProviderType(providerType) ? codexGroupLimits(requestedModel, provider.config, this.globalConfig) : {}),
                 concurrencyLimit: parseInt(provider.config?.concurrencyLimit || 0),
@@ -2704,6 +2784,7 @@ export class ProviderPoolManager {
                     preferred: hasStickyAffinity && index === 0,
                     probeRequired: false
                 }));
+            const selectedGenerations = new Map(ordered.map(provider => [provider.uuid, runtimeBinding(provider.config)]));
             const leaseStartedAt = performance.now();
             const lease = hasStickyAffinity
                 ? await this._acquireCoordinatedLease(candidates, {
@@ -2719,7 +2800,7 @@ export class ProviderPoolManager {
             accumulateRoutingWait('credentialLeaseWaitMs', leaseWaitMs);
             if (!lease) return null;
             const selected = this._findProvider(lease.providerType, lease.uuid);
-            if (!selected || selected.config.isArchived || selected.config.isDisabled) {
+            if (!selected || !this.isSelectableRuntime(lease.providerType, lease.uuid) || selected.config.isArchived || selected.config.isDisabled || selectedGenerations.get(lease.uuid) !== runtimeBinding(selected.config)) {
                 await this.coordination.release(lease.leaseId);
                 return null;
             }
@@ -2729,7 +2810,7 @@ export class ProviderPoolManager {
                 selected.config.usageCount = (selected.config.usageCount || 0) + 1;
             }
             this._recordProviderSelectionLoad(lease.providerType, selected, Date.now());
-            return selected.config;
+            return this.captureProviderConfig(selected.config, selected.type || providerType);
         }
         // 使用 selectProvider 进行初次选择（评分逻辑已经包含了并发考虑）
         const selectedConfig = await this.selectProvider(providerType, requestedModel, { ...options, skipUsageCount: true });
@@ -2739,7 +2820,7 @@ export class ProviderPoolManager {
         }
 
         const provider = this._findProvider(providerType, selectedConfig.uuid);
-        if (!provider) return selectedConfig;
+        if (!provider || runtimeBinding(provider.config) !== runtimeBinding(selectedConfig)) return null;
 
         const config = provider.config;
         if (provider.config.isArchived || provider.config.isDisabled) return null;
@@ -2789,7 +2870,7 @@ export class ProviderPoolManager {
             } finally {
                 state.waitingCount--;
             }
-            if (config.isArchived || config.isDisabled) return null;
+            if (config.isArchived || config.isDisabled || runtimeBinding(config) !== runtimeBinding(this._findProvider(providerType, config.uuid)?.config)) return null;
             this._assertLocalCodexCapacity(provider, requestedModel);
             if (isCodexProviderType(provider.type)) {
                 const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
@@ -2820,7 +2901,9 @@ export class ProviderPoolManager {
                 release: () => { this._releaseLocalAccountSlot(provider.type, provider.config.uuid, provider); return true; }
             }, { leaseId: `local-${crypto.randomUUID()}`, providerType: provider.type, uuid: provider.config.uuid }, model);
         }
-        return provider.config;
+        const captured = this.captureProviderConfig(provider.config, provider.type);
+        this.localAcquisitionOwners.set(captured, provider);
+        return captured;
     }
 
     releaseAccountSlot(providerType, uuid) {
@@ -3055,8 +3138,14 @@ export class ProviderPoolManager {
         }
 
         // 如果指定了模型，则排除不支持该模型的提供商
+        availableAndHealthyProviders = availableAndHealthyProviders.filter(p => this.isSelectableRuntime(providerType, p.uuid));
         if (requestedModel) {
             const modelFilteredProviders = availableAndHealthyProviders.filter(p => {
+                const original = options.originalModel || (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true
+                    ? requestContext.get('gptRequestPolicy')?.originalModel : null) || requestedModel;
+                if (p.config.notSupportedModels?.some(model => [requestedModel, original,
+                    String(requestedModel).replace(/-(?:fast|ultrafast)$/i, ''), String(original).replace(/-(?:fast|ultrafast)$/i, '')].includes(model))) return false;
+                if (allowsMixedCatalogModel(providerType, p.config, requestedModel, options)) return true;
                 if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
                 if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
                 const supportedModels = getConfiguredSupportedModels(providerType, p.config);
@@ -3243,7 +3332,7 @@ export class ProviderPoolManager {
 
         this._log('debug', `Selected provider for ${providerType} (LRU): ${this._getDisplayName(selected.config)}${requestedModel ? ` for model: ${requestedModel}` : ''}${options.skipUsageCount ? ' (skip usage count)' : ''}`);
         
-        return selected.config;
+        return this.captureProviderConfig(selected.config, selected.type || providerType);
     }
 
     _filterCodexProvidersByTokenQuota(providerType, providers, requestedModel = null, selectionDiagnostics = null) {
@@ -3590,7 +3679,7 @@ export class ProviderPoolManager {
     _getAntigravityAvailabilityTtl(snapshot) {
         if (snapshot?.exhausted === true) {
             const recoveryMs = Date.parse(snapshot.nearestRecoveryTime || '');
-            const retryMs = Number.isFinite(recoveryMs) ? Math.max(1000, recoveryMs - Date.now()) : 3000;
+            const retryMs = Number.isFinite(recoveryMs) ? Math.max(1, recoveryMs - Date.now()) : 3000;
             return Math.min(30_000, retryMs);
         }
         return 1000;
@@ -3598,6 +3687,10 @@ export class ProviderPoolManager {
 
     _isAntigravityAvailabilitySnapshotValid(snapshot, now = Date.now()) {
         const expiry = Number(snapshot?.localExpiresAt || snapshot?.expiresAt);
+        // A shared negative result may have been written by the prior version.
+        // Recheck when any currently excluded candidate reaches its recovery.
+        const recoveryAt = Date.parse(snapshot?.nearestRecoveryTime || '');
+        if (Number.isFinite(recoveryAt) && recoveryAt <= now) return false;
         return Boolean(snapshot
             && snapshot.version === 1
             && snapshot.configRevision === this.providerConfigRevision
@@ -4500,6 +4593,33 @@ export class ProviderPoolManager {
             captureSourceAvailability: false,
             antigravityBaseCandidates: this._getAntigravityBaseCandidates(providerType, options)
         };
+        const queueTimeout = () => {
+            this._antigravityRoutingMetrics.queueTimeouts += 1;
+            const recoveries = latestErrors.map(error => this._getRecoveryTimeFromError(error)).filter(time => Number.isFinite(time) && time > Date.now());
+            const nextRecoveryTime = recoveries.length ? new Date(Math.min(...recoveries)).toISOString() : null;
+            return createGeminiRoutingError(`Gemini model queue wait timed out after ${policy.maxQueueWaitMs}ms`, 'QUEUE_WAIT_TIMEOUT', 429,
+                { quotaScope: 'model', quotaKey: canonicalRequestedModel, terminalProviderQueue: true, nextRecoveryTime, retryAfter: nextRecoveryTime });
+        };
+        const guardedTry = async (model, attemptOptions) => {
+            if (queueEntry && Date.now() >= deadline) throw queueTimeout();
+            const attempt = await this._tryAntigravityElasticModel(providerType, model, attemptOptions);
+            if (queueEntry && Date.now() >= deadline) {
+                if (attempt.config) {
+                    try {
+                        if (this.coordination) await this.releaseAccountSlot(providerType, attempt.config.uuid);
+                        else {
+                            const owner = this.localAcquisitionOwners.get(attempt.config);
+                            if (!owner) throw stateError('expired selection owner unknown');
+                            this._releaseLocalAccountSlot(providerType, attempt.config.uuid, owner);
+                        }
+                    } catch (error) { this.statePersistenceFailure ||= error; error.terminalProviderQueue = true; throw error; }
+                }
+                // Admission RPM is never refunded when an acquired lease is
+                // released after the terminal queue deadline.
+                throw queueTimeout();
+            }
+            return attempt;
+        };
 
         const finishElasticResult = (result, { isSourceFallback = false } = {}) => {
             if (!result) return result;
@@ -4546,7 +4666,7 @@ export class ProviderPoolManager {
                 if (!requestRouting.attemptedModels.includes(model)) requestRouting.attemptedModels.push(model);
                 if (index === 0) this._antigravityRoutingMetrics.sourceAttempts += 1;
                 else this._antigravityRoutingMetrics.fallbackAttempts += 1;
-                const attempt = await this._tryAntigravityElasticModel(providerType, model, passOptions);
+                const attempt = await guardedTry(model, passOptions);
                 if (attempt.config) {
                     const isFallback = model !== requestedModel;
                     if (isFallback) {
@@ -4574,7 +4694,7 @@ export class ProviderPoolManager {
             if (sourceModelUsable) {
                 if (!requestRouting.attemptedModels.includes(requestedModel)) requestRouting.attemptedModels.push(requestedModel);
                 if (!requestRouting.passAttemptedModels.includes(requestedModel)) requestRouting.passAttemptedModels.push(requestedModel);
-                sourceAttempt = await this._tryAntigravityElasticModel(providerType, requestedModel, {
+                sourceAttempt = await guardedTry(requestedModel, {
                     ...passOptions,
                     captureSourceAvailability: true,
                     sourcePlanFreeSkipped: Number(options.selectionDiagnostics?.filterReasons?.plan_free || 0)
@@ -4628,7 +4748,7 @@ export class ProviderPoolManager {
                     captureSourceAvailability: false,
                     antigravityBaseCandidates: this._getAntigravityBaseCandidates(providerType, options)
                 };
-                const recovered = await this._tryAntigravityElasticModel(providerType, requestedModel, passOptions);
+                const recovered = await guardedTry(requestedModel, passOptions);
                 if (recovered.config) {
                     return finishElasticResult({
                         config: recovered.config,
@@ -4675,6 +4795,7 @@ export class ProviderPoolManager {
                 this.invalidateAntigravityAvailability(canonicalRequestedModel, {
                     minIntervalMs: ANTIGRAVITY_AVAILABILITY_INVALIDATE_MIN_INTERVAL_MS
                 });
+                if (Date.now() >= deadline) throw queueTimeout();
                 passOptions = {
                     ...options,
                     captureSourceAvailability: false,
@@ -4704,6 +4825,7 @@ export class ProviderPoolManager {
                 {
                     quotaScope: 'model',
                     quotaKey: normalizeAntigravityQuotaModel(requestedModel),
+                    terminalProviderQueue: true,
                     nextRecoveryTime,
                     retryAfter: nextRecoveryTime
                 }
@@ -5379,7 +5501,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             // 防并发机制 A: 如果已经在刷新中，忽略请求
             if (this.refreshingUuids.has(provider.uuid)) {
@@ -5438,7 +5560,7 @@ export class ProviderPoolManager {
         }
 
         if (isTransientProviderJitterError(errorMessage)) {
-            const jitterProvider = this._findProvider(providerType, providerConfig.uuid);
+            const jitterProvider = this._findProviderForUpdate(providerType, providerConfig);
             if (jitterProvider) {
                 if (errorMessage) jitterProvider.config.lastErrorMessage = errorMessage;
                 this._log('info', `Skipping errorCount for transient jitter on ${this._getDisplayName(jitterProvider.config)} (${providerType})`);
@@ -5447,11 +5569,12 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             const wasHealthy = provider.config.isHealthy;
             const now = Date.now();
             const lastErrorTime = provider.config.lastErrorTime ? new Date(provider.config.lastErrorTime).getTime() : 0;
+            noteHealthFailure(provider.config);
             const errorWindowMs = 10000; // 10 秒窗口期
 
             // 如果距离上次错误超过窗口期，重置错误计数
@@ -5508,9 +5631,11 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             const wasHealthy = provider.config.isHealthy;
+            noteHealthFailure(provider.config);
+            provider.config.scheduledRecoveryTime = null;
             provider.config.isHealthy = false;
             provider.config.needsRefresh = false; // 报错时不健康，清除刷新标记，防止卡死
             provider.config.refreshCount = 0;
@@ -5553,7 +5678,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             provider.config.isHealthy = false;
             provider.config.needsRefresh = false; // 报错时不健康，清除刷新标记，防止卡死
@@ -5585,7 +5710,7 @@ export class ProviderPoolManager {
      * 月度额度型 key（配置了 quotaResetDay）耗尽后冷却到下一次重置；未配置重置日时返回 false，由调用方走原有 429 策略。
      */
     markQuotaExhaustedUntilReset(providerType, providerConfig, errorMessage = null) {
-        const provider = providerConfig?.uuid ? this._findProvider(providerType, providerConfig.uuid) : null;
+        const provider = providerConfig?.uuid ? this._findProviderForUpdate(providerType, providerConfig) : null;
         if (provider && providerType === MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES) {
             const retry = provider.config.openaiQuotaRecovery && provider.config.openaiQuotaRecovery.phase !== 'normal';
             const state = createQuotaWait(provider.config, Date.now(), Boolean(retry));
@@ -5597,7 +5722,7 @@ export class ProviderPoolManager {
         }
         const resetTime = provider ? getProviderNextQuotaReset(provider.config) : null;
         if (resetTime === null) return false;
-        this.markProviderUnhealthyWithRecoveryTime(providerType, { uuid: providerConfig.uuid }, errorMessage || 'Quota exhausted until monthly reset', new Date(resetTime));
+        this.markProviderUnhealthyWithRecoveryTime(providerType, providerConfig, errorMessage || 'Quota exhausted until monthly reset', new Date(resetTime));
         return true;
     }
 
@@ -5639,7 +5764,7 @@ export class ProviderPoolManager {
 
     markAntigravityModelQuotaUnhealthy(providerType, providerConfig, modelName, errorMessage = null, recoveryTime = null) {
         if (!providerConfig?.uuid || !isAntigravityProviderType(providerType)) return;
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
 
         const canonicalModel = normalizeAntigravityQuotaModel(modelName);
@@ -5667,6 +5792,7 @@ export class ProviderPoolManager {
                 retryAfterMs,
                 reason: errorMessage || 'upstream_429',
                 version: provider.config.antigravityQuotaHealth.models[canonicalModel].version,
+                generation: runtimeStateScope(provider.config),
                 updatedAt: provider.config.antigravityQuotaHealth.models[canonicalModel].updatedAt
             }).catch(error => this._log('warn', `Failed to publish Antigravity cooldown: ${error.message}`));
         }
@@ -5675,7 +5801,7 @@ export class ProviderPoolManager {
 
     markAntigravityModelCapacityUnavailable(providerType, providerConfig, modelName, recoveryTime = null, errorMessage = 'MODEL_CAPACITY_EXHAUSTED') {
         if (!providerConfig?.uuid || !isAntigravityProviderType(providerType)) return;
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
 
         const canonicalModel = normalizeAntigravityQuotaModel(modelName);
@@ -5720,6 +5846,7 @@ export class ProviderPoolManager {
                 retryAfterMs,
                 reason: errorMessage,
                 version: provider.config.antigravityQuotaHealth.models[canonicalModel].version,
+                generation: runtimeStateScope(provider.config),
                 updatedAt: provider.config.antigravityQuotaHealth.models[canonicalModel].updatedAt
             }).catch(error => this._log('warn', `Failed to publish Antigravity capacity cooldown: ${error.message}`));
         }
@@ -5729,20 +5856,23 @@ export class ProviderPoolManager {
     listAntigravityCooldownProbes() {
         const tasks = [];
         for (const provider of this.providerStatus[MODEL_PROVIDER.ANTIGRAVITY] || []) {
+            if (!this.isSelectableRuntime(MODEL_PROVIDER.ANTIGRAVITY, provider.uuid)) continue;
             for (const [model, state] of Object.entries(provider.config.antigravityQuotaHealth?.models || {})) {
                 const canonical = normalizeProbeModel(model);
                 if (!canonical.startsWith('gemini-') || canonical.startsWith('gemini-claude-')) continue;
                 if (!cooldownProbeEligible(provider.config, state)) continue;
                 tasks.push({ uuid: provider.config.uuid, model, canonical,
-                    version: cooldownVersion(state), configRevision: this.providerConfigRevision });
+                    version: cooldownVersion(state), generation: runtimeBinding(provider.config), scope: runtimeStateScope(provider.config), configRevision: this.providerConfigRevision });
             }
         }
         return tasks;
     }
 
     getAntigravityCooldownProbeTarget(task) {
-        if (task.configRevision !== this.providerConfigRevision) return null;
+        if (task.configRevision > this.providerConfigRevision) return null;
         const provider = this._findProvider(MODEL_PROVIDER.ANTIGRAVITY, task.uuid);
+        if (!this.isSelectableRuntime(MODEL_PROVIDER.ANTIGRAVITY, task.uuid)) return null;
+        if (!task.generation || task.generation !== runtimeBinding(provider?.config)) return null;
         const state = provider?.config.antigravityQuotaHealth?.models?.[task.model];
         if (provider?.config.isArchived || !cooldownProbeEligible(provider?.config, state) || cooldownVersion(state) !== task.version) return null;
         return provider;
@@ -5763,7 +5893,7 @@ export class ProviderPoolManager {
         const limit = parseInt(provider.config.concurrencyLimit || 0);
         if (limit > 0 && provider.state.activeCount >= limit) return null;
         provider.state.activeCount++;
-        return () => this.releaseSlot(MODEL_PROVIDER.ANTIGRAVITY, task.uuid);
+        return () => this._releaseLocalAccountSlot(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, provider);
     }
 
     async applyAntigravityCooldownProbeResult(task, result, redisSnapshot, startedAt) {
@@ -5780,21 +5910,22 @@ export class ProviderPoolManager {
         }, startedAt);
         next.supersedesVersion = task.version;
         if (this.coordination) {
+            if (this.protectedRuntime && !redisSnapshot?.probeOwner) return false;
             if (!redisSnapshot || !await this.coordination.compareProviderModelCooldown(
-                MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, redisSnapshot, next)) return false;
+                MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, redisSnapshot, next, task.scope ?? task.generation, redisSnapshot.probeOwner || '')) return false;
             provider = this.getAntigravityCooldownProbeTarget(task);
             if (!provider) {
                 // Configuration/state may change while Redis CAS is in flight.
                 // Restore the current cooldown only if our CAS still owns Redis.
                 const currentState = this._findProvider(MODEL_PROVIDER.ANTIGRAVITY, task.uuid)
                     ?.config.antigravityQuotaHealth?.models?.[task.model];
-                if (currentState?.isHealthy === false) {
-                    const current = await this.coordination.getProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical);
+                if (currentState?.isHealthy === false && runtimeBinding(this._findProvider(MODEL_PROVIDER.ANTIGRAVITY, task.uuid)?.config) === task.generation) {
+                    const current = await this.coordination.getProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, task.scope ?? task.generation);
                     if (current.revision && JSON.parse(current.revision).version === next.version) {
                         await this.coordination.compareProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, current, {
                             ...currentState, version: cooldownVersion(currentState),
                             updatedAt: currentState.updatedAt || currentState.lastErrorTime || new Date(startedAt).toISOString()
-                        });
+                        }, task.scope ?? task.generation);
                     }
                 }
                 return false;
@@ -5816,9 +5947,9 @@ export class ProviderPoolManager {
                     this.invalidateAntigravityAvailability(task.canonical);
                     this._debouncedSave(MODEL_PROVIDER.ANTIGRAVITY);
                     if (this.coordination) {
-                        const current = await this.coordination.getProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical);
+                        const current = await this.coordination.getProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, task.scope ?? task.generation);
                         if (current.revision && JSON.parse(current.revision).version === next.version) {
-                            await this.coordination.compareProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, current, rollback);
+                            await this.coordination.compareProviderModelCooldown(MODEL_PROVIDER.ANTIGRAVITY, task.uuid, task.canonical, current, rollback, task.scope ?? task.generation);
                         }
                     }
                 }
@@ -5833,7 +5964,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
 
         const persistedQuotaHealth = provider.config.codexQuotaHealth;
@@ -5873,7 +6004,7 @@ export class ProviderPoolManager {
     markCodexRateLimitCooldown(providerType, providerConfig, bucket, errorMessage = null, recoveryTime = null) {
         if (!providerConfig?.uuid || !isCodexProviderType(providerType)) return;
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
 
         const persistedCooldownState = provider.config.codexRateLimitCooldown;
@@ -5916,7 +6047,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         const quotaState = provider?.config?.codexQuotaHealth?.[bucket];
         if (!provider || quotaState?.isHealthy !== false) return;
 
@@ -5938,7 +6069,7 @@ export class ProviderPoolManager {
             return null;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return null;
 
         const nextQuotaHealth = {
@@ -5966,7 +6097,7 @@ export class ProviderPoolManager {
         if (!providerConfig?.uuid || !isAntigravityProviderType(providerType) || !quotaHealth || typeof quotaHealth !== 'object') {
             return null;
         }
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return null;
 
         const nextQuotaHealth = {
@@ -5998,7 +6129,7 @@ export class ProviderPoolManager {
             return null;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return null;
         if (provider.config.lastKnownAntigravityPlan === normalizedPlan) {
             return normalizedPlan;
@@ -6021,17 +6152,19 @@ export class ProviderPoolManager {
             return null;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (isOpenAIQuotaRecoveryPending(providerType, provider?.config)) return null;
         if (provider) {
             const wasHealthy = provider.config.isHealthy;
-            provider.config.isHealthy = true;
-            provider.config.errorCount = 0;
-            provider.config.lastErrorTime = null;
-            provider.config.lastErrorMessage = null;
-            provider.config.lastHealthStateTime = new Date().toISOString();
+            let captured = providerConfig._runtimeState ? providerConfig : this.getCapturedProviderConfig(providerType, providerConfig.uuid);
+            // Standalone synchronous legacy callers historically supplied UUID
+            // only. Protected/asynchronous request paths require their capture.
+            if (!captured._runtimeState && !this.protectedRuntime && !requestContext.storage.getStore()) captured = this.captureProviderConfig(provider.config);
+            applyObservedHealthRecovery(provider.config, captured, { ...provider.config,
+                isHealthy: true, errorCount: 0, lastErrorTime: null, lastErrorMessage: null,
+                scheduledRecoveryTime: null, lastHealthStateTime: new Date().toISOString() });
             provider.config._lastSelectionSeq = 0;
-            if (!wasHealthy) {
+            if (!wasHealthy && provider.config.isHealthy) {
                 this._logHealthStatusChange(providerType, provider.config, 'unhealthy', 'healthy', null);
             }
             return provider;
@@ -6041,8 +6174,16 @@ export class ProviderPoolManager {
 
     /** Records a completed successful business request without changing routing or token-refresh timestamps. */
     markProviderRequestSucceeded(providerType, providerConfig) {
-        const provider = this._markProviderHealthyState(providerType, providerConfig);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
+        if (!safeCount((provider.config.usageCount ?? 0) + 1)) {
+            this.statePersistenceFailure ||= Object.assign(stateError('scheduling counter overflow'), { code: 'PROVIDER_STATE_COUNTER_OVERFLOW' });
+            this.unprovenRuntimeProviders.add(`${providerType}/${provider.config.uuid}`);
+            // Keep the independent completed-request accounting path running;
+            // quarantine scheduling and make final close fail instead of rounding.
+            return false;
+        }
+        this._markProviderHealthyState(providerType, providerConfig);
         provider.config.usageCount = (provider.config.usageCount || 0) + 1;
         provider.config.lastSuccessTime = new Date().toISOString();
         this._log('debug', `Recorded successful request for ${this._getDisplayName(provider.config)} (${providerType})`);
@@ -6065,7 +6206,7 @@ export class ProviderPoolManager {
             this._log('error', 'Invalid providerConfig in markProviderHealthCheckFailed');
             return;
         }
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (!provider) return;
         if (isOpenAIQuotaRecoveryPending(providerType, provider.config)) return;
 
@@ -6087,6 +6228,8 @@ export class ProviderPoolManager {
             this._debouncedSave(providerType);
             return;
         }
+        noteHealthFailure(provider.config);
+        if (immediate) provider.config.scheduledRecoveryTime = null;
         if (immediate) {
             provider.config.errorCount = this.maxErrorCount;
             provider.config.isHealthy = false;
@@ -6118,9 +6261,13 @@ export class ProviderPoolManager {
             return;
         }
         if (resetUsageCount) {
+            if (this.protectedRuntime) throw stateError('unproved protected usage reset');
             const provider = this._markProviderHealthyState(providerType, providerConfig);
             if (!provider) return;
             provider.config.usageCount = 0;
+            rotateRuntimeState(provider.config);
+            if (this.persistenceEnabled) this.publishProviderConfig(providerType,
+                this.providerStatus[providerType].map(item => item.config), { action: 'sync', changedUuids: [providerConfig.uuid] });
             this._debouncedSave(providerType);
             return;
         }
@@ -6133,20 +6280,25 @@ export class ProviderPoolManager {
      * @param {string} providerType - 提供商类型
      * @param {string} uuid - 提供商 UUID
      */
-    resetProviderRefreshStatus(providerType, uuid) {
+    resetProviderRefreshStatus(providerType, uuid, captured = null) {
         if (!providerType || !uuid) {
             this._log('error', 'Invalid parameters in resetProviderRefreshStatus');
             return;
         }
 
-        const provider = this._findProvider(providerType, uuid);
+        const snapshot = captured?._runtimeState ? { uuid, _runtimeState: captured._runtimeState } : this.getCapturedProviderConfig(providerType, uuid);
+        const provider = this.protectedRuntime ? this._findProviderForUpdate(providerType, snapshot) : this._findProvider(providerType, uuid);
         if (provider) {
+            // A token refresh for the same subject is not a manual account reset.
+            if (!this.protectedRuntime) rotateRuntimeState(provider.config);
             provider.config.needsRefresh = false;
             provider.config.refreshCount = 0;
             provider.config.lastRefreshTime = Date.now(); // 显式重置时也更新刷新时间
             // 标记为健康，以便立即投入使用
             this._log('info', `Reset refresh status and marked healthy for provider ${this._getDisplayName(provider.config)} (${providerType})`);
 
+            if (this.persistenceEnabled && !this.protectedRuntime) this.publishProviderConfig(providerType,
+                this.providerStatus[providerType].map(item => item.config), { action: 'sync', changedUuids: [uuid] });
             this._debouncedSave(providerType);
         }
     }
@@ -6157,15 +6309,17 @@ export class ProviderPoolManager {
      * @param {object} providerConfig - The configuration of the provider to mark.
      */
     resetProviderCounters(providerType, providerConfig) {
+        if (this.protectedRuntime) throw stateError('unproved reset of a protected identity');
         if (!providerConfig?.uuid) {
             this._log('error', 'Invalid providerConfig in resetProviderCounters');
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             provider.config.errorCount = 0;
             provider.config.usageCount = 0;
+            rotateRuntimeState(provider.config);
             provider.config.isHealthy = true;
             provider.config.lastErrorTime = null;
             provider.config.lastErrorMessage = null;
@@ -6173,6 +6327,8 @@ export class ProviderPoolManager {
             provider.config._lastSelectionSeq = 0;
             this._log('info', `Reset provider counters: ${this._getDisplayName(provider.config)} for type ${providerType}`);
             
+            if (this.persistenceEnabled) this.publishProviderConfig(providerType,
+                this.providerStatus[providerType].map(item => item.config), { action: 'sync', changedUuids: [providerConfig.uuid] });
             this._debouncedSave(providerType);
         }
     }
@@ -6182,11 +6338,13 @@ export class ProviderPoolManager {
      * @param {string} providerType - 提供商类型
      */
     resetAllHealthInType(providerType) {
+        if (this.protectedRuntime) throw stateError('unproved reset of protected identities');
         const pool = this.providerStatus[providerType];
         if (!pool) return;
 
         pool.forEach(provider => {
             if (provider.config.isArchived) return;
+            rotateRuntimeState(provider.config);
             provider.config.isHealthy = true;
             provider.config.errorCount = 0;
             provider.config.lastErrorTime = null;
@@ -6197,6 +6355,8 @@ export class ProviderPoolManager {
         });
 
         this._log('info', `Reset all health status for type ${providerType}`);
+        if (this.persistenceEnabled) this.publishProviderConfig(providerType,
+            this.providerStatus[providerType].map(item => item.config), { action: 'sync' });
         this._debouncedSave(providerType);
     }
 
@@ -6211,7 +6371,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             provider.config.isDisabled = true;
             this._log('info', `Disabled provider: ${this._getDisplayName(providerConfig)} for type ${providerType}`);
@@ -6230,7 +6390,7 @@ export class ProviderPoolManager {
             return;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             if (provider.config.isArchived) return;
             provider.config.isDisabled = false;
@@ -6248,12 +6408,13 @@ export class ProviderPoolManager {
      * @returns {string|null} 新的 UUID，如果失败则返回 null
      */
     refreshProviderUuid(providerType, providerConfig) {
+        if (this.protectedRuntime) throw stateError('UUID rotation requires trusted state-scope continuity');
         if (!providerConfig?.uuid) {
             this._log('error', 'Invalid providerConfig in refreshProviderUuid');
             return null;
         }
 
-        const provider = this._findProvider(providerType, providerConfig.uuid);
+        const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
             const oldUuid = provider.config.uuid;
             // 生成新的 UUID
@@ -6302,6 +6463,9 @@ export class ProviderPoolManager {
             for (const providerStatus of providers) {
                 const config = providerStatus.config;
                 
+                // A request for B can sweep all of A's buckets. A held or
+                // archived account cannot create old-generation events here.
+                if (config.isArchived || !this.isSelectableRuntime(type, providerStatus.uuid)) continue;
                 // 检查是否有 scheduledRecoveryTime 且已到恢复时间
                 if (config.scheduledRecoveryTime && !config.isHealthy) {
                     const recoveryTime = new Date(config.scheduledRecoveryTime);
@@ -6441,7 +6605,7 @@ export class ProviderPoolManager {
             }
             
             for (const providerStatus of this.providerStatus[providerType]) {
-                const providerConfig = providerStatus.config;
+                const providerConfig = this.captureProviderConfig(providerStatus.config);
 
                 const quotaCooldown = getCodexAutomaticHealthCheckCooldown(providerType, providerConfig);
                 if (quotaCooldown) {
@@ -6473,7 +6637,7 @@ export class ProviderPoolManager {
                     if (healthResult?.skipped) continue;
                     if (healthResult === null) {
                         this._log('debug', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) skipped: Check not implemented.`);
-                        this.resetProviderCounters(providerType, providerConfig);
+                        this.markProviderHealthCheckSucceeded(providerType, providerConfig);
                         continue;
                     }
                     
@@ -6573,6 +6737,7 @@ export class ProviderPoolManager {
         
         for (const { providerType, provider, uuid, customName } of providersToCheck) {
             const providerCheckStart = Date.now();
+            const capturedCheckConfig = this.captureProviderConfig(provider.config);
             const baseProviderType = this._getBaseProviderType(providerType);
             const checkModelName = provider.config.checkModelName || 
                                 ProviderPoolManager.DEFAULT_HEALTH_CHECK_MODELS[providerType] || 
@@ -6582,7 +6747,7 @@ export class ProviderPoolManager {
 
             try {
                 // Perform health check (health check is based on providerTypes configuration, not per-provider checkHealth flag)
-                const result = await this._checkProviderHealth(providerType, provider.config);
+                const result = await this._checkProviderHealth(providerType, capturedCheckConfig);
                 const checkDuration = Date.now() - providerCheckStart;
                 if (result?.skipped) { skippedCount++; continue; }
                 
@@ -6591,19 +6756,19 @@ export class ProviderPoolManager {
                     failCount++;
                     this._log('warn', `[ScheduledHealthCheck] ${displayName} (${providerType}) FAILED: ${result.errorMessage || 'Provider is not responding correctly.'} (${checkDuration}ms)`);
                     if (!result.reused) {
-                        this.markProviderHealthCheckFailed(providerType, provider.config, result.errorMessage, result.modelName, true);
+                        this.markProviderHealthCheckFailed(providerType, capturedCheckConfig, result.errorMessage, result.modelName, true);
                     }
                 } else {
                     // Provider is healthy
                     successCount++;
                     this._log('info', `[ScheduledHealthCheck] ${displayName} (${providerType}) PASSED: model=${result.modelName || checkModelName} (${checkDuration}ms)`);
-                    if (!result.reused) this.markProviderHealthCheckSucceeded(providerType, provider.config, result.modelName);
+                    if (!result.reused) this.markProviderHealthCheckSucceeded(providerType, capturedCheckConfig, result.modelName);
                 }
             } catch (error) {
                 const checkDuration = Date.now() - providerCheckStart;
                 failCount++;
                 this._log('error', `[ScheduledHealthCheck] ${displayName} (${providerType}) EXCEPTION: ${error.message} (${checkDuration}ms)`);
-                this.markProviderHealthCheckFailed(providerType, provider.config, error.message, checkModelName, true);
+                this.markProviderHealthCheckFailed(providerType, capturedCheckConfig, error.message, checkModelName, true);
             }
         }
         
@@ -6708,6 +6873,7 @@ export class ProviderPoolManager {
      * @returns {Promise<{success: boolean, modelName: string, errorMessage: string}>} - Health check result object.
      */
     async _checkProviderHealth(providerType, providerConfig) {
+        providerConfig = this.captureProviderConfig(providerConfig);
         if (this._findProvider(providerType, providerConfig.uuid)?.config.isArchived || providerConfig.isArchived) return null;
         const current = this._findProvider(providerType, providerConfig.uuid)?.config || providerConfig;
         if (isOpenAIQuotaRecoveryPending(providerType, current)) {
@@ -6842,45 +7008,84 @@ export class ProviderPoolManager {
      * 延迟保存操作，避免频繁的文件 I/O
      * @private
      */
-    _debouncedSave(providerType, { publishStateEvent = true } = {}) {
-        if (this.stateEventSink && publishStateEvent) {
-            const snapshots = new Map();
-            for (const provider of this.providerStatus[providerType] || []) {
-                const event = createProviderStateEvent(providerType, provider.config, this.providerConfigRevision);
-                snapshots.set(provider.uuid, event);
-                this.providerStateEventTimes.set(`${providerType}/${provider.uuid}`, event.occurredAt);
-            }
-            this.pendingStateEvents.set(providerType, snapshots);
-        }
-        if (!this.persistenceEnabled) {
-            if (!this.stateEventSink) return;
-            if (this.stateEventTimer) return;
-            this.stateEventTimer = setTimeout(() => {
-                this.stateEventTimer = null;
-                const pending = [...this.pendingStateEvents.entries()];
-                this.pendingStateEvents.clear();
-                for (const [, snapshots] of pending) {
-                    for (const event of snapshots.values()) this.stateEventSink(event);
-                }
-
-            }, Math.min(this.saveDebounceTime, 1000));
-            this.stateEventTimer.unref?.();
-            return;
-        }
-        // 将待保存的 providerType 添加到集合中
-        this.pendingSaves.add(providerType);
-
-        // 固定批次窗口：持续流量不会不断推迟落盘，也不会每秒重写完整文件。
-        if (this.saveTimer) return;
-        
-        // 设置新的定时器
-        this.saveTimer = setTimeout(() => {
-            this._flushPendingSaves();
-        }, this.saveDebounceTime);
+    getProviderStateBacklog() {
+        return { pending: [...this.pendingStateEvents.values()].reduce((sum, entries) => sum + entries.size, 0),
+            pendingTypes: new Set([...this.pendingSaves, ...this.pendingPolicySaves.keys(), ...this.activeSaveTypes]).size,
+            activeWrites: this.activeSaveTypes.size,
+            failed: this.statePersistenceFailure !== null,
+            failureCode: this.statePersistenceFailure?.code || (this.statePersistenceFailure ? 'PROVIDER_STATE_WRITE_FAILED' : null),
+            redisPending: this.coordination?.getStatus?.().pendingOperations ?? 0,
+            redisFailed: (this.coordination?.getStatus?.().failedOperations ?? 0) + (this.coordination?.getStatus?.().uncertainReleases ?? 0) };
     }
 
-    async flushPendingSaves() {
-        await this._flushPendingSaves();
+    _captureRuntimeChanges(providerType) {
+        const snapshots = this.pendingStateEvents.get(providerType) || new Map();
+        for (const provider of this.providerStatus[providerType] || []) {
+            const key = `${providerType}/${provider.uuid}`;
+            if (this.unprovenRuntimeProviders.has(key)) continue;
+            const baseline = this.runtimeBaselineGenerations.get(key) === runtimeBinding(provider.config)
+                ? this.runtimeBaselines.get(key) || runtimeSnapshot(provider.config) : runtimeSnapshot(provider.config);
+            this.runtimeBaselineGenerations.set(key, runtimeBinding(provider.config));
+            const event = recordRuntimeChange(providerType, provider.config, baseline, this.runtimeSource, this.providerConfigRevision);
+            if (event) snapshots.set(provider.uuid, event);
+            this.runtimeBaselines.set(key, runtimeSnapshot(provider.config));
+        }
+        if (snapshots.size) this.pendingStateEvents.set(providerType, snapshots);
+    }
+
+    _scheduleStateDelivery() {
+        if (this.stateEventTimer || !this.stateEventSink || !this.pendingStateEvents.size) return;
+        this.stateEventTimer = setTimeout(() => {
+            this.stateEventTimer = null;
+            for (const snapshots of this.pendingStateEvents.values()) {
+                for (const event of snapshots.values()) this.stateEventSink(event);
+            }
+            // Retain cumulative contributions until a durable authority ACK arrives.
+            if (!this.persistenceEnabled) this._scheduleStateDelivery();
+        }, Math.min(this.saveDebounceTime, 1000));
+        this.stateEventTimer.unref?.();
+    }
+
+    _debouncedSave(providerType, { publishStateEvent = true } = {}) {
+        if (publishStateEvent) this._captureRuntimeChanges(providerType);
+        if (!this.persistenceEnabled) {
+            this._scheduleStateDelivery();
+            return;
+        }
+        this.pendingSaves.add(providerType);
+        if (this.saveTimer) return;
+        this.saveTimer = setTimeout(() => { this._flushPendingSaves(); }, this.saveDebounceTime);
+        this.saveTimer.unref?.();
+    }
+
+    async flushPendingSaves({ waitForAck = false, timeoutMs = 5000 } = {}) {
+        for (const type of Object.keys(this.providerStatus)) this._captureRuntimeChanges(type);
+        await this.coordination?.drainPending?.();
+        if (!this.persistenceEnabled) {
+            for (const snapshots of this.pendingStateEvents.values()) for (const event of snapshots.values()) this.stateEventSink?.(waitForAck ? { ...event, flushRequested: true } : event);
+            this._scheduleStateDelivery();
+            if (!waitForAck || !this.pendingStateEvents.size) {
+                if (this.statePersistenceFailure) throw this.statePersistenceFailure;
+                return;
+            }
+            await new Promise((resolve, reject) => {
+                const complete = () => { clearTimeout(timer); this.stateAckWaiters.delete(complete); resolve(); };
+                const timer = setTimeout(() => {
+                    this.stateAckWaiters.delete(complete);
+                    reject(Object.assign(new Error('Provider state durable acknowledgement timed out'), { code: 'PROVIDER_STATE_ACK_TIMEOUT' }));
+                }, timeoutMs);
+                this.stateAckWaiters.add(complete);
+            });
+            if (this.statePersistenceFailure) throw this.statePersistenceFailure;
+            return;
+        }
+        // Capturing final changes can create events without a debounce timer.
+        // A writer can acknowledge them only after a verified readback.
+        for (const type of this.pendingStateEvents.keys()) this.pendingSaves.add(type);
+        do { await this._flushPendingSaves({ throwOnError: true }); }
+        while (waitForAck && (this.pendingSaves.size || this.pendingPolicySaves.size));
+        if (waitForAck && this.pendingStateEvents.size) throw stateError('unacknowledged writer events at shutdown');
+        if (this.statePersistenceFailure) throw this.statePersistenceFailure;
     }
     
     /**
@@ -6888,6 +7093,7 @@ export class ProviderPoolManager {
      * @private
      */
     async _flushPendingSaves({ throwOnError = false } = {}) {
+        if (!this.persistenceEnabled) return;
         // 立即置空定时器，防止重叠调用
         if (this.saveTimer) {
             clearTimeout(this.saveTimer);
@@ -6899,9 +7105,10 @@ export class ProviderPoolManager {
         // 使用文件锁确保并发安全
         await withFileLock(filePath, async (checkValidity) => {
             // 原子化提取待保存任务并清空，防止在异步循环期间丢失新更新
-            const typesToSave = Array.from(this.pendingSaves);
+            const typesToSave = [...new Set([...this.pendingSaves, ...this.pendingPolicySaves.keys()])];
             if (typesToSave.length === 0) return;
             this.pendingSaves.clear();
+            for (const type of typesToSave) this.activeSaveTypes.add(type);
 
             try {
                 let currentPools = {};
@@ -6919,84 +7126,156 @@ export class ProviderPoolManager {
                 }
 
                 // 检查锁是否依然有效
+                this._validateRuntimePools(currentPools, { allowMissing: !this.protectedRuntime });
                 checkValidity();
 
-                // 更新所有待保存的 providerType
+                // Disk owns static policy. Only merge state of the same incarnation.
+                const durable = new Map();
+                const durablePolicies = new Map();
                 for (const providerType of typesToSave) {
-                    if (this.providerStatus[providerType]) {
-                        currentPools[providerType] = this.providerStatus[providerType].map(p => {
-                            const config = { ...p.config };
-                            if (config.lastUsed instanceof Date) {
-                                config.lastUsed = config.lastUsed.toISOString();
-                            }
-                            if (config.lastErrorTime instanceof Date) {
-                                config.lastErrorTime = config.lastErrorTime.toISOString();
-                            }
-                            if (config.lastHealthCheckTime instanceof Date) {
-                                config.lastHealthCheckTime = config.lastHealthCheckTime.toISOString();
-                            }
-                            return config;
-                        });
-                    } else {
-                        this._log('warn', `Attempted to save unknown providerType: ${providerType}`);
-                    }
+                    const live = this.providerStatus[providerType] || [];
+                    const policy = this.pendingPolicySaves.get(providerType);
+                    if (policy) durablePolicies.set(providerType, policy);
+                    if (policy) currentPools[providerType] = structuredClone(policy.providers);
+                    if (!Array.isArray(currentPools[providerType])) currentPools[providerType] = live.map(p => structuredClone(p.config));
+                    currentPools[providerType] = currentPools[providerType].map(config => {
+                        const provider = live.find(p => p.uuid === config.uuid);
+                        if (provider && (!config._runtimeState || runtimeBinding(config) === runtimeBinding(provider.config))) {
+                            Object.assign(config, runtimeSnapshot(provider.config));
+                            config._runtimeState = structuredClone(provider.config._runtimeState);
+                        }
+                        return config;
+                    });
+                    durable.set(providerType, structuredClone(currentPools[providerType]));
                 }
-
-                // 一次性写入文件（使用原子化写入）
+                checkValidity();
+                this._validateRuntimePools(currentPools);
                 await atomicWriteFile(filePath, JSON.stringify(currentPools, null, 2), { encoding: 'utf8', mode: 0o600 });
-
-                if (this.stateEventSink) {
-                    for (const providerType of typesToSave) {
-                        const snapshots = this.pendingStateEvents.get(providerType);
-                        if (!snapshots) continue;
-                        for (const event of snapshots.values()) this.stateEventSink(event);
-                        this.pendingStateEvents.delete(providerType);
+                const readback = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
+                this._validateRuntimePools(readback);
+                if (JSON.stringify(readback) !== JSON.stringify(currentPools)) throw stateError('durable readback mismatch');
+                for (const [type, policy] of durablePolicies) {
+                    if (this.pendingPolicySaves.get(type) === policy) this.pendingPolicySaves.delete(type);
+                }
+                // ACK exactly the persisted snapshot, never newer changes made during await.
+                if (this.stateEventSink) for (const [providerType, providers] of durable) {
+                    for (const config of providers) this.stateEventSink({ type: 'provider_state', authority: true,
+                        providerType, uuid: config.uuid, configRevision: this.providerConfigRevision,
+                        generation: runtimeBinding(config), state: runtimeSnapshot(config), metadata: config._runtimeState });
+                }
+                for (const [providerType, providers] of durable) {
+                    const pending = this.pendingStateEvents.get(providerType);
+                    for (const config of providers) {
+                        const event = pending?.get(config.uuid);
+                        if (event && config._runtimeState?.sources?.[event.source]?.seq >= event.sequence) pending.delete(config.uuid);
                     }
+                    if (pending && !pending.size) this.pendingStateEvents.delete(providerType);
                 }
 
                 this._log('info', `configs/provider_pools.json updated successfully for types: ${typesToSave.join(', ')}`);
             } catch (error) {
+                this.statePersistenceFailure ||= error;
                 this._log('error', `Failed to write provider_pools.json: ${error.message}`);
                 for (const type of typesToSave) this.pendingSaves.add(type);
                 if (throwOnError) {
                     throw error;
                 }
+            } finally {
+                for (const type of typesToSave) this.activeSaveTypes.delete(type);
             }
         });
     }
 
     applyRemoteProviderState(event) {
-        const stateKey = `${event?.providerType}/${event?.uuid}`;
-        const beforeQuota = isAntigravityProviderType(event?.providerType)
-            ? JSON.stringify(this._findProvider(event.providerType, event.uuid)?.config.antigravityQuotaHealth) : null;
-        const applied = applyProviderStateEvent(this.providerPools, event, {
-            revision: this.providerConfigRevision,
-            stateEventAt: this.providerStateEventTimes.get(stateKey) || null
-        });
-        if (!applied && Number(event?.configRevision || 0) < this.providerConfigRevision) {
-            this._log('warn', `Ignored stale provider state for ${event?.providerType}/${event?.uuid}: event revision ${event?.configRevision || 0}, current ${this.providerConfigRevision}`);
-            return false;
-        }
-        if (!applied) return false;
-        this.providerStateEventTimes.set(stateKey, event.occurredAt);
         const provider = this._findProvider(event?.providerType, event?.uuid);
-        if (provider) {
-            applyProviderStateEvent({ [event.providerType]: [provider.config] }, event, { revision: this.providerConfigRevision });
-            if (beforeQuota !== null && beforeQuota !== JSON.stringify(provider.config.antigravityQuotaHealth)) {
-                this.invalidateAntigravityAvailability();
-                this._notifyGeminiElasticWaiters(event.providerType);
+        if (!provider) return false;
+        const config = provider.config;
+        let applied;
+        if (event.authority) {
+            if (this.persistenceEnabled || event.configRevision > this.providerConfigRevision || event.generation !== runtimeBinding(config)) return false;
+            try {
+                validateRuntimeMetadata(event.metadata);
+                validateProviderRuntime({ ...event.state, uuid: event.uuid, _runtimeState: event.metadata });
+                if (event.metadata.generation !== event.generation || !Number.isSafeInteger(event.configRevision) || event.configRevision < 0) return false;
+                const own = this.pendingStateEvents.get(event.providerType)?.get(event.uuid);
+                const acknowledged = event.metadata.sources[own?.source];
+                if (own && acknowledged?.seq >= own.sequence && acknowledged.usage < own.contribution) return false;
+                const local = config._runtimeState.sources[own?.source];
+                if (own && acknowledged && (!local || acknowledged.seq > local.seq || acknowledged.usage > local.usage)) return false;
+            } catch { return false; }
+            mergeRuntimeSnapshot(config, { ...event.state, _runtimeState: event.metadata });
+            const pending = this.pendingStateEvents.get(event.providerType);
+            const own = pending?.get(event.uuid);
+            if (own && event.metadata?.sources?.[own.source]?.seq >= own.sequence
+                && event.metadata.sources[own.source].usage >= own.contribution) pending.delete(event.uuid);
+            if (pending && !pending.size) this.pendingStateEvents.delete(event.providerType);
+            if (!this.pendingStateEvents.size) for (const done of this.stateAckWaiters) done();
+            applied = true;
+        } else {
+            if (!this.persistenceEnabled) return false;
+            try { validateRuntimeEvent(event); } catch (error) {
+                if (event.generation === runtimeBinding(config)) {
+                    this.unprovenRuntimeProviders.add(`${event.providerType}/${event.uuid}`);
+                    this.statePersistenceFailure ||= error;
+                }
+                return false;
             }
-            if (isAntigravityProviderType(event.providerType) && event.state?.needsRefresh === false) {
-                invalidateServiceAdapter(event.providerType, event.uuid);
+            applied = mergeRuntimeEvent(config, event, this.providerConfigRevision);
+            // Duplicate deliveries still need an ACK after control restart or lost IPC.
+            if (applied || (event.generation === runtimeBinding(config) && config._runtimeState.sources?.[event.source]?.seq >= event.sequence)) {
+                this._debouncedSave(event.providerType, { publishStateEvent: false });
+                if (event.flushRequested) void this._flushPendingSaves({ throwOnError: true })
+                    .catch(error => this._log('error', `Provider state final flush failed: ${error.message}`));
             }
         }
-        if (applied && this.persistenceEnabled) this._debouncedSave(event.providerType, { publishStateEvent: false });
-        return applied || Boolean(provider);
+        if (applied) {
+            this.runtimeBaselines.set(`${event.providerType}/${event.uuid}`, runtimeSnapshot(config));
+            const pool = this.providerPools[event.providerType]?.find(p => p.uuid === event.uuid);
+            if (pool && pool !== config) Object.assign(pool, runtimeSnapshot(config), { _runtimeState: structuredClone(config._runtimeState) });
+            this.invalidateAntigravityAvailability();
+            this._notifyGeminiElasticWaiters(event.providerType);
+        }
+        return Boolean(applied);
     }
 
     applyProviderConfigSync(event) {
-        const result = applyProviderConfigEvent(this.providerPools, event, { revision: this.providerConfigRevision });
+        this._validateRuntimePools({ [event.providerType]: event.providers });
+        // A worker must never silently drop an old contribution on a
+        // generation boundary. Normal transition preflight drains or refuses it.
+        if (this.protectedRuntime && !this.persistenceEnabled && event.revision >= this.providerConfigRevision) {
+            const next = new Map(event.providers.map(config => [config.uuid, config]));
+            const pending = this.pendingStateEvents.get(event.providerType);
+            if (pending && [...pending].some(([uuid, state]) => runtimeBinding(next.get(uuid)) !== state.generation)) {
+                // The whole type update will be rejected. Keep the old pending
+                // events for diagnosis and fence every affected old identity
+                // before the transition releases the temporary hold.
+                for (const row of this.providerStatus[event.providerType] || []) {
+                    const replacement = next.get(row.uuid);
+                    if (runtimeBinding(replacement) !== runtimeBinding(row.config)
+                        || replacement?.isArchived || replacement?.isDisabled || event.changedUuids?.includes(row.uuid)) {
+                        this.unprovenRuntimeProviders.add(event.providerType + '/' + row.uuid);
+                    }
+                }
+                this.statePersistenceFailure ||= stateError('unconfirmed provider generation transition');
+                return { applied: false, revision: this.providerConfigRevision, changedUuids: [] };
+            }
+        }
+        const previousConfigs = new Map((this.providerStatus[event.providerType] || []).map(item => [item.uuid, item.config]));
+        const nextEvent = structuredClone(event);
+        if (!this.persistenceEnabled) for (const config of nextEvent.providers || []) {
+            const local = this._findProvider(event.providerType, config.uuid)?.config;
+            if (local) mergeRuntimeSnapshot(config, local);
+        }
+        const result = applyProviderConfigEvent(this.providerPools, nextEvent, { revision: this.providerConfigRevision });
         if (!result.applied) return result;
+        for (const provider of event.providers) if (provider._runtimeState?.generation) this.unprovenRuntimeProviders.delete(`${event.providerType}/${provider.uuid}`);
+        this.providerPools[event.providerType] = this.providerPools[event.providerType].map(next => {
+            const previous = previousConfigs.get(next.uuid);
+            if (!previous || runtimeBinding(previous) !== runtimeBinding(next)) return next;
+            for (const field of Object.keys(previous)) if (!Object.hasOwn(next, field)) delete previous[field];
+            Object.assign(previous, next);
+            return previous;
+        });
         // Queued work may still hold the old config object. Mark it before rebuilding.
         for (const provider of this.providerStatus[event.providerType] || []) {
             const next = event.providers.find(item => item.uuid === provider.uuid);
@@ -7006,17 +7285,176 @@ export class ProviderPoolManager {
         this.invalidateAntigravityAvailability();
         this.providerConfigRevision = result.revision;
         this.initializeProviderStatus(true);
+        for (const [type, snapshots] of this.pendingStateEvents) {
+            for (const [uuid, pending] of snapshots) {
+                if (runtimeBinding(this._findProvider(type, uuid)?.config) !== pending.generation) snapshots.delete(uuid);
+            }
+            if (!snapshots.size) this.pendingStateEvents.delete(type);
+        }
         return result;
     }
 
+    async bootstrapRuntimeState() {
+        if (!this.persistenceEnabled || !this.runtimeBootstrapTypes.size) return;
+        if (this.protectedRuntime) throw stateError('trusted release adoption record required before bootstrap');
+        const filePath = this.globalConfig.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
+        await withFileLock(filePath, async checkValidity => {
+            let pools;
+            try { pools = JSON.parse(await fs.promises.readFile(filePath, 'utf8')); }
+            catch (error) { if (error.code !== 'ENOENT') throw error; pools = structuredClone(this.providerPools); }
+            let revision = this.providerConfigRevision;
+            const events = [];
+            for (const type of this.runtimeBootstrapTypes) {
+                if (!Array.isArray(pools[type])) continue;
+                const providers = pools[type].map(config => {
+                    const live = this._findProvider(type, config.uuid)?.config;
+                    if (!config._runtimeState && live) config._runtimeState = structuredClone(live._runtimeState);
+                    ensureRuntimeState(type, config);
+                    restoreRuntimeCounter(config);
+                    return config;
+                });
+                revision++;
+                for (const config of providers) config._runtimeState.policyRevision = revision;
+                events.push(createProviderConfigEvent(type, providers, { revision, action: 'runtime_bootstrap' }));
+            }
+            checkValidity();
+            validateRuntimePools(pools);
+            await atomicWriteFile(filePath, JSON.stringify(pools, null, 2), { encoding: 'utf8', mode: 0o600 });
+            const readback = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
+            validateRuntimePools(readback);
+            if (JSON.stringify(readback) !== JSON.stringify(pools)) throw stateError('bootstrap readback');
+            for (const event of events) {
+                this.applyProviderConfigSync(event);
+                this.configEventSink?.(event);
+            }
+            this.runtimeBootstrapTypes.clear();
+        });
+    }
+
+    _validateRuntimePools(pools, options) {
+        return this.protectedRuntime ? validateProtectedProviderPools(pools) : validateRuntimePools(pools, options);
+    }
+
+    _assertProtectedPolicyChange(pools, options = {}) {
+        if (!this.protectedRuntime) return;
+        if (!this.persistenceEnabled) throw stateError('configuration writer must be control');
+        const added = /^(add|auto_link|quick_link|quick_link_batch)$/.test(options.action);
+        const removed = /^(delete|delete_unhealthy)$/.test(options.action);
+        validateRuntimePools(pools, { allowMissing: added });
+        for (const [type, entries] of Object.entries(pools)) {
+            const current = this.providerPools[type] || [];
+            if (!removed && current.some(p => !entries.some(row => row.uuid === p.uuid))) {
+                throw stateError('unapproved provider removal or UUID rotation');
+            }
+            if (removed && current.some(p => !entries.some(row => row.uuid === p.uuid)
+                && ((options.providerType && type !== options.providerType)
+                    || !options.changedUuids?.includes(p.uuid)
+                    || (this.coordination?.instance && !providerHeld(this, type, p.uuid))))) {
+                throw stateError('provider removal needs explicit quiescent targets');
+            }
+            for (const proposed of entries) {
+                const previous = current.find(config => config.uuid === proposed.uuid);
+                if (!previous) {
+                    if (!added || options.providerType && options.providerType !== type) throw stateError('unapproved provider addition');
+                    continue;
+                }
+                const prepared = this.preparedProviderConfigs?.get(proposed);
+                if (prepared && prepared.generation !== runtimeBinding(previous)) throw stateError('concurrent identity change');
+                if (!prepared && runtimeBinding(proposed) !== runtimeBinding(previous)) throw stateError('stale management input');
+                if (prepared) continue;
+                const changing = options.providerType === type
+                    && (!options.changedUuids || options.changedUuids.includes(proposed.uuid));
+                if (this.coordination?.instance && (Boolean(previous.isArchived) !== Boolean(proposed.isArchived)
+                    || credentialChanged(previous,proposed) || changing && ['reauthorize', 'reset_health'].includes(options.action))
+                    && !providerHeld(this,type,proposed.uuid)) throw stateError('provider transition not acknowledged');
+                if (Boolean(previous.isArchived) !== Boolean(proposed.isArchived)
+                    && (!changing || !['archive','restore'].includes(options.action))) throw stateError('unproved archive change');
+                if (credentialChanged(previous, proposed)) {
+                    if (!changing || options.action !== 'reauthorize') throw stateError('credential replacement requires reauthorization');
+                    // Never erase an existing restriction for an ambiguous subject.
+                    if (type === 'openai-codex-oauth' && (!previous.codexAccountKey || !proposed.codexAccountKey)) {
+                        throw stateError('unverified account identity');
+                    }
+                }
+            }
+        }
+    }
+
+    mergeProviderPoolsForWrite(pools, options = {}) {
+        // Here the caller replaces the entire file. A last-row deletion can
+        // omit its type on disk. Check it before any write, just like a row.
+        if (this.protectedRuntime) {
+            for (const [type, rows] of Object.entries(this.providerPools)) {
+                if (!rows.length || Object.hasOwn(pools, type)) continue;
+                if (type !== options.providerType || !['delete', 'delete_unhealthy'].includes(options.action)
+                    || rows.some(row => !options.changedUuids?.includes(row.uuid))) {
+                    throw stateError('missing provider type on full-file save');
+                }
+                this._assertProtectedPolicyChange({ [type]: [] }, options);
+            }
+        }
+        this._assertProtectedPolicyChange(pools, options);
+        if (process.env.RUNTIME_WORKER_ROLE === 'execution') throw Object.assign(new Error('Provider configuration has a control-worker-only writer'), {
+            code: 'CONTROL_WORKER_REQUIRED', status: 403
+        });
+        this.preparedProviderConfigs ||= new WeakMap();
+        for (const [type, entries] of Object.entries(pools)) {
+            this._captureRuntimeChanges(type);
+            pools[type] = entries.map(proposed => {
+                const current = this._findProvider(type, proposed.uuid)?.config;
+                const config = mergeProviderPolicy(type, current, proposed,
+                    { ...options, changed: options.providerType === type && (!options.changedUuids || options.changedUuids.includes(proposed.uuid)),
+                        revision: !options.runtimeOnly && (options.providerType === type || !current)
+                            ? this.providerConfigRevision + 1 : current?._runtimeState?.policyRevision || 0 });
+                this.preparedProviderConfigs.set(config, { generation: runtimeBinding(current), action: options.action });
+                return config;
+            });
+        }
+        if (this.protectedRuntime) validateProtectedProviderPools(pools);
+        return pools;
+    }
+
     publishProviderConfig(providerType, providers, options = {}) {
+        this._assertProtectedPolicyChange({ [providerType]: providers }, options);
         if (process.env.RUNTIME_WORKER_ROLE === 'execution') throw Object.assign(new Error('Provider configuration has a control-worker-only writer'), {
             code: 'CONTROL_WORKER_REQUIRED', status: 403
         });
         const revision = this.providerConfigRevision + 1;
-        const event = createProviderConfigEvent(providerType, providers, { ...options, revision });
+        this._captureRuntimeChanges(providerType);
+        const changed = new Set(options.changedUuids || providers.map(p => p.uuid));
+        const canonical = providers.map(proposed => {
+            const current = this._findProvider(providerType, proposed.uuid)?.config;
+            if (this.preparedProviderConfigs?.has(proposed)) {
+                const proof = this.preparedProviderConfigs.get(proposed);
+                this.preparedProviderConfigs.delete(proposed);
+                const next = structuredClone(proposed);
+                if (runtimeBinding(next) === runtimeBinding(current)) {
+                    Object.assign(next, runtimeSnapshot(current), { _runtimeState: structuredClone(current._runtimeState) });
+                } else if (current && proof.generation === runtimeBinding(current) && !/reset/i.test(proof.action || '')) {
+                    // A completed old request received during the file write remains
+                    // consumed even when the new policy starts a different generation.
+                    next.usageCount = current.usageCount;
+                    next._runtimeState.usageBase = Number(current.usageCount || 0);
+                    if (runtimeStateScope(next) === runtimeStateScope(current)) {
+                        // A policy write that crosses an event must retain its
+                        // just-observed failure as well as the usage count.
+                        Object.assign(next,runtimeSnapshot(current));
+                        delete next._runtimeState.healthCausal;
+                        ensureHealthCausality(next);
+                    }
+                }
+                next._runtimeState.policyRevision = revision;
+                return next;
+            }
+            return mergeProviderPolicy(providerType, current, proposed, { ...options, revision, changed: changed.has(proposed.uuid) });
+        });
+        const event = createProviderConfigEvent(providerType, canonical, { ...options, revision });
         const result = this.applyProviderConfigSync(event);
-        if (result.applied) this.configEventSink?.(event);
+        if (result.applied) {
+            this.pendingPolicySaves.set(providerType, { revision, providers: structuredClone(canonical) });
+            this.configEventSink?.(event);
+            this._debouncedSave(providerType, { publishStateEvent: false });
+        }
         return { ...result, event };
     }
 
@@ -7034,6 +7472,8 @@ export class ProviderPoolManager {
     async reconcileProviderIdentity(providerType, uuid, observedIdentity = {}, options = {}) {
         const provider = this._findProvider(providerType, uuid);
         if (!provider) return { status: 'missing-provider' };
+        const expectedGeneration = options.generation || requestContext.get('providerRuntimeBindings')?.get(`${providerType}/${uuid}`);
+        if ((options.requireGeneration && !expectedGeneration) || (expectedGeneration && expectedGeneration !== runtimeBinding(provider.config))) return { status: 'stale-identity' };
 
         const observed = {
             codexAccountKey: String(observedIdentity.codexAccountKey || ''),
@@ -7067,7 +7507,8 @@ export class ProviderPoolManager {
                 type: 'provider_identity_discovered',
                 providerType,
                 providerUuid: uuid,
-                identity: observed
+                identity: observed,
+                generation: runtimeBinding(provider.config)
             });
             return { status: 'discovered' };
         }
@@ -7078,6 +7519,7 @@ export class ProviderPoolManager {
             action: 'codex_identity',
             changedUuids: [uuid]
         });
+        if (result.applied) await this._flushPendingSaves({ throwOnError: true });
         return { status: result.applied ? 'updated' : 'unchanged', revision: result.revision };
     }
 

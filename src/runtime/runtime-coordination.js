@@ -21,6 +21,8 @@ export function createRuntimeCoordination({ env = process.env } = {}) {
         epoch: env.RUNTIME_DEPLOYMENT_EPOCH || 'default',
         workerId: env.RUNTIME_WORKER_ID || `execution-${process.pid}`,
         leaseTtlMs: Number(env.RUNTIME_LEASE_TTL_MS || 120000),
-        expectedWorkers: role === 'execution' ? Number(env.RUNTIME_EXECUTION_WORKERS || 1) : 1
+        expectedWorkers: env.RUNTIME_WORKER_INSTANCE ? Number(env.RUNTIME_EXECUTION_WORKERS || 1) + 1 : role === 'execution' ? Number(env.RUNTIME_EXECUTION_WORKERS || 1) : 1,
+        instance: env.RUNTIME_WORKER_INSTANCE || '',
+        fleetId: env.RUNTIME_FLEET_ID || ''
     });
 }

@@ -388,3 +388,132 @@ test('plain JSON fixed-error enum cannot forge the trusted bridge marker',async(
  await bridge.handle('onRequestCompleted',{requestId:'fixture-forged',errorClass:'specific-audit-error',response:{httpStatus:200,errorClass:'official_direct_no_output_failure',_officialDirectNoOutputFailure:true}});
  expect(events[0].args[0].response.errorClass).toBeUndefined();expect(events[0].args[0].errorClass).toBe('specific-audit-error');
 });
+
+test.each([false, true].flatMap(stream => ['500', 'empty', 'text'].map(mode => [stream, mode])))(
+ 'dynamic official mixed projection stream=%s mode=%s keeps output billing and releases zero-output failure', async (stream, mode) => {
+  const {RuntimeHookBridge} = await import('../src/runtime/runtime-hook-bridge.js');
+  const events = [], id = 'maki_synthetic_test';
+  const plugin = (await import('../src/plugins/api-potluck/index.js')).default;
+  process.env.RUNTIME_WORKER_ROLE = 'execution';
+  const applied = plugin.applyKeyConfigSync({epoch:'mixed-coordinator-'+fixtureVersion, revision:1,
+    records:[{keyId:id,name:'synthetic',enabled:true,routingMode:'pool',dailyLimit:10,monthlyUsdLimit:0,schedulingWeight:1}]});
+  expect(applied.applied).toBe(true);
+  const bridge = new RuntimeHookBridge({durableTransport:{publish:async event => {events.push(event);return {acknowledged:true};}}});
+  config.MODEL_PROVIDER = 'openai-codex-oauth'; config.GPT_MIXED_ROUTING_ENABLED = true;
+  manager.coordination = {
+    acquire:async candidates => ({...candidates[0],leaseId:'synthetic-mixed-lease'}), release:async()=>true,
+    getMixedResponseBinding:async()=>null,setMixedResponseBinding:async()=>{},getOpenAIQuotaState:async()=>null
+  };
+  replyStatus = 500; if(mode !== '500') mockProgress = mode;
+  // The raw model directory succeeds independently of the generation failure.
+  const transport = axios.defaults.adapter;
+  axios.defaults.adapter = async request => {
+    if (String(request.method).toLowerCase() !== 'get') return transport(request);
+    const generationStatus = replyStatus; replyStatus = 200;
+    try { return await transport(request); } finally { replyStatus = generationStatus; }
+  };
+  await send('openai-codex-oauth','/v1/responses','gpt-6.3-astra',stream);
+  for(let n=0;n<100 && !mockHooks.find(hook=>hook.name==='onRequestCompleted');n++) await new Promise(resolve=>setTimeout(resolve,2));
+  for(const hook of mockHooks) await bridge.handle(hook.name,hook.data);
+  const actions = []; let settled = false;
+  manager.coordination = {settlePotluckDailyQuota:async()=>{actions.push('settle');settled=true;return {status:'settled'};},
+    releasePotluckDailyQuota:async()=>{actions.push('release');return {status:settled?'already-settled':'released'};}};
+  process.env.RUNTIME_WORKER_ROLE='control';process.env.USAGE_PROJECTION_ENABLED='true';await plugin.init({});
+  const projection=plugin.usageProjection, prepared=await projection.prepare(events,{});
+  try {
+    const draft=projection.buildDraft(events,prepared), key=draft.keys.get(id).key;
+    const completed=events.find(event=>event.hookName==='onRequestCompleted').args[0];
+    expect(completed.requestAttempts.length).toBeGreaterThanOrEqual(1);
+    // A supplemental paid grant is single-use even on 500 before output.
+    expect(wire.filter(request=>request.body)).toHaveLength(1);
+    expect(completed.requestAttempts.filter(attempt => attempt.status !== 'not_sent')).toHaveLength(1);
+    if(mode==='text') {
+      expect(events.some(event=>event.hookName==='onContentGenerated')).toBe(true);expect(actions[0]).toBe('settle');expect(key.todayUsage).toBe(1);
+    } else {
+      expect(events.map(event=>event.hookName)).toEqual(['onRequestCompleted']);expect(actions).toEqual(['release']);expect(key.todayUsage).toBe(0);
+      expect(completed.response.errorClass).toBe('official_direct_no_output_failure');
+    }
+  } finally {projection.finish(prepared);manager.coordination=null;process.env.USAGE_PROJECTION_ENABLED='false';}
+ });
+
+test('a newly catalog-qualified base GPT model with explicit priority uses the shared speed price in usage and audit', async () => {
+ const {buildRequestAuditEvent}=await import('../src/plugins/request-audit/audit-event.js');
+ const {RuntimeHookBridge}=await import('../src/runtime/runtime-hook-bridge.js');
+ const {estimateUsageCost}=await import('../src/plugins/api-potluck/cost-estimator.js');
+ const plugin=(await import('../src/plugins/api-potluck/index.js')).default;
+ const id='maki_synthetic_test',events=[];
+ process.env.RUNTIME_WORKER_ROLE='execution';
+ const applied=plugin.applyKeyConfigSync({epoch:'catalog-priority-'+fixtureVersion,revision:1,
+  records:[{keyId:id,name:'synthetic',enabled:true,routingMode:'pool',dailyLimit:10,monthlyUsdLimit:0,schedulingWeight:1}]});
+ expect(applied.applied).toBe(true);
+ const bridge=new RuntimeHookBridge({durableTransport:{publish:async event=>{events.push(event);return {acknowledged:true};}}});
+ config.MODEL_PROVIDER='openai-codex-oauth';config.GPT_MIXED_ROUTING_ENABLED=true;
+ catalogReply=['gpt-6.1-sol'];replyTier='priority';
+ manager.coordination={acquire:async candidates=>({...candidates[0],leaseId:'synthetic-priority-lease'}),release:async()=>true,
+  getMixedResponseBinding:async()=>null,setMixedResponseBinding:async()=>{},getOpenAIQuotaState:async()=>null};
+ const response=await send('openai-codex-oauth','/v1/responses','gpt-6.1-sol',false,{}, {service_tier:'priority'});
+ expect(response.status).toBe(200);
+ const generated=mockHooks.find(hook=>hook.name==='onContentGenerated')?.data;
+ expect(generated).toMatchObject({usagePricingModel:'gpt-6.1-sol-fast'});
+ const completed=mockHooks.find(hook=>hook.name==='onRequestCompleted')?.data;
+ const audit=buildRequestAuditEvent({...generated,requestAttempts:completed.requestAttempts});
+ expect(audit.request.billingModel).toBe('gpt-6.1-sol-fast');expect(audit.cost.priceMultiplier).toBe(2);
+ expect(wire.find(request=>request.body)?.body).toMatchObject({model:'gpt-6.1-sol',service_tier:'priority'});
+ for (const h of mockHooks) await bridge.handle(h.name,h.data);
+ const generatedEvent=events.find(x=>x.hookName==='onContentGenerated').args[0];
+ expect(generatedEvent._modelRouting?.gptMixed?.selectedProviderType).toBe('openaiResponses-custom');
+ manager.coordination={settlePotluckDailyQuota:async()=>({status:'settled'}),releasePotluckDailyQuota:async()=>({status:'already-settled'})};
+ process.env.RUNTIME_WORKER_ROLE='control';process.env.USAGE_PROJECTION_ENABLED='true';
+ await plugin.init({});
+ const projection=plugin.usageProjection,prepared=await projection.prepare(events,{});
+ try{
+  const draft=projection.buildDraft(events,prepared),key=draft.keys.get(id).key;
+  expect(key.todayUsage).toBe(1);
+  expect(key.totalModels['gpt-6.1-sol-fast']).toBeDefined();
+  expect(key.totalModels['gpt-6.1-sol']).toBeUndefined();
+  const usage=key.totalModels['gpt-6.1-sol-fast'];
+  expect(usage.totalTokens).toBe(7);
+  expect(estimateUsageCost(usage,'gpt-6.1-sol-fast').usd).toBeCloseTo(2*estimateUsageCost(usage,'gpt-6.1-sol').usd,10);
+ } finally {projection.finish(prepared);manager.coordination=null;process.env.USAGE_PROJECTION_ENABLED='false';}
+});
+
+test('catalog-qualified Fast with default response uses base price in audit and actual Potluck draft', async () => {
+ const {buildRequestAuditEvent}=await import('../src/plugins/request-audit/audit-event.js');
+ const {RuntimeHookBridge}=await import('../src/runtime/runtime-hook-bridge.js');
+ const {estimateUsageCost}=await import('../src/plugins/api-potluck/cost-estimator.js');
+ const plugin=(await import('../src/plugins/api-potluck/index.js')).default;
+ const id='maki_synthetic_test',events=[];
+ process.env.RUNTIME_WORKER_ROLE='execution';
+ const applied=plugin.applyKeyConfigSync({epoch:'catalog-priority-'+fixtureVersion,revision:1,
+  records:[{keyId:id,name:'synthetic',enabled:true,routingMode:'pool',dailyLimit:10,monthlyUsdLimit:0,schedulingWeight:1}]});
+ expect(applied.applied).toBe(true);
+ const bridge=new RuntimeHookBridge({durableTransport:{publish:async event=>{events.push(event);return {acknowledged:true};}}});
+ config.MODEL_PROVIDER='openai-codex-oauth';config.GPT_MIXED_ROUTING_ENABLED=true;
+ catalogReply=['gpt-6.1-sol'];replyTier='default';
+ manager.coordination={acquire:async candidates=>({...candidates[0],leaseId:'synthetic-priority-lease'}),release:async()=>true,
+  getMixedResponseBinding:async()=>null,setMixedResponseBinding:async()=>{},getOpenAIQuotaState:async()=>null};
+ const response=await send('openai-codex-oauth','/v1/responses','gpt-6.1-sol-fast',false,{}, {});
+ expect(response.status).toBe(200);
+ const generated=mockHooks.find(hook=>hook.name==='onContentGenerated')?.data;
+ expect(generated).toMatchObject({usagePricingModel:'gpt-6.1-sol'});
+ const completed=mockHooks.find(hook=>hook.name==='onRequestCompleted')?.data;
+ const audit=buildRequestAuditEvent({...generated,requestAttempts:completed.requestAttempts});
+ expect(audit.request.billingModel).toBe('gpt-6.1-sol');expect(audit.cost.priceMultiplier).toBe(1);
+ expect(wire.find(request=>request.body)?.body).toMatchObject({model:'gpt-6.1-sol',service_tier:'priority'});
+ for (const h of mockHooks) await bridge.handle(h.name,h.data);
+ const generatedEvent=events.find(x=>x.hookName==='onContentGenerated').args[0];
+ expect(generatedEvent._modelRouting?.gptMixed?.selectedProviderType).toBe('openaiResponses-custom');
+ manager.coordination={settlePotluckDailyQuota:async()=>({status:'settled'}),releasePotluckDailyQuota:async()=>({status:'already-settled'})};
+ process.env.RUNTIME_WORKER_ROLE='control';process.env.USAGE_PROJECTION_ENABLED='true';
+ await plugin.init({});
+ const projection=plugin.usageProjection,prepared=await projection.prepare(events,{});
+ try{
+  const draft=projection.buildDraft(events,prepared),key=draft.keys.get(id).key;
+  expect(key.todayUsage).toBe(1);
+  expect(key.totalModels['gpt-6.1-sol']).toBeDefined();
+  expect(key.totalModels['gpt-6.1-sol-fast']).toBeUndefined();
+  const usage=key.totalModels['gpt-6.1-sol'];
+  expect(usage.totalTokens).toBe(7);
+  expect(estimateUsageCost(usage,'gpt-6.1-sol-fast').usd).toBeCloseTo(2*estimateUsageCost(usage,'gpt-6.1-sol').usd,10);
+ } finally {projection.finish(prepared);manager.coordination=null;process.env.USAGE_PROJECTION_ENABLED='false';}
+});

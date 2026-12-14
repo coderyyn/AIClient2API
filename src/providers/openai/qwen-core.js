@@ -407,7 +407,7 @@ export class QwenApiService {
             if (forceRefresh || (credentials && credentials.access_token)) {
                 const poolManager = getProviderPoolManager();
                 if (poolManager && this.uuid) {
-                    poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.QWEN_API, this.uuid);
+                    poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.QWEN_API, this.uuid, this.config);
                 }
             }
         } catch (error) {
@@ -460,7 +460,7 @@ export class QwenApiService {
                 // 认证成功，重置状态
                 const poolManager = getProviderPoolManager();
                 if (poolManager && this.uuid) {
-                    poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.QWEN_API, this.uuid);
+                    poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.QWEN_API, this.uuid, this.config);
                 }
             }
         }

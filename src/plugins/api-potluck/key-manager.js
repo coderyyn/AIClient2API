@@ -353,6 +353,12 @@ function publishKeyConfigSync(reason, targetVersion, records) {
     }
 }
 
+export function publishInitialKeyConfig() {
+    if (process.env.RUNTIME_WORKER_ROLE !== 'control' || !keyStoreSyncPublisher || keyConfigSyncRevision !== 0) return;
+    ensureLoaded();
+    if (keyConfigSyncRevision === 0) publishKeyConfigSync('initial-worker-snapshot', mutationVersion, keyConfigRecordsFromKeys(keyStore.keys));
+}
+
 function publishPendingKeyConfigIfReady() {
     if (!pendingKeyConfigSync) return;
     if (lastPersistedKeyConfigSnapshot.version < pendingKeyConfigSync.targetVersion) return;

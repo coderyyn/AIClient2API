@@ -7,7 +7,7 @@ import { OpenAIResponsesApiService } from '../src/providers/openai/openai-respon
 
 jest.mock('axios', () => ({ create: jest.fn() }));
 jest.mock('../src/services/gpt-mixed-routing.js', () => ({
-    validateMixedSend: jest.fn(), hasMixedNativeAttempts: () => false, MIXED_KEY: 'openaiResponses-custom'
+    validateMixedSend: jest.fn(), validateMixedNativeSend: jest.fn(), hasMixedNativeAttempts: () => false, MIXED_KEY: 'openaiResponses-custom'
 }));
 jest.mock('../src/utils/proxy-utils.js', () => ({ configureTLSSidecar: config => config }));
 

@@ -1,3 +1,8 @@
+import { isCurrentOpenAIQuotaTrial } from './openai-quota-recovery.js';
+import { bindCapturedRequestGuard } from '../utils/request-io-capture.js';
+import { catalogTextOnly, assertCatalogDeadline, prepareMixedCatalogCandidates, allowsMixedCatalogModel, mixedCatalogSelection, validateMixedCatalogSend } from './gpt-mixed-catalog.js';
+import { officialRoutingAuthorization, officialCredentialFingerprint, effectiveOfficialConfig, officialModelDenied, officialOpenAIConfig, captureMixedOfficialOutput } from './openai-official-direct.js';
+import { runtimeBinding } from '../runtime/provider-runtime-state.js';
 import { codexGroupLimits } from '../providers/openai/codex-group-limits.js';
 import { createHash } from 'node:crypto';
 import { resolveCodexAffinityKey } from './codex-affinity.js';
@@ -28,10 +33,12 @@ export function isLunaModel(model) {
     return /-luna(?:-(?:fast|ultrafast))?$/.test(normalizeMixedModel(model));
 }
 
-export function mixedCandidateRejection(type, provider, model) {
+export function mixedCandidateRejection(type, provider, model, options = {}) {
     if (!provider || provider.isDisabled || provider.isArchived) return 'DISABLED';
     if (provider.isHealthy === false || provider.needsRefresh) return 'UNHEALTHY';
     if (Date.parse(provider.scheduledRecoveryTime) > Date.now()) return 'COOLDOWN';
+    const original = options.originalModel || model;
+    if (provider.notSupportedModels?.some(id => [original, baseModel(original), model, baseModel(model)].includes(id))) return 'MODEL_UNSUPPORTED';
     if (type === MIXED_CODEX) {
         if (codex63ConfigRejection(model, provider)) return 'CODEX_CLIENT_VERSION_UNSUPPORTED';
         if (!isLunaModel(model) && provider.codexAllowNonLuna === false) return 'LUNA_ONLY';
@@ -41,6 +48,9 @@ export function mixedCandidateRejection(type, provider, model) {
             (isGpt63Model(model) && provider.notSupportedModels?.includes(baseModel(model)))) return 'MODEL_UNSUPPORTED';
         if (baseModel(resolveCodexOutboundModel(isGpt63Model(model) ? baseModel(model) : model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
     } else if (type === MIXED_KEY) {
+        if (officialModelDenied(provider, model)) return 'MODEL_UNSUPPORTED';
+        if (allowsMixedCatalogModel(type, provider, model, options)) return null;
+        if (model === 'gpt-6.3-astra-fast' && officialOpenAIConfig(type, provider)) return 'MODEL_CATALOG_UNAVAILABLE';
         if (!Array.isArray(provider.supportedModels) || !provider.supportedModels.includes(model)) return 'MODEL_CATALOG_UNAVAILABLE';
     } else return 'PROVIDER_UNSUPPORTED';
     return null;
@@ -69,12 +79,24 @@ export function prepareMixedRequest(config, model, body, path, isImageRequest = 
     requestContext.set('gptRequestPolicy', {
         entryProvider: config.MODEL_PROVIDER,
         model: normalizeMixedModel(model),
+        originalModel: String(model || '').trim().toLowerCase().replace(/^openai-codex-oauth:/, ''),
         codexAffinityOnly: Boolean(resolveCodexAffinityKey(config, config.MODEL_PROVIDER, model)),
+        hasTools: !catalogTextOnly(body),
         previousResponseId: typeof body?.previous_response_id === 'string' ? body.previous_response_id : null
     });
 }
 
+// The caller can replace its routing state or throw a new exception during
+// quota settlement. Neither operation can give a dispatched request a new grant.
+const submittedCatalogRequests = new WeakSet();
+export function hasSubmittedMixedCatalog() {
+    return submittedCatalogRequests.has(requestContext.getStore());
+}
+
 export async function selectMixedRoute(manager, config, requestedModel, options = {}) {
+    if (hasSubmittedMixedCatalog()) throw Object.assign(unavailable(MIXED_POLICY_ERROR), {
+        origin: 'local_provider_policy', skipRetry: true, shouldSwitchCredential: false, skipErrorCount: true
+    });
     const policy = requestContext.get('gptRequestPolicy');
     if (!policy || !manager) return null;
     if (config.GPT_MIXED_ROUTING_ENABLED !== true) {
@@ -142,16 +164,23 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
     if (previousState?.selection) {
         attemptedCandidates.add(`${previousState.selection.providerType}:${previousState.selection.uuid}`);
     }
-    const candidateOptions = previousState ? { ...options, excludeProviderUuids: [] } : options;
-    for (const type of [MIXED_CODEX, MIXED_KEY]) {
+    let candidateOptions = { ...(previousState ? { ...options, excludeProviderUuids: [] } : options), originalModel: policy.originalModel };
+    let catalogOptions = { originalModel: policy.originalModel };
+    const authorize = officialRoutingAuthorization(config);
+    const candidateBindings = new Map();
+    const collect = async type => {
         await manager._hydrateCodexPoolSnapshot(type, manager.providerStatus[type] || [], model);
+        if (type === MIXED_KEY && !codexFirst && !policy.hasTools) {
+            catalogOptions = { ...await prepareMixedCatalogCandidates(manager, config, model, options.serviceTier), originalModel: policy.originalModel };
+            candidateOptions = { ...candidateOptions, ...catalogOptions };
+        }
         let healthy;
         try {
             healthy = await manager._getHealthyProvidersForType(type, model, candidateOptions);
         } catch (error) {
             const capacity = ['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED', 'PROVIDER_QUEUE_EXHAUSTED'].includes(error.code)
                 || ['PROVIDER_CONCURRENCY_EXHAUSTED', 'PROVIDER_RPM_LIMIT_EXCEEDED', 'PROVIDER_QUEUE_EXHAUSTED'].includes(error.details?.reason);
-            if (codexFirst && type === MIXED_CODEX && capacity) throw error;
+            if (error.terminalProviderQueue || (codexFirst && type === MIXED_CODEX && capacity)) throw error;
             if (Number(error.status || error.statusCode) !== 429 || (!error.filterReasons && !capacity)) throw error;
             // Exhaustion in one pool must not prevent considering the other pool.
             healthy = [];
@@ -159,7 +188,7 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         const healthyIds = new Set(healthy.map(p => p.uuid || p.config.uuid));
         for (const item of manager.providerStatus[type] || []) {
             const provider = item.config;
-            let reason = mixedCandidateRejection(type, provider, model);
+            let reason = mixedCandidateRejection(type, provider, model, candidateOptions);
             if (!reason && type === MIXED_KEY && options.serviceTier === 'ultrafast' &&
                 !provider.supportedModels.includes(baseModel(model) + '-ultrafast')) reason = 'MODEL_UNSUPPORTED';
             if (!healthyIds.has(provider.uuid)) reason ||= 'QUOTA_OR_HEALTH';
@@ -169,6 +198,8 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
                 rejected[`${type}:${provider.uuid}`] = reason;
                 continue;
             }
+            candidateBindings.set(`${type}:${provider.uuid}`, { generation: runtimeBinding(provider),
+                fingerprint: type === MIXED_KEY ? officialCredentialFingerprint(type, effectiveOfficialConfig(config, provider)) : null });
             candidates.push({
                 providerType: type,
                 uuid: provider.uuid,
@@ -179,48 +210,66 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
                     ? getNextQuotaResetTime(provider.quotaResetDay, provider.quotaResetTimezone) || 0 : 0
             });
         }
-    }
-    if (codexFirst && (!candidates.length || candidates.some(candidate => candidate.providerType === MIXED_CODEX))) {
-        policy.codexAffinityOnly = affinityOnly;
-        return null;
-    }
-    if (!candidates.length) {
-        if (binding) throw unavailable('GPT_CONTINUATION_UNAVAILABLE');
-        if (Object.values(rejected).length && Object.values(rejected).every(r => ['MODEL_UNSUPPORTED', 'MODEL_CATALOG_UNAVAILABLE', 'MODEL_REMAP_CONFLICT'].includes(r))) {
-            throw createUnsupportedCodexModelError(model);
-        }
-        throw unavailable();
-    }
+    };
     let lease;
     let capacityError;
     for (const type of [MIXED_CODEX, MIXED_KEY]) {
+        await collect(type);
         const eligible = candidates.filter(candidate => candidate.providerType === type);
+        if (codexFirst && type === MIXED_CODEX && eligible.length) {
+            policy.codexAffinityOnly = affinityOnly;
+            return null;
+        }
         if (!eligible.length) continue;
         const scope = `${model}:${type}:${eligible.map(candidate => candidate.uuid).sort().join(',')}`;
+        if (authorize && !await authorize()) throw unavailable(MIXED_POLICY_ERROR);
+        if (type === MIXED_KEY && !codexFirst) assertCatalogDeadline();
         try {
             lease = await manager.coordination.acquire(eligible, { requestedModel: model, mixedScope: scope, affinityKey,
                 legacyAffinityKey: reliableAffinity ? `${MIXED_CODEX}:${requestedModel}:${affinity.key}` : '' });
             if (lease) break;
         } catch (error) {
+            // Queue exhaustion/deadline is terminal, even on non-Luna requests.
+            if (error.terminalProviderQueue || error.code === 'PROVIDER_QUEUE_EXHAUSTED' || error.details?.reason === 'PROVIDER_QUEUE_EXHAUSTED'
+                || error.queueTimedOut || error.queueOutcome === 'timeout') throw error;
             if (Number(error.status || error.statusCode) === 429) capacityError = error;
             else if (error.status || error.statusCode) throw error;
             else throw coordinationFailure();
         }
     }
     if (!lease && capacityError) throw capacityError;
-    if (!lease) throw unavailable();
+    if (!lease && codexFirst) { policy.codexAffinityOnly = affinityOnly; return null; }
+    if (!lease && !candidates.length && Object.values(rejected).length && Object.values(rejected).every(r => ['MODEL_UNSUPPORTED', 'MODEL_CATALOG_UNAVAILABLE', 'MODEL_REMAP_CONFLICT'].includes(r))) throw createUnsupportedCodexModelError(model);
+    if (!lease) throw unavailable(binding ? 'GPT_CONTINUATION_UNAVAILABLE' : undefined);
     const provider = manager._findProvider(lease.providerType, lease.uuid)?.config;
-    if (mixedCandidateRejection(lease.providerType, provider, model)) {
+    // Never strand a lease when the queue expires during asynchronous admission.
+    const paidGrant = lease.providerType === MIXED_KEY && !codexFirst;
+    const captured = candidateBindings.get(`${lease.providerType}:${lease.uuid}`);
+    try {
+        if (paidGrant) assertCatalogDeadline();
+        if (manager.isSelectableRuntime?.(lease.providerType, lease.uuid) === false
+            || mixedCandidateRejection(lease.providerType, provider, model, candidateOptions)
+        || captured?.generation !== runtimeBinding(provider)
+        || lease.providerType === MIXED_KEY && captured?.fingerprint !== officialCredentialFingerprint(MIXED_KEY, effectiveOfficialConfig(config, provider))
+        || authorize && !await authorize()) throw unavailable(MIXED_POLICY_ERROR);
+        if (paidGrant) assertCatalogDeadline();
+    } catch (error) {
         await manager.coordination.release(lease.leaseId);
-        throw unavailable(MIXED_POLICY_ERROR);
+        throw error;
     }
     await registerProviderLease(getProviderLeaseScope(), manager.coordination, lease, model);
     const selection = { providerType: lease.providerType, uuid: lease.uuid, model };
-    requestContext.set('gptMixedState', { manager, selection, keyRef, attemptedCandidates, binding: Boolean(binding), boundIds: new Set() });
+    requestContext.set('gptMixedState', { manager, config, authorize, captured, catalogOptions,
+        catalog: mixedCatalogSelection(lease.providerType, provider, model, candidateOptions),
+        selection, keyRef, attemptedCandidates, binding: Boolean(binding), boundIds: new Set() });
+    if (requestContext.get('gptMixedState').catalog) captureMixedOfficialOutput();
+    // The immutable generation is captured before adapters or business work run.
+    const selectedProvider = manager.captureProviderConfig?.(provider, lease.providerType) || provider;
     const metadata = { reason: binding ? 'CONTINUATION_BOUND' : lease.mixedReason || 'EQUAL_SHARE',
-        selectedProviderType: lease.providerType, selectedProviderUuid: lease.uuid, excluded: rejected };
+        selectedProviderType: lease.providerType, selectedProviderUuid: lease.uuid, excluded: rejected,
+        ...(requestContext.get('gptMixedState').catalog ? { catalogQualified: true } : {}) };
     config._modelRouting = { requestedModel: model, actualModel: model, gptMixed: metadata };
-    return { provider, selection, model, metadata };
+    return { provider: selectedProvider, selection, model, metadata };
 }
 
 export function assertAffinityProvider(type) {
@@ -231,7 +280,22 @@ export function assertAffinityProvider(type) {
     }
 }
 
-export async function validateMixedSend(type, uuid) {
+function mixedSelectionRejection(state, type, uuid, quotaTicket = null) {
+    const provider = state.manager._findProvider(type, uuid)?.config;
+    const trial = type === MIXED_KEY && isCurrentOpenAIQuotaTrial(quotaTicket, state.manager, uuid);
+    const eligible = trial && provider ? { ...provider, isHealthy: true, quotaAvailable: true, scheduledRecoveryTime: null } : provider;
+    if (state.manager.isSelectableRuntime?.(type,uuid) === false) return 'CREDENTIAL_CHANGED';
+    let reason = mixedCandidateRejection(type, eligible, state.selection.model, state.catalogOptions);
+    if (state.selection.providerType !== type || state.selection.uuid !== uuid
+        || state.captured?.generation !== runtimeBinding(provider)) reason ||= 'CREDENTIAL_CHANGED';
+    if (type === MIXED_KEY && state.captured?.fingerprint !== officialCredentialFingerprint(type,
+        effectiveOfficialConfig(state.manager.globalConfig || state.config, provider))) reason ||= 'CREDENTIAL_CHANGED';
+    if (state.manager.globalConfig?.GPT_MIXED_ROUTING_ENABLED === false || state.config?.GPT_MIXED_ROUTING_ENABLED !== true
+        || resolveKeyRoutingAssignment(state.config?.potluckKeyData || {}).routingMode !== 'pool') reason ||= 'AUTHORIZATION_CHANGED';
+    return reason;
+}
+
+export async function validateMixedSend(type, uuid, quotaTicket = null) {
     // An activated Codex request must never enter the Key adapter's own retry
     // loop, even if a caller reconstructs a body or bypasses normal selection.
     if (type === MIXED_KEY) assertNoContentFallbackAllowed();
@@ -252,7 +316,11 @@ export async function validateMixedSend(type, uuid) {
     // Legacy continuation and explicitly fixed routes retain model remapping,
     // but always honor a disabled credential and its Luna-only switch.
     let reason = null;
-    if (state) reason = mixedCandidateRejection(type, provider, model);
+    if (state) {
+        reason = mixedSelectionRejection(state, type, uuid, quotaTicket);
+        if (state.authorize && !await state.authorize()) reason ||= 'AUTHORIZATION_CHANGED';
+        reason ||= mixedSelectionRejection(state, type, uuid, quotaTicket);
+    }
     else if (!provider || provider.isDisabled || provider.isArchived) reason = 'DISABLED';
     else if (type === MIXED_CODEX && !isLunaModel(model) && provider.codexAllowNonLuna === false) reason = 'LUNA_ONLY';
     if (reason) throw Object.assign(unavailable(state?.binding ? 'GPT_CONTINUATION_UNAVAILABLE' : MIXED_POLICY_ERROR), {
@@ -292,4 +360,35 @@ export function wrapMixedService(service) {
         }
     };
     return wrapped;
+}
+
+
+export async function validateMixedNativeSend(config, body, client, endpoint, wire, quotaTicket = null) {
+    const state = requestContext.get('gptMixedState');
+    if (!state || state.selection.providerType !== MIXED_KEY) return;
+    await validateMixedSend(MIXED_KEY, config.uuid, quotaTicket);
+    const verifyAdapter = () => {
+        const endpointBase = config.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+        return officialCredentialFingerprint(MIXED_KEY, effectiveOfficialConfig({}, config)) === state.captured.fingerprint
+            && client?.defaults?.baseURL === endpointBase
+            && client.defaults.headers?.Authorization === `Bearer ${config.OPENAI_API_KEY}`
+            && ['/responses', '/chat/completions'].includes(endpoint)
+            && (!state.catalog || wire.url === endpoint)
+            && !wire.auth && !wire.params && (!state.catalog || wire.baseURL === undefined || wire.baseURL === endpointBase)
+            && (wire.headers?.Authorization === undefined || wire.headers.Authorization === `Bearer ${config.OPENAI_API_KEY}`)
+            && [state.selection.model, baseModel(state.selection.model)].includes(body.model);
+    };
+    const reject = () => { throw Object.assign(unavailable(MIXED_POLICY_ERROR), {
+        origin: 'local_provider_policy', skipRetry: true, shouldSwitchCredential: false
+    }); };
+    if (!verifyAdapter()) reject();
+    const catalogVerify = await validateMixedCatalogSend(state, config, body, client, endpoint, wire, quotaTicket);
+    bindCapturedRequestGuard(wire, () => {
+        if (requestContext.get('gptMixedState') !== state || mixedSelectionRejection(state, MIXED_KEY, config.uuid, quotaTicket)
+            || !verifyAdapter() || catalogVerify && !catalogVerify()
+            || state.authorize?.current && !state.authorize.current() || hasSubmittedMixedCatalog()) reject();
+        // Synchronous with client.request, after all asynchronous checks, and
+        // shared by the stream and unary transports for this one logical request.
+        if (catalogVerify) submittedCatalogRequests.add(requestContext.getStore());
+    });
 }

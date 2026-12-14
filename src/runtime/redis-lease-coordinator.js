@@ -7,6 +7,7 @@ import requestContext from '../utils/context.js';
 import { createHash, randomUUID } from 'crypto';
 import { providerRpmState, createProviderRpmError } from './provider-rpm.js';
 import { providerLeaseOwner, getProviderLeaseScope } from './provider-lease-scope.js';
+import { validateOpenAIQuotaState } from './provider-state-validation.js';
 
 export class CoordinationUnavailableError extends Error {
     constructor(message = 'Runtime coordination is unavailable', cause = null) {
@@ -26,6 +27,10 @@ if ARGV[2] == 'read' then return raw or 'null' end
 local state = raw and cjson.decode(raw) or nil
 local version = state and state.version or ''
 if version ~= ARGV[3] then return 0 end
+if ARGV[5] == 'strict' and state then
+  local incoming = cjson.decode(ARGV[4])
+  if type(state.revision) ~= 'number' or state.revision < 0 or state.revision % 1 ~= 0 or incoming.revision ~= state.revision + 1 then return 0 end
+end
 redis.call('SET', key, ARGV[4])
 return 1
 `;
@@ -537,6 +542,28 @@ local rpm_now = tonumber(rpm_time[1]) * 1000 + math.floor(tonumber(rpm_time[2]) 
 redis.call('SET', KEYS[2] .. ':epoch', rpm_now + 60000, 'NX')
 local worker_key = KEYS[1] .. ':recovery:workers'
 local boot_key = KEYS[1] .. ':recovery:boot'
+local roster = ARGV[8] or ''
+if roster ~= '' then
+  local owner_key = KEYS[1] .. ':recovery:fleet-owner'
+  local owner = redis.call('GET', owner_key)
+  if owner and owner ~= ARGV[10] then return cjson.encode({ready=false, readyWorkers=0, ownerMismatch=true}) end
+  -- Only the live roster holds the short ownership heartbeat. A new
+  -- master may replace a fully expired fleet without resetting quota or leases.
+  local revision_key = KEYS[1] .. ':recovery:roster-revision'
+  local roster_key = KEYS[1] .. ':recovery:roster'
+  local members = cjson.decode(roster)
+  if members[ARGV[1]] ~= ARGV[7] then return cjson.encode({ready=false, readyWorkers=0, invalidOwner=true}) end
+  local revision = owner and tonumber(redis.call('GET', revision_key) or '-1') or -1
+  if tonumber(ARGV[9]) < revision then return cjson.encode({ready=false, readyWorkers=0, staleRoster=true}) end
+  if tonumber(ARGV[9]) == revision and redis.call('GET', roster_key) ~= roster then return cjson.encode({ready=false, readyWorkers=0, rosterConflict=true}) end
+  if tonumber(ARGV[9]) > revision then
+    redis.call('SET', revision_key, ARGV[9])
+    redis.call('SET', roster_key, roster)
+  end
+  redis.call('SET', owner_key, ARGV[10], 'PX', 20000)
+  redis.call('HSET', worker_key .. ':owners', ARGV[1], ARGV[7])
+  redis.call('ZADD', worker_key .. ':seen', rpm_now, ARGV[1])
+end
 local boot_id = redis.call('GET', boot_key)
 if not boot_id then
   boot_id = ARGV[5]
@@ -544,6 +571,16 @@ if not boot_id then
 end
 redis.call('SADD', worker_key, ARGV[1])
 local leases = cjson.decode(ARGV[6])
+for _, lease in ipairs(leases) do
+  local lease_key = KEYS[1] .. ':lease:' .. lease.leaseId
+  local prior_owner = redis.call('HGET', lease_key, 'workerId')
+  if prior_owner and prior_owner ~= ARGV[1] then return cjson.encode({bootId=boot_id, ready=false, readyWorkers=0, invalidLeaseOwner=true}) end
+  if roster ~= '' and ARGV[3] == boot_id and not prior_owner then return cjson.encode({bootId=boot_id, ready=false, readyWorkers=0, expiredLease=true}) end
+  if lease.probeHash and lease.probeHash ~= '' and lease.probeOwner and lease.probeOwner ~= '' then
+    local prior_probe = redis.call('GET', KEYS[1] .. ':model-probe:' .. lease.probeHash)
+    if prior_probe and prior_probe ~= lease.probeOwner then return cjson.encode({bootId=boot_id, ready=false, readyWorkers=0, invalidProbeOwner=true}) end
+  end
+end
 for _, lease in ipairs(leases) do
   local lease_key = KEYS[1] .. ':lease:' .. lease.leaseId
   redis.call('HSET', lease_key, 'epoch', lease.epoch or '', 'providerKey', lease.providerKey or '', 'workerId', ARGV[1], 'limitGroup', lease.limitGroup or '')
@@ -563,6 +600,13 @@ for _, lease in ipairs(leases) do
   end
 end
 local count = redis.call('SCARD', worker_key)
+if roster ~= '' then
+  count = 0
+  for slot, instance in pairs(cjson.decode(roster)) do
+    local seen = tonumber(redis.call('ZSCORE', worker_key .. ':seen', slot) or '0')
+    if redis.call('HGET', worker_key .. ':owners', slot) == instance and rpm_now - seen <= 15000 then count = count + 1 end
+  end
+end
 return cjson.encode({ bootId = boot_id, ready = count >= tonumber(ARGV[2]), readyWorkers = count })
 `;
 
@@ -623,6 +667,7 @@ return cjson.encode({value=redis.call('GET', key) or '', revision=redis.call('GE
 
 const COMPARE_PROVIDER_MODEL_COOLDOWN_SCRIPT = `
 local key = KEYS[1] .. ':model-cooldown:' .. ARGV[1]
+if ARGV[7] and ARGV[7] ~= '' and redis.call('GET', KEYS[1] .. ':model-probe:' .. ARGV[1]) ~= ARGV[7] then return 0 end
 if (redis.call('GET', key) or '') ~= ARGV[2] then return 0 end
 if (redis.call('GET', key .. ':revision') or '') ~= ARGV[3] then return 0 end
 if ARGV[4] == '' then redis.call('DEL', key)
@@ -761,6 +806,7 @@ function normalizeCandidate(candidate, priority) {
     return {
         providerType,
         uuid,
+        ...(candidate.cooldownGeneration ? { cooldownGeneration: String(candidate.cooldownGeneration) } : {}),
         key: `${providerType}:${uuid}`,
         rpmLimit: candidate.rpmLimit ?? 0,
         rpmHash: hashAffinityKey(`${providerType}:${uuid}`),
@@ -773,6 +819,10 @@ function normalizeCandidate(candidate, priority) {
         priority,
         mixedResetAt: Number(candidate.mixedResetAt) || 0
     };
+}
+
+function cooldownScope(type, uuid, model, generation = '') {
+    return `${type}:${uuid}:${model}${generation ? ':' + generation : ''}`;
 }
 
 function hashAffinityKey(value) {
@@ -800,12 +850,16 @@ export class RedisLeaseCoordinator {
         ]);
         return typeof result === 'string' ? JSON.parse(result) : result;
     }
-    constructor({ redis, epoch = 'default', providerRpmNamespace = process.env.PROVIDER_RPM_NAMESPACE || 'aiclient2api:provider-rpm-shared', workerId = `worker-${process.pid}`, leaseTtlMs = 120000, affinityTtlMs = 24 * 60 * 60 * 1000, expectedWorkers = 1 } = {}) {
+    constructor({ redis, epoch = 'default', providerRpmNamespace = process.env.PROVIDER_RPM_NAMESPACE || 'aiclient2api:provider-rpm-shared', workerId = `worker-${process.pid}`, leaseTtlMs = 120000, affinityTtlMs = 24 * 60 * 60 * 1000, expectedWorkers = 1, instance = '', fleetId = '' } = {}) {
         if (!redis?.evalScript) throw new TypeError('Redis executor with evalScript() is required');
         this.redis = redis;
         this.epoch = epoch;
         this.workerId = workerId;
         this.expectedWorkers = Math.max(1, Number(expectedWorkers) || 1);
+        this.instance = instance;
+        this.fleetId = fleetId;
+        this.roster = null;
+        this.rosterRevision = 0;
         this.recovering = false;
         this.ready = this.expectedWorkers === 1;
         this.bootId = null;
@@ -856,14 +910,27 @@ export class RedisLeaseCoordinator {
         };
         this.redisMemory = { usedBytes: 0, maxBytes: 0, ratio: 0, degraded: false, critical: false };
         this.redisMemoryCheckedAt = 0;
+        this.pendingOperations = new Set();
+        this.failedOperations = 0;
+        this.uncertainReleases = new Map();
     }
 
     async _eval(name, script, args) {
+        const operation = Promise.resolve().then(() => this.redis.evalScript(name, script, [this.namespace, this.providerRpmNamespace], args));
+        this.pendingOperations.add(operation);
         try {
-            return await this.redis.evalScript(name, script, [this.namespace, this.providerRpmNamespace], args);
+            return await operation;
         } catch (error) {
+            this.failedOperations++;
             throw new CoordinationUnavailableError('Redis runtime coordination is unavailable', error);
+        } finally {
+            this.pendingOperations.delete(operation);
         }
+    }
+
+    async drainPending() {
+        while (this.pendingOperations.size) await Promise.allSettled([...this.pendingOperations]);
+        if (this.failedOperations || this.uncertainReleases.size) throw new CoordinationUnavailableError('Unresolved Redis operation failure during drain');
     }
 
     async _checkRedisMemoryPressure() {
@@ -918,9 +985,9 @@ export class RedisLeaseCoordinator {
         }
         if (requestedModel) {
             for (const candidate of normalized) {
-                candidate.cooldownHash = hashAffinityKey(`${candidate.providerType}:${candidate.uuid}:${requestedModel}`);
+                candidate.cooldownHash = hashAffinityKey(cooldownScope(candidate.providerType, candidate.uuid, requestedModel, candidate.cooldownGeneration));
                 if (candidate.probeRequired) {
-                    candidate.probeHash = hashAffinityKey(`${candidate.providerType}:${candidate.uuid}:${requestedModel}`);
+                    candidate.probeHash = hashAffinityKey(cooldownScope(candidate.providerType, candidate.uuid, requestedModel, candidate.cooldownGeneration));
                 }
             }
         }
@@ -1043,7 +1110,7 @@ export class RedisLeaseCoordinator {
     _providerAcquireArgs(candidates, options = {}, leaseId = randomUUID()) {
         const normalized = candidates.map(normalizeCandidate);
         if (options.requestedModel) for (const candidate of normalized) {
-            candidate.cooldownHash = hashAffinityKey(`${candidate.providerType}:${candidate.uuid}:${options.requestedModel}`);
+            candidate.cooldownHash = hashAffinityKey(cooldownScope(candidate.providerType, candidate.uuid, options.requestedModel, candidate.cooldownGeneration));
             if(candidate.probeRequired) candidate.probeHash=candidate.cooldownHash;
         }
         const owner=providerLeaseOwner(options.requestedModel);
@@ -1331,8 +1398,8 @@ export class RedisLeaseCoordinator {
         return String(result);
     }
 
-    async setProviderModelCooldown(providerType, uuid, model, { retryAfterMs = 30_000, reason = 'upstream_429', version = randomUUID(), updatedAt = new Date().toISOString() } = {}) {
-        const scopeHash = hashAffinityKey(`${providerType}:${uuid}:${model}`);
+    async setProviderModelCooldown(providerType, uuid, model, { retryAfterMs = 30_000, reason = 'upstream_429', version = randomUUID(), updatedAt = new Date().toISOString(), generation = '' } = {}) {
+        const scopeHash = hashAffinityKey(cooldownScope(providerType, uuid, model, generation));
         const ttlMs = Math.max(1000, Number(retryAfterMs) || 30_000);
         const updated = Number(await this._eval('set-provider-model-cooldown', SET_PROVIDER_MODEL_COOLDOWN_SCRIPT, [
             scopeHash,
@@ -1344,9 +1411,9 @@ export class RedisLeaseCoordinator {
         return updated;
     }
 
-    async getProviderModelCooldown(providerType, uuid, model) {
+    async getProviderModelCooldown(providerType, uuid, model, generation = '') {
         const result = await this._eval('get-provider-model-cooldown', GET_PROVIDER_MODEL_COOLDOWN_SCRIPT, [
-            hashAffinityKey(`${providerType}:${uuid}:${model}`)
+            hashAffinityKey(cooldownScope(providerType, uuid, model, generation))
         ]);
         if (!result) throw new CoordinationUnavailableError('Missing cooldown snapshot');
         return typeof result === 'string' ? JSON.parse(result) : result;
@@ -1355,26 +1422,31 @@ export class RedisLeaseCoordinator {
     async getOpenAIQuotaState(uuid) {
         const result = await this._eval('openai-quota-state', OPENAI_QUOTA_STATE_SCRIPT,
             [hashAffinityKey(uuid), 'read']);
-        return typeof result === 'string' ? JSON.parse(result) : result;
+        try {
+            const state = typeof result === 'string' ? JSON.parse(result) : result;
+            if (state !== null) validateOpenAIQuotaState(state);
+            return state;
+        } catch (error) { this.failedOperations++; throw error; }
     }
 
     async compareOpenAIQuotaState(uuid, expectedVersion, state) {
+        validateOpenAIQuotaState(state);
         return Number(await this._eval('openai-quota-state', OPENAI_QUOTA_STATE_SCRIPT,
-            [hashAffinityKey(uuid), 'write', expectedVersion || '', JSON.stringify(state)])) === 1;
+            [hashAffinityKey(uuid), 'write', expectedVersion || '', JSON.stringify(state), this.instance ? 'strict' : 'legacy'])) === 1;
     }
 
-    async compareProviderModelCooldown(providerType, uuid, model, expected, state) {
+    async compareProviderModelCooldown(providerType, uuid, model, expected, state, generation = '', owner = '') {
         const remaining = Date.parse(state.scheduledRecoveryTime) - Date.now();
         const ttlMs = state.isHealthy ? 1000 : Math.max(1000, Number.isFinite(remaining) ? remaining : 30_000);
         return Number(await this._eval('compare-provider-model-cooldown', COMPARE_PROVIDER_MODEL_COOLDOWN_SCRIPT, [
-            hashAffinityKey(`${providerType}:${uuid}:${model}`), expected.value, expected.revision,
+            hashAffinityKey(cooldownScope(providerType, uuid, model, generation)), expected.value, expected.revision,
             state.isHealthy ? '' : String(state.lastErrorMessage || 'upstream_429'), String(ttlMs),
-            JSON.stringify({ version: state.version, at: Date.parse(state.updatedAt), supersedesVersion: state.supersedesVersion })
+            JSON.stringify({ version: state.version, at: Date.parse(state.updatedAt), supersedesVersion: state.supersedesVersion }), owner
         ])) === 1;
     }
 
-    async acquireProviderModelProbe(providerType, uuid, model, { ttlMs = 30_000 } = {}) {
-        const scopeHash = hashAffinityKey(`${providerType}:${uuid}:${model}`);
+    async acquireProviderModelProbe(providerType, uuid, model, { ttlMs = 30_000, generation = '' } = {}) {
+        const scopeHash = hashAffinityKey(cooldownScope(providerType, uuid, model, generation));
         const owner = `${this.workerId}:${randomUUID()}`;
         const result = await this._eval('acquire-provider-model-probe', ACQUIRE_PROVIDER_MODEL_PROBE_SCRIPT, [
             scopeHash,
@@ -1386,9 +1458,9 @@ export class RedisLeaseCoordinator {
         return result ? owner : null;
     }
 
-    async releaseProviderModelProbe(providerType, uuid, model, owner) {
+    async releaseProviderModelProbe(providerType, uuid, model, owner, generation = '') {
         if (!owner) return false;
-        const scopeHash = hashAffinityKey(`${providerType}:${uuid}:${model}`);
+        const scopeHash = hashAffinityKey(cooldownScope(providerType, uuid, model, generation));
         return Number(await this._eval('release-provider-model-probe', RELEASE_PROVIDER_MODEL_PROBE_SCRIPT, [
             scopeHash,
             String(owner)
@@ -1413,11 +1485,16 @@ export class RedisLeaseCoordinator {
 
     async release(leaseId) {
         if (!leaseId) return false;
+        const original = this.activeLeases.get(leaseId) || this.uncertainReleases.get(leaseId);
         const timer = this.renewTimers.get(leaseId);
         if (timer) clearInterval(timer);
         this.renewTimers.delete(leaseId);
         this.activeLeases.delete(leaseId);
-        const released=Number(await this._eval('release-provider-lease', RELEASE_SCRIPT, [leaseId])) === 1;
+        let released;
+        try { released = Number(await this._eval('release-provider-lease', RELEASE_SCRIPT, [leaseId])) === 1; }
+        catch (error) { if (original) this.uncertainReleases.set(leaseId, original); throw error; }
+        if (released) this.uncertainReleases.delete(leaseId);
+        else if (original) this.uncertainReleases.set(leaseId, original);
         this.providerQueue?.wake();
         return released;
     }
@@ -1665,6 +1742,10 @@ export class RedisLeaseCoordinator {
     }
 
     async synchronize(activeLeases = [...this.activeLeases.values()]) {
+        if (this.instance && (!this.roster || this.roster[this.workerId] !== this.instance)) {
+            this.ready = false; this.recovering = true;
+            return { ready: false, readyWorkers: 0, recovering: true };
+        }
         const proposedBootId = randomUUID();
         const result = await this._eval('recover-worker-leases', RECOVER_WORKER_LEASES_SCRIPT, [
             this.workerId,
@@ -1672,7 +1753,7 @@ export class RedisLeaseCoordinator {
             this.bootId || '',
             String(this.leaseTtlMs),
             proposedBootId,
-            JSON.stringify(activeLeases)
+            JSON.stringify(activeLeases), this.instance, this.roster ? JSON.stringify(this.roster) : '', String(this.rosterRevision), this.fleetId
         ]);
         const state = typeof result === 'string' ? JSON.parse(result) : result;
         if (this.bootId && this.bootId !== state.bootId) this.recovering = true;
@@ -1680,6 +1761,15 @@ export class RedisLeaseCoordinator {
         this.ready = state.ready === true;
         if (this.ready) this.recovering = false;
         return { ...state, recovering: this.recovering };
+    }
+
+    setRoster({ members, revision, fleetId } = {}) {
+        if (!this.instance || fleetId !== this.fleetId || !Number.isSafeInteger(revision) || revision <= this.rosterRevision
+            || !members || Object.keys(members).length !== this.expectedWorkers || members[this.workerId] !== this.instance) return false;
+        this.roster = Object.fromEntries(Object.entries(members).sort(([a], [b]) => a.localeCompare(b)));
+        this.rosterRevision = revision;
+        this.ready = false; this.recovering = true;
+        return true;
     }
 
     async acquireRefreshFence(providerType, uuid, ttlMs = 60000) {
@@ -1721,7 +1811,13 @@ export class RedisLeaseCoordinator {
 
     getStatus() {
         return {
+            pendingOperations: this.pendingOperations.size,
+            failedOperations: this.failedOperations,
+            uncertainReleases: this.uncertainReleases.size,
             ready: this.ready,
+            epoch: this.epoch,
+            instance: this.instance,
+            rosterRevision: this.rosterRevision,
             recovering: this.recovering,
             bootId: this.bootId,
             redisMemory: { ...this.redisMemory },

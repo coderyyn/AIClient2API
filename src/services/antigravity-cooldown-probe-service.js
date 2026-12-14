@@ -1,4 +1,5 @@
 import logger from '../utils/logger.js';
+import { beginProviderProbe } from '../runtime/provider-transition.js';
 import { AntigravityApiService } from '../providers/gemini/antigravity-core.js';
 import { ANTIGRAVITY_PROVIDER, normalizeProbeModel } from '../providers/antigravity-cooldown-state.js';
 import { getAntigravityExplicitRecoveryTime } from '../utils/common.js';
@@ -93,6 +94,16 @@ export class AntigravityCooldownProbeService {
     }
 
     async probe(task) {
+        const end = beginProviderProbe(this.manager, ANTIGRAVITY_PROVIDER, task.uuid);
+        if (!end) return { status: 'skipped', probed: false };
+        try {
+            return await this._probeWithOwnership(task);
+        } finally {
+            end();
+        }
+    }
+
+    async _probeWithOwnership(task) {
         const coordination = this.manager.coordination;
         const timeoutMs = task.canonical.includes('image') ? 180_000 : 60_000;
         let owner, release, service, timer, controller;
@@ -103,15 +114,15 @@ export class AntigravityCooldownProbeService {
             if (!this.manager.getAntigravityCooldownProbeTarget(task)) return { status, probed };
             let redisSnapshot;
             if (coordination) {
-                owner = await coordination.acquireProviderModelProbe(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, { ttlMs: timeoutMs + 30_000 });
+                owner = await coordination.acquireProviderModelProbe(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, { ttlMs: timeoutMs + 30_000, generation: task.scope ?? task.generation });
                 if (!owner) return { status, probed };
-                redisSnapshot = await coordination.getProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical);
+                redisSnapshot = await coordination.getProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, task.scope ?? task.generation);
                 if (redisSnapshot.revision && JSON.parse(redisSnapshot.revision).version !== task.version) {
                     const state = this.manager.getAntigravityCooldownProbeTarget(task)?.config.antigravityQuotaHealth.models[task.model];
                     if (state?.source !== 'cooldown_probe_rollback'
                         || state.supersedesVersion !== JSON.parse(redisSnapshot.revision).version
-                        || !await coordination.compareProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, redisSnapshot, state)) return { status, probed };
-                    redisSnapshot = await coordination.getProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical);
+                        || !await coordination.compareProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, redisSnapshot, state, task.scope ?? task.generation, owner)) return { status, probed };
+                    redisSnapshot = await coordination.getProviderModelCooldown(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, task.scope ?? task.generation);
                     if (JSON.parse(redisSnapshot.revision || '{}').version !== task.version) return { status, probed };
                 }
             }
@@ -148,7 +159,8 @@ export class AntigravityCooldownProbeService {
             status = 'failed';
             if (!controller.signal.aborted && !this.stopped && this.config.ANTIGRAVITY_COOLDOWN_PROBE_ENABLED !== false
                 && (success || recoveryTime)) {
-                const applied = await this.manager.applyAntigravityCooldownProbeResult(task, { success, recoveryTime }, redisSnapshot, startedAt);
+                const applied = await this.manager.applyAntigravityCooldownProbeResult(task, { success, recoveryTime },
+                    redisSnapshot && { ...redisSnapshot, probeOwner: owner }, startedAt);
                 status = applied ? (success ? 'recovered' : 'failed') : 'skipped';
             }
         } catch { status = probed ? 'failed' : 'skipped'; }
@@ -159,7 +171,7 @@ export class AntigravityCooldownProbeService {
             service?.httpsAgent?.destroy();
             try { await release?.(); } catch { this.log.warn('[Antigravity Cooldown Probe] Capacity release failed'); }
             if (owner) {
-                try { await coordination.releaseProviderModelProbe(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, owner); }
+                try { await coordination.releaseProviderModelProbe(ANTIGRAVITY_PROVIDER, task.uuid, task.canonical, owner, task.scope ?? task.generation); }
                 catch { this.log.warn('[Antigravity Cooldown Probe] Probe lock release failed'); }
             }
             this.log.info(`[Antigravity Cooldown Probe] ${JSON.stringify({ uuid: task.uuid, model: task.canonical,

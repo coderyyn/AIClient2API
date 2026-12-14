@@ -2356,7 +2356,7 @@ export class GrokCliApiService {
 
             const poolManager = getProviderPoolManager();
             if (poolManager && this.uuid) {
-                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_CLI, this.uuid);
+                poolManager.resetProviderRefreshStatus(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_CLI, this.uuid, this.config);
             }
             logger.info('[Grok CLI] Token refreshed successfully');
         } catch (error) {

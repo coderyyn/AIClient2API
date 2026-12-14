@@ -60,6 +60,7 @@ function compactModelRouting(routing) {
             reason: routing.gptMixed.reason,
             selectedProviderType: routing.gptMixed.selectedProviderType,
             selectedProviderUuid: routing.gptMixed.selectedProviderUuid,
+            ...(routing.gptMixed.catalogQualified === true ? { catalogQualified: true } : {}),
             excluded: routing.gptMixed.excluded
         } } : {}),
         ...(sourceAvailability ? { sourceAvailability } : {})

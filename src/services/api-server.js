@@ -37,6 +37,9 @@ import { runtimeImageCapacity } from '../runtime/runtime-image-capacity.js';
 import { buildKeyConfigSyncAck } from '../runtime/multi-worker-runtime.js';
 import { getPricingDiagnostics } from '../plugins/api-potluck/cost-estimator.js';
 import { startNativeQualityMonitor, getNativeQualityMonitor, stopNativeQualityMonitor, qualityFleetReady, validateQualityFleetWatermarks } from './native-quality-monitor.js';
+import { createRuntimeSampler, providerPolicyProof } from '../runtime/runtime-safety-proof.js';
+import { workerTransitionMessage } from '../runtime/provider-transition.js';
+import { admitProviderFile } from '../runtime/provider-runtime-admission.js';
 import { qualityBusinessSourceSnapshot } from '../runtime/native-quality-business-source.js';
 
 /**
@@ -331,8 +334,15 @@ function getPotluckQuotaMetrics() {
     return plugin?.getRuntimeMetrics?.() || null;
 }
 
+const sampleRuntime = createRuntimeSampler({ workerId: process.env.RUNTIME_WORKER_ID || RUNTIME_WORKER_ROLE,
+    role: RUNTIME_WORKER_ROLE, epoch: process.env.RUNTIME_DEPLOYMENT_EPOCH, boot: process.env.RUNTIME_WORKER_INSTANCE });
 function buildRuntimeMetricsSnapshot() {
+    const potluck = getPluginManager()?.getEnabledPlugins?.().find(plugin => plugin.name === 'api-potluck');
     return {
+        runtimeSample: sampleRuntime(),
+        providerPolicyProof: providerPolicyProof(getProviderPoolManager()?.providerPools || {}),
+        providerStateSource: getProviderPoolManager()?.runtimeSource || null,
+        keyConfigProof: potluck?.getKeyConfigSyncState?.() || null,
         ...runtimeMetrics.snapshot(),
         workerId: process.env.RUNTIME_WORKER_ID || RUNTIME_WORKER_ROLE,
         gptMixedRoutingEnabled: CONFIG.GPT_MIXED_ROUTING_ENABLED === true,
@@ -348,6 +358,7 @@ function buildRuntimeMetricsSnapshot() {
         requestAudit: getRequestAuditMetrics(),
         usageEventBatch: runtimeEventBatcher?.snapshot?.() || null,
         runtimeHookPoller: runtimeHookPoller?.snapshot?.() || null,
+        providerState: getProviderPoolManager()?.getProviderStateBacklog?.() || { pending: 0, pendingTypes: 0 },
         hooks: getRuntimeHookSnapshot()
     };
 }
@@ -421,6 +432,26 @@ function sendToMaster(message) {
     }
 }
 
+let producerStopPromise = null;
+let runtimeQuiescing = false;
+function stopBackgroundProducers() {
+    if (producerStopPromise) return producerStopPromise;
+    runtimeQuiescing = true;
+    if (heartbeatTimerId) { clearInterval(heartbeatTimerId); heartbeatTimerId = null; }
+    const operations = [
+        () => getNativeQualityMonitor()?.pause(),
+        () => usageCacheAutoRefreshService?.stop(),
+        () => antigravityCooldownProbeService?.stop(),
+        () => providerRefreshRecoveryService?.stop(),
+        () => globalThis.stopHealthCheckTimer?.(),
+        () => getProviderPoolManager()?.shutdownRefreshQueue()
+    ];
+    // Invoke immediately to close all admission gates before awaiting a request.
+    producerStopPromise = Promise.allSettled(operations.map(operation => {
+        try { return Promise.resolve(operation()); } catch (error) { return Promise.reject(error); }
+    }));
+    return producerStopPromise;
+}
 async function stopBackgroundServices() {
     const failures = [];
     const stopOne = async (name, operation) => {
@@ -433,6 +464,9 @@ async function stopBackgroundServices() {
             failures.push(failure);
         }
     };
+
+    const stoppedProducers = await stopBackgroundProducers();
+    for (const result of stoppedProducers) if (result.status === 'rejected') failures.push(result.reason);
 
     await stopOne('native quality monitor', stopNativeQualityMonitor);
 
@@ -462,26 +496,27 @@ async function stopBackgroundServices() {
         await heartbeatActivityTracker.waitForIdle();
     });
 
-    await stopOne('runtime metrics reporting', async () => {
-        if (runtimeMetricsTimerId) {
-            clearInterval(runtimeMetricsTimerId);
-            runtimeMetricsTimerId = null;
-        }
-    });
-
-    await stopOne('runtime hook transport', stopRuntimeHookTransport);
-
-    await stopOne('provider refresh queue', async () => {
-        const providerPoolManager = getProviderPoolManager();
-        await providerPoolManager?.shutdownRefreshQueue();
-        await providerPoolManager?.flushPendingSaves?.();
-    });
-
     await stopOne('scheduled health check', async () => {
         if (typeof globalThis.stopHealthCheckTimer === 'function') {
             await globalThis.stopHealthCheckTimer();
         }
+        await healthCheckActivityTracker.waitForIdle();
     });
+
+    await stopOne('provider refresh queue', async () => {
+        await getProviderPoolManager()?.shutdownRefreshQueue();
+    });
+
+    await stopOne('runtime hook transport', stopRuntimeHookTransport);
+
+    await stopOne('provider durable state', async () => {
+        await getProviderPoolManager()?.flushPendingSaves?.({ waitForAck: true });
+    });
+
+    // Keep reporting while producers and durable writes settle. The final
+    // sample and receipt remain available to master after this process exits.
+    sendToMaster({ type: 'runtime_metrics', snapshot: buildRuntimeMetricsSnapshot() });
+    if (runtimeMetricsTimerId) { clearInterval(runtimeMetricsTimerId); runtimeMetricsTimerId = null; }
 
     if (failures.length > 0) {
         throw new AggregateError(failures, 'Failed to stop one or more background services');
@@ -490,7 +525,7 @@ async function stopBackgroundServices() {
 
 const requestShutdown = createShutdownCoordinator({
     getServer: () => serverInstance,
-    onShutdownRequested: () => startupShutdownGate.requestShutdown(),
+    onShutdownRequested: () => { startupShutdownGate.requestShutdown(); stopBackgroundProducers(); },
     waitForStartup: () => startupPromise,
     waitForInFlightHandlers: () => requestActivityTracker.waitForIdle(),
     stopBackgroundServices,
@@ -503,7 +538,11 @@ const requestShutdown = createShutdownCoordinator({
     stopTlsSidecar: async () => {
         await getTLSSidecar().stop();
     },
-    exit: code => process.exit(code),
+    exit: code => {
+        const receipt = { type: 'shutdown_receipt', code, snapshot: buildRuntimeMetricsSnapshot() };
+        if (IS_WORKER_PROCESS && process.connected && process.send) process.send(receipt, () => process.exit(code));
+        else process.exit(code === 0 && IS_WORKER_PROCESS ? 1 : code);
+    },
     logger
 });
 
@@ -525,6 +564,12 @@ async function startServer() {
     }
     // Initialize configuration
     await initializeConfig(process.argv.slice(2), 'configs/config.json');
+    let runtimeAdmission;
+    if (process.env.RUNTIME_MULTI_WORKER_ENABLED === 'true') {
+        const adopted = await admitProviderFile({ file: CONFIG.PROVIDER_POOLS_FILE_PATH, role: RUNTIME_WORKER_ROLE });
+        CONFIG.providerPools = adopted.pools;
+        runtimeAdmission = adopted.proof;
+    }
     configureMainlandPolicy(CONFIG);
     runtimeMetrics.configure({
         sampleRate: process.env.REQUEST_PERF_SAMPLE_RATE ?? CONFIG.REQUEST_PERF_SAMPLE_RATE,
@@ -532,7 +577,7 @@ async function startServer() {
     });
     if (startupShutdownGate.shouldAbort('TLS sidecar startup')) return null;
 
-    if (!IS_EXECUTION_WORKER) {
+    if (!IS_EXECUTION_WORKER && process.env.RUNTIME_MULTI_WORKER_ENABLED !== 'true') {
         const migration = await migrateCodexFingerprintProviderPoolsFile({
             config: CONFIG,
             persistenceEnabled: true,
@@ -580,7 +625,8 @@ async function startServer() {
                     ? masterBacklog.value : Number.POSITIVE_INFINITY;
             }
             const hooks = getRuntimeHookSnapshot();
-            return Number(hooks.pending || 0) + Number(hooks.spooled || 0);
+            const providerState = getProviderPoolManager()?.getProviderStateBacklog?.() || {};
+            return Number(hooks.pending || 0) + Number(hooks.spooled || 0) + Number(providerState.pending || 0) + Number(providerState.pendingTypes || 0);
         },
         configurable: true
     });
@@ -721,6 +767,8 @@ async function startServer() {
     const services = await initApiService(CONFIG, !IS_EXECUTION_WORKER, {
         coordination: runtimeCoordination,
         persistenceEnabled: !IS_EXECUTION_WORKER,
+        runtimeAdmission,
+        bootstrapRuntimeState: !IS_EXECUTION_WORKER,
         stateEventSink: IS_WORKER_PROCESS && process.send
             ? event => process.send({ type: 'provider_state', event })
             : null,
@@ -975,7 +1023,7 @@ async function startServer() {
             finishStartup();
             return;
         }
-        if (IS_EXECUTION_WORKER && runtimeCoordination?.synchronize) {
+        if (IS_WORKER_PROCESS && runtimeCoordination?.synchronize) {
             const coordinationStatus = await waitForCoordinationReady(runtimeCoordination);
             logger.info(`[Runtime] Coordination recovery barrier ready: ${coordinationStatus.readyWorkers}/${runtimeCoordination.expectedWorkers}`);
         }
@@ -987,7 +1035,11 @@ async function startServer() {
             };
             sendToMaster({ type: 'runtime_metrics', snapshot: buildRuntimeMetricsSnapshot() });
             runtimeMetricsTimerId = setInterval(() => {
-                sendToMaster({ type: 'runtime_metrics', snapshot: buildRuntimeMetricsSnapshot() });
+                if (runtimeQuiescing) { sendToMaster({ type: 'runtime_metrics', snapshot: buildRuntimeMetricsSnapshot() }); return; }
+                heartbeatActivityTracker.run(async () => {
+                    await runtimeCoordination?.synchronize();
+                    sendToMaster({ type: 'runtime_metrics', snapshot: buildRuntimeMetricsSnapshot() });
+                }).catch(error => logger.error('[Runtime] Coordination sample failed:', error.code || 'unknown'));
             }, 5000);
             runtimeMetricsTimerId.unref?.();
             sendToMaster({
@@ -1011,15 +1063,28 @@ async function startServer() {
 const shutdownHandlers = registerWorkerShutdownHandlers({
     processRef: process,
     isWorkerProcess: IS_WORKER_PROCESS,
+    disconnectIsFatal: IS_WORKER_PROCESS,
     requestShutdown: gracefulShutdown,
     isRetryableNetworkError,
     logger,
     onRuntimeMessage: message => {
+        if (message.type?.startsWith('provider_transition_')
+            && workerTransitionMessage(getProviderPoolManager(), message, IS_EXECUTION_WORKER, sendToMaster)) return true;
+        if (message.type === 'quiesce') {
+            stopBackgroundProducers();
+            return true;
+        }
+        if (message.type === 'runtime_roster') {
+            runtimeCoordination?.setRoster(message);
+            return true;
+        }
         if (message.type === 'runtime_backlog' && RUNTIME_WORKER_ROLE === 'control') {
             masterBacklog = {
-                value: Math.max(0, Number(message.backlog) || 0),
+                value: message.safety?.ready === true && Number.isSafeInteger(message.backlog) && message.backlog >= 0
+                    ? message.backlog : Number.POSITIVE_INFINITY,
                 receivedAt: Date.now(),
-                qualityFleet: { ...message.qualityFleet, receivedAt: Date.now() }
+                qualityFleet: { ...message.qualityFleet, receivedAt: Date.now(),
+                    safety: { ...message.qualityFleet?.safety, ready: message.safety?.ready === true && message.qualityFleet?.safety?.ready === true } }
             };
             const fleet = masterBacklog.qualityFleet;
             const valid = validateQualityFleetWatermarks(fleet, { epoch: runtimeCoordination?.epoch });
@@ -1067,7 +1132,8 @@ const shutdownHandlers = registerWorkerShutdownHandlers({
             getProviderPoolManager()?.reconcileProviderIdentity?.(
                 message.providerType,
                 message.providerUuid,
-                message.identity
+                message.identity,
+                { generation: message.generation, requireGeneration: true }
             ).catch(error => logger.error('[Provider Identity] Failed to reconcile discovered identity:', error.message));
             return true;
         }

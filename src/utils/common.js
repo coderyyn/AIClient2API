@@ -5,7 +5,7 @@ import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
 import { getProvidedPromptCacheKey } from '../providers/openai/codex-session-utils.js';
 import { StringDecoder } from 'node:string_decoder';
-import { prepareMixedRequest, hasMixedNativeAttempts, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
+import { prepareMixedRequest, hasMixedNativeAttempts, hasSubmittedMixedCatalog, MIXED_POLICY_ERROR } from '../services/gpt-mixed-routing.js';
 import { resolveClientNetwork } from './client-network.js';
 export { MODEL_PROTOCOL_PREFIX, MODEL_PROVIDER } from './constants.js';
 import { promises as fs } from 'fs';
@@ -538,14 +538,12 @@ export function markAntigravityAccountDisabled(error) {
  * cooldown expires on its own, so a misclassified account recovers and a
  * banned one is retried at most once per window.
  */
-export function applyAntigravityAccountDisabledCooldown({ error, providerPoolManager, providerType, providerUuid }) {
+export function applyAntigravityAccountDisabledCooldown({ error, providerPoolManager, providerType, providerUuid, providerConfig }) {
     if (providerType !== MODEL_PROVIDER.ANTIGRAVITY || error?.code !== 'ANTIGRAVITY_ACCOUNT_DISABLED') return false;
     if (!providerPoolManager?.markProviderUnhealthyWithRecoveryTime || !providerUuid) return false;
     const recoveryTime = new Date(Date.now() + ANTIGRAVITY_ACCOUNT_DISABLED_COOLDOWN_MS);
     logger.warn(`[Provider Pool] Cooling down ${providerType} (${providerUuid}) until ${recoveryTime.toISOString()}: account disabled by upstream`);
-    providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, {
-        uuid: providerUuid
-    }, error.message, recoveryTime);
+    providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, providerConfig || { uuid: providerUuid }, error.message, recoveryTime);
     return true;
 }
 
@@ -1413,6 +1411,7 @@ export function applyProviderRateLimitCooldown({
     providerPoolManager,
     providerType,
     providerUuid,
+    providerConfig,
     requestedModel,
     loggerPrefix = '[Provider Pool]'
 }) {
@@ -1426,9 +1425,9 @@ export function applyProviderRateLimitCooldown({
         const exhausted = ['insufficient_quota', 'credit_balance_exhausted', 'usage_limit_reached'].includes(code);
         const delay = getRetryAfterMs(error);
         if (exhausted && providerPoolManager.markQuotaExhaustedUntilReset?.(providerType,
-            { uuid: providerUuid }, 'OpenAI quota exhausted; waiting for a scheduled business attempt')) return true;
+            (providerConfig || { uuid: providerUuid }), 'OpenAI quota exhausted; waiting for a scheduled business attempt')) return true;
         if (delay !== null || exhausted) {
-            providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, { uuid: providerUuid },
+            providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, (providerConfig || { uuid: providerUuid }),
                 exhausted ? 'Upstream quota exhausted; recovery requires explicit reset or verification' : 'Upstream rate limit',
                 delay !== null ? new Date(Date.now() + delay) : null);
             return true;
@@ -1448,7 +1447,7 @@ export function applyProviderRateLimitCooldown({
         typeof providerPoolManager.markAntigravityModelCapacityUnavailable === 'function'
     ) {
         const recoveryTime = new Date(error.nextRecoveryTime || (Date.now() + 15_000));
-        providerPoolManager.markAntigravityModelCapacityUnavailable(providerType, { uuid: providerUuid }, requestedModel, recoveryTime);
+        providerPoolManager.markAntigravityModelCapacityUnavailable(providerType, (providerConfig || { uuid: providerUuid }), requestedModel, recoveryTime);
         return true;
     }
 
@@ -1465,9 +1464,7 @@ export function applyProviderRateLimitCooldown({
             error.quotaKey = signal.model;
             error.nextRecoveryTime = signal.recoveryTime.toISOString();
             logger.info(`${loggerPrefix} Applying Antigravity model cooldown for ${providerType}/${signal.model} (${providerUuid}) until ${signal.recoveryTime.toISOString()}`);
-            providerPoolManager.markAntigravityModelQuotaUnhealthy(providerType, {
-                uuid: providerUuid
-            }, signal.model, '429 Too Many Requests - model cooldown', signal.recoveryTime);
+            providerPoolManager.markAntigravityModelQuotaUnhealthy(providerType, (providerConfig || { uuid: providerUuid }), signal.model, '429 Too Many Requests - model cooldown', signal.recoveryTime);
             return true;
         }
     }
@@ -1500,7 +1497,7 @@ export function applyProviderRateLimitCooldown({
             const bucket = resolveCodexQuotaBucketForModel(requestedModel);
             if (bucket && (rateLimitRecoveryTime === null || poolMode)) {
                 logger.info(`${loggerPrefix} Persisting Codex ${bucket} quota exhaustion for ${providerType} (${providerUuid}) until ${quotaRecoveryTime?.toISOString() || 'explicit recovery'}`);
-                providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, { uuid: providerUuid }, bucket, 'Codex quota exhausted until upstream reset', quotaRecoveryTime);
+                providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, (providerConfig || { uuid: providerUuid }), bucket, 'Codex quota exhausted until upstream reset', quotaRecoveryTime);
                 return true;
             }
         }
@@ -1512,7 +1509,7 @@ export function applyProviderRateLimitCooldown({
         providerUuid &&
         isInsufficientQuotaError(error) &&
         typeof providerPoolManager.markQuotaExhaustedUntilReset === 'function' &&
-        providerPoolManager.markQuotaExhaustedUntilReset(providerType, { uuid: providerUuid }, 'insufficient_quota - cooldown until monthly quota reset')
+        providerPoolManager.markQuotaExhaustedUntilReset(providerType, (providerConfig || { uuid: providerUuid }), 'insufficient_quota - cooldown until monthly quota reset')
     ) {
         logger.info(`${loggerPrefix} Quota exhausted for ${providerType} (${providerUuid}); cooling down until its monthly reset`);
         return true;
@@ -1527,9 +1524,7 @@ export function applyProviderRateLimitCooldown({
 
         if (bucket && typeof providerPoolManager.markCodexQuotaBucketUnhealthy === 'function') {
             logger.info(`${loggerPrefix} Applying Codex ${bucket} quota cooldown for ${providerType} (${providerUuid}) until ${rateLimitRecoveryTime.toISOString()}`);
-            providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, {
-                uuid: providerUuid
-            }, bucket, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
+            providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, (providerConfig || { uuid: providerUuid }), bucket, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
             return true;
         }
 
@@ -1548,7 +1543,7 @@ export function applyProviderRateLimitCooldown({
             }
             logger.info(`${loggerPrefix} Applying Codex ${bucket} rate-limit cooldown for ${providerType} (${providerUuid}) until ${rateLimitRecoveryTime.toISOString()}`);
             try {
-                providerPoolManager.markCodexRateLimitCooldown(providerType, { uuid: providerUuid }, bucket, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
+                providerPoolManager.markCodexRateLimitCooldown(providerType, (providerConfig || { uuid: providerUuid }), bucket, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
             } catch (cooldownError) {
                 logger.warn(`${loggerPrefix} Failed to persist Codex rate-limit cooldown; preserving upstream 429: ${cooldownError?.message || cooldownError}`);
             }
@@ -1557,9 +1552,7 @@ export function applyProviderRateLimitCooldown({
     }
 
     logger.info(`${loggerPrefix} Applying 429 cooldown for ${providerType} (${providerUuid}) until ${rateLimitRecoveryTime.toISOString()}`);
-    providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, {
-        uuid: providerUuid
-    }, '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
+    providerPoolManager.markProviderUnhealthyWithRecoveryTime(providerType, (providerConfig || { uuid: providerUuid }), '429 Too Many Requests - short cooldown', rateLimitRecoveryTime);
     return true;
 }
 
@@ -2232,7 +2225,11 @@ function getUsageTrackingModel(model, requestBody, toProvider) {
     const normalizedModel = String(model || requestBody?.model || '').trim();
     if (!normalizedModel) return model;
 
-    const attempt = getRequestAttempts(requestBody).findLast(item => item.status === 'success');
+    const officialCatalog = Boolean(requestContext.get('gptMixedState')?.catalog);
+    const attempt = getRequestAttempts(requestBody).findLast(item => item.status === 'success')
+        || (officialCatalog ? getRequestAttempts(requestBody).at(-1) : null);
+    const officialTiered = officialCatalog && tieredCodexBillingModel(attempt?.outboundModel, attempt?.serviceTier, true);
+    if (officialTiered) return officialTiered;
     if (attempt?.outboundModel === 'gpt-6.3-astra') {
         return tieredCodexBillingModel(attempt.outboundModel, attempt.serviceTier);
     }
@@ -2258,6 +2255,7 @@ function getUsageTrackingModel(model, requestBody, toProvider) {
 }
 
 export async function handleStreamRequest(res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext = null, accountIdentity = null, accountEmail = null) {
+    const capturedProviderUpdate = providerPoolManager?.getCapturedProviderConfig?.(toProvider, pooluuid) || { uuid: pooluuid };
     let fullResponseText = '';
     let fullResponseJson = '';
     let fullOldResponseJson = '';
@@ -2560,11 +2558,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         finishRequestAttempt(genericAttempt, { status: meteringAttempt.status, httpStatus: 200 });
 
         // 流式请求成功完成，统计使用次数，错误次数重置为0
-        if (providerPoolManager && pooluuid) {
+        if (providerPoolManager && pooluuid && !clientDisconnected.value && !abortSignal.aborted) {
             const customNameDisplay = customName ? `, ${customName}` : '';
             logger.info(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful stream request`);
             const recordSuccess = providerPoolManager.markProviderRequestSucceeded || providerPoolManager.markProviderHealthy;
-            recordSuccess.call(providerPoolManager, toProvider, { uuid: pooluuid });
+            recordSuccess.call(providerPoolManager, toProvider, capturedProviderUpdate);
         }
 
     }  catch (error) {
@@ -2592,14 +2590,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         
         if (toProvider === MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES && applyProviderRateLimitCooldown({
             error, config: CONFIG, providerPoolManager, providerType: toProvider,
-            providerUuid: pooluuid, requestedModel: model
+            providerUuid: pooluuid, providerConfig: capturedProviderUpdate, requestedModel: model
         })) error.credentialMarkedUnhealthy = true;
 
         // Strict account cooldown is independent of whether a client can still
         // receive/retry the response. Native images may have applied it already.
         if (isCodexProviderType(toProvider) && error.codexRetryPolicy === 'strict' && !error.credentialMarkedUnhealthy
             && applyProviderRateLimitCooldown({ error, config: CONFIG, providerPoolManager,
-                providerType: toProvider, providerUuid: pooluuid, requestedModel: model })) {
+                providerType: toProvider, providerUuid: pooluuid, providerConfig: capturedProviderUpdate, requestedModel: model })) {
             error.credentialMarkedUnhealthy = true;
         }
 
@@ -2667,6 +2665,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerPoolManager,
             providerType: toProvider,
             providerUuid: pooluuid,
+            providerConfig: capturedProviderUpdate,
             requestedModel: model
         })) {
             credentialMarkedUnhealthy = true;
@@ -2676,16 +2675,15 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             error,
             providerPoolManager,
             providerType: toProvider,
-            providerUuid: pooluuid
+            providerUuid: pooluuid,
+            providerConfig: capturedProviderUpdate
         })) {
             credentialMarkedUnhealthy = true;
         }
 
         if (isDefinitiveProviderAuthFailure(error) && providerPoolManager && pooluuid) {
             logger.info(`[Provider Pool] Marking ${toProvider} (${pooluuid}) immediately unhealthy due to definitive stream auth failure (status: ${status || 'unknown'})`);
-            providerPoolManager.markProviderUnhealthyImmediately(toProvider, {
-                uuid: pooluuid
-            }, error.message);
+            providerPoolManager.markProviderUnhealthyImmediately(toProvider, capturedProviderUpdate, error.message);
             credentialMarkedUnhealthy = true;
         }
         
@@ -2697,9 +2695,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             } else {
                 logger.info(`[Provider Pool] Marking ${toProvider} as unhealthy due to stream error (status: ${status || 'unknown'})`);
                 // 如果是号池模式，并且请求处理失败，则标记当前使用的提供者为不健康
-                providerPoolManager.markProviderUnhealthy(toProvider, {
-                    uuid: pooluuid
-                }, error.message);
+                providerPoolManager.markProviderUnhealthy(toProvider, capturedProviderUpdate, error.message);
                 credentialMarkedUnhealthy = true;
             }
         }
@@ -2729,7 +2725,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
         const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
             && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
-        const shouldSwitchNow = !terminalOfficialDirect && strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
+        const shouldSwitchNow = !hasSubmittedMixedCatalog() && !error.skipRetry && !terminalOfficialDirect && strictRouteAllowed && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
             credentialMarkedUnhealthy,
@@ -3067,6 +3063,7 @@ async function meterNoContentAttempts(body, config, fields) {
 }
 
 export async function handleUnaryRequest(res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext = null, accountIdentity = null, accountEmail = null) {
+    const capturedProviderUpdate = providerPoolManager?.getCapturedProviderConfig?.(toProvider, pooluuid) || { uuid: pooluuid };
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 2 次
     const maxRetries = retryContext?.maxRetries ?? DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES;
@@ -3214,7 +3211,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             const customNameDisplay = customName ? `, ${customName}` : '';
             logger.info(`[Provider Pool] Increasing usage count for ${toProvider} (${pooluuid}${customNameDisplay}) after successful unary request`);
             const recordSuccess = providerPoolManager.markProviderRequestSucceeded || providerPoolManager.markProviderHealthy;
-            recordSuccess.call(providerPoolManager, toProvider, { uuid: pooluuid });
+            recordSuccess.call(providerPoolManager, toProvider, capturedProviderUpdate);
         }
     } catch (error) {
         finishRequestAttempt(genericAttempt, {
@@ -3336,6 +3333,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerPoolManager,
             providerType: toProvider,
             providerUuid: pooluuid,
+            providerConfig: capturedProviderUpdate,
             requestedModel: model
         })) {
             credentialMarkedUnhealthy = true;
@@ -3345,16 +3343,15 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             error,
             providerPoolManager,
             providerType: toProvider,
-            providerUuid: pooluuid
+            providerUuid: pooluuid,
+            providerConfig: capturedProviderUpdate
         })) {
             credentialMarkedUnhealthy = true;
         }
 
         if (isDefinitiveProviderAuthFailure(error) && providerPoolManager && pooluuid) {
             logger.info(`[Provider Pool] Marking ${toProvider} (${pooluuid}) immediately unhealthy due to definitive unary auth failure (status: ${status || 'unknown'})`);
-            providerPoolManager.markProviderUnhealthyImmediately(toProvider, {
-                uuid: pooluuid
-            }, error.message);
+            providerPoolManager.markProviderUnhealthyImmediately(toProvider, capturedProviderUpdate, error.message);
             credentialMarkedUnhealthy = true;
         }
         
@@ -3366,9 +3363,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             } else {
                 logger.info(`[Provider Pool] Marking ${toProvider} as unhealthy due to unary error (status: ${status || 'unknown'})`);
                 // 如果是号池模式，并且请求处理失败，则标记当前使用的提供者为不健康
-                providerPoolManager.markProviderUnhealthy(toProvider, {
-                    uuid: pooluuid
-                }, error.message);
+                providerPoolManager.markProviderUnhealthy(toProvider, capturedProviderUpdate, error.message);
                 credentialMarkedUnhealthy = true;
             }
         }
@@ -3392,7 +3387,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         const strictOfficialFallbackOnly = error.codexRetryPolicy === 'strict' && strictOAuthSwitches >= 2;
         const strictRouteAllowed = !strictOfficialFallbackOnly || (CONFIG?.GPT_MIXED_ROUTING_ENABLED === true
             && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
-        const shouldSwitchNow = !error.skipRetry && strictRouteAllowed
+        const shouldSwitchNow = !hasSubmittedMixedCatalog() && !error.skipRetry && strictRouteAllowed
             && (!noContentPolicy || (!noContentPolicy.retried && !res.headersSent
                 && hasNoContentRetryTime(noContentPolicy)))
             && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
@@ -4108,8 +4103,10 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // A credential retry may switch from Gemini to Codex. Use successful
     // outbound evidence regardless of the provider selected at request entry.
     const successfulAttempt = getRequestAttempts(processedRequestBody).findLast(attempt => attempt.status === 'success');
-    const tieredModel = /^gpt-6\.3-astra(?:-fast)?$/.test(finalUsageModel)
-        && tieredCodexBillingModel(successfulAttempt?.outboundModel, successfulAttempt?.serviceTier);
+    const officialCatalog = Boolean(requestContext.get('gptMixedState')?.catalog);
+    const pricingAttempt = successfulAttempt || (officialCatalog ? getRequestAttempts(processedRequestBody).at(-1) : null);
+    const tieredModel = (/^gpt-6\.3-astra(?:-fast)?$/.test(finalUsageModel) || officialCatalog)
+        && tieredCodexBillingModel(pricingAttempt?.outboundModel, pricingAttempt?.serviceTier, officialCatalog);
     const usagePricingModel = tieredModel
         || getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true }) || finalUsageModelForAudit;
     const finalUsageAccount = resolveFinalUsageAccountContext(finalRouteResult, {

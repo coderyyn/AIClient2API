@@ -1,3 +1,4 @@
+import { rotateRuntimeState, runtimeSnapshot, recordRuntimeChange } from '../src/runtime/provider-runtime-state.js';
 import { jest, test, expect, afterEach } from '@jest/globals';
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
 import { AntigravityCooldownProbeService, validateCooldownProbeResponse } from '../src/services/antigravity-cooldown-probe-service.js';
@@ -120,13 +121,13 @@ test('absolute recovery metadata is supported; invalid recovery is not invented'
     expect(getAntigravityExplicitRecoveryTime({ response: { data: { error: { message: 'Quota exhausted' } } } }, now)).toBeNull();
 });
 
-test.each(['new429', 'disable', 'config', 'delete'])('probe cannot clear state changed while running: %s', async mutation => {
+test.each(['new429', 'disable', 'credential', 'delete'])('probe cannot clear state changed while running: %s', async mutation => {
     const { service, generate, manager } = setup();
     generate.mockImplementation(async () => {
         const p = manager._findProvider(type, 'one');
         if (mutation === 'new429') manager.markAntigravityModelQuotaUnhealthy(type, p.config, model, 'new', Date.now() + 7200_000);
         if (mutation === 'disable') p.config.isDisabled = true;
-        if (mutation === 'config') manager.providerConfigRevision++;
+        if (mutation === 'credential') { rotateRuntimeState(p.config); manager.providerConfigRevision++; }
         if (mutation === 'delete') manager.providerStatus[type] = [];
         return answer();
     });
@@ -238,11 +239,11 @@ test('image cooldown schedules one image request with a 180 second deadline', as
     expect(manager._findProvider(type, 'image').config.antigravityQuotaHealth.models[imageModel].isHealthy).toBe(false);
 });
 
-test('configuration change during Redis CAS restores the current cooldown', async () => {
+test('credential change during Redis CAS cannot apply the result or touch the new generation', async () => {
     let published;
     const coordination = {
         compareProviderModelCooldown: jest.fn(async (t, id, m, snapshot, next) => {
-            published = next; manager.providerConfigRevision++; return true;
+            published = next; rotateRuntimeState(manager._findProvider(type, 'one').config); manager.providerConfigRevision++; return true;
         }),
         getProviderModelCooldown: jest.fn(async () => ({ value: '', revision: JSON.stringify({ version: published.version }) }))
     };
@@ -250,8 +251,8 @@ test('configuration change during Redis CAS restores the current cooldown', asyn
     const [task] = manager.listAntigravityCooldownProbes();
     const result = await manager.applyAntigravityCooldownProbeResult(task, { success: true }, { value: 'old', revision: '' }, Date.now());
     expect(result).toBe(false);
-    expect(coordination.compareProviderModelCooldown).toHaveBeenCalledTimes(2);
-    expect(published).toMatchObject({ isHealthy: false, version: task.version });
+    expect(coordination.compareProviderModelCooldown).toHaveBeenCalledTimes(1);
+    expect(published).toMatchObject({ isHealthy: true, recoversVersion: task.version });
     expect(manager._findProvider(type, 'one').config.antigravityQuotaHealth.models[model].isHealthy).toBe(false);
 });
 
@@ -260,11 +261,50 @@ test('worker receives recovery after coalesced intermediate state and invalidate
     const p = manager._findProvider(type, 'one').config;
     p.antigravityQuotaHealth.models[model] = { ...cool(), version: 'v1' };
     const eventConfig = structuredClone(p);
+    const baseline = runtimeSnapshot(eventConfig);
     eventConfig.antigravityQuotaHealth.models[model] = {
         isHealthy: true, version: 'recovered', supersedesVersion: 'v2', recoversVersion: 'v2', updatedAt: new Date().toISOString()
     };
     const before = manager._antigravityAvailabilityRevision;
-    expect(manager.applyRemoteProviderState(createProviderStateEvent(type, eventConfig))).toBe(true);
+    manager.persistenceEnabled = true;
+    expect(manager.applyRemoteProviderState(recordRuntimeChange(type, eventConfig, baseline, 'synthetic-execution-process', 0))).toBe(true);
+    clearTimeout(manager.saveTimer);
     expect(p.antigravityQuotaHealth.models[model].isHealthy).toBe(true);
     expect(manager._antigravityAvailabilityRevision).toBeGreaterThan(before);
+});
+
+import { tryHoldProviders, endProviderHold } from '../src/runtime/provider-transition.js';
+test.each(['before-list','after-list','claim','acquire','transport'])('a protected cooldown probe and an identity transition are mutually exclusive (%s)',async phase=>{
+    const coordination = {
+        ready:true, recovering:false, instance:'test', activeLeases:new Map(),
+        acquireProviderModelProbe:jest.fn(async()=> 'owner'),
+        getProviderModelCooldown:jest.fn(async()=>({value:'429',revision:''})),
+        releaseProviderModelProbe:jest.fn(),acquire:jest.fn(async()=>({leaseId:'lease'})),
+        release:jest.fn(),compareProviderModelCooldown:jest.fn(async()=>true)
+    };
+    const {manager,generate,service}=setup(undefined,{},coordination);
+    manager.protectedRuntime=true;
+    const gate={id:'archive-one',providerType:type,uuids:['one']};
+    let granted;
+    const hold=()=>{granted=tryHoldProviders(manager,gate);};
+    const before=phase==='before-list'||phase==='after-list';
+    if(phase==='before-list')hold();
+    const task=manager.listAntigravityCooldownProbes()[0];
+    if(phase==='after-list')hold();
+    if(phase==='claim')coordination.acquireProviderModelProbe.mockImplementationOnce(async()=>{hold();return 'owner';});
+    if(phase==='acquire')coordination.acquire.mockImplementationOnce(async()=>{hold();return {leaseId:'lease'};});
+    if(phase==='transport')generate.mockImplementationOnce(async()=>{hold();return answer();});
+    try {
+        if(phase==='before-list')expect(task).toBeUndefined();
+        if(task)await service.probe(task);
+        expect(granted).toBe(before);
+        expect(generate).toHaveBeenCalledTimes(before?0:1);
+        expect(coordination.compareProviderModelCooldown).toHaveBeenCalledTimes(before?0:1);
+        expect(manager._findProvider(type,'one').config.antigravityQuotaHealth.models[model].isHealthy).toBe(!before);
+        if(before)expect(manager.pendingStateEvents.size).toBe(0);
+        else {
+            expect(coordination.release).toHaveBeenCalledTimes(1);
+            expect(coordination.releaseProviderModelProbe).toHaveBeenCalledTimes(1);
+        }
+    } finally { endProviderHold(manager,gate.id); }
 });

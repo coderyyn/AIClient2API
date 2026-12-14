@@ -1,4 +1,5 @@
 import { jest, test, expect, beforeEach } from '@jest/globals';
+import { officialCredentialFingerprint, effectiveOfficialConfig } from '../src/services/openai-official-direct.js';
 import { Readable } from 'node:stream';
 import axios from 'axios';
 import requestContext from '../src/utils/context.js';
@@ -8,10 +9,11 @@ jest.mock('axios', () => ({ create: jest.fn() }));
 jest.mock('../src/utils/proxy-utils.js', () => ({ configureTLSSidecar: c => c }));
 const model = 'gpt-6-sol';
 function setup() {
-    const request = jest.fn();axios.create.mockReturnValue({ request });
-    const live = { uuid: 'api-key', supportedModels: [model], isHealthy: true };
-    const state = { manager: { _findProvider: () => ({ config: live }) }, selection: { providerType: 'openaiResponses-custom', uuid: live.uuid, model } };
-    const service = new OpenAIResponsesApiService({ uuid: live.uuid, OPENAI_API_KEY: 'fixture-only', REQUEST_BASE_DELAY: 1, REQUEST_MAX_RETRIES: 2 });
+    const request = jest.fn();axios.create.mockImplementation(config => ({ request, defaults: config }));
+    const live = { uuid: 'api-key', OPENAI_API_KEY: 'fixture-only', supportedModels: [model], isHealthy: true };
+    const config = { GPT_MIXED_ROUTING_ENABLED: true, potluckKeyData: { routingMode: 'pool' } };
+    const state = { config, captured: { generation: null, fingerprint: officialCredentialFingerprint('openaiResponses-custom', effectiveOfficialConfig(config, live)) }, manager: { globalConfig: config, _findProvider: () => ({ config: live }) }, selection: { providerType: 'openaiResponses-custom', uuid: live.uuid, model } };
+    const service = new OpenAIResponsesApiService({ ...live, REQUEST_BASE_DELAY: 1, REQUEST_MAX_RETRIES: 2 });
     return { request, live, state, service };
 }
 const quotaError = code => Object.assign(new Error('upstream rejection'), { response: { status: 429, data: { error: { code } } } });

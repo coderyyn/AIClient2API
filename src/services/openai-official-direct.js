@@ -8,6 +8,7 @@ export const OFFICIAL_DIRECT_NO_OUTPUT_FAILURE = Symbol('official-direct-no-outp
 const TYPES = new Set(['openaiResponses-custom', 'openai-custom']);
 // Neither JSON fields nor retry options can manufacture this capability.
 const grants = new WeakMap();
+const mixedOutputProgress = new WeakMap();
 const SELECTION = Symbol('official-direct-selection');
 const BYPASS_UUIDS = Symbol('official-direct-bypass-uuids');
 const catalogs = new Map();
@@ -18,10 +19,11 @@ const grant = () => grants.get(requestContext.getStore());
 const baseModel = model => model === 'gpt-6.3-astra-fast' ? 'gpt-6.3-astra' : model;
 const BOUND_FIELDS = ['uuid', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'supportedModels', 'notSupportedModels',
   'PROXY_ID', 'PROXY_POOLS_FILE_PATH', 'PROXY_URL', 'PROXY_ENABLED_PROVIDERS', 'TLS_SIDECAR_ENABLED', 'TLS_SIDECAR_ENABLED_PROVIDERS',
-  'TLS_SIDECAR_PROXY_URL', 'ipNodeProxy', 'USE_SYSTEM_PROXY_OPENAI'];
+  'TLS_SIDECAR_PROXY_URL', 'ipNodeProxy', 'USE_SYSTEM_PROXY_OPENAI', '_runtimeGeneration'];
 const EFFECTIVE_FIELDS = [...BOUND_FIELDS, 'isHealthy', 'isDisabled', 'isArchived', 'needsRefresh',
   'scheduledRecoveryTime', 'quotaAvailable', 'openaiQuotaRecovery'];
-const project = config => Object.fromEntries(EFFECTIVE_FIELDS.filter(key => Object.hasOwn(config || {}, key)).map(key => [key, config[key]]));
+const project = config => ({ ...Object.fromEntries(EFFECTIVE_FIELDS.filter(key => Object.hasOwn(config || {}, key)).map(key => [key, config[key]])),
+  ...(config?._runtimeState?.generation ? { _runtimeGeneration: config._runtimeState.generation } : {}) });
 const effective = (config, candidate) => deepmerge(project(config), project(candidate));
 const nativeCandidate = (type, candidate) => !candidate?.MODEL_PROVIDER || candidate.MODEL_PROVIDER === type;
 const supportedModels = config => Array.isArray(config?.supportedModels) ? config.supportedModels.filter(id => typeof id === 'string').map(id => id.trim()).filter(Boolean) : [];
@@ -41,12 +43,17 @@ function healthy(config) {
   return config?.isHealthy === true && !config.isDisabled && !config.isArchived && !config.needsRefresh && !(Date.parse(config.scheduledRecoveryTime) > Date.now()) && config.quotaAvailable !== false && (!config.openaiQuotaRecovery || config.openaiQuotaRecovery.phase === 'normal');
 }
 function fingerprint(type, config) {
+  config = project(config);
   let route = null;
   if (config.PROXY_ID) {
     try { const entry = resolveProxyPoolEntry(config); route = entry ? proxyRouteHash(entry) : 'missing'; }
     catch { throw policyChanged(); }
   }
-  return digest(JSON.stringify([type, ...BOUND_FIELDS.map(key => config[key]), route]));
+  const binding = requestContext.get('ipNodeProxy') || config.ipNodeProxy;
+  let assigned = null;
+  try { if (typeof binding?.getProxyUrl === 'function') assigned = digest(binding.getProxyUrl(type, config.uuid) || ''); }
+  catch { throw policyChanged(); }
+  return digest(JSON.stringify([type, ...BOUND_FIELDS.map(key => config[key]), route, assigned]));
 }
 function authorizationStillBound(state) {
   return state.config.potluckKeyData?.id === state.callerKeyId && state.config.potluckKeyData?.enabled === true && resolveKeyRoutingAssignment(state.config.potluckKeyData).routingMode === 'pool' && digest(state.config.potluckApiKey) === state.caller;
@@ -65,6 +72,7 @@ function policyChanged() {
 export function captureOfficialDirectEntry(config, source, checkAuthorization) {
   const store = requestContext.getStore();
   grants.delete(store);
+  mixedOutputProgress.delete(store);
   if (!config.potluckApiKey || !config.potluckKeyData?.id || config.potluckKeyData.enabled !== true || resolveKeyRoutingAssignment(config.potluckKeyData).routingMode !== 'pool' || typeof checkAuthorization !== 'function') return;
   grants.set(store, {
     config,
@@ -191,6 +199,8 @@ export function assertOfficialDirectAdapter(service, type, config) {
       || !officialOpenAIConfig(type, { ...project(config), OPENAI_BASE_URL: native.baseUrl })) throw policyChanged();
 }
 export function stopOfficialDirectRetry(error, diagnostic = null) {
+  const mixed = mixedOutputProgress.get(requestContext.getStore());
+  if (mixed) mixed.failed = true;
   if (!grant()?.selection) return false;
   grant().selection.failed = true;
   error.skipRetry = true;
@@ -200,7 +210,7 @@ export function stopOfficialDirectRetry(error, diagnostic = null) {
 }
 // Trusted native output only; no body/underscore field can claim billable progress.
 export function observeOfficialDirectOutput(value) {
-  const selection = grant()?.selection;
+  const selection = grant()?.selection || mixedOutputProgress.get(requestContext.getStore());
   if (!selection || !value || selection.outputObserved) return;
   const nonempty = item => typeof item === 'string' ? item.length > 0 : Array.isArray(item) && item.length > 0;
   const response = value.response || value;
@@ -215,7 +225,7 @@ export function observeOfficialDirectOutput(value) {
     || Object.values(response.usage || {}).some(amount => typeof amount === 'number' && amount > 0));
 }
 export function officialDirectFailureWithoutOutput(store = requestContext.getStore()) {
-  const selection = grants.get(store)?.selection;
+  const selection = grants.get(store)?.selection || mixedOutputProgress.get(store);
   return Boolean(selection?.failed && !selection.outputObserved);
 }
 
@@ -305,26 +315,7 @@ export async function getOfficialDirectModelList(config, manager) {
     };
     // Dedicated client: no adapter retry, shared mutable response, redirect,
     // sidecar rewrite or raw upstream error crosses this boundary.
-    entry.promise = axios.request({
-      method: 'get',
-      url: 'https://api.openai.com/v1/models',
-      headers: {
-        Authorization: `Bearer ${merged.OPENAI_API_KEY}`
-      },
-      timeout: 5000,
-      maxRedirects: 0,
-      signal: AbortSignal.timeout(5000),
-      maxContentLength: 2 * 1024 * 1024,
-      ...transport
-    }).then(response => {
-      if (!Array.isArray(response.data?.data)) throw policyChanged();
-      return response.data.data.filter(item => typeof item?.id === 'string' && item.id.length <= 256).map(item => ({
-        id: item.id,
-        object: 'model',
-        created: Number(item.created) || 0,
-        owned_by: 'openai'
-      }));
-    }).catch(() => {
+    entry.promise = fetchRawOfficialModels(merged, type, transport).catch(() => {
       catalogs.delete(key);
       throw Object.assign(new Error('Official OpenAI model catalog is unavailable'), {
         status: 502,
@@ -372,4 +363,45 @@ export async function getOfficialDirectModelList(config, manager) {
     data: result,
     catalog_scope: 'selected_official_credential'
   };
+}
+
+
+// Internal routing capability. It is derived from the same authenticated entry
+// as explicit direct requests, never from body/config flags or a model list UI.
+export function officialRoutingAuthorization(config) {
+  const state = grant();
+  if (!state || state.config !== config || !authorizationStillBound(state)) return null;
+  const authorize = async () => authorizationStillBound(state) && Boolean(await state.checkAuthorization()) && authorizationStillBound(state);
+  authorize.current = () => {
+    if (!authorizationStillBound(state)) return false;
+    const result = state.checkAuthorization();
+    if (result && typeof result.then === 'function') { result.catch?.(() => {}); return false; }
+    return result === true && authorizationStillBound(state);
+  };
+  return authorize;
+}
+export const effectiveOfficialConfig = effective;
+export const officialCredentialFingerprint = (type, config) => fingerprint(type, project(config));
+export async function fetchRawOfficialModels(config, type, resolvedTransport = null, beforeSend = null) {
+  if (!nativeCandidate(type, config) || !officialOpenAIConfig(type, config)) throw policyChanged();
+  const transport = resolvedTransport || await catalogTransport(config, type);
+  if (beforeSend && !beforeSend()) throw policyChanged();
+  const response = await axios.request({ method: 'get', url: 'https://api.openai.com/v1/models',
+    headers: { Authorization: `Bearer ${config.OPENAI_API_KEY}` }, timeout: 5000,
+    maxRedirects: 0, signal: AbortSignal.timeout(5000), maxContentLength: 2 * 1024 * 1024, ...transport });
+  if (!Array.isArray(response.data?.data)) throw policyChanged();
+  return response.data.data.filter(item => typeof item?.id === 'string' && item.id.length <= 256).map(item => ({
+    id: item.id, object: 'model', created: Number(item.created) || 0, owned_by: 'openai'
+  }));
+}
+
+
+export function captureMixedOfficialOutput() {
+  const store = requestContext.getStore();
+  if (!mixedOutputProgress.has(store)) mixedOutputProgress.set(store, { failed: false, outputObserved: false });
+}
+
+
+export function hasMixedOfficialOutput() {
+  return mixedOutputProgress.get(requestContext.getStore())?.outputObserved === true;
 }

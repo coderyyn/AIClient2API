@@ -9,6 +9,7 @@
  */
 
 import { hashSecret } from '../request-audit/audit-event.js';
+import { getExactTextRoutingPrice } from './cost-estimator.js';
 import {
     createKey,
     listKeys,
@@ -29,7 +30,7 @@ import {
     setConfigGetter,
     flushPendingChanges,
     resolveKeyIdByHash,
-    setKeyStoreSyncPublisher,
+    setKeyStoreSyncPublisher, publishInitialKeyConfig,
     setMonthlyUsdPublisher,
     republishAllMonthlyUsd,
     getBeijingMonthKey,
@@ -168,6 +169,23 @@ function getTrackedRequestIds(hookContext = {}) {
     ].filter(Boolean))];
 }
 
+// Both local and projected usage must agree with the effective upstream
+// service tier. Only a server-selected official catalog route may extend
+// the legacy pricing aliases beyond Codex and Astra.
+export function usageBillingModel(context) {
+    const { toProvider, model, usagePricingModel } = context;
+    if (toProvider === 'openai-codex-oauth' || /^gpt-6\.3-astra(?:-fast)?$/.test(usagePricingModel || model)) {
+        return usagePricingModel || model;
+    }
+    const route = context._modelRouting?.gptMixed;
+    if (toProvider === 'openaiResponses-custom' && route?.selectedProviderType === toProvider
+        && route.catalogQualified === true && route.selectedProviderUuid && route.selectedProviderUuid === context.providerUuid
+        && usagePricingModel) {
+        const price = getExactTextRoutingPrice(usagePricingModel);
+        if (price && price.baseModel === String(model || '').replace(/-(?:ultra)?fast$/, '')) return price.billingModel;
+    }
+    return model;
+}
 function getPendingUsageForHookContext(hookContext = {}) {
     if (hookContext._runtimeUsage) return extractUsage(hookContext._runtimeUsage);
     for (const requestId of getTrackedRequestIds(hookContext)) {
@@ -233,8 +251,7 @@ function createUsageProjection() {
                         requestId: context.requestId || context._monitorRequestId,
                         timestamp: item.createdAt, usage: getPendingUsageForHookContext(context),
                         pName: context.toProvider || 'unknown',
-                        mName: (context.toProvider === 'openai-codex-oauth' || /^gpt-6\.3-astra(?:-fast)?$/.test(context.usagePricingModel || context.model))
-                            ? (context.usagePricingModel || context.model || 'unknown') : (context.model || 'unknown'),
+                        mName: usageBillingModel(context) || 'unknown',
                         context, trackedRequestIds: getTrackedRequestIds(context)
                     });
                 }
@@ -306,6 +323,9 @@ const apiPotluckPlugin = {
                 await coordination?.setPotluckMonthlyUsd?.(keyId, monthKey, usd);
             });
             republishAllMonthlyUsd();
+            if (process.env.RUNTIME_MULTI_WORKER_ENABLED === 'true' && config?._potluckKeyConfigEventSink) {
+                publishInitialKeyConfig();
+            }
         }
         logger.info('[API Potluck Plugin] Initializing...');
     },
@@ -554,9 +574,7 @@ const apiPotluckPlugin = {
                     await incrementUsage(
                         potluckApiKey,
                         hookContext.toProvider, 
-                        (hookContext.toProvider === 'openai-codex-oauth' || /^gpt-6\.3-astra(?:-fast)?$/.test(hookContext.usagePricingModel || hookContext.model))
-                            ? (hookContext.usagePricingModel || hookContext.model)
-                            : hookContext.model,
+                        usageBillingModel(hookContext),
                         usage,
                         trackedRequestIds[0] || null,
                         {

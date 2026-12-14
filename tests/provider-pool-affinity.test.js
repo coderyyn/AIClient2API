@@ -145,7 +145,7 @@ describe('provider pool sticky affinity', () => {
             skipUsageCount: true
         });
 
-        first.isHealthy = false;
+        manager._findProvider('openai-codex-oauth', first.uuid).config.isHealthy = false;
 
         const next = await manager.selectProvider('openai-codex-oauth', 'gpt-5.5', {
             stickyProviderKey: 'potluck-key-alpha',

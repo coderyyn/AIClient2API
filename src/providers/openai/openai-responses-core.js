@@ -1,9 +1,9 @@
-import { validateOfficialDirectSend, stopOfficialDirectRetry, observeOfficialDirectOutput } from '../../services/openai-official-direct.js';
+import { validateOfficialDirectSend, stopOfficialDirectRetry, observeOfficialDirectOutput, hasMixedOfficialOutput } from '../../services/openai-official-direct.js';
 import { prepareGpt63ApiRequest, applyGpt63ResponseTier } from './codex-model-capabilities.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError, waitWithAbort } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse, nativeImageChatResponse } from './native-image.js';
-import { validateMixedSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
+import { validateMixedSend, validateMixedNativeSend, hasMixedNativeAttempts, MIXED_KEY } from '../../services/gpt-mixed-routing.js';
 import requestContext from '../../utils/context.js';
 import { beginOpenAIQuotaAttempt, finishOpenAIQuotaAttempt } from '../../services/openai-quota-recovery.js';
 import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts } from '../../utils/request-attempts.js';
@@ -58,11 +58,21 @@ export class OpenAIResponsesApiService {
         return configureTLSSidecar(axiosConfig, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES, this.baseUrl);
     }
 
+    _observeMixedTier(attempt, response) {
+        if (requestContext.get('gptMixedState')?.catalog && attempt && ['default', 'priority', 'fast'].includes(response?.service_tier)) {
+            attempt.serviceTier = response.service_tier;
+        }
+    }
+
     async _beginMixedAttempt(body, stream, quotaClaimed = false) {
         if (!quotaClaimed) await validateMixedSend(MIXED_KEY, this.config.uuid);
         if (!hasMixedNativeAttempts(MIXED_KEY)) return null;
         const state = requestContext.get('gptMixedState');
         body.model = state.selection.model;
+        if (state.catalog) {
+            body.model = state.catalog.baseModel;
+            if (/-fast$/.test(state.selection.model) || ['priority', 'fast'].includes(state.catalog.tier)) body.service_tier = 'priority';
+        }
         body = prepareGpt63ApiRequest(body);
         return beginRequestAttempt(body, { providerType: MIXED_KEY, providerUuid: this.config.uuid,
             plannedModel: state.selection.model, outboundModel: body.model, stream, serviceTier: body.service_tier || null, reasoningEffort: body.reasoning?.effort || null });
@@ -72,16 +82,19 @@ export class OpenAIResponsesApiService {
         signal = getRequestAbortSignal(body, signal);
         throwIfRequestAborted(signal);
         body = prepareGpt63ApiRequest(body);
+        const catalogSend = Boolean(requestContext.get('gptMixedState')?.catalog);
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
         await validateMixedSend(MIXED_KEY, this.config.uuid);
-        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid).catch(error => {
+        throwIfRequestAborted(signal);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid, null, this.config).catch(error => {
             stopOfficialDirectRetry(error);
             throw error;
         });
         let attempt;
         try {
+            throwIfRequestAborted(signal);
             attempt = await this._beginMixedAttempt(body, false, quotaTicket?.trial);
             body = prepareGpt63ApiRequest(body);
             const axiosConfig = {
@@ -93,8 +106,11 @@ export class OpenAIResponsesApiService {
             };
             this._applySidecar(axiosConfig);
             if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
+            await validateMixedNativeSend(this.config, axiosConfig.data, this.axiosInstance, endpoint, axiosConfig, quotaTicket);
+            throwIfRequestAborted(signal);
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
             observeOfficialDirectOutput(response.data);
+            this._observeMixedTier(attempt, response.data);
             if (response.data?.error || ['failed', 'incomplete'].includes(response.data?.status)) {
                 throw streamFailure(response.data.error || { code: 'INCOMPLETE_UPSTREAM_RESPONSE' });
             }
@@ -104,14 +120,28 @@ export class OpenAIResponsesApiService {
                 upstreamResponseModel: response.data?.model || null });
             return response.data;
         } catch (error) {
+            // A catalog grant authorizes a single billable send. No internal
+            // replay or cross-key fallback, even before the first SSE item.
+            if (catalogSend) { error.skipRetry = true; error.shouldSwitchCredential = false; }
             const terminalOfficialDirect = stopOfficialDirectRetry(error);
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
             if (terminalOfficialDirect) stopOfficialDirectRetry(error, diagnostic);
-            await finishOpenAIQuotaAttempt(quotaTicket, error);
-            finishRequestAttempt(attempt, { status: signal?.aborted ? 'client_aborted' : 'error', httpStatus: error.response?.status || null,
+            let settlementError;
+            try {
+                await finishOpenAIQuotaAttempt(quotaTicket, error);
+            } catch (failure) {
+                if (!catalogSend) throw failure;
+                // Keep the actual upstream attempt and surface the coordination
+                // failure without allowing an error replacement to restart it.
+                settlementError = Object.assign(failure, { skipRetry: true, shouldSwitchCredential: false });
+            }
+            finishRequestAttempt(attempt, { status: signal?.aborted ? 'client_aborted' : error.origin === 'local_provider_policy' ? 'not_sent' : 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null });
+            if (settlementError) throw settlementError;
             if (signal?.aborted) throw requestAbortedError(signal);
-            if (terminalOfficialDirect) throw error;
+            if (terminalOfficialDirect || catalogSend || error.skipRetry) throw error;
+            if (hasMixedOfficialOutput()) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
+            if (error.isResponsesStreamFailure) throw error;
             if (endpoint.startsWith('/images/')) { error.skipRetry = true; error.shouldSwitchCredential = false; throw error; }
             if (quotaTicket?.trial) throw error;
             const status = error.response?.status;
@@ -150,14 +180,18 @@ export class OpenAIResponsesApiService {
         }
     }
 
-    async *streamApi(endpoint, body, isRetry = false, retryCount = 0) {
+    async *streamApi(endpoint, body, isRetry = false, retryCount = 0, signal = undefined) {
+        signal = getRequestAbortSignal(body, signal);
+        throwIfRequestAborted(signal);
         body = prepareGpt63ApiRequest(body);
+        const catalogSend = Boolean(requestContext.get('gptMixedState')?.catalog);
         const maxRetries = this.config.REQUEST_MAX_RETRIES ?? 3;
         const baseDelay = this.config.REQUEST_BASE_DELAY || 1000;  // 1 second base delay
 
         // OpenAI 的流式请求需要将 stream 设置为 true
         await validateMixedSend(MIXED_KEY, this.config.uuid);
-        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid).catch(error => {
+        throwIfRequestAborted(signal);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid, null, this.config).catch(error => {
             stopOfficialDirectRetry(error);
             throw error;
         });
@@ -167,16 +201,20 @@ export class OpenAIResponsesApiService {
         let completed = false;
 
         try {
+            throwIfRequestAborted(signal);
             attempt = await this._beginMixedAttempt(body, true, quotaTicket?.trial);
             streamRequestBody = { ...prepareGpt63ApiRequest(body), stream: true };
             const axiosConfig = {
                 method: 'post',
                 url: endpoint,
                 data: streamRequestBody,
+                ...(signal ? { signal } : {}),
                 responseType: 'stream'
             };
             this._applySidecar(axiosConfig);
             if (await validateOfficialDirectSend(this.config, body, this.axiosInstance, endpoint, axiosConfig)) axiosConfig.maxRedirects = 0;
+            await validateMixedNativeSend(this.config, axiosConfig.data, this.axiosInstance, endpoint, axiosConfig, quotaTicket);
+            throwIfRequestAborted(signal);
             const response = await sendCapturedRequest(this.axiosInstance, axiosConfig);
 
             const stream = response.data;
@@ -196,6 +234,7 @@ export class OpenAIResponsesApiService {
                     }, { 'retry-after': response.headers?.['retry-after'] });
                 }
                 if (event.type === 'response.completed') {
+                    this._observeMixedTier(attempt, event.response);
                     applyGpt63ResponseTier(attempt || getRequestAttempts(body).at(-1), event.response, body.model, body.service_tier || 'default');
                     completed = true;
                 }
@@ -203,6 +242,7 @@ export class OpenAIResponsesApiService {
             };
 
             for await (const chunk of stream) {
+                throwIfRequestAborted(signal);
                 buffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
                 let newlineIndex;
                 while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
@@ -222,13 +262,27 @@ export class OpenAIResponsesApiService {
             await finishOpenAIQuotaAttempt(quotaTicket);
             finishRequestAttempt(attempt, { status: 'success', httpStatus: 200 });
         } catch (error) {
+            // A catalog grant authorizes a single billable send. No internal
+            // replay or cross-key fallback, even before the first SSE item.
+            if (catalogSend) { error.skipRetry = true; error.shouldSwitchCredential = false; }
             const terminalOfficialDirect = stopOfficialDirectRetry(error);
             const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
             if (terminalOfficialDirect) stopOfficialDirectRetry(error, diagnostic);
-            await finishOpenAIQuotaAttempt(quotaTicket, error);
-            finishRequestAttempt(attempt, { status: 'error', httpStatus: error.response?.status || null,
+            let settlementError;
+            try {
+                await finishOpenAIQuotaAttempt(quotaTicket, error);
+            } catch (failure) {
+                if (!catalogSend) throw failure;
+                // Keep the actual upstream attempt and surface the coordination
+                // failure without allowing an error replacement to restart it.
+                settlementError = Object.assign(failure, { skipRetry: true, shouldSwitchCredential: false });
+            }
+            finishRequestAttempt(attempt, { status: signal?.aborted ? 'client_aborted' : error.origin === 'local_provider_policy' ? 'not_sent' : 'error', httpStatus: error.response?.status || null,
                 errorCode: diagnostic?.code || error.response?.data?.error?.code || error.code || null,
                 errorType: diagnostic?.type || null, errorMessage: diagnostic?.message || null });
+            if (settlementError) throw settlementError;
+            if (signal?.aborted) throw requestAbortedError(signal);
+            if (catalogSend || error.skipRetry) throw error;
             if (outputStarted || body.previous_response_id) error.shouldSwitchCredential = false;
             if (quotaTicket?.trial) throw error;
             if (terminalOfficialDirect || outputStarted || body.previous_response_id || error.isResponsesStreamFailure) throw error;
@@ -250,8 +304,8 @@ export class OpenAIResponsesApiService {
                 if (retryCount < maxRetries) {
                     const delay = baseDelay * Math.pow(2, retryCount);
                     logger.info(`[API] Received 429 (Too Many Requests) during stream. No Retry-After found. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    yield* this.streamApi(endpoint, body, isRetry, retryCount + 1);
+                    await waitWithAbort(delay, signal);
+                    yield* this.streamApi(endpoint, body, isRetry, retryCount + 1, signal);
                     return;
                 }
             }
@@ -260,8 +314,8 @@ export class OpenAIResponsesApiService {
             if (status >= 500 && status < 600 && retryCount < maxRetries) {
                 const delay = baseDelay * Math.pow(2, retryCount);
                 logger.info(`[API] Received ${status} server error during stream. Retrying in ${delay}ms... (attempt ${retryCount + 1}/${maxRetries})`);
-                await new Promise(resolve => setTimeout(resolve, delay));
-                yield* this.streamApi(endpoint, body, isRetry, retryCount + 1);
+                await waitWithAbort(delay, signal);
+                yield* this.streamApi(endpoint, body, isRetry, retryCount + 1, signal);
                 return;
             }
 
@@ -283,7 +337,7 @@ export class OpenAIResponsesApiService {
         const config = { method: 'post', url: prepared.path, data: prepared.body, timeout: 300000, signal: requestBody.signal };
         this._applySidecar(config);
         await validateMixedSend(MIXED_KEY, this.config.uuid);
-        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid);
+        const quotaTicket = await beginOpenAIQuotaAttempt(this.config.uuid, null, this.config);
         let failure = Object.assign(new Error('Native image stream interrupted'), { code: 'IMAGE_STREAM_INTERRUPTED' });
         const attempt = beginRequestAttempt(requestBody, { providerType: MIXED_KEY, providerUuid: this.config.uuid, plannedModel: model, outboundModel: model, stream: true });
         try {

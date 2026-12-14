@@ -4,6 +4,7 @@ export function createWorkerShutdownHandlers({
     sendStatus = () => {},
     getStatus = () => ({}),
     logger = console,
+    disconnectIsFatal = false,
     onRuntimeMessage = () => false
 } = {}) {
     const requestGracefulShutdown = () => requestShutdown(0);
@@ -31,7 +32,7 @@ export function createWorkerShutdownHandlers({
 
         onDisconnect() {
             logger?.info?.('[Worker] Disconnected from master, shutting down...');
-            requestGracefulShutdown();
+            if (disconnectIsFatal) requestFatalShutdown(); else requestGracefulShutdown();
         },
 
         onSigterm() {

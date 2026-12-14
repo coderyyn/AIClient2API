@@ -3,6 +3,7 @@ import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
 import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
 import requestContext from '../src/utils/context.js';
 import { beginOpenAIQuotaAttempt, finishOpenAIQuotaAttempt, QUOTA_RETRY_MS } from '../src/services/openai-quota-recovery.js';
+import { ensureRuntimeState, rotateRuntimeState, runtimeBinding } from '../src/runtime/provider-runtime-state.js';
 
 const suite = process.env.QUOTA_TEST_REDIS_PORT ? describe : describe.skip;
 suite('OpenAI recovery against isolated real Redis', () => {
@@ -47,5 +48,53 @@ suite('OpenAI recovery against isolated real Redis', () => {
         const next = await begin(managers[1]);
         await finishOpenAIQuotaAttempt(old);
         expect((await coordinators[0].getOpenAIQuotaState('fixture')).version).toBe(next.state.version);
+    });
+
+    test('credential generation isolates late recovery and an in-flight CAS from the replacement credential', async () => {
+        for (const manager of managers) {
+            manager.config.OPENAI_API_KEY = 'synthetic-original';
+            ensureRuntimeState('openaiResponses-custom', manager.config);
+        }
+        const oldGeneration = runtimeBinding(managers[0].config);
+        const old = await begin(managers[0]);
+        const oldKey = `fixture:${oldGeneration}`;
+        expect((await coordinators[0].getOpenAIQuotaState(oldKey)).phase).toBe('attempting');
+        for (const manager of managers) {
+            manager.config = { ...manager.config, OPENAI_API_KEY: 'synthetic-replacement', openaiQuotaRecovery: null };
+            rotateRuntimeState(manager.config);
+            manager._findProvider = () => ({ config: manager.config });
+        }
+        await finishOpenAIQuotaAttempt(old);
+        expect(managers[0].config.openaiQuotaRecovery).toBeNull();
+        expect(await coordinators[0].getOpenAIQuotaState(`fixture:${runtimeBinding(managers[0].config)}`)).toBeNull();
+        expect((await coordinators[0].getOpenAIQuotaState(oldKey)).phase).toBe('attempting');
+        const captured = structuredClone(managers[0].config);
+        const compare = coordinators[0].compareOpenAIQuotaState.bind(coordinators[0]);
+        managers[0].config.openaiQuotaRecovery = structuredClone(state);
+        coordinators[0].compareOpenAIQuotaState = async (...args) => {
+            const changed = await compare(...args);
+            rotateRuntimeState(managers[0].config);
+            return changed;
+        };
+        await expect(beginOpenAIQuotaAttempt('fixture', managers[0], captured)).rejects.toMatchObject({ code: 'OPENAI_QUOTA_RECOVERY_WAIT' });
+        expect(managers[0].config.openaiQuotaRecovery.phase).toBe('waiting');
+        expect(await coordinators[0].getOpenAIQuotaState(`fixture:${runtimeBinding(managers[0].config)}`)).toBeNull();
+    });
+
+    test('model cooldown, admission and recovery CAS use the same credential generation scope', async () => {
+        const coordinator = coordinators[0], type = 'gemini-antigravity', uuid = 'model-fixture', model = 'gemini-2.5-flash';
+        const oldGeneration = randomUUID(), newGeneration = randomUUID();
+        await coordinator.setProviderModelCooldown(type, uuid, model, { generation: oldGeneration, version: 'old-cooldown', retryAfterMs: 60000 });
+        const old = await coordinator.getProviderModelCooldown(type, uuid, model, oldGeneration);
+        expect(JSON.parse(old.revision).version).toBe('old-cooldown');
+        expect((await coordinator.getProviderModelCooldown(type, uuid, model, newGeneration)).value).toBe('');
+        const lease = await coordinator.acquire([{ providerType: type, uuid, concurrencyLimit: 1, cooldownGeneration: newGeneration }], { requestedModel: model });
+        expect(lease.uuid).toBe(uuid); await coordinator.release(lease.leaseId);
+        await expect(coordinator.acquire([{ providerType: type, uuid, concurrencyLimit: 1, cooldownGeneration: oldGeneration }], { requestedModel: model })).rejects.toMatchObject({ status: 429 });
+        await coordinator.setProviderModelCooldown(type, uuid, model, { generation: newGeneration, version: 'new-cooldown', retryAfterMs: 60000 });
+        expect(await coordinator.compareProviderModelCooldown(type, uuid, model, old, {
+            isHealthy: true, version: 'recovered-old', recoversVersion: 'old-cooldown', updatedAt: new Date().toISOString(), scheduledRecoveryTime: null
+        }, oldGeneration)).toBe(true);
+        expect(JSON.parse((await coordinator.getProviderModelCooldown(type, uuid, model, newGeneration)).revision).version).toBe('new-cooldown');
     });
 });

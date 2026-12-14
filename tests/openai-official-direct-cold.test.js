@@ -263,6 +263,10 @@ beforeEach(async () => {
       isHealthy: true
     }]]))
   };
+  // The synthetic control checkpoint is independent of the caller key's cold
+  // authorization epoch. Legacy provider bootstrap itself is covered by IPC.
+  const { ensureRuntimeState } = await import('../src/runtime/provider-runtime-state.js');
+  for (const [type, providers] of Object.entries(config.providerPools)) for (const provider of providers) ensureRuntimeState(type, provider);
   await initApiService(config, false, {
     persistenceEnabled: false
   });

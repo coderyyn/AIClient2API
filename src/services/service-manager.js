@@ -1,3 +1,4 @@
+import { withProviderTransition } from '../runtime/provider-transition.js';
 import { assertOfficialDirectReselection, officialDirectSelectionOptions, bindOfficialDirectSelection, assertOfficialDirectAdapter } from './openai-official-direct.js';
 import { noContentError, assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
 import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
@@ -684,6 +685,7 @@ function restoreProviderPoolsAfterFailedPersist(config, originalProviderPools) {
  */
 export async function autoLinkProviderConfigs(config, options = {}) {
     const previousProviderPools = JSON.parse(JSON.stringify(config.providerPools || {}));
+    if (providerPoolManager?.protectedRuntime) config.providerPools = structuredClone(previousProviderPools);
     const originalProviderPools = options.throwOnPersistError
         ? JSON.parse(JSON.stringify(previousProviderPools))
         : null;
@@ -699,6 +701,15 @@ export async function autoLinkProviderConfigs(config, options = {}) {
     // 濡傛灉鍙叧鑱斿綋鍓嶅嚟璇?
     if (options.onlyCurrentCred && options.credPath) {
         const result = await linkSingleCredential(config, options.credPath, options.providerDefaults || {});
+        if (result?.updatedExisting && providerPoolManager?.protectedRuntime) {
+            // Do not treat a verified replacement as an addition or reduce it
+            // to a display-name edit. Re-enter the same locked reauth path.
+            config.providerPools = previousProviderPools;
+            await replaceProviderCredentialPath(config, {providerType:result.providerType,
+                providerUuid:result.provider.uuid,credPath:options.credPath,
+                ...(Object.hasOwn(options.providerDefaults || {}, 'PROXY_ID') ? {proxyId:options.providerDefaults.PROXY_ID} : {})});
+            return config.providerPools;
+        }
         if (result) {
             totalNewProviders = 1;
             allNewProviders[result.displayName] = [result.provider];
@@ -764,16 +775,21 @@ export async function autoLinkProviderConfigs(config, options = {}) {
             await withFileLock(filePath, async () => {
                 // Auto-link may have awaited filesystem discovery while archive/restore committed.
                 const latest = fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, 'utf8')) : {};
+                const newUuids = new Set(Object.values(allNewProviders).flat().map(provider => provider.uuid));
                 for (const [type, providers] of Object.entries(config.providerPools)) {
+                    latest[type] ||= [];
                     for (const provider of providers) {
-                        const persisted = latest[type]?.find(item => item.uuid === provider.uuid);
-                        if (!persisted) continue;
-                        provider.isArchived = persisted.isArchived === true;
-                        provider.archivedAt = persisted.archivedAt || null;
-                        if (persisted.isArchived || persisted.isDisabled) provider.isDisabled = true;
+                        const persisted = latest[type].find(item => item.uuid === provider.uuid);
+                        if (persisted) {
+                            if (!persisted.customName && provider.customName) persisted.customName = provider.customName;
+                            if (!persisted.accountEmail && provider.accountEmail) persisted.accountEmail = provider.accountEmail;
+                        } else if (newUuids.has(provider.uuid)) latest[type].push(provider);
                     }
                 }
+                config.providerPools = latest;
+                providerPoolManager?.mergeProviderPoolsForWrite?.(config.providerPools, { action: 'auto_link' });
                 await atomicWriteFile(filePath, JSON.stringify(config.providerPools, null, 2), 'utf8');
+                if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(fs.readFileSync(filePath, 'utf8'))) !== JSON.stringify(config.providerPools)) throw new Error('Provider policy readback mismatch');
             });
             persistedProviderChanges = true;
             logger.info(`[Auto-Link] Added ${totalNewProviders} new config(s) to provider pools:`);
@@ -857,7 +873,10 @@ export async function replaceProviderCredentialPath(config, options = {}) {
         ? await readCodexCredentialIdentity(absoluteCredPath)
         : null;
 
-    await withFileLock(filePath, async () => {
+    if (providerPoolManager?.protectedRuntime && isCodexProviderType(providerType) && !codexIdentity?.codexAccountKey) {
+        throw Object.assign(new Error('Replacement identity could not be verified'), { status:409, code:'IDENTITY_UNPROVEN' });
+    }
+    await withProviderTransition(providerPoolManager, providerType, [providerUuid], () => withFileLock(filePath, async () => {
         const providerPools = fs.existsSync(filePath)
             ? JSON.parse(await pfs.readFile(filePath, 'utf8'))
             : {};
@@ -897,7 +916,10 @@ export async function replaceProviderCredentialPath(config, options = {}) {
         updatedProvider = applyCodexIdentityToProvider(nextProvider, codexIdentity);
 
         providerPools[providerType][providerIndex] = updatedProvider;
+        providerPoolManager?.mergeProviderPoolsForWrite?.(providerPools, { providerType, action: 'reauthorize', changedUuids: [providerUuid] });
+        updatedProvider = providerPools[providerType][providerIndex];
         await atomicWriteFile(filePath, JSON.stringify(providerPools, null, 2), 'utf8');
+        if (providerPoolManager?.protectedRuntime && JSON.stringify(JSON.parse(fs.readFileSync(filePath, 'utf8'))) !== JSON.stringify(providerPools)) throw new Error('Provider policy readback mismatch');
 
         try {
             if (config) {
@@ -911,6 +933,7 @@ export async function replaceProviderCredentialPath(config, options = {}) {
                 providerPoolManager.publishProviderConfig(providerType, providerPools[providerType], { action: 'reauthorize', changedUuids: [providerUuid] });
             }
         } catch (managerRefreshError) {
+            if (providerPoolManager?.protectedRuntime) throw managerRefreshError;
             logger.warn(`[Auto-Link] Provider pool persisted but manager refresh failed: ${managerRefreshError.message}`);
         }
         try {
@@ -918,7 +941,7 @@ export async function replaceProviderCredentialPath(config, options = {}) {
         } catch (invalidateError) {
             logger.warn(`[Auto-Link] Provider persisted but cached adapter invalidation failed: ${invalidateError.message}`);
         }
-    });
+    }));
 
     logger.info(`[Auto-Link] Reauthorized provider ${providerType}/${providerUuid} with new credential path`);
     return {
@@ -996,7 +1019,9 @@ async function persistCodexIdentityToProviderPool(config, providerType, provider
     if (!providerUuid || !identity?.codexAccountKey || !isCodexProviderType(providerType)) return;
     const startedAt = performance.now();
     try {
-        return await providerPoolManager?.reconcileProviderIdentity?.(providerType, providerUuid, identity);
+        return await providerPoolManager?.reconcileProviderIdentity?.(providerType, providerUuid, identity, {
+            generation: config._runtimeState?.generation, requireGeneration: true
+        });
     } finally {
         runtimeMetrics.recordStage('identityPersistIoMs', performance.now() - startedAt);
     }
@@ -1239,10 +1264,13 @@ export async function initApiService(config, isReady = false, runtimeOptions = {
             stateEventSink: runtimeOptions.stateEventSink || null,
             configEventSink: runtimeOptions.configEventSink || null,
             identityEventSink: runtimeOptions.identityEventSink || null,
+            runtimeAdmission: runtimeOptions.runtimeAdmission,
             providerConfigRevision: runtimeOptions.providerConfigRevision || 0,
         });
         logger.info('[Initialization] ProviderPoolManager initialized.');
     }
+
+    if (runtimeOptions.bootstrapRuntimeState === true) await providerPoolManager.bootstrapRuntimeState();
 
     if (config.providerPools && Object.keys(config.providerPools).length > 0) {
         if(isReady){
@@ -1629,6 +1657,11 @@ async function getMixedApiService(config, requestedModel, options) {
     config.customName = provider.customName;
     config.MODEL_PROVIDER = picked.providerType;
     await ensureCodexIdentityForServiceConfig(serviceConfig, picked.providerType, picked.uuid);
+    if (picked.providerType === MODEL_PROVIDER.CODEX_API && serviceConfig.codexAccountKey) {
+        await persistCodexIdentityToProviderPool(serviceConfig, picked.providerType, picked.uuid, {
+            codexAccountKey: serviceConfig.codexAccountKey, codexAccountId: serviceConfig.codexAccountId, codexEmail: serviceConfig.codexEmail
+        });
+    }
     if (picked.providerType === MODEL_PROVIDER.CODEX_API && serviceConfig.PROXY_ID) assertVerifiedCodexProxy(serviceConfig);
     const service = wrapMixedService(getServiceAdapter(serviceConfig));
     finalizeCodexRouteResult(config, { selectedProviderUuid: picked.uuid,
@@ -1924,7 +1957,7 @@ async function getApiServiceWithFallbackInternal(config, requestedModel = null, 
 
     await ensureCodexIdentityForServiceConfig(serviceConfig, actualProviderType, selectedUuid);
     if (selectedUuid && serviceConfig.codexAccountKey) {
-        await persistCodexIdentityToProviderPool(config, actualProviderType, selectedUuid, {
+        await persistCodexIdentityToProviderPool(serviceConfig, actualProviderType, selectedUuid, {
             codexAccountKey: serviceConfig.codexAccountKey,
             codexAccountId: serviceConfig.codexAccountId,
             codexEmail: serviceConfig.codexEmail

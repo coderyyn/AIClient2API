@@ -361,3 +361,27 @@ export function buildCost(usage = {}, models = {}, conversionModel = DEFAULT_CON
         byModel: actual.byModel
     };
 }
+
+
+// Paid routing must have exact, reviewed pricing. Average estimates and inferred
+// speed suffixes are useful for reporting, but cannot authorize an upstream send.
+export function getExactTextRoutingPrice(model, tier = 'default', at = new Date()) {
+    const name = normalizeModelName(model);
+    if (!/^gpt-/.test(name) || !isTextPricingModel(name) || /(?:realtime|search|embedding|moderation|tool)/.test(name)) return null;
+    const speed = /-(fast|ultrafast)$/.exec(name)?.[1];
+    const requestedTier = tier || 'default';
+    if (!['default', 'auto', 'priority', 'fast', 'ultrafast'].includes(requestedTier)) return null;
+    if (speed === 'fast' && requestedTier === 'ultrafast' || speed === 'ultrafast' && ['priority', 'fast'].includes(requestedTier)) return null;
+    const variant = speed ? name : ['priority', 'fast', 'ultrafast'].includes(requestedTier)
+        ? `${name}-${requestedTier === 'ultrafast' ? 'ultrafast' : 'fast'}` : name;
+    const multiplier = MODEL_PRICE_MULTIPLIERS[variant];
+    if ((speed || variant !== name) && (!multiplier?.baseModel || !Number.isFinite(multiplier.multiplier) || multiplier.multiplier <= 0
+        || multiplier.promotion && (!Number.isFinite(Date.parse(multiplier.promotion.before))
+            || !Number.isFinite(multiplier.promotion.multiplier) || multiplier.promotion.multiplier <= 0))) return null;
+    const resolved = resolvePricedModel(variant, at), price = resolvePrice(resolved.pricedModel, at);
+    if (/(?:luna|spark)/.test(resolved.pricedModel)) return null;
+    if (!price || price.provider !== 'openai' || !['input', 'cachedInput', 'output'].every(key => Number.isFinite(price[key]) && price[key] >= 0)
+        || !Number.isFinite(resolved.multiplier) || resolved.multiplier <= 0) return null;
+    return { billingModel: variant, baseModel: speed ? name.replace(/-(?:fast|ultrafast)$/, '') : name,
+        pricedModel: resolved.pricedModel, multiplier: resolved.multiplier, price };
+}
