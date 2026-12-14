@@ -48,8 +48,18 @@ export function assertRuntimeAdmission(pools, proof) {
 // from losing ALL checkpoints later. No attempt to reconstruct missing history.
 const LIMITS = ['concurrencyLimit', 'rpmLimit', 'nonLunaConcurrencyLimit', 'nonLunaRpmLimit', 'queueLimit'];
 export function adoptLegacyPools(input) {
-    validateRuntimePools(input, { allowMissing: true });
     const pools = structuredClone(input);
+    // Some legacy files contain a stringified object. It contains no bucket
+    // data. Preserve that fact without inferring any quota or health recovery.
+    const unknownCooldowns = new Set();
+    const codex = pools?.['openai-codex-oauth'];
+    if (Array.isArray(codex)) for (const item of codex) {
+        if (item?.codexRateLimitCooldown === '[object Object]' && !Object.hasOwn(item, '_runtimeState')) {
+            unknownCooldowns.add(item);
+            item.codexRateLimitCooldown = {};
+        }
+    }
+    validateRuntimePools(pools, { allowMissing: true });
     for (const [type, values] of Object.entries(pools)) for (const item of values) {
         if (Object.hasOwn(item, '_runtimeState')) throw stateError('mixed legacy and protected providers');
         if (item.usageCount === undefined) item.usageCount = 0;
@@ -62,6 +72,7 @@ export function adoptLegacyPools(input) {
         // Reuse the pre-existing UUID-scoped Redis keys for this incarnation.
         // No old Redis record is cloned, dropped or reseeded into a new scope.
         meta.stateScope = 'retained_uuid_v1';
+        if (unknownCooldowns.has(item)) meta.legacyCooldownUnknown = true;
         meta.legacyNullLimits = LIMITS.filter(key => item[key] === null);
     }
     validateProtectedProviderPools(pools);
