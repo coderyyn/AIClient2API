@@ -140,6 +140,28 @@ test('SSE rejects contradictory text completions, tools, nested refusals and pre
     assert.equal(parseQualityWire(wire({ type: 'response.output_text.done', text: text(294) }) + end).wireComplete, true);
 });
 
+test('lifecycle snapshots cannot hide a refusal or a tool behind a numeric terminal', () => {
+    const prefix = output => wire({ type: 'response.in_progress', response: { id: 'sample', model: QUALITY_MODEL, status: 'in_progress', output } });
+    const end = wire(complete(294, { id: 'sample' }));
+    for (const item of [
+        { type: 'message', role: 'assistant', status: 'completed', content: [{type: 'refusal', refusal: 'synthetic'}] },
+        { type: 'function_call', name: 'synthetic' }
+    ]) assert.throws(() => parseQualityWire(prefix([item]) + end), { code: 'INVALID_OUTPUT' });
+    assert.equal(parseQualityWire(prefix([]) + end).text, text(294));
+});
+
+test('indexed SSE deltas cover the entire answer in receive order', () => {
+    const parts = [text(147) + ' ', text(147)];
+    const end = wire(complete(294, { output: [{ id: 'm', type: 'message', role: 'assistant', status: 'completed',
+        content: parts.map(text => ({type: 'output_text', text})) }] }));
+    const [first, second] = parts.map((delta, content_index) => wire({ type: 'response.output_text.delta', item_id: 'm', output_index: 0, content_index, delta }));
+    assert.equal(parseQualityWire(first + second + end).text, parts.join(''));
+    assert.equal(parseQualityWire(end).text, parts.join(''));
+    for (const partial of [first, second, second + first]) {
+        assert.throws(() => parseQualityWire(partial + end), { code: 'INVALID_OUTPUT' });
+    }
+});
+
 test('realistic indexed SSE keeps reasoning and validates text done, part done and item done without requiring deltas', () => {
     const finalText = text(294);
     const reasoning = { id: 'r', type: 'reasoning', summary: [{ type: 'summary_text', text: 'synthetic summary' }] };

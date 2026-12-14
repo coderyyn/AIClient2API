@@ -210,12 +210,14 @@ export function qualityRequest(identity, challenge, proxy) {
 export function parseQualityWire(wire) {
     const invalidOutput = () => Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_OUTPUT_SHAPE' } });
     const inconsistent = () => Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_DELTA_MISMATCH' } });
-    const hasRefusal = value => {
+    const isTool = name => typeof name === 'string' && (name.includes('_call')
+        || name.startsWith('tool_') || name.startsWith('call_') || name === 'mcp_list_tools');
+    const hasUnsupportedOutput = value => {
         const pending = [value];
         while (pending.length) {
             const current = pending.pop();
             if (!current || typeof current !== 'object') continue;
-            if (current.type === 'refusal') return true;
+            if (current.type === 'refusal' || isTool(current.type)) return true;
             for (const key of ['item', 'part', 'content', 'output', 'summary']) {
                 const child = current[key];
                 if (Array.isArray(child)) { for (const entry of child) pending.push(entry); }
@@ -246,8 +248,11 @@ export function parseQualityWire(wire) {
         if (terminal) throw qualityError('POST_TERMINAL_EVENT');
         if (event.response?.model && event.response.model !== QUALITY_MODEL) throw qualityError('INVALID_TERMINAL');
         const eventName = typeof event.type === 'string' && event.type.startsWith('response.') ? event.type.slice(9).split('.', 1)[0] : '';
-        if (eventName.includes('_call') || eventName.startsWith('tool_') || eventName.startsWith('call_') || eventName === 'mcp_list_tools'
-            || hasRefusal(event.item) || hasRefusal(event.part)) throw invalidOutput();
+        if (isTool(eventName) || hasUnsupportedOutput(event.item) || hasUnsupportedOutput(event.part)) throw invalidOutput();
+        // Lifecycle snapshots can contain output before the final response.
+        const snapshot = event.response?.output;
+        if (event.type !== 'response.completed' && snapshot != null && (!Array.isArray(snapshot)
+            || snapshot.some(item => !['message', 'reasoning'].includes(item?.type) || hasUnsupportedOutput(item)))) throw invalidOutput();
         if (event.type === 'response.output_text.delta') {
             if (typeof event.delta !== 'string') throw invalidOutput();
             rememberText({ event, kind: 'delta', text: event.delta });
@@ -274,7 +279,7 @@ export function parseQualityWire(wire) {
     const texts = [], textTargets = [];
     let messages = 0, previousText = '';
     for (const [outputIndex, item] of terminal.output.entries()) {
-        if (hasRefusal(item)) throw invalidOutput();
+        if (hasUnsupportedOutput(item)) throw invalidOutput();
         if (item?.type === 'reasoning') continue;
         if (item?.type !== 'message' || item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content) || item.content.length > 64) throw invalidOutput();
         if (item.content.length && ++messages > 1) throw invalidOutput(); // No unique single answer across independent messages.
@@ -302,11 +307,14 @@ export function parseQualityWire(wire) {
         return candidates[0];
     };
     const progress = new Map();
+    let received = '', lastContent = -1;
     for (const record of textEvents) {
         const target = targetFor(record.event), key = `${target.outputIndex}:${target.contentIndex}`;
         const state = progress.get(key) || { deltas: '', sawDelta: false, text_done: false, part_done: false };
         if (record.kind === 'delta') {
-            if (state.text_done || state.part_done) throw inconsistent();
+            if (state.text_done || state.part_done || target.contentIndex < lastContent) throw inconsistent();
+            lastContent = target.contentIndex;
+            received += record.text;
             state.deltas += record.text; state.sawDelta = true;
         } else {
             if (state[record.kind] || record.text !== target.text) throw inconsistent();
@@ -314,6 +322,8 @@ export function parseQualityWire(wire) {
         }
         progress.set(key, state);
     }
+    // Indexed checks alone miss omitted parts and reordered streams.
+    if (lastContent >= 0 && received !== texts.join('')) throw inconsistent();
     for (const [key, state] of progress) {
         const target = targetByIndex.get(key);
         if (state.sawDelta && state.deltas !== target.text) throw inconsistent();
