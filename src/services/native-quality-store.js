@@ -5,6 +5,20 @@ import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_W
 
 const encode = value => JSON.stringify(value);
 const decode = value => JSON.parse(value);
+const knownPolicies = ['native-sol-v1-count5-complete', QUALITY_POLICY];
+// runWindow also appends generic gaps to retired identities. These contain no
+// execution evidence and describe coverage, not the policy used for a sample.
+const isPolicyPlaceholder = result => ['missing', 'error', 'cancelled'].includes(result.kind)
+    && !Object.hasOwn(result, 'dispatched') && !Object.hasOwn(result, 'completed')
+    && !result.stage && !result.reason && !result.prediction && !result.diagnostics?.length
+    && !Object.hasOwn(result, 'probability') && !Object.hasOwn(result, 'observedOutputTokens');
+const recordedPolicies = records => {
+    const known = records.filter(record => knownPolicies.includes(record.policy));
+    const observed = known.filter(record => !isPolicyPlaceholder(record));
+    // Do not let later gap stamps relabel an old segment. Real sample conflicts
+    // remain visible; with gaps alone only the earliest known stamp is evidence.
+    return [...new Set((observed.length ? observed : known.slice(0, 1)).map(record => record.policy))];
+};
 export class NativeQualityStore {
     constructor(directory) {
         if (!path.isAbsolute(directory)) throw qualityError('PRIVATE_STORE_REQUIRED');
@@ -124,7 +138,14 @@ export class NativeQualityStore {
         return safe;
     }
     observation(identity, slot, at, result) {
-        this.db.prepare('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)').run(identity, slot, at, encode(this.safeResult(result)));
+        const safe = this.safeResult(result);
+        if (isPolicyPlaceholder(safe)) {
+            const previous = this.db.prepare('SELECT result FROM observations WHERE identity=? AND atMs<=? ORDER BY slot,atMs').all(identity, at).map(row => decode(row.result));
+            // Derive internally from the same identity/segment, never from an
+            // externally supplied policy. Existing rows are never rewritten.
+            safe.policy = recordedPolicies(previous)[0] || QUALITY_POLICY;
+        }
+        this.db.prepare('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)').run(identity, slot, at, encode(safe));
     }
     finishWindow(slot, token) { this.db.prepare("UPDATE windows SET status='finished' WHERE slot=? AND owner=?").run(slot, token); }
     recordBusiness(events, { id, at, stamp } = {}) {
@@ -234,7 +255,7 @@ export class NativeQualityStore {
                     coverage: this.businessCoverageFor(from, to, now, row.id)
                         && (result.requests === 0 || result.allKnown === 1) ? 'known' : 'unknown' };
             };
-            const policies = [...new Set(records.map(record => record.policy).filter(policy => ['native-sol-v1-count5-complete', QUALITY_POLICY].includes(policy)))];
+            const policies = recordedPolicies(records);
             return { id: row.id, uuids: decode(row.uuids), generation: row.generation, segment: row.segment, policies,
                 firstSeen: row.firstSeen, lastSeen: row.lastSeen, history, records,
                 exposure: exposureFor(Math.min(row.firstSeen, earliest ?? row.firstSeen), cutoff),

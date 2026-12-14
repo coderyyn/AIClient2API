@@ -382,6 +382,30 @@ test('policy upgrade preserves historical baseline and counts separate historica
     assert.equal(snapshot.identities.find(i => i.id === current.id).history.baselineAt, null);
     assert.deepEqual(snapshot.identities.find(i => i.id === old.id).policies, ['native-sol-v1-count5-complete']);
     assert.equal(currentQualityIdentity(snapshot, 'u').id, current.id);
+    const historicalPolicy = 'native-sol-v1-count5-complete';
+    // Simulate pre-fix gap records already stamped by the new service version.
+    for (const [index, kind] of [[13, 'missing'], [14, 'error'], [15, 'cancelled']]) {
+        db.db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(old.id, start + index * W, at(index), JSON.stringify({ kind, policy: snapshot.policy }));
+    }
+    const oldRowsWithGaps = db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id);
+    for (const [index, kind] of [[16, 'missing'], [17, 'error'], [18, 'cancelled']]) {
+        db.observation(old.id, start + index * W, at(index), { kind, policy: 'untrusted-external-policy' });
+        const stored = JSON.parse(db.db.prepare('SELECT result FROM observations WHERE identity=? AND slot=?').get(old.id, start + index * W).result);
+        assert.equal(stored.policy, historicalPolicy);
+    }
+    const afterGaps = db.summary(at(19)), oldIdentity = afterGaps.identities.find(i => i.id === old.id);
+    assert.deepEqual(oldIdentity.policies, [historicalPolicy]);
+    assert.deepEqual(afterGaps.segments.find(s => s.segment === old.segment).policies, [historicalPolicy]);
+    assert.deepEqual(afterGaps.identities.find(i => i.id === current.id).policies, [snapshot.policy]);
+    assert.deepEqual(afterGaps.retention.find(r => r.hours === 24), snapshot.retention.find(r => r.hours === 24));
+    assert.equal(oldIdentity.history.baselineAt, at(1));
+    assert.equal(oldIdentity.records.filter(r => ['missing', 'error', 'cancelled'].includes(r.kind)).length, 6);
+    assert.deepEqual(db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id).slice(0, oldRowsWithGaps.length), oldRowsWithGaps);
+    // A real complete result under a different policy is a conflict, not a gap.
+    db.observation(old.id, start + 19 * W, at(19), { kind: 'matched', prediction: QUALITY_MODEL, dispatched: 3, completed: 3 });
+    const conflict = db.summary(at(20));
+    assert.deepEqual(conflict.identities.find(i => i.id === old.id).policies, [historicalPolicy, snapshot.policy]);
+    assert.deepEqual(conflict.segments.find(s => s.segment === old.segment).policies, [historicalPolicy, snapshot.policy]);
 });
 test('excluded subject retains cohort across both UUID and policy change, later owner is independent',()=>{
     const db=store();

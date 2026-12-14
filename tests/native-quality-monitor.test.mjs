@@ -120,6 +120,71 @@ test('C4 contradictory wire model, tool/refusal item and altered final text are 
     }
     assert.throws(() => parseQualityWire('data: null\n\n'), { code: 'INVALID_WIRE' });
 });
+
+test('SSE rejects contradictory text completions, tools, nested refusals and premature DONE', () => {
+    const end = wire(complete());
+    const prefixes = [
+        wire({ type: 'response.output_text.done', text: 'different' }),
+        wire({ type: 'response.function_call_arguments.delta', item_id: 'tool', output_index: 0, delta: '{}' }),
+        wire({ type: 'response.mcp_call_arguments.delta', item_id: 'tool', output_index: 0, delta: '{}' }),
+        wire({ type: 'response.web_search_call.completed', output_index: 0 }),
+        wire({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: 'synthetic' }] } }),
+        wire({ type: 'response.content_part.done', output_index: 0, content_index: 0, part: { type: 'refusal', refusal: 'synthetic' } }),
+        'data: [DONE]\n\n',
+        wire({ type: 'response.output_text.done', output_index: 99, content_index: 0, text: text(294) }),
+        wire({ type: 'response.output_text.done', text: text(294) }) + wire({ type: 'response.output_text.done', text: text(294) }),
+        wire({ type: 'response.output_text.done', text: text(294) }) + wire({ type: 'response.output_text.delta', delta: text(294) })
+    ];
+    for (const prefix of prefixes) assert.throws(() => parseQualityWire(prefix + end));
+    assert.equal(parseQualityWire(end + 'data: [DONE]\n\n').wireComplete, true);
+    assert.equal(parseQualityWire(wire({ type: 'response.output_text.done', text: text(294) }) + end).wireComplete, true);
+});
+
+test('realistic indexed SSE keeps reasoning and validates text done, part done and item done without requiring deltas', () => {
+    const finalText = text(294);
+    const reasoning = { id: 'r', type: 'reasoning', summary: [{ type: 'summary_text', text: 'synthetic summary' }] };
+    const message = { id: 'm', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: finalText, annotations: [] }] };
+    const end = wire(complete(294, { output: [reasoning, message] }));
+    const binding = { item_id: 'm', output_index: 1, content_index: 0 };
+    const events = [
+        { type: 'response.created', response: { model: QUALITY_MODEL, status: 'in_progress' } },
+        { type: 'response.output_item.added', output_index: 0, item: { id: 'r', type: 'reasoning', summary: [] } },
+        { type: 'response.reasoning_summary_text.delta', item_id: 'r', output_index: 0, summary_index: 0, delta: 'synthetic summary' },
+        { type: 'response.output_item.done', output_index: 0, item: reasoning },
+        { type: 'response.output_item.added', output_index: 1, item: { id: 'm', type: 'message', role: 'assistant', status: 'in_progress', content: [] } },
+        { type: 'response.content_part.added', ...binding, part: { type: 'output_text', text: '', annotations: [] } },
+        { type: 'response.output_text.delta', ...binding, delta: finalText.slice(0, 20) },
+        { type: 'response.output_text.delta', ...binding, delta: finalText.slice(20) },
+        { type: 'response.output_text.done', ...binding, text: finalText },
+        { type: 'response.content_part.done', ...binding, part: message.content[0] },
+        { type: 'response.output_item.done', output_index: 1, item: message }
+    ];
+    assert.equal(parseQualityWire(events.map(wire).join('') + end + 'data: [DONE]\n\n').text, finalText);
+    assert.equal(parseQualityWire(events.filter(event => event.type !== 'response.output_text.delta').map(wire).join('') + end).text, finalText);
+    assert.equal(parseQualityWire(end).text, finalText);
+    const badPart = events.map(event => event.type === 'response.content_part.done' ? { ...event, part: { type: 'output_text', text: 'different' } } : event);
+    assert.throws(() => parseQualityWire(badPart.map(wire).join('') + end));
+    const badItem = events.map(event => event.type === 'response.output_item.done' && event.item.type === 'message' ? { ...event, item: { ...message, content: [{ type: 'output_text', text: 'different' }] } } : event);
+    assert.throws(() => parseQualityWire(badItem.map(wire).join('') + end));
+});
+
+test('multiple text parts require unambiguous matching and cannot join digits or independent answers', () => {
+    const make = parts => ({ id: 'm', type: 'message', role: 'assistant', status: 'completed', content: parts.map(value => ({ type: 'output_text', text: value })) });
+    const parts = ['1 2 ', '3 4'];
+    const end = wire(complete(4, { output: [{ id: 'r', type: 'reasoning', summary: [] }, make(parts)] }));
+    const events = parts.map((part, index) => wire({ type: 'response.output_text.done', output_index: 1, content_index: index, item_id: 'm', text: part })).join('');
+    assert.equal(parseQualityWire(events + end).text, '1 2 3 4');
+    assert.equal(parseQualityWire(end).text, '1 2 3 4');
+    assert.throws(() => parseQualityWire(wire({ type: 'response.output_text.done', text: '1 2 3 4' }) + end));
+    assert.throws(() => parseQualityWire(wire({ type: 'response.output_text.delta', output_index: 1, content_index: 1, delta: parts[0] })
+        + wire({ type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: parts[1] }) + end));
+    assert.throws(() => parseQualityWire(wire(complete(1, { output: [make(['1', '2'])] }))));
+    assert.throws(() => parseQualityWire(wire(complete(1, { output: [make(['1', '', '2'])] }))));
+    assert.equal(parseQualityWire(wire(complete(4, { output: [make(['1 2 ', '', '3 4'])] }))).text, '1 2 3 4');
+    assert.throws(() => parseQualityWire(wire(complete(1, { output: [make(Array(10000).fill(''))] }))));
+    assert.throws(() => parseQualityWire(wire(complete(4, { output: [make(['1 2 ']), { ...make(['3 4']), id: 'm2' }] }))));
+    assert.throws(() => parseQualityWire(wire(complete(4, { output: [make(['1 2 ']), { ...make(['1 2 ']), id: 'm2' }] }))));
+});
 test('C5 durable claims before send and cross-process duplicates denied', () => {
     const db = store(); db.bindOwner('owner', slot);
     assert.equal(db.claimWindow(slot, 'owner', slot), true);

@@ -209,22 +209,60 @@ export function qualityRequest(identity, challenge, proxy) {
 
 export function parseQualityWire(wire) {
     const invalidOutput = () => Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_OUTPUT_SHAPE' } });
+    const inconsistent = () => Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_DELTA_MISMATCH' } });
+    const hasRefusal = value => {
+        const pending = [value];
+        while (pending.length) {
+            const current = pending.pop();
+            if (!current || typeof current !== 'object') continue;
+            if (current.type === 'refusal') return true;
+            for (const key of ['item', 'part', 'content', 'output', 'summary']) {
+                const child = current[key];
+                if (Array.isArray(child)) { for (const entry of child) pending.push(entry); }
+                else if (child && typeof child === 'object') pending.push(child);
+            }
+        }
+        return false;
+    };
     let terminal = null, count = 0;
-    let deltas = '', sawDeltas = false;
+    const textEvents = [], itemCompletions = [];
+    const rememberText = value => {
+        if (textEvents.length >= 4096) throw invalidOutput();
+        textEvents.push(value);
+    };
     wire = typeof wire === 'string' ? wire.replace(/\r\n/g, '\n') : wire;
     if (typeof wire !== 'string' || !wire.endsWith('\n\n')) throw qualityError('INCOMPLETE_WIRE');
     for (const frame of wire.replace(/\r\n/g, '\n').split('\n\n')) {
         if (!frame.trim()) continue;
         const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        if (!data || data === '[DONE]') continue;
+        if (!data) continue;
+        if (data === '[DONE]') {
+            if (!terminal) throw qualityError('INVALID_TERMINAL');
+            continue;
+        }
         let event;
         try { event = JSON.parse(data); } catch { throw qualityError('INVALID_WIRE'); }
         if (!event || typeof event !== 'object' || Array.isArray(event)) throw qualityError('INVALID_WIRE');
         if (terminal) throw qualityError('POST_TERMINAL_EVENT');
         if (event.response?.model && event.response.model !== QUALITY_MODEL) throw qualityError('INVALID_TERMINAL');
+        const eventName = typeof event.type === 'string' && event.type.startsWith('response.') ? event.type.slice(9).split('.', 1)[0] : '';
+        if (eventName.includes('_call') || eventName.startsWith('tool_') || eventName.startsWith('call_') || eventName === 'mcp_list_tools'
+            || hasRefusal(event.item) || hasRefusal(event.part)) throw invalidOutput();
         if (event.type === 'response.output_text.delta') {
             if (typeof event.delta !== 'string') throw invalidOutput();
-            deltas += event.delta; sawDeltas = true;
+            rememberText({ event, kind: 'delta', text: event.delta });
+        }
+        if (event.type === 'response.output_text.done') {
+            if (typeof event.text !== 'string') throw invalidOutput();
+            rememberText({ event, kind: 'text_done', text: event.text });
+        }
+        if (event.type === 'response.content_part.done' && event.part?.type === 'output_text') {
+            if (typeof event.part.text !== 'string') throw invalidOutput();
+            rememberText({ event, kind: 'part_done', text: event.part.text });
+        }
+        if (event.type === 'response.output_item.done') {
+            if (itemCompletions.length >= 64) throw invalidOutput();
+            itemCompletions.push(event);
         }
         if (event.item && !['message', 'reasoning'].includes(event.item.type)
             || event.part?.type === 'refusal' || event.item?.status === 'incomplete') throw invalidOutput();
@@ -232,18 +270,69 @@ export function parseQualityWire(wire) {
         if (event.type === 'response.completed') { terminal = event.response; count += 1; }
     }
     if (count !== 1 || terminal?.status !== 'completed' || terminal.model !== QUALITY_MODEL
-        || terminal.error || terminal.incomplete_details || !Array.isArray(terminal.output) || !terminal.output.length) throw qualityError('INVALID_TERMINAL');
-    const texts = [];
-    for (const item of terminal.output) {
+        || terminal.error || terminal.incomplete_details || !Array.isArray(terminal.output) || !terminal.output.length || terminal.output.length > 64) throw qualityError('INVALID_TERMINAL');
+    const texts = [], textTargets = [];
+    let messages = 0, previousText = '';
+    for (const [outputIndex, item] of terminal.output.entries()) {
+        if (hasRefusal(item)) throw invalidOutput();
         if (item?.type === 'reasoning') continue;
-        if (item?.type !== 'message' || item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content)) throw invalidOutput();
-        for (const part of item.content) {
+        if (item?.type !== 'message' || item.role !== 'assistant' || item.status !== 'completed' || !Array.isArray(item.content) || item.content.length > 64) throw invalidOutput();
+        if (item.content.length && ++messages > 1) throw invalidOutput(); // No unique single answer across independent messages.
+        for (const [contentIndex, part] of item.content.entries()) {
             if (part?.type !== 'output_text' || typeof part.text !== 'string') throw invalidOutput();
+            if (previousText && part.text && !/[ \t\r\n,，、;；\u3000\u00a0]$/.test(previousText)
+                && !/^[ \t\r\n,，、;；\u3000\u00a0]/.test(part.text)) throw invalidOutput();
+            if (part.text) previousText = part.text;
             texts.push(part.text);
+            textTargets.push({ outputIndex, contentIndex, item, text: part.text });
         }
     }
     if (!texts.length) throw qualityError('EMPTY_OUTPUT');
-    if (sawDeltas && deltas !== texts.join('')) throw Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic: { detail: 'WIRE_DELTA_MISMATCH' } });
+    const targetByIndex = new Map(textTargets.map(target => [`${target.outputIndex}:${target.contentIndex}`, target]));
+    const validIndex = value => Number.isSafeInteger(value) && value >= 0;
+    const targetFor = event => {
+        let candidates = textTargets;
+        if (event.output_index !== undefined || event.content_index !== undefined) {
+            if (!validIndex(event.output_index) || !validIndex(event.content_index)) throw invalidOutput();
+            const target = targetByIndex.get(`${event.output_index}:${event.content_index}`);
+            candidates = target ? [target] : [];
+        }
+        if (event.item_id !== undefined) candidates = candidates.filter(target => target.item.id === event.item_id);
+        if (candidates.length !== 1) throw invalidOutput(); // Unindexed multi-part text is ambiguous.
+        return candidates[0];
+    };
+    const progress = new Map();
+    for (const record of textEvents) {
+        const target = targetFor(record.event), key = `${target.outputIndex}:${target.contentIndex}`;
+        const state = progress.get(key) || { deltas: '', sawDelta: false, text_done: false, part_done: false };
+        if (record.kind === 'delta') {
+            if (state.text_done || state.part_done) throw inconsistent();
+            state.deltas += record.text; state.sawDelta = true;
+        } else {
+            if (state[record.kind] || record.text !== target.text) throw inconsistent();
+            state[record.kind] = true;
+        }
+        progress.set(key, state);
+    }
+    for (const [key, state] of progress) {
+        const target = targetByIndex.get(key);
+        if (state.sawDelta && state.deltas !== target.text) throw inconsistent();
+    }
+    const completedItems = new Set();
+    for (const event of itemCompletions) {
+        if (!event.item || !['message', 'reasoning'].includes(event.item.type)) throw invalidOutput();
+        let candidates = terminal.output.map((item, index) => ({ item, index })).filter(target => target.item?.type === event.item.type);
+        if (event.output_index !== undefined) {
+            if (!validIndex(event.output_index)) throw invalidOutput();
+            candidates = candidates.filter(target => target.index === event.output_index);
+        }
+        if (event.item.id !== undefined) candidates = candidates.filter(target => target.item.id === event.item.id);
+        if (candidates.length !== 1 || completedItems.has(candidates[0].index)) throw invalidOutput();
+        const target = candidates[0].item; completedItems.add(candidates[0].index);
+        if (event.item.type === 'message' && (event.item.role !== target.role || event.item.status !== target.status
+            || !Array.isArray(event.item.content) || event.item.content.length !== target.content.length
+            || event.item.content.some((part, index) => part?.type !== 'output_text' || part.text !== target.content[index].text))) throw inconsistent();
+    }
     return { text: texts.join(''), model: terminal.model, wireComplete: true,
         outputTokens: Number(terminal.usage?.output_tokens) || null, limit: 'upstream_token_cap_unavailable_local_180s_2MiB' };
 }
