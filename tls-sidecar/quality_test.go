@@ -31,6 +31,11 @@ func TestQualityNativeEndToEnd(t *testing.T) {
 		if _, err := exec.LookPath("node"); err != nil {
 			t.Skip("Node is required for native service integration")
 		}
+		binary := filepath.Join(t.TempDir(), "tls-sidecar")
+		if out, err := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".").CombinedOutput(); err != nil {
+			t.Fatalf("build quality executable: %v %s", err, out)
+		}
+		t.Setenv("QUALITY_E2E_BINARY", binary)
 		for _, h2 := range []string{"false", "true"} {
 			t.Run("h2="+h2, func(t *testing.T) {
 				command := exec.Command(os.Args[0], "-test.run", "^TestQualityNativeEndToEnd$", "-test.v")
@@ -138,15 +143,22 @@ func TestQualityNativeEndToEnd(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, "node", fixture, sidecar.URL, proxy.URL)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("native monitor failed: %v\n%s", err, output)
+	for _, private := range []bool{false, true} {
+		args := []string{fixture, sidecar.URL, proxy.URL}
+		if private {
+			args = append(args, os.Getenv("QUALITY_E2E_BINARY"))
+		}
+		sends.Store(0)
+		connects.Store(0)
+		output, err := exec.CommandContext(ctx, "node", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("native monitor failed (private=%t): %v\n%s", private, err, output)
+		}
+		if !strings.Contains(string(output), `"e2e":"complete"`) || sends.Load() != 3 || connects.Load() != 3 {
+			t.Fatalf("wrong send budget: upstream=%d CONNECT=%d\n%s", sends.Load(), connects.Load(), output)
+		}
+		t.Logf("native round private=%t: upstream=%d CONNECT=%d", private, sends.Load(), connects.Load())
 	}
-	if !strings.Contains(string(output), `"e2e":"complete"`) || sends.Load() != 3 || connects.Load() != 3 {
-		t.Fatalf("wrong send budget: upstream=%d CONNECT=%d\n%s", sends.Load(), connects.Load(), output)
-	}
-	t.Logf("real native round passed: upstream=%d CONNECT=%d", sends.Load(), connects.Load())
 }
 
 func qualityTestProxy(t *testing.T, count *atomic.Int32) *httptest.Server {

@@ -3,6 +3,7 @@ import { NATIVE_QUALITY_ENABLED } from '../runtime/application-capabilities.js';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import requestContext from '../utils/context.js';
 import { NativeQualityStore } from './native-quality-store.js';
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
@@ -170,6 +171,25 @@ export class NativeQualityMonitor {
         }
         return !failed;
     }
+    // Never enter the business queue. Only an explicit Redis capacity denial
+    // can wait, before a physical attempt. Never retry on an ambiguous result.
+    async acquireIdle(identity, candidate, limits, slot, signal) {
+        const deadline = performance.now() + 180000;
+        const stillValid = () => {
+            if (signal.aborted || !this.enabled() || qualityWindow(this.now()) !== slot
+                || !this.fleetReady() || this.fleetBoot?.() !== candidate.qualityBoot) throw qualityError('CANCELLED');
+            if (performance.now() >= deadline) throw qualityError('CAPACITY_UNAVAILABLE');
+        };
+        for (;;) {
+            stillValid();
+            const result = await this.manager.coordination.acquireNativeQuality(candidate, { reportBusy: true });
+            if (result?.leaseId || result?.busy !== true) return result;
+            await delay(1000, undefined, { signal });
+            stillValid();
+            const current = await this.transport.verify(identity);
+            if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
+        }
+    }
     async runIdentity(identity, slot, bank, signal) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const challenges = qualityChallenges();
@@ -193,10 +213,10 @@ export class NativeQualityMonitor {
                 const limits = qualityLimits(c);
                 const qualityBoot = this.fleetBoot?.();
                 if (!this.fleetReady() || this.fleetBoot && !qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
-                lease = await this.manager.coordination.acquireNativeQuality({ qualityBoot, providerType: 'openai-codex-oauth', uuid: identity.uuid,
+                lease = await this.acquireIdle(identity, { qualityBoot, providerType: 'openai-codex-oauth', uuid: identity.uuid,
                     concurrencyLimit: c.concurrencyLimit, rpmLimit: c.rpmLimit || 0, groupConcurrencyLimit: c.nonLunaConcurrencyLimit || 0,
-                    groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation });
-                if (!lease) throw qualityError('CAPACITY_UNAVAILABLE');
+                    groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal);
+                if (!lease?.leaseId) throw qualityError('CAPACITY_UNAVAILABLE');
                 const guard = async () => {
                     if (signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || qualityWindow(this.now()) !== slot
                         || !this.store.renewOwner(this.token, this.now()) || !await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('CANCELLED');
@@ -218,7 +238,7 @@ export class NativeQualityMonitor {
                 const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
                         : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT'].includes(error.code) ? 'invalid' : 'error';
-                outcome ||= { kind };
+                outcome ||= { kind, reason: error.code };
                 this.store.claimResult(identity.id, slot, challenge.id, kind);
                 for (const pending of challenges.slice(challenges.indexOf(challenge) + 1)) {
                     this.store.claimResult(identity.id, slot, pending.id, 'missing');
@@ -230,7 +250,7 @@ export class NativeQualityMonitor {
                 clearInterval(renewTimer);
                 await Promise.allSettled([...guards]);
                 signal.removeEventListener('abort', cancel);
-                if (lease) {
+                if (lease?.leaseId) {
                     try {
                         const released = await this.manager.coordination.release(lease.leaseId);
                         if (released === false) throw qualityError('LEASE_RELEASE_UNKNOWN');

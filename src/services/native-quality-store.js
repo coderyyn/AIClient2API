@@ -96,6 +96,13 @@ export class NativeQualityStore {
         if (!allowed.includes(result.kind)) throw qualityError('INVALID_RESULT');
         // Whitelist at the durable boundary: no response text, credentials, errors or addresses.
         const safe = { kind: result.kind, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY, model: QUALITY_MODEL };
+        // Retain only known stages, never a raw upstream message or arbitrary error code.
+        if (['SIDECAR_REQUIRED', 'QUALITY_PROCESS_UNAVAILABLE', 'QUALITY_GUARD_DENIED', 'VERIFIED_PROXY_REQUIRED',
+            'PROXY_GEO_UNVERIFIED', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'CAPACITY_UNAVAILABLE', 'CANCELLED',
+            'INVALID_REQUEST', 'TIMEOUT', 'TRANSPORT_REJECTED', 'TRANSPORT_ERROR',
+            'RESPONSE_TOO_LARGE', 'INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT',
+            'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'COORDINATION_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_UNAVAILABLE',
+            'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(result.reason)) safe.reason = result.reason;
         if (typeof result.prediction === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(result.prediction)) safe.prediction = result.prediction;
         for (const key of ['probability', 'margin']) if (Number.isFinite(result[key])) safe[key] = result[key];
         for (const key of ['observedOutputTokens', 'maxObservedOutputTokens']) if (Number.isSafeInteger(result[key]) && result[key] >= 0) safe[key] = result[key];

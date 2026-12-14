@@ -45,6 +45,7 @@ test('C3 global business waiters have priority, no queue or debit for monitor', 
     const waiting = `${coordinator.namespace}:weighted:${coordinator.bootId}:openai-codex-oauth:waiting`;
     await client.command(['ZADD', waiting, Date.now() + 60000, 'synthetic-business-waiter']);
     assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.deepEqual(await coordinator.acquireNativeQuality(candidate, { reportBusy: true }), { busy: true });
     assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 0);
     await client.command(['DEL', waiting]);
 });
@@ -52,6 +53,8 @@ test('C3 active business work blocks diagnostic without changing business lease'
     const business = await coordinator.acquire([{ ...candidate, rpmLimit: 0, groupRpmLimit: 0 }], { requestedModel: 'gpt-6-sol' });
     assert.ok(business?.leaseId);
     assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.deepEqual(await coordinator.acquireNativeQuality(candidate, { reportBusy: true }), { busy: true });
+    assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 0);
     assert.equal(await coordinator.renew(business.leaseId), true);
     await coordinator.release(business.leaseId);
 });
@@ -59,6 +62,7 @@ test('C3 nonLuna RPM is shared with business and cancellation never refunds', as
     const a = await coordinator.acquireNativeQuality(candidate); assert.ok(a); await coordinator.release(a.leaseId);
     const b = await coordinator.acquireNativeQuality(candidate); assert.ok(b); await coordinator.release(b.leaseId);
     assert.equal(await coordinator.acquireNativeQuality(candidate), null);
+    assert.equal(await coordinator.acquireNativeQuality(candidate, { reportBusy: true }), null);
     assert.equal(Number(await client.command(['ZCARD', groupWindow])), 2);
     assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 2);
 });

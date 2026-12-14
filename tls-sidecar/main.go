@@ -176,6 +176,10 @@ func (rt *utlsRoundTripper) CloseIdleConnections() {
 // ──────────────── Main ────────────────
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--native-quality-once-v1" {
+		log.SetOutput(io.Discard)
+		os.Exit(runQualityPipe(os.Stdin, os.Stdout))
+	}
 	// 强制将日志输出到 Stdout，避免 Node.js 侧将其误判为 Error
 	log.SetOutput(os.Stdout)
 

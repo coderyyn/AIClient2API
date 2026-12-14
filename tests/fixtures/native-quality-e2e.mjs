@@ -11,7 +11,7 @@ const { NativeQualityMonitor } = await import('../../src/services/native-quality
 const { NativeQualityTransport } = await import('../../src/services/native-quality-transport.js');
 const { proxyRouteHash } = await import('../../src/utils/proxy-pool-store.js');
 const { qualityWindow, QUALITY_WINDOW_MS } = await import('../../src/services/native-quality-policy.js');
-const [sidecarUrl, proxyUrl] = process.argv.slice(2);
+const [sidecarUrl, proxyUrl, binary] = process.argv.slice(2);
 assert.equal(new URL(sidecarUrl).hostname, '127.0.0.1');
 assert.equal(new URL(proxyUrl).hostname, '127.0.0.1');
 fs.mkdirSync('configs');
@@ -27,16 +27,18 @@ fs.writeFileSync('configs/proxy-pools.json', JSON.stringify([proxy]));
 let acquired = 0, released = 0;
 const config = { uuid, isHealthy: true, lastKnownCodexPlan: 'pro',
     CODEX_OAUTH_CREDS_FILE_PATH: path.join(directory, 'credential.json'), PROXY_ID: proxy.id,
-    TLS_SIDECAR_ENABLED: true, TLS_SIDECAR_ENABLED_PROVIDERS: ['openai-codex-oauth'], codexGpt6Model: 'gpt-6-luna' };
+    TLS_SIDECAR_ENABLED: !binary, TLS_SIDECAR_ENABLED_PROVIDERS: binary ? [] : ['openai-codex-oauth'], codexGpt6Model: 'gpt-6-luna' };
+const original = structuredClone(config);
 const manager = { providerStatus: { 'openai-codex-oauth': [{ config }] }, coordination: {
     acquireNativeQuality: async () => ({ leaseId: `synthetic-${++acquired}` }), renewNativeQuality: async () => true, release: async () => { released++; }
 } };
-const sidecar = { isReady: () => true, getBaseUrl: () => sidecarUrl };
+const sidecar = binary ? { isReady: () => false, getBaseUrl: () => assert.fail('business listener used') }
+    : { isReady: () => true, getBaseUrl: () => sidecarUrl };
 const store = new NativeQualityStore(path.join(directory, 'private'));
 let now = qualityWindow(Date.now()) + 1000;
 const env = { RUNTIME_WORKER_ROLE: 'control', RUNTIME_MULTI_WORKER_ENABLED: 'true', NATIVE_QUALITY_MONITOR_TARGET: os.hostname(),
     NATIVE_QUALITY_MONITOR_RELEASE: '1'.repeat(40), RUNTIME_DEPLOYMENT_EPOCH: 'synthetic-e2e' };
-const monitor = new NativeQualityMonitor({ store, manager, transport: new NativeQualityTransport({ manager, sidecar }), env, now: () => now, fleetReady: () => true }).start();
+const monitor = new NativeQualityMonitor({ store, manager, transport: new NativeQualityTransport({ manager, sidecar, binary }), env, now: () => now, fleetReady: () => true }).start();
 store.set('control', { enabled: true, nonce: monitor.binding.nonce, effectiveFrom: qualityWindow(now) + QUALITY_WINDOW_MS });
 for (let elapsed = 0; elapsed < QUALITY_WINDOW_MS; elapsed += 60000) { now += 60000; assert.equal(store.renewOwner(monitor.token, now), true); }
 assert.equal((await monitor.tick({ manual: true })).outcome, 'finished');
@@ -47,6 +49,7 @@ assert.equal(acquired, 3); assert.equal(released, 3);
 assert.equal(store.db.prepare("SELECT COUNT(*) n FROM claims WHERE status='complete'").get().n, 3);
 assert.equal((await monitor.tick()).outcome, 'window_already_claimed');
 assert.equal(config.codexGpt6Model, 'gpt-6-luna');
+assert.deepEqual(config, original);
 assert.doesNotMatch(store.db.prepare('SELECT result FROM observations').get().result, /"text"|access_token|127\.0\.0\.1|synthetic-e2e-account-id/);
 console.log(JSON.stringify({ e2e: 'complete', sends: acquired, released, kind: snapshot.identities[0].records[0].kind, rawStored: false }));
 await monitor.stop();

@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { constants as access } from 'node:fs';
+import { qualityExecutable, qualityPipeOnce } from './native-quality-pipe.js';
 import { NATIVE_QUALITY_ENABLED } from '../runtime/application-capabilities.js';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -217,8 +219,8 @@ export function qualityHttpOnce(url, { headers, body, signal, timeoutMs = 90000 
 }
 
 export class NativeQualityTransport {
-    constructor({ manager, sidecar = getTLSSidecar(), readIdentity = readQualityIdentity, send = qualityHttpOnce } = {}) {
-        Object.assign(this, { manager, sidecar, readIdentity, send });
+    constructor({ manager, sidecar = getTLSSidecar(), readIdentity = readQualityIdentity, send = qualityHttpOnce, binary = qualityExecutable } = {}) {
+        Object.assign(this, { manager, sidecar, readIdentity, send, binary });
     }
     async verify(identity) {
         const live = qualityConfig(this.manager, this.manager.providerStatus?.[TYPE]?.find(p => p.config.uuid === identity.uuid)?.config);
@@ -230,18 +232,26 @@ export class NativeQualityTransport {
         const proxy = assertVerifiedCodexProxy(live);
         if (!proxy || !['http:', 'https:', 'socks5:', 'socks5h:'].includes(new URL(proxy.url).protocol)) throw qualityError('VERIFIED_PROXY_REQUIRED');
         if (identity.proxyHash && identity.proxyHash !== proxyRouteHash(proxy)) throw qualityError('PROXY_DRIFT');
-        if (!isTLSSidecarEnabledForProvider(live, TYPE) || !this.sidecar.isReady()) throw qualityError('SIDECAR_REQUIRED');
-        return { fresh, proxy };
+        // Choose before admission. A transport failure must never trigger an
+        // alternate send. Leave the business sidecar and provider config alone.
+        const privatePipe = !isTLSSidecarEnabledForProvider(live, TYPE);
+        if (privatePipe) {
+            try { await fs.access(this.binary, access.X_OK); }
+            catch { throw qualityError('QUALITY_PROCESS_UNAVAILABLE'); }
+        } else if (!this.sidecar.isReady()) throw qualityError('SIDECAR_REQUIRED');
+        return { fresh, proxy, privatePipe };
     }
     async execute(identity, challenge, signal, beforeSend) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
-        const { proxy } = await this.verify(identity);
+        const { proxy, privatePipe } = await this.verify(identity);
         const prepared = qualityRequest(identity, challenge, proxy);
         signal?.throwIfAborted();
         await beforeSend();
         signal?.throwIfAborted();
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
-        const wire = await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal });
+        const wire = privatePipe
+            ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary })
+            : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal });
         const parsed = parseQualityWire(wire);
         if (!strictQualityNumbers(parsed.text, challenge.expectedCount)) throw qualityError('INVALID_OUTPUT');
         return { ...parsed, challengeId: challenge.id, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH };

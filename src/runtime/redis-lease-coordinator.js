@@ -1105,7 +1105,7 @@ export class RedisLeaseCoordinator {
     // Internal monitor admission: exact target, no queue, no affinity/fallback,
     // total + nonLuna capacity and RPM debit in one Lua transaction. Never refund
     // RPM, including cancellation or an unknown network outcome.
-    async acquireNativeQuality(candidate) {
+    async acquireNativeQuality(candidate, { reportBusy = false } = {}) {
         const observedBoot = candidate.qualityBoot || this.bootId;
         if (!this.ready || this.recovering || !observedBoot || candidate.providerType !== 'openai-codex-oauth') {
             throw new CoordinationUnavailableError();
@@ -1123,7 +1123,9 @@ export class RedisLeaseCoordinator {
             if (!candidate.qualityBoot) { this.ready = false; this.recovering = true; }
             throw new CoordinationUnavailableError();
         }
-        if (!result?.leaseId) return null;
+        // Only an explicit pre-admission capacity denial is safe to defer.
+        // No RPM debit, lease, challenge or queue entry exists at that point.
+        if (!result?.leaseId) return reportBusy && result?.capacityExhausted === true ? { busy: true } : null;
         this._adoptProviderLease(result, args);
         this.activeLeases.get(result.leaseId).qualityBoot = observedBoot;
         return result;

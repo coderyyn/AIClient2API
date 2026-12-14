@@ -232,6 +232,58 @@ test('C1 no retries/fallback after a failed challenge, all reservations remain s
     assert.equal(h.db.summary(slot + W).reservedUnknown, 0);
     await h.monitor.stop();
 });
+test('only an explicit pre-admission busy result waits, then each challenge sends once', async () => {
+    const h = harness({ accounts: 1 }); h.advance();
+    let visited = 0;
+    h.monitor.manager.coordination.acquireNativeQuality = async (candidate, options) => {
+        assert.equal(options.reportBusy, true);
+        assert.equal(candidate.uuid, h.items[0].uuid);
+        return ++visited === 1 ? { busy: true } : { leaseId: 'lease-' + visited };
+    };
+    try {
+        await h.monitor.tick();
+        assert.equal(visited, 4);
+        assert.equal(h.stats().sends, 3);
+        assert.equal(h.stats().released, 3);
+        assert.equal((await h.monitor.tick()).outcome, 'window_already_claimed');
+    } finally { await h.monitor.stop(); }
+});
+test('pausing a busy monitor cancels the wait without a lease or a send', async () => {
+    const h = harness({ accounts: 1 }); h.advance();
+    let visited = 0;
+    h.monitor.manager.coordination.acquireNativeQuality = async () => { visited++; return { busy: true }; };
+    try {
+        const running = h.monitor.tick();
+        await new Promise(resolve => setImmediate(resolve));
+        await h.monitor.pause();
+        await running;
+        assert.equal(visited, 1);
+        assert.equal(h.stats().sends, 0);
+        assert.equal(h.stats().released, 0);
+        assert.equal(h.db.db.prepare("SELECT COUNT(*) n FROM claims WHERE status='cancelled'").get().n, 1);
+    } finally { await h.monitor.stop(); }
+});
+test('unknown admission or RPM denial never loops or sends; only known failure codes persist', async () => {
+    for (const why of ['private-test-sentinel', 'COORDINATION_UNAVAILABLE', null]) {
+        const h = harness({ accounts: 1 }); h.advance();
+        let visited = 0;
+        h.monitor.manager.coordination.acquireNativeQuality = async () => {
+            visited++;
+            if (!why) return null;
+            throw Object.assign(new Error('private-test-sentinel'), { code: why });
+        };
+        try {
+            await h.monitor.tick();
+            assert.equal(visited, 1);
+            assert.equal(h.stats().sends, 0);
+            assert.equal(h.stats().released, 0);
+            const stored = h.db.db.prepare('SELECT result FROM observations').get().result;
+            assert.doesNotMatch(stored, /private-test-sentinel/);
+            assert.equal(JSON.parse(stored).reason, !why ? 'CAPACITY_UNAVAILABLE' :
+                why === 'COORDINATION_UNAVAILABLE' ? why : undefined);
+        } finally { await h.monitor.stop(); }
+    }
+});
 test('C5 pause stops admission, cancels current send and releases before completion', async () => {
     const h = harness({ block: true, accounts: 2 }); h.advance();
     const running = h.monitor.tick(); await new Promise(resolve => setImmediate(resolve));
