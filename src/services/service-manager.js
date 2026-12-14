@@ -1426,7 +1426,7 @@ export async function getApiService(config, requestedModel = null, options = {})
     }
 }
 
-async function getApiServiceInternal(config, requestedModel = null, options = {}) {
+async function getApiServiceInternal(config, requestedModel = null, options = {}, onAcquired = null) {
     // 1. 鍓嶇疆璺敱瑙ｆ瀽
     const { effectiveProvider, actualModelName } = await _resolveEffectiveRouting(config, requestedModel, options);
     config.MODEL_PROVIDER = effectiveProvider;
@@ -1462,6 +1462,7 @@ async function getApiServiceInternal(config, requestedModel = null, options = {}
                 })
             );
         if (selectedProviderConfig) {
+            if (options.acquireSlot && groupSelection.handled) onAcquired?.(selectedProviderConfig);
             // 鍚堝苟閫変腑鐨勬彁渚涜€呴厤缃埌褰撳墠璇锋眰鐨?config 涓?
             serviceConfig = deepmerge(config, selectedProviderConfig);
             if (config.MODEL_PROVIDER?.startsWith('openai-codex-oauth')) {
@@ -2208,6 +2209,7 @@ export async function getCodexNoContentAlternative(config, model, { providerType
     const store = requestContext.getStore();
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
+    let localAcquisition;
     try {
         config.MODEL_PROVIDER = providerType;
         const service = await getApiServiceInternal(config, model, {
@@ -2215,16 +2217,26 @@ export async function getCodexNoContentAlternative(config, model, { providerType
             allowedProviderUuids: allowed, excludeProviderUuids: [providerUuid],
             disableProviderFallback: true, noContentImmediateOnly: true,
             allowExpiredImmediateSelection: true
+        }, selected => {
+            // Redis leases are rolled back by checkpoint. A local Codex slot
+            // has no lease record and must be released on its original owner.
+            const owner = !providerPoolManager.coordination && (providerPoolManager.localAcquisitionOwners?.get(selected)
+                || providers.find(p => p.config === selected));
+            if (owner) localAcquisition = {owner,uuid:selected.uuid};
         });
         const uuid = config.uuid;
         const provider = providers.find(p => (p.uuid || p.config?.uuid) === uuid);
         const serviceConfig = { ...(provider?.config || provider) };
         await ensureCodexIdentityForServiceConfig(serviceConfig, providerType, uuid);
+        const selectedIdentity = String(serviceConfig.codexAccountKey || '').trim().toLowerCase();
+        if (!service || config.MODEL_PROVIDER !== providerType || !allowed.includes(uuid)
+            || !selectedIdentity || selectedIdentity === sourceIdentity) throw noContentError('no_different_account', false);
         throwIfRequestAborted(signal);
         finalizeCodexRouteResult(config, {selectedProviderUuid: uuid, actualProviderType: providerType, serviceConfig, actualModel: model});
         return { service, uuid, serviceConfig };
     } catch (error) {
         await rollbackProviderLeases(checkpoint, store);
+        if (localAcquisition) providerPoolManager._releaseLocalAccountSlot(providerType, localAcquisition.uuid, localAcquisition.owner);
         if (signal?.aborted) throw requestAbortedError(signal);
         throw noContentError('no_immediate_account', false);
     }

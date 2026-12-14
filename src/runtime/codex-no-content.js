@@ -6,6 +6,7 @@ import logger from '../utils/logger.js';
 import { REQUEST_ROUTING_MODE } from './request-abort.js';
 
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
+export const CAN_REPLACE_BUFFERED_TEXT = Symbol('canReplaceBufferedText');
 const BUDGET_MS = 110000;
 const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
 const METADATA_EVENTS = new Set(['codex.rate_limits', 'response.metadata', 'codex.response.metadata', 'keepalive', 'responsesapi.websocket_timing']);
@@ -41,6 +42,36 @@ function isReasoningProgress(event) {
     if (field !== 'part') return typeof event[field] === 'string';
     return onlyFields(event.part, ['type', 'text']) && event.part.type === 'summary_text'
         && typeof event.part.text === 'string';
+}
+
+// Partial text used to veto every replay. Only these inert text fragments
+// can now be discarded. A recognized type with extra payload is not proof.
+function knownBufferedText(event) {
+    const envelope = ['type','sequence_number','response_id','item_id','content_index','output_index','obfuscation','safety_buffering'];
+    if (!knownBuffering(event.safety_buffering)
+        || !['sequence_number','content_index','output_index'].every(k => event[k] === undefined || (Number.isSafeInteger(event[k]) && event[k] >= 0))
+        || !['response_id','item_id','obfuscation'].every(k => event[k] === undefined || typeof event[k] === 'string')) return false;
+    const empty = a => a == null || (Array.isArray(a) && a.length === 0);
+    const part = p => onlyFields(p, ['type','text','annotations','logprobs'])
+        && ['text','output_text'].includes(p.type) && typeof p.text === 'string'
+        && empty(p.annotations) && empty(p.logprobs);
+    if (['response.output_text.delta','response.output_text.done'].includes(event.type)) {
+        const field = event.type.endsWith('.delta') ? 'delta' : 'text';
+        return onlyFields(event,[...envelope,field,'logprobs']) && typeof event[field] === 'string' && empty(event.logprobs);
+    }
+    if (['response.content_part.added','response.content_part.done'].includes(event.type)) {
+        return onlyFields(event,[...envelope,'part']) && part(event.part);
+    }
+    const item = event.item;
+    if (!onlyFields(event,[...envelope,'item']) || !item || !['id','status'].every(k => nullableString(item[k]))) return false;
+    if (item.type === 'reasoning') return onlyFields(item,['type','id','status','summary','content','encrypted_content'])
+        && nullableString(item.encrypted_content)
+        && [item.summary,item.content].every(parts => parts == null || (Array.isArray(parts) && parts.every(p =>
+            onlyFields(p,['type','text']) && ['summary_text','reasoning_text'].includes(p.type) && typeof p.text === 'string')));
+    return onlyFields(item,['type','id','role','status','content','phase'])
+        && item.type === 'message' && (item.role === undefined || item.role === 'assistant')
+        && (item.phase == null || ['commentary','final_answer'].includes(item.phase))
+        && (item.content === undefined || (Array.isArray(item.content) && item.content.every(part)));
 }
 // Shapes: openai/codex rust-v0.177.3 codex-api/src/{rate_limits.rs,sse/responses.rs}.
 // Metadata/headers are opaque protocol diagnostics, never output items. They
@@ -160,6 +191,40 @@ function knownFailedResponse(r, wire) {
             || !knownTextFormat(r.text.format, wire?.text?.format)))) return 'response_field';
     return null;
 }
+
+// A progress snapshot is not a failed terminal. It may identify its response
+// twice or report tokens already spent on reasoning. Validate those exceptions
+// only for Luna, without relaxing the complete overload/failed-event contract.
+function activeResponseGuard(event, projection, wire, luna) {
+    const r = projection?.response;
+    const envelope = ['type','sequence_number','response','headers','safety_buffering'];
+    if (luna && r?.id && event.response_id === r.id) envelope.push('response_id');
+    if (!onlyFields(event, envelope) || !knownBuffering(event.safety_buffering)
+        || !knownResponseHeaders(event.headers, r?.model)) return 'active_envelope';
+    if (!r || !onlyFields(r, terminalResponseFields)) return 'active_shape';
+    if (!['in_progress','queued',undefined].includes(r.status) || r.error != null
+        || r.store === true || r.background === true || r.previous_response_id != null) return 'active_state';
+    const snapshot = { ...r, status:'failed' };
+    if (!knownToolDeclaration(snapshot, wire)) return 'active_tools';
+    if (r.usage != null && Object.values(r.usage).some(v => typeof v === 'number' && v !== 0)) {
+        const u = r.usage;
+        if (!luna || r.status !== 'in_progress' || !Array.isArray(r.output) || r.output.length
+            || !onlyFields(u, ['input_tokens','output_tokens','total_tokens','input_tokens_details','output_tokens_details'])
+            || ![u.input_tokens,u.output_tokens,u.total_tokens].every(v => Number.isSafeInteger(v) && v >= 0)
+            || u.total_tokens !== u.input_tokens + u.output_tokens
+            || !onlyFields(u.output_tokens_details, ['reasoning_tokens'])
+            || u.output_tokens_details.reasoning_tokens !== u.output_tokens
+            || (u.input_tokens_details != null && (!onlyFields(u.input_tokens_details, ['cached_tokens'])
+                || !Number.isSafeInteger(u.input_tokens_details.cached_tokens)
+                || u.input_tokens_details.cached_tokens < 0 || u.input_tokens_details.cached_tokens > u.input_tokens))) return 'active_usage';
+        snapshot.usage = null;
+    }
+    const issue = knownFailedResponse(snapshot, wire);
+    if (issue !== 'response_field') return issue;
+    if (r.reasoning && !knownFailedResponse({...snapshot, reasoning:null}, wire)) return 'active_reasoning';
+    if (r.text && !knownFailedResponse({...snapshot, text:null}, wire)) return 'active_format';
+    return issue;
+}
 function preOutputOverloadFailure(event, wire) {
     if (!['error', 'response.failed'].includes(event.type)
         || !onlyFields(event, ['type', 'sequence_number', 'response', 'error', 'headers', 'safety_buffering'])
@@ -194,14 +259,38 @@ const TEXT_REQUEST_FIELDS = new Set(['model', 'stream', 'messages', 'input', 'in
     'response_format', 'text', 'reasoning', 'reasoning_effort', 'verbosity', 'service_tier',
     'store', 'user', 'prompt_cache_key', 'prompt_cache_retention', 'truncation']);
 
+function lunaInputModel(model) {
+    return /^(?:openai-codex-oauth:)?gpt-(?:6|5\.6)-luna(?:-(?:ultra)?fast)?$/i.test(String(model || ''));
+}
+
+// Reading an inline image is repeatable. Remote URLs, file handles and
+// generated images are excluded, even if conversion drops the original part.
+function inlineImage(part) {
+    if (!['image_url','input_image'].includes(part?.type) || !onlyFields(part, ['type','image_url','detail'])) return false;
+    const value = part.image_url;
+    if (typeof value !== 'string' && !onlyFields(value, ['url','detail'])) return false;
+    if (![part.detail,value?.detail].every(d => d === undefined || ['low','high','auto','original'].includes(d))) return false;
+    const url = typeof value === 'string' ? value : value.url;
+    return typeof url === 'string' && /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]+={0,2}$/i.test(url);
+}
+
 export function captureCodexClientIntent(body, { isStream, fromProvider, inboundHeaders } = {}) {
     const replayable = ['openai', 'openaiResponses'].includes(fromProvider) && !isStream
         && (body.stream === undefined || body.stream === false)
         && Object.keys(body).every(key => TEXT_REQUEST_FIELDS.has(key))
         && body.store !== true && (body.instructions === undefined || typeof body.instructions === 'string')
         && !Object.keys(inboundHeaders || {}).some(key => key.toLowerCase() === 'x-codex-turn-state')
-        && isReplayableText(body);
-    requestContext.set('codexClientTextIntent', { replayable });
+        && isReplayableText(body, lunaInputModel(body.model));
+    // Persist a category only. A large chat request alone is not evidence of media or tools.
+    const reason = replayable ? null
+        : isStream || body.stream ? 'stream'
+        : Object.keys(inboundHeaders || {}).some(k => k.toLowerCase() === 'x-codex-turn-state')
+            || body.store || body.previous_response_id || body.conversation || body.turn_state || body.background ? 'stateful'
+        : body.tools !== undefined || body.functions !== undefined || body.tool_choice !== undefined ? 'tools'
+        : [body.input,body.messages].some(items => Array.isArray(items) && items.some(i =>
+            Array.isArray(i?.content) && i.content.some(p => ['input_image','image_url','input_audio','input_file'].includes(p?.type)))) ? 'media'
+        : Object.keys(body).some(key => !TEXT_REQUEST_FIELDS.has(key)) ? 'request_fields' : 'request_shape';
+    requestContext.set('codexClientTextIntent', { replayable, reason, model: body.model });
 }
 
 // Consume non-2xx bodies before releasing this attempt's timer/transport.
@@ -232,7 +321,7 @@ async function readErrorBody(stream, signal) {
 }
 
 // Fail closed: only self-contained text turns can be sent to another account.
-export function isReplayableText(body) {
+export function isReplayableText(body, allowInlineImage = false) {
     if (!body || body.stream === true || body.tools !== undefined || body.functions !== undefined
         || body.tool_choice !== undefined || body.function_call !== undefined
         || body.previous_response_id || body.conversation || body.resume || body.turn_state
@@ -242,15 +331,16 @@ export function isReplayableText(body) {
         || [body.reasoning_effort, body.reasoning?.effort].some(effort => effort !== undefined
             && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))
         || Object.keys(body._codexFingerprintContext?.inboundCodexHeaders || {}).some(k => k.toLowerCase() === 'x-codex-turn-state')) return false;
-    const content = value => typeof value === 'string' || (Array.isArray(value) && value.every(part =>
-        part && ['text', 'input_text', 'output_text'].includes(part.type) && typeof part.text === 'string'
-        && Object.keys(part).every(key => ['type', 'text'].includes(key))));
+    const content = (value,role) => typeof value === 'string' || (Array.isArray(value) && value.every(part =>
+        (allowInlineImage && role === 'user' && inlineImage(part))
+        || (part && ['text', 'input_text', 'output_text'].includes(part.type) && typeof part.text === 'string'
+            && Object.keys(part).every(key => ['type', 'text'].includes(key)))));
     const histories = [body.input, body.messages].filter(value => value !== undefined);
     return histories.length > 0 && histories.every(messages => typeof messages === 'string' || (Array.isArray(messages) && messages.length > 0
         && messages.every(item => item && ['user', 'assistant', 'system', 'developer'].includes(item.role)
             && Object.keys(item).every(key => ['role', 'type', 'content', 'name'].includes(key))
             && (!item.type || item.type === 'message')
-            && content(item.content))));
+            && content(item.content,item.role))));
 }
 
 // The request owns this policy. Protocol conversion may replace the body and
@@ -268,7 +358,20 @@ export function assertNoContentFallbackAllowed(body) {
     });
 }
 
-export function getNoContentPolicy(body, config, imageEdit) {
+function deadlineFor(model, config) {
+    const base = String(model || '').trim().toLowerCase().replace(/^openai-codex-oauth:/, '').replace(/-(?:ultrafast|fast)$/, '');
+    // Keep the observer for empty responses, protocol vetoes and accounting,
+    // including on models where reasoning has no first-token deadline.
+    const timeout = Number(config.CODEX_NO_CONTENT_TIMEOUT_MS ?? process.env.CODEX_NO_CONTENT_TIMEOUT_MS);
+    if (/-(?:sol|astra)$/.test(base)) return { deadlineMode: 'observe', timeoutMs: 0,
+        errorBodyTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 45000 };
+    const completion = base === 'gpt-6-luna';
+    const firstContent = base === 'gpt-5.6-luna';
+    const timeoutMs = Number.isFinite(timeout) && timeout > 0 ? timeout : completion ? 40000 : firstContent ? 55000 : 45000;
+    return { deadlineMode: completion ? 'completion' : firstContent ? 'first_content' : 'legacy', timeoutMs };
+}
+
+export function getNoContentPolicy(body, config, imageEdit, model) {
     const existing = activeNoContentPolicy(body);
     if (existing) {
         if (!body[NO_CONTENT_POLICY]) Object.defineProperty(body, NO_CONTENT_POLICY, { value: existing });
@@ -276,23 +379,32 @@ export function getNoContentPolicy(body, config, imageEdit) {
     }
     const mode = body[REQUEST_ROUTING_MODE] ?? config.potluckKeyData?.routingMode;
     const intent = requestContext.get('codexClientTextIntent');
+    const target = model || intent?.model || body.model;
     if (imageEdit || mode !== 'pool' || !String(config.MODEL_PROVIDER || '').startsWith('openai-codex-oauth')
         || (intent && !intent.replayable)
-        || !isReplayableText(intent?.replayable ? { ...body, stream: false } : body)) return null;
-    const timeout = Number(config.CODEX_NO_CONTENT_TIMEOUT_MS ?? process.env.CODEX_NO_CONTENT_TIMEOUT_MS);
+        || !isReplayableText(intent?.replayable ? { ...body, stream: false } : body,
+            lunaInputModel(intent?.model) && lunaInputModel(target))) return null;
+    const deadline = deadlineFor(target, config);
     const edge = requestContext.get('edgeAdmissionLease');
     const edgeWaitMs = edge?.verified === true ? Math.max(0, Number(edge.waitedMs) || 0) : 0;
     const policy = { startedAt: (requestContext.get('requestEnteredAt') ?? performance.now()) - edgeWaitMs,
-        timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 45000, sends: 0, retried: false };
+        ...deadline, sends: 0, retried: false, canReplaceBufferedText: body[CAN_REPLACE_BUFFERED_TEXT] };
     Object.defineProperty(body, NO_CONTENT_POLICY, { value: policy });
     requestContext.set('codexNoContentPolicy', policy);
     return policy;
 }
 
 export const remainingNoContentBudget = policy => BUDGET_MS - (performance.now() - policy.startedAt);
+// 55 + 55 seconds can never fit once queueing and selection are included.
+// For a Luna timeout use the residual budget, including on the actual send.
+export function hasNoContentRetryTime(policy) {
+    const left = remainingNoContentBudget(policy);
+    return left > 0 && (policy.useRemainingBudget || left >= policy.timeoutMs);
+}
 export function noContentError(reason, retry = true) {
     return Object.assign(new Error(`Codex produced no usable content: ${reason}`), {
-        code: reason === 'timeout' ? 'CODEX_NO_CONTENT_TIMEOUT' : 'CODEX_NO_CONTENT',
+        code: reason === 'completion_timeout' ? 'CODEX_COMPLETION_TIMEOUT'
+            : reason === 'timeout' ? 'CODEX_NO_CONTENT_TIMEOUT' : 'CODEX_NO_CONTENT',
         status: 504, statusCode: 504, noContentReason: reason, isCodexNoContent: true,
         skipErrorCount: true, skipRetry: true, shouldSwitchCredential: retry
     });
@@ -301,21 +413,34 @@ export function noContentError(reason, retry = true) {
 // Keep the original SSE string for the existing aggregation/repair parser.
 // This observer owns only progress, replay safety, and the attempt timeout.
 export async function readObservedCodexResponse(send, config, policy, attempt, requestSignal) {
+    // A fresh credential must not silently remap a partial-turn retry.
+    if (policy.lunaRoute && (config.data?.model !== policy.lunaRoute.model ||
+        attempt.providerType !== policy.lunaRoute.providerType || attempt.plannedModel !== policy.lunaRoute.plannedModel)) {
+        throw noContentError('route_locked', false);
+    }
+    if (!policy.sends && (policy.deadlineMode === 'completion' || policy.deadlineMode === 'first_content')) {
+        policy.lunaRoute = {model:config.data?.model,providerType:attempt.providerType,plannedModel:attempt.plannedModel};
+    }
     const echoRoute = policy.overloadEchoRoute;
     if (echoRoute && (config.data?.model !== echoRoute.model || attempt.plannedModel !== echoRoute.model
         || attempt.providerType !== echoRoute.providerType)) {
         throw Object.assign(policy.lastError || noContentError('route_locked', false), { skipRetry: true, shouldSwitchCredential: false });
     }
     const remaining = remainingNoContentBudget(policy);
-    if (policy.sends >= 2 || remaining <= 0 || (policy.sends > 0 && remaining < policy.timeoutMs)) {
+    if (policy.sends >= 2 || remaining <= 0 || (policy.sends > 0 && !hasNoContentRetryTime(policy))) {
         throw noContentError('attempt_budget', false);
     }
     policy.sends++;
+    const completion = policy.deadlineMode === 'completion';
+    const second = policy.sends > 1;
+    const observedOnly = policy.deadlineMode === 'observe';
+    const strict = attempt.codexPolicy?.retryPolicy === 'strict';
+    const timeoutReason = () => attempt.ttftMs != null && completion ? 'completion_timeout' : 'timeout';
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const started = performance.now();
     let timer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
-    let streamComplete = false, partialLine = false, httpInterrupted = false;
+    let streamComplete = false, partialLine = false, httpInterrupted = false, deadlineReached = false;
     let outputObserved = false;
     let valid = false, unsafe = false, terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
@@ -323,17 +448,23 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const identity = {};
     const echoGuard = createOverloadEchoGuard(config.data, knownFailedResponse, attempt.plannedModel);
     let lastSequence = -1, doneSeen = false;
-    const terminalUnsafe = reason => { disableReplay('unknown_terminal_field'); terminalDiagnostic(reason); };
+    const terminalUnsafe = reason => {
+        attempt.protocolGuard ||= reason;
+        disableReplay('unknown_terminal_field');
+        terminalDiagnostic(reason);
+    };
     const disarm = () => clearTimeout(timer);
     const disableReplay = reason => { unsafe = true; unsafeReason ||= reason; };
-    const effective = () => {
+    const effective = (refusal = false) => {
         if (!valid) attempt.ttftMs = performance.now() - started;
-        valid = true; outputObserved = true; disarm();
+        valid = true; outputObserved = true;
+        if (refusal) policy.retryVeto = true;
+        if (!completion || strict || unsafe || policy.retryVeto) disarm();
     };
     const inspectPart = part => {
         if (!part) return;
         if (part.type === 'output_text' || part.type === 'text') { if (part.text) effective(); }
-        else if (part.type === 'refusal') { if (part.refusal) effective(); }
+        else if (part.type === 'refusal') { if (part.refusal) effective(true); }
         else { outputObserved = true; disarm(); disableReplay('unknown_part'); }
     };
     const inspectItem = item => {
@@ -351,15 +482,17 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         try { event = JSON.parse(raw); } catch { disableReplay('malformed_event'); return; }
         if (!event || typeof event !== 'object' || Array.isArray(event)) { disableReplay('malformed_event'); return; }
         const type = event.type || '';
+        if (completion && /^(?:response\.(?:output_text\.(?:delta|done)|content_part\.(?:added|done)|output_item\.(?:added|done)))$/.test(type)
+            && !knownBufferedText(event)) policy.retryVeto = true;
         // The delivery parser ignores post-completion fragments. They cannot
         // turn an empty result into success or make the interrupted turn replayable.
         if (terminal && !['error', 'response.failed'].includes(type)) {
             disableReplay('unknown_terminal_field');
             return;
         }
-        const observingSafety = !valid && !unsafe;
+        const observingSafety = (!valid || completion) && !unsafe;
         const projection = observingSafety ? echoGuard.observe(event) : null;
-        if (!valid && hasRetryVeto(event)) policy.retryVeto = true;
+        if ((!valid || completion) && hasRetryVeto(event)) policy.retryVeto = true;
         if (METADATA_EVENTS.has(type) && hasBlockedMetadata(event)) { policy.retryVeto = true; disableReplay('unknown_metadata_field'); }
         if (observingSafety && (hasModelHeaderConflict(event.headers, config.data?.model || identity.model)
             || hasModelHeaderConflict(event.response?.headers, config.data?.model || event.response?.model || identity.model))) terminalUnsafe('headers');
@@ -377,12 +510,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
         }
         if (['response.created', 'response.in_progress', 'response.queued'].includes(type)) {
-            const r = projection?.response;
-            if (!onlyFields(event, ['type', 'sequence_number', 'response', 'headers', 'safety_buffering'])
-                || !knownBuffering(event.safety_buffering) || !knownResponseHeaders(event.headers, event.response?.model)
-                || !r || !['in_progress', 'queued', undefined].includes(r.status)
-                || knownFailedResponse({ ...r, status: 'failed' }, config.data)
-                || (r.error != null) || (r.usage != null && Object.values(r.usage).some(v => typeof v === 'number' && v !== 0))) terminalUnsafe('response_field');
+            const issue = activeResponseGuard(event, projection, config.data, completion || policy.deadlineMode === 'first_content');
+            if (issue) terminalUnsafe(issue);
+            else if (event.response.usage?.output_tokens_details?.reasoning_tokens > 0) attempt.reasoningProgress = true;
         }
         if (event.response_id !== undefined && identity.id === undefined) identity.id = event.response_id;
         const usage = event.response?.usage;
@@ -391,9 +521,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             metadataSeen = true;
             if (!isBoundedMetadata(event) || (echoGuard.extended && !knownEchoMetadata(event, config.data?.model))) disableReplay('unknown_metadata_field');
         }
-        else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(); }
+        else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') { if (event.delta) effective(type === 'response.refusal.delta'); }
         else if (type === 'response.output_text.done') { if (event.text) effective(); }
-        else if (type === 'response.refusal.done') { if (event.refusal) effective(); }
+        else if (type === 'response.refusal.done') { if (event.refusal) effective(true); }
         else if (isReasoningProgress(event)) attempt.reasoningProgress = true;
         else if (['response.output_item.added', 'response.output_item.done'].includes(type)) inspectItem(event.item);
         else if (['response.content_part.added', 'response.content_part.done'].includes(type)) inspectPart(event.part);
@@ -428,11 +558,29 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
         } else { disableReplay('unknown_event'); }
     };
-    timer = setTimeout(() => {
+    const expire = (hard = false) => {
+        // A complete, refused, tool-bearing or ambiguous turn must never be
+        // thrown away just because the non-streaming caller is still waiting.
+        if (valid && (terminal || doneSeen || failedTerminal || unsafe || policy.retryVeto || strict
+            || requestSignal?.aborted)) return;
+        if (valid && !hard && (pending.length || decoder?.lastNeed || policy.canReplaceBufferedText?.() === false)) {
+            // Never replay half a frame. If a boundary arrives, reconsider;
+            // otherwise retain the absolute deadline even on a silent socket.
+            waitingForBoundary = Boolean(pending.length || decoder?.lastNeed);
+            if (!waitingForBoundary) attempt.noContentRetryResult = 'no_eligible_alternative';
+            disarm();
+            timer = setTimeout(() => expire(true), Math.max(0,remainingNoContentBudget(policy)));
+            return;
+        }
+        deadlineReached = hard;
         timedOut = true;
-        controller.abort(noContentError('timeout'));
-        stream?.destroy?.(noContentError('timeout'));
-    }, Math.min(policy.timeoutMs, remainingNoContentBudget(policy)));
+        const error = noContentError(timeoutReason());
+        controller.abort(error);
+        stream?.destroy?.(error);
+    };
+    let waitingForBoundary = false;
+    const hardDeadline = (completion && second) || remaining <= policy.timeoutMs;
+    if (!observedOnly) timer = setTimeout(() => expire(hardDeadline), hardDeadline ? remaining : policy.timeoutMs);
     try {
         response = await send({ ...config, responseType: 'stream', signal });
         stream = response.data;
@@ -447,6 +595,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
                 observe(pending.slice(0, end));
                 const width = pending[end] === '\r' && pending[end + 1] === '\n' ? 2 : 1;
                 pending = pending.slice(end + width);
+            }
+            if (waitingForBoundary && !pending.length && !decoder.lastNeed) {
+                waitingForBoundary = false;
+                expire();
             }
         };
         if (stream?.[Symbol.asyncIterator]) {
@@ -470,6 +622,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             const data = error.response.data;
             if (data?.[Symbol.asyncIterator]) {
                 stream = data;
+                // A known HTTP error is no longer waiting for model reasoning.
+                // Bound the diagnostic read even when first-token timing is off.
+                if (observedOnly) timer = setTimeout(() => controller.abort(), policy.errorBodyTimeoutMs);
                 error.response.data = await readErrorBody(stream, signal);
                 httpInterrupted = !stream.readableEnded || error.response.request?.res?.complete === false;
             }
@@ -488,15 +643,24 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             // Only a parser-confirmed upstream error can supersede this interrupted read.
             return Object.defineProperty({ ...response, data: text }, 'observedTransportError', { value: error });
         }
-        if (timedOut && !requestSignal?.aborted) error = noContentError('timeout', !partialLine);
+        if (timedOut && !requestSignal?.aborted) {
+            const discard = completion && valid && !terminal && !doneSeen && !unsafe && !policy.retryVeto && !strict;
+            error = noContentError(timeoutReason(), !partialLine && !second && !deadlineReached && (!valid || discard));
+            if (completion || policy.deadlineMode === 'first_content') policy.useRemainingBudget = true;
+            // Discard buffered fragments only on our own deadline, never on
+            // transport failure. They are not a delivered, billable answer.
+            if (discard) { valid = false; outputObserved = false; }
+        }
         if (valid || unsafe || partialLine || (!streamComplete && !timedOut && text.length > 0)) { error.skipRetry = true; error.shouldSwitchCredential = false; }
         throw error;
     } finally {
         disarm();
-        attempt.noContentReason = failedTerminal || httpError || (partialLine && !timedOut) ? null : timedOut ? 'timeout' : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
+        attempt.noContentReason = failedTerminal || httpError || (partialLine && !timedOut) ? null : timedOut
+            ? timeoutReason()
+            : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
         attempt.replayDisabled = unsafe;
         // Fixed irreversible categories only; never persist event payloads/types supplied by upstream.
-        attempt.noContentReplaySafety = unsafeReason || (partialLine ? 'incomplete_line' : valid ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
+        attempt.noContentReplaySafety = unsafeReason || (partialLine ? 'incomplete_line' : attempt.ttftMs != null ? 'content' : metadataSeen && !explicitOverload ? 'known_metadata'
             : explicitOverload ? 'pre_output_overload' : 'no_output');
         policy.hasContent = valid; policy.outputObserved = outputObserved; policy.replayDisabled = unsafe;
         policy.failedTerminal = failedTerminal;

@@ -225,6 +225,11 @@ function normalizeAttempts(context = {}) {
             reasoningProgress: typeof attempt.reasoningProgress === 'boolean' ? attempt.reasoningProgress : null,
             noContentReason: sanitizeDiagnosticCode(attempt.noContentReason),
             noContentRetryResult: sanitizeDiagnosticCode(attempt.noContentRetryResult),
+            ...(['stream','stateful','tools','media','request_fields','request_shape','converted_shape','routing'].includes(attempt.protectionSkipped)
+                ? { protectionSkipped: attempt.protectionSkipped } : {}),
+            ...(['headers','duplicate_conflict','identity_conflict','output_usage','response_field','top_level_field','error',
+                'active_envelope','active_usage','active_shape','active_state','active_tools','active_reasoning','active_format'].includes(attempt.protocolGuard)
+                ? { protocolGuard: attempt.protocolGuard } : {}),
             replayDisabled: typeof attempt.replayDisabled === 'boolean' ? attempt.replayDisabled : null,
             noContentReplaySafety: ['content', 'side_effect', 'unknown_part', 'unknown_item', 'malformed_event',
                 'unknown_metadata_field', 'unknown_terminal_field', 'unknown_event', 'known_metadata', 'pre_output_overload', 'no_output', 'incomplete_line']

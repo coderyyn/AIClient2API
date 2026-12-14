@@ -15,6 +15,7 @@ export function isCodexPoolRequest(body, config = {}) {
 }
 
 export const REQUEST_ABORT_SIGNAL = Symbol.for('aiclient.requestAbortSignal');
+export const IMAGE_AUTH_RETRY = Symbol('imageAuthRetry');
 
 export function requestAbortedError(signal) {
     if (signal?.reason?.code === 'COORDINATION_UNAVAILABLE') return signal.reason;

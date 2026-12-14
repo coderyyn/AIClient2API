@@ -641,6 +641,22 @@ test('no-content immediate alternative excludes every UUID of the same canonical
     });
 });
 
+test('failed alternate adapter construction releases only its acquired local slot', async () => {
+    const config = createConfig({ sessionId:null, providers:[provider('a'),provider('b')], keyData:{queueTimeoutMs:40000} });
+    const manager = await initialize(config);
+    const {getServiceAdapter} = await import('../src/providers/adapter.js');
+    await requestContext.run({},async()=>{
+        await manager.acquireSlot(providerType,MODEL,{allowedProviderUuids:['a']});
+        getServiceAdapter.mockImplementationOnce(()=>{throw new Error('synthetic adapter failure');});
+        await expect(getCodexNoContentAlternative(config,MODEL,{providerType,providerUuid:'a'}))
+            .rejects.toMatchObject({noContentReason:'no_immediate_account'});
+        const active = uuid => manager.providerStatus[providerType].find(p=>p.uuid===uuid).state.activeCount;
+        expect(active('a')).toBe(1);
+        expect(active('b')).toBe(0);
+        await manager.releaseAccountSlot(providerType,'a');
+    });
+});
+
 test('no-content alternative cannot wait, cross provider, or downgrade when the only different account is busy', async () => {
     const config=createConfig({sessionId:null,providers:[provider('a'),provider('b',{concurrencyLimit:1})],keyData:{queueTimeoutMs:40000}});
     const manager=await initialize(config);

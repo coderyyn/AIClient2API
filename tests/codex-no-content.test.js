@@ -193,7 +193,7 @@ test('first timeout aborts only transport, awaits reader exit, releases account 
  const manager={releaseAccountSlot,markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn()};
  getCodexNoContentAlternative.mockImplementation(async()=>{events.push('select');expect(transport.aborted).toBe(true);return {service:service('b'),uuid:'b',serviceConfig:{codexAccountKey:'other'}};});
  const res=Object.assign(new EventEmitter(),{writableEnded:false,headersSent:false,setHeader(){},writeHead(status){this.status=status},end(s){this.body=s;this.writableEnded=true}});
- await handleUnaryRequest(res,service(),'gpt-6-sol',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config},'first');
+ await handleUnaryRequest(res,service(),'gpt-6-luna',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config},'first');
  expect(axios.request).toHaveBeenCalledTimes(2);expect(events.slice(0,3)).toEqual(['transport_exit','release:a','select']);
  expect(releaseAccountSlot.mock.calls.map(x=>x[1])).toEqual(['a','b']);expect(manager.markProviderUnhealthy).not.toHaveBeenCalled();
  expect(getRequestAttempts(body).map(x=>x.status)).toEqual(['error','success']);expect(res.status).toBe(200);
@@ -276,6 +276,41 @@ test('no immediately idle account returns explicit error without an extra upstre
 }));
 
 
+test.each(['gpt-6-sol','gpt-6.1-sol-fast','gpt-6.2-sol','gpt-6.3-astra','gpt-6-astra-ultrafast'])(
+ '%s waits for slow reasoning and keeps empty-result diagnostics',async model=>{
+ jest.useFakeTimers({doNotFake:['nextTick']});
+ try{
+  const policy=getNoContentPolicy({input:'offline',model},config);
+  expect(policy.deadlineMode).toBe('observe');
+  const data=new Readable({read(){}}),attempt={};
+  const result=readObservedCodexResponse(async()=>({data}),{},policy,attempt);
+  data.push(frame({type:'response.reasoning_text.delta',delta:'offline'}));
+  await jest.advanceTimersByTimeAsync(120000);
+  expect(data.destroyed).toBe(false);
+  data.push(frame(text()));data.push(null);
+  await result;expect(attempt.reasoningProgress).toBe(true);
+  expect(attempt.ttftMs).toBeGreaterThanOrEqual(120000);
+  const empty=getNoContentPolicy({input:'offline',model},config);
+  await expect(readObservedCodexResponse(async()=>response([completed([])]),{},empty,{}))
+   .rejects.toMatchObject({noContentReason:'completed_empty'});
+ }finally{jest.useRealTimers();}
+});
+test.each([['gpt-6-luna',40000],['gpt-6-luna-fast',40000],['gpt-5.6-luna',55000],['gpt-5.6-luna-ultrafast',55000]])(
+ '%s uses the model deadline before any text and never aborts the client',async(model,ms)=>{
+ jest.useFakeTimers({doNotFake:['nextTick']});
+ try{
+  const external=new AbortController(),attempt={};
+  const policy=getNoContentPolicy({input:'offline',model},{...config,CODEX_NO_CONTENT_TIMEOUT_MS:undefined});
+  expect(policy.timeoutMs).toBe(ms);
+  const data=new Readable({read(){}});
+  const result=readObservedCodexResponse(async()=>({data}),{},policy,attempt,external.signal).catch(e=>e);
+  await jest.advanceTimersByTimeAsync(ms-1);expect(data.destroyed).toBe(false);
+  await jest.advanceTimersByTimeAsync(2);
+  expect(await result).toMatchObject({noContentReason:'timeout',shouldSwitchCredential:true});
+  expect(external.signal.aborted).toBe(false);
+ }finally{jest.useRealTimers();}
+});
+
 test('default 45s no-content timer can fire after a 40s queue deadline without aborting the request',async()=>{
  jest.useFakeTimers();
  try {
@@ -314,6 +349,47 @@ test('rejected max_output_tokens followed by overload still consumes no more tha
 test('a second attempt requires its full configured no-content window after initial queue time',async()=>{
  const policy={startedAt:performance.now()-60000,timeoutMs:60000,sends:1};const send=jest.fn();
  await expect(readObservedCodexResponse(send,{},policy,{})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(send).not.toHaveBeenCalled();
+});
+
+test.each(['busy','half-frame','second-half','second-valid'])(
+ 'Luna buffered text keeps absolute deadline without a further replay for %s',async kind=>{
+ jest.useFakeTimers({doNotFake:['nextTick']});
+ try{
+  const policy={startedAt:performance.now(),deadlineMode:'completion',timeoutMs:40000,
+   sends:kind.startsWith('second')?1:0,canReplaceBufferedText:()=>kind!=='busy'};
+  const data=new Readable({read(){}}),attempt={};
+  const result=readObservedCodexResponse(async()=>({data}),{},policy,attempt).catch(e=>e);
+  data.push(frame({type:'response.output_text.delta',delta:'synthetic'}));
+  if(kind.includes('half'))data.push('data: {"type":"response.output_item.');
+  await jest.advanceTimersByTimeAsync(40001);expect(data.destroyed).toBe(false);
+  await jest.advanceTimersByTimeAsync(70000);
+  expect(data.destroyed).toBe(true);
+  expect(await result).toMatchObject({noContentReason:'completion_timeout',shouldSwitchCredential:false});
+  expect(policy.outputObserved).toBe(false);
+  if(kind.includes('half'))expect(attempt.noContentReplaySafety).toBe('incomplete_line');
+ }finally{jest.useRealTimers();}
+});
+
+test.each([
+ ['tool',{type:'response.output_item.added',item:{type:'function_call',arguments:'{}'}}],
+ ['hidden item',{type:'response.output_text.delta',delta:'x',item:{type:'function_call'}}],
+ ['opaque delta',{type:'response.output_text.delta',delta:{type:'function_call'}}],
+ ['refusal',{type:'response.refusal.delta',delta:'no'}],
+ ['unknown',{type:'response.created',response:{future_private_marker:true}}],
+ ['metadata veto',{type:'response.metadata',headers:{'x-should-retry':'false'}}],
+ ['strict',null],
+])('Luna cannot replace buffered text after %s',async(kind,event)=>{
+ jest.useFakeTimers({doNotFake:['nextTick']});
+ try{
+  const policy={startedAt:performance.now(),deadlineMode:'completion',timeoutMs:40000,sends:0};
+  const data=new Readable({read(){}}),attempt={codexPolicy:{retryPolicy:kind==='strict'?'strict':'legacy'}};
+  const result=readObservedCodexResponse(async()=>({data}),{},policy,attempt);
+  data.push(frame({type:'response.output_text.delta',delta:'synthetic'}));
+  if(event)data.push(frame(event));
+  await jest.advanceTimersByTimeAsync(41000);expect(data.destroyed).toBe(false);
+  data.push(frame(text()));data.push(null);
+  await result;expect(policy.sends).toBe(1);expect(policy.hasContent).toBe(true);
+ }finally{jest.useRealTimers();}
 });
 
 

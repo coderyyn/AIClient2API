@@ -1,5 +1,5 @@
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
-import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, remainingNoContentBudget, noContentError } from '../runtime/codex-no-content.js';
+import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
@@ -3075,7 +3075,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const ownsAbortController = !retryContext?.abortController;
     const localAbortController = retryContext?.abortController || new AbortController();
     const abortSignal = ownsAbortController
-        ? AbortSignal.any([requestAbortSignal(retryContext), localAbortController.signal])
+        ? AbortSignal.any([requestAbortSignal(retryContext), localAbortController.signal, requestBody?.[REQUEST_ABORT_SIGNAL]].filter(Boolean))
         : retryContext.abortSignal;
     const onClientClose = () => { if (!res.writableEnded) localAbortController.abort(); };
     if (ownsAbortController) res.on?.('close', onClientClose);
@@ -3116,6 +3116,22 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         Object.defineProperty(requestBody, REQUEST_ABORT_SIGNAL, { value: abortSignal, configurable: true });
         Object.defineProperty(requestBody, REQUEST_ROUTING_MODE, { value: CONFIG?._codexRouting?.routingMode || CONFIG?.potluckKeyData?.routingMode || 'legacy', configurable: true });
         Object.defineProperty(requestBody, REQUEST_POOL_WAIT_ENABLED, { value: hasConfiguredCodexPoolWait(CONFIG), configurable: true });
+        if (isCodexProvider(toProvider) && requestBody[REQUEST_ROUTING_MODE] === 'pool') {
+            // This is a negative preflight only. The live selector still owns
+            // account identity, queue fairness, concurrency and admission.
+            Object.defineProperty(requestBody, CAN_REPLACE_BUFFERED_TEXT, { configurable:true, value: () => {
+                if (res.headersSent || res.writableEnded || res.destroyed || abortSignal.aborted
+                    || !providerPoolManager || currentRetry >= maxRetries
+                    || !hasUpstreamAttemptBudget(CONFIG, null, resolveRetryBudgetModel(retryContext, model))) return false;
+                const pool = providerPoolManager.providerStatus?.[toProvider];
+                if (!Array.isArray(pool)) return true;
+                return pool.some(({config:c, state}) => c?.uuid && c.uuid !== pooluuid
+                    && (!accountIdentity || !c.codexAccountKey || c.codexAccountKey !== accountIdentity)
+                    && !c.isDisabled && !c.isArchived && !c.needsRefresh && c.isHealthy !== false
+                    && !c.notSupportedModels?.includes(model)
+                    && !(Number(c.concurrencyLimit) > 0 && state?.activeCount >= Number(c.concurrencyLimit)));
+            }});
+        }
         const nativeResponse = await service.generateContent(model, requestBody);
         observeOfficialDirectOutput(nativeResponse);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
@@ -3222,10 +3238,11 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 codexOverloadFailoverStore.recordFailure(CONFIG._codexOverloadFailoverKey, pooluuid);
             }
             await meterNoContentAttempts(requestBody, CONFIG, { model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
-            if (!abortSignal.aborted && !res.headersSent && error.shouldSwitchCredential && !noContentPolicy.retried
+            if (!abortSignal.aborted && !res.headersSent && !res.writableEnded && !res.destroyed
+                && currentRetry < maxRetries && error.shouldSwitchCredential && !noContentPolicy.retried
                 && (!originalOverload || !error.skipRetry)
                 && hasUpstreamAttemptBudget(CONFIG, error, resolveRetryBudgetModel(retryContext, model))
-                && noContentPolicy.sends < 2 && remainingNoContentBudget(noContentPolicy) >= noContentPolicy.timeoutMs) {
+                && noContentPolicy.sends < 2 && hasNoContentRetryTime(noContentPolicy)) {
                 noContentPolicy.retried = true;
                 await releaseAccountSlotOnce();
                 try {
@@ -3233,13 +3250,13 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     const { getCodexNoContentAlternative } = await import('../services/service-manager.js');
                     const result = await getCodexNoContentAlternative(CONFIG, model, {
                         providerType: toProvider, providerUuid: pooluuid, signal: abortSignal,
-                        allowExpiredDeadline: error.noContentReason === 'timeout'
+                        allowExpiredDeadline: ['timeout', 'completion_timeout'].includes(error.noContentReason)
                     });
-                    if (abortSignal.aborted) {
+                    if (abortSignal.aborted || res.headersSent || res.writableEnded || res.destroyed) {
                         await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
                         throw requestAbortedError(abortSignal);
                     }
-                    if (remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                    if (!hasNoContentRetryTime(noContentPolicy)) {
                         await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
                         throw noContentError('attempt_budget', false);
                     }
@@ -3377,7 +3394,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             && resolveKeyRoutingAssignment(CONFIG?.potluckKeyData || {}).routingMode === 'pool');
         const shouldSwitchNow = !error.skipRetry && strictRouteAllowed
             && (!noContentPolicy || (!noContentPolicy.retried && !res.headersSent
-                && remainingNoContentBudget(noContentPolicy) >= noContentPolicy.timeoutMs))
+                && hasNoContentRetryTime(noContentPolicy)))
             && !(error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) && shouldAttemptCredentialSwitch({
             isTerminalAntigravityUnavailable,
             isAntigravityTransientCapacity,
@@ -3394,6 +3411,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (shouldSwitchNow) {
             const isCodexTransient = isCodexTransientCredentialError(error);
             const isProviderTransient = isCodexTransient || isAntigravityTransientCapacity || error.isGeminiMalformedFunctionCall
+                || (noContentPolicy && [401,502,503,504].includes(Number(status)))
                 || (toProvider === MODEL_PROVIDER.ANTIGRAVITY
                     && (error.code === 'MODEL_LIST_UNAVAILABLE' || error.code === 'ANTIGRAVITY_ACCOUNT_DISABLED'));
             if (isAntigravityTransientCapacity) providerPoolManager.recordGeminiSchedulingEvent?.('retryAttempts');
@@ -3459,7 +3477,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     selectionDiagnostics
                 });
                 if (noContentPolicy && result?.service) {
-                    if (abortSignal.aborted || remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                    if (abortSignal.aborted || !hasNoContentRetryTime(noContentPolicy)) {
                         await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
                         throw abortSignal.aborted ? requestAbortedError(abortSignal) : noContentError('attempt_budget', false);
                     }

@@ -1791,7 +1791,8 @@ describe('Codex image edit HTTP 520 transport', () => {
 
     test('stops during switch delay without another selection or HTTP call', async () => {
         let response;
-        const error = upstreamError(401);
+        // Credential rejections are now handled before the generic delay.
+        const error = Object.assign(upstreamError(503), {shouldSwitchCredential:true});
         transport.mockRejectedValueOnce(error);
         jest.spyOn(Math, 'random').mockReturnValue(0.5);
         logger.info.mockImplementation(message => {

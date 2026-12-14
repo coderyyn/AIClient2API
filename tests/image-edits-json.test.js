@@ -5,7 +5,7 @@ import axios from 'axios';
 import sharp from 'sharp';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { createRequestHandler } from '../src/handlers/request-handler.js';
-import { getApiServiceWithFallback } from '../src/services/service-manager.js';
+import { getApiServiceWithFallback, getCodexNoContentAlternative } from '../src/services/service-manager.js';
 import { runtimeImageCapacity } from '../src/runtime/runtime-image-capacity.js';
 import '../src/converters/register-converters.js';
 
@@ -17,7 +17,7 @@ jest.mock('../src/providers/adapter.js', () => ({
 }));
 jest.mock('../src/services/service-manager.js', () => ({
     getProviderPoolManager: jest.fn(() => null), getApiService: jest.fn(), getProviderStatus: jest.fn(),
-    getApiServiceWithFallback: jest.fn()
+    getApiServiceWithFallback: jest.fn(), getCodexNoContentAlternative: jest.fn()
 }));
 jest.mock('../src/services/ui-manager.js', () => ({
     handleUIApiRequests: jest.fn(async () => false), serveStaticFiles: jest.fn(async () => false)
@@ -66,7 +66,7 @@ async function request(payload, { path = '/v1/images/edits', contentType = 'appl
         writeHead(status, headers = {}) { this.statusCode = status; Object.entries(headers).forEach(([k,v]) => this.setHeader(k,v)); },
         end(value = '') { this.body = value; this.writableEnded = true; this.writableFinished = true; this.emit('finish'); }
     });
-    const pool = { releaseSlot: jest.fn(), markProviderUnhealthy: jest.fn() };
+    const pool = { releaseSlot: jest.fn(), markProviderUnhealthy: jest.fn(), markProviderUnhealthyImmediately:jest.fn() };
     await createRequestHandler({ UI_ENABLED: false, MODEL_PROVIDER: 'openai-codex-oauth', providerPools: {}, ...config }, pool)(req, res);
     return { res, pool };
 }
@@ -80,6 +80,67 @@ function succeed(model) {
 }
 
 describe('JSON edits through the public request handler and real Codex transport', () => {
+    test.each(['/v1/images/edits','/v1/images/generations'])('native pool %s retries a revoked credential without replaying a successful sibling', async path => {
+        const other = new CodexApiService({ ...service.config, uuid: 'other' });
+        other.isInitialized = true;
+        other.accountId = 'other-account';
+        other.accessToken = 'offline';
+        jest.spyOn(other, 'consumeProviderRpm').mockResolvedValue();
+        getCodexNoContentAlternative.mockResolvedValue({service:other,uuid:'other',serviceConfig:{codexAccountKey:'other-account'}});
+        service.config.uuid = 'mock-provider';
+        const ok = {status:200,data:{data:[{b64_json:png}],usage:{input_tokens:5,total_tokens:5}}};
+        transport.mockResolvedValueOnce(ok).mockRejectedValueOnce(Object.assign(new Error('unauthorized'),{
+            response:{status:401,data:{error:{code:'token_revoked'}}}
+        })).mockResolvedValueOnce({...ok,data:{...ok.data,usage:{input_tokens:8,total_tokens:8}}});
+        try {
+            const payload = {...body('gpt-image-2.6'),n:2};
+            if(path.endsWith('generations'))delete payload.images;
+            const {res,pool} = await request(payload,{path,config:{potluckKeyData:{routingMode:'pool'}}});
+            expect(res.statusCode).toBe(200);
+            expect(JSON.parse(res.body).data).toHaveLength(2);
+            expect(transport.mock.calls.map(([c])=>c.headers['chatgpt-account-id'])).toEqual(['mock-account','mock-account','other-account']);
+            expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+            expect(pool.releaseSlot).toHaveBeenCalledTimes(2);
+            expect(pool.markProviderUnhealthyImmediately).toHaveBeenCalledTimes(1);
+            expect(mockHooks.mock.calls.filter(([n])=>n==='onStreamChunk').map(([,v])=>
+                [v.usageAttempt.providerUuid,v.nativeChunk.usage.total_tokens])).toEqual([['mock-provider',5],['other',8]]);
+            expect(mockHooks.mock.calls.filter(([name])=>name==='onUnaryResponse')).toHaveLength(1);
+            expect(mockHooks.mock.calls.filter(([name])=>name==='onContentGenerated')).toHaveLength(1);
+        } finally {other.stopCacheCleanup();}
+    });
+    test.each(['veto','legacy-veto','legacy-unknown','unknown','mixed','second401','no-slot','expired','disabled','fixed','late','selection-expired'])(
+        'native edit 401 stops safely on %s', async kind => {
+        const other = new CodexApiService({...service.config, uuid:'other'});
+        other.isInitialized=true;other.accountId='synthetic';other.accessToken='offline';
+        const fake = jest.spyOn(Date,'now');
+        jest.spyOn(other,'consumeProviderRpm').mockImplementation(async()=>{
+            if(kind==='late')fake.mockReturnValue(Date.now()+70000);
+        });
+        service.config.uuid='mock-provider';
+        const denied=()=>Object.assign(new Error('synthetic'),{response:{status:401,
+            headers:kind.endsWith('veto')?{'x-should-retry':'false'}:{},
+            data:{error:{code:kind.endsWith('unknown')?'unknown':'token_revoked'}}}});
+        transport.mockImplementation(async()=>{throw denied();});
+        if(kind==='mixed')transport.mockRejectedValueOnce(Object.assign(new Error('bad gateway'),{response:{status:502}}));
+        getCodexNoContentAlternative.mockImplementation(async()=>{
+            if(kind==='no-slot')throw new Error('capacity');
+            if(kind==='selection-expired')fake.mockReturnValue(Date.now()+70000);
+            return {service:other,uuid:'other',serviceConfig:{}};
+        });
+        try{
+            const {res,pool}=await request({...body(kind.startsWith('legacy-')?'gpt-image-2':'gpt-image-2.6'),n:kind==='mixed'?2:1},{config:{
+                potluckKeyData:{routingMode:kind==='fixed'?'fixed':'pool'},REQUEST_MAX_RETRIES:kind==='disabled'?0:3,
+                CODEX_RETRY_MAX_DURATION_MS:kind==='expired'?50:120000
+            }});
+            expect(res.statusCode).toBe(kind==='late'?504:401);
+            expect(transport).toHaveBeenCalledTimes(['second401','mixed'].includes(kind)?2:1);
+            expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(['second401','late','no-slot','selection-expired'].includes(kind)?1:0);
+            expect(pool.releaseSlot).toHaveBeenCalledTimes(['second401','late','selection-expired'].includes(kind)?2:1);
+            if(kind==='selection-expired')expect(pool.markProviderUnhealthyImmediately).toHaveBeenCalledTimes(1);
+            if(kind==='second401')expect(pool.markProviderUnhealthyImmediately).toHaveBeenCalledTimes(2);
+            expect(mockHooks.mock.calls.filter(([name])=>name==='onContentGenerated')).toHaveLength(0);
+        }finally{fake.mockRestore();other.stopCacheCleanup();}
+    });
     test('strict policy refusal is returned without switching credentials', async () => {
         service.config.retryPolicy = 'strict';
         transport.mockResolvedValue({ status: 200, data: 'data: ' + JSON.stringify({ type: 'response.completed', response: {

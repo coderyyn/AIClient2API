@@ -20,7 +20,10 @@ import {
 } from '../utils/common.js';
 import { isImage26 } from '../providers/openai/native-image.js';
 import { isTransientProviderJitterError } from '../utils/provider-error-classification.js';
-import { getProviderPoolManager, getApiServiceWithFallback } from './service-manager.js';
+import { getProviderPoolManager, getApiServiceWithFallback, getCodexNoContentAlternative } from './service-manager.js';
+import { hasRetryVeto } from '../runtime/codex-overload-echo.js';
+import { REQUEST_ABORT_SIGNAL, IMAGE_AUTH_RETRY } from '../runtime/request-abort.js';
+import { getRequestAttempts } from '../utils/request-attempts.js';
 import logger from '../utils/logger.js';
 import busboy from 'busboy';
 import { SUPPORTED_IMAGE_MODELS, isSupportedGptImageModel, isSupportedImageApiModel } from '../utils/constants.js';
@@ -296,6 +299,106 @@ function getImageRequestMaxRetries(config, fallback = 3) {
     return Number.isFinite(configured) ? Math.max(0, configured) : fallback;
 }
 
+// Only a complete HTTP authentication rejection proves that this child did
+// not start generation. Do not infer that from a stream error or empty output.
+function rejectedImageCredential(error) {
+    const response = error?.response;
+    if (error?.origin !== 'upstream_codex' || response?.status !== 401
+        || response.request?.res?.complete === false || hasRetryVeto(response.headers)
+        || (error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential))) return false;
+    let data = response.data;
+    if (typeof data === 'string') {
+        try { data = JSON.parse(data); } catch { return false; }
+    }
+    const detail = data?.error;
+    return Boolean(detail && Object.keys(data).every(k => k === 'error')
+        && Object.keys(detail).every(k => ['code','message','type','param'].includes(k) && (detail[k] == null || typeof detail[k] === 'string'))
+        && ['token_revoked','token_invalidated','invalid_token','token_expired'].includes(detail.code)
+        && !/verification|deactivat|banned|disabled|cloudflare|challenge|content.policy|moderation|safety/i.test([detail.type, detail.message].join(' '))
+        && !hasRetryVeto(data));
+}
+
+// One switch for the batch. Child indexes and already successful responses
+// stay in the caller. Never recurse through a full-batch retry after switching.
+function isolateRejectedImageCredential(manager, slot, error) {
+    if (slot.uuid && slot.captured?.uuid === slot.uuid && slot.type?.startsWith('openai-codex-oauth') && rejectedImageCredential(error)
+        && slot.isolated !== slot.uuid) {
+        slot.isolated = slot.uuid;
+        manager?.markProviderUnhealthyImmediately?.(slot.type, slot.captured, 'Upstream image credential invalid');
+    }
+}
+
+async function rotateImageCredential({config, manager, slot, model, signal, res, error, deadline, retriesLeft, children = 1}) {
+    const {type, uuid} = slot;
+    if (!manager || !uuid || !type?.startsWith('openai-codex-oauth')
+        || (config._codexRouting?.routingMode || config.potluckKeyData?.routingMode) !== 'pool'
+        || !rejectedImageCredential(error)) throw error;
+    isolateRejectedImageCredential(manager, slot, error);
+    const available = () => !signal?.aborted && !res.headersSent && !res.writableEnded && !res.destroyed
+        && deadline - Date.now() >= IMAGE_EDIT_MIN_RETRY_REMAINING_MS;
+    if (slot.switched || !available() || retriesLeft < children) throw error;
+    slot.switched = true;
+    slot.uuid = null;
+    await manager.releaseSlot(type, uuid);
+    let next;
+    try {
+        next = await getCodexNoContentAlternative(config, model, { providerType: type, providerUuid: uuid, signal });
+    } catch {
+        signal?.throwIfAborted();
+        throw error;
+    }
+    slot.uuid = next?.uuid;
+    if (!next?.service || !slot.uuid || slot.uuid === uuid || !available()) {
+        signal?.throwIfAborted();
+        throw error;
+    }
+    slot.captured = manager.getCapturedProviderConfig?.(type, slot.uuid) || {uuid:slot.uuid};
+    slot.guard = { deadline, minRemainingMs:IMAGE_EDIT_MIN_RETRY_REMAINING_MS,
+        responseStarted:() => res.headersSent || res.writableEnded || res.destroyed };
+    return next;
+}
+
+// Bind each child to the actual attempt without serializing any identity
+// or retry state into the image input or into the client response.
+const imageAttempts = new WeakMap();
+function imageUsageOwner(slot, config, uuid, name, identity, email) {
+    const fallback = slot.switched ? {} : config;
+    return {
+        providerUuid: uuid || fallback.uuid,
+        providerName: name || fallback.customName || null,
+        accountIdentity: identity || fallback.codexAccountKey || fallback.codexAccountId || null,
+        accountEmail: email || fallback.codexEmail || null
+    };
+}
+async function sendImageChild(service, model, requestBody, imageEdit, signal) {
+    const body = {...requestBody};
+    if (signal) body[REQUEST_ABORT_SIGNAL] = signal;
+    const response = await service.generateContent(model, body, ...(imageEdit ? [imageEdit] : []));
+    const attempt = getRequestAttempts(body).at(-1);
+    if (response && typeof response === 'object' && attempt?.status === 'success') imageAttempts.set(response, attempt);
+    return response;
+}
+
+async function meterSwitchedImages(plugin, slot, responses, requestId, model, fromProvider, current) {
+    if (!slot.switched || !slot.original || responses.length < 2) return;
+    const children = responses.map(response => ({response,attempt:imageAttempts.get(response)}));
+    if (!children.some(c => c.attempt?.providerUuid === slot.original.providerUuid)
+        || !children.every(c => c.attempt && [slot.original.providerUuid,slot.uuid].includes(c.attempt.providerUuid))) return;
+    // Billing still receives the same single aggregate unary response. Only
+    // per-account statistics need the split, in upstream dispatch order.
+    const attempts = requestContext.get('requestAudit')?.attempts || [];
+    for (const {response,attempt} of children) {
+        const usage = response.response?.usage || response.usage;
+        const owner = attempt.providerUuid === slot.uuid ? current : slot.original;
+        await plugin.executeHook('onStreamChunk', {
+            requestId, nativeChunk: {usage}, chunkToSend:null,
+            usageAttempt: { ...owner, model, fromProvider, toProvider:slot.type, isStream:false,
+                status:'success', attemptId:attempt.attemptId, sequence:attempts.indexOf(attempt)+1,
+                usageKnown:Boolean(usage && Object.keys(usage).length) }
+        });
+    }
+}
+
 async function generateImageWithInternalRetry(service, model, requestBody, scope, imageEdit, signal = imageEdit?.signal) {
     let internalRetryCount = 0;
 
@@ -303,9 +406,9 @@ async function generateImageWithInternalRetry(service, model, requestBody, scope
         const startedAt = Date.now();
         try {
             signal?.throwIfAborted();
-            return await service.generateContent(model, { ...requestBody }, ...(imageEdit ? [imageEdit] : []));
+            return await sendImageChild(service, model, requestBody, imageEdit, signal);
         } catch (error) {
-            if (error.skipRetry || signal?.aborted || imageEdit?.hasSeen520()) throw error;
+            if (error.skipRetry || signal?.aborted || imageEdit?.hasSeen520() || requestBody[IMAGE_AUTH_RETRY]) throw error;
             const elapsedMs = Date.now() - startedAt;
             if (internalRetryCount === 0 && shouldRetryFastImageOverload(error, elapsedMs)) {
                 internalRetryCount = 1;
@@ -588,6 +691,10 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
     let capacityTicket = retryContext?.capacityTicket || null;
     const ownsCapacityTicket = !capacityTicket;
     const capacityAbort = ownsCapacityTicket ? createImageRequestAbort(req, res) : null;
+    const signal = capacityAbort?.signal || retryContext?.signal;
+    const duration = Math.max(0, Number(CONFIG.CODEX_RETRY_MAX_DURATION_MS ?? 120000) || 0);
+    const deadline = retryContext?.deadline ?? (duration ? Date.now() + duration : Infinity);
+    const authSlot = {};
 
     try {
         if (retryContext?.parsedBody) {
@@ -730,10 +837,29 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         logImagePayloadSummary('Image Generation', model, codexRequestBody);
 
         // 串行发起 n 张图请求，每张独立占用一次上游调用，与号池 slot 计数对应
+        Object.assign(authSlot, {type:slotProviderType, uuid:slotUuid,
+            original:{providerUuid:slotUuid,providerName:slotCustomName,accountIdentity:slotAccountIdentity,accountEmail:slotAccountEmail},
+            captured:providerPoolManager?.getCapturedProviderConfig?.(slotProviderType, slotUuid) || {uuid:slotUuid}});
+        let activeService = service;
         const data = [];
         const responses = [];
         for (let i = 0; i < n; i++) {
-            const response = await generateImageWithInternalRetry(service, model, codexRequestBody, 'Image Generation');
+            let response;
+            try {
+                response = await generateImageWithInternalRetry(activeService, model, codexRequestBody, 'Image Generation', undefined, signal);
+            } catch (error) {
+                const next = await rotateImageCredential({config:CONFIG, manager:providerPoolManager, slot:authSlot,
+                    model, signal, res, error, deadline, retriesLeft:maxRetries-currentRetry});
+                activeService = next.service;
+                slotUuid = next.uuid;
+                slotCustomName = next.serviceConfig?.customName || null;
+                slotAccountIdentity = next.serviceConfig?.codexAccountKey || null;
+                slotAccountEmail = next.serviceConfig?.codexEmail || null;
+                signal?.throwIfAborted();
+                const audit = requestContext.get('requestAudit');
+                if (audit) audit.retryCount = (audit.retryCount || 0) + 1;
+                response = await sendImageChild(activeService, model, {...codexRequestBody, [IMAGE_AUTH_RETRY]:authSlot.guard}, null, signal);
+            }
             responses.push(response);
             const extracted = extractImagesFromServiceResponse(response, finalProviderProtocol, response_format);
             if (extracted.length === 0) {
@@ -787,15 +913,14 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                 const { getPluginManager } = await import('../core/plugin-manager.js');
                 const pluginManager = getPluginManager();
                 if (pluginManager) {
+                    const usageOwner = imageUsageOwner(authSlot, currentConfig, slotUuid, slotCustomName, slotAccountIdentity, slotAccountEmail);
+                    await meterSwitchedImages(pluginManager, authSlot, responses, currentConfig._monitorRequestId, model, fromProvider, usageOwner);
                     await pluginManager.executeHook('onUnaryResponse', {
                         nativeResponse: responses.length === 1 ? responses[0] : responses,
                         clientResponse,
                         fromProvider,
                         toProvider,
-                        providerUuid: slotUuid || currentConfig.uuid,
-                        providerName: slotCustomName || currentConfig.customName,
-                        accountIdentity: slotAccountIdentity || currentConfig.codexAccountKey || currentConfig.codexAccountId || null,
-                        accountEmail: slotAccountEmail || currentConfig.codexEmail || null,
+                        ...usageOwner,
                         model,
                         requestId: currentConfig._monitorRequestId
                     });
@@ -806,10 +931,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                         processedRequestBody: codexRequestBody,
                         fromProvider,
                         toProvider,
-                        providerUuid: slotUuid || currentConfig.uuid,
-                        providerName: slotCustomName || currentConfig.customName,
-                        accountIdentity: slotAccountIdentity || currentConfig.codexAccountKey || currentConfig.codexAccountId || null,
-                        accountEmail: slotAccountEmail || currentConfig.codexEmail || null,
+                        ...usageOwner,
                         model,
                         isStream: false
                     });
@@ -823,7 +945,13 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
             headers: processingMetadata ? buildImageProcessingHeaders(processingMetadata) : {}
         });
     } catch (error) {
+        if (signal?.aborted || res.destroyed) return;
         logImageRequestError('Image Generation', error);
+        if (authSlot.switched || (slotProviderType?.startsWith('openai-codex-oauth') && error.response?.status === 401)) {
+            isolateRejectedImageCredential(providerPoolManager, authSlot, error);
+            writeImageRequestError(res, error);
+            return;
+        }
 
         if (!res.writableEnded && writeImageProcessingError(res, error)) {
             return;
@@ -904,7 +1032,7 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
                     lastRateLimitError: cooldownApplied ? error : retryContext?.lastRateLimitError,
                     allowExcludedProviderFallback: error.imageProviderRetryable === true,
                     parsedBody: {model, n, response_format, size, quality, prompt, imageToolOptions, virtualOpenAIRequest, includeProcessingMetadata}
-                    ,capacityTicket
+                    ,capacityTicket, signal, deadline
                 });
             } catch (retryError) {
                 logger.error('[Image Generation Retry] Failed to get alternative service:', retryError.message);
@@ -914,10 +1042,11 @@ async function handleImageGenerationRequest(req, res, currentConfig, providerPoo
         writeImageRequestError(res, resolveFinalImageRequestError(error, retryContext, slotUuid));
     } finally {
         capacityAbort?.cleanup();
+        if (authSlot.switched) slotUuid = authSlot.uuid;
         if (ownsCapacityTicket && capacityTicket) await runtimeImageCapacity.release(capacityTicket);
         // 确保并发槽在请求结束后归还（与 handleStreamRequest/handleUnaryRequest 保持一致）
         if (providerPoolManager && slotProviderType && slotUuid) {
-            providerPoolManager.releaseSlot(slotProviderType, slotUuid);
+            await providerPoolManager.releaseSlot(slotProviderType, slotUuid);
         }
     }
 }
@@ -1191,6 +1320,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         seen520: false
     };
     const { signal } = editState.abort;
+    const authSlot = {};
 
     try {
         signal.throwIfAborted();
@@ -1365,13 +1495,34 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         logImagePayloadSummary('Image Edits', model, codexRequestBody);
 
         const isCodex = finalProviderProtocol === MODEL_PROTOCOL_PREFIX.CODEX;
+        Object.assign(authSlot, {type:slotProviderType, uuid:slotUuid,
+            original:{providerUuid:slotUuid,providerName:slotCustomName,accountIdentity:slotAccountIdentity,accountEmail:slotAccountEmail},
+            captured:providerPoolManager?.getCapturedProviderConfig?.(slotProviderType, slotUuid) || {uuid:slotUuid}});
         const imageRequests = Array.from({ length: n }, (_, index) => isCodex
             ? generateCodexImageEdit(service, model, codexRequestBody, editState, res, index + 1, currentRetry)
             : generateImageWithInternalRetry(service, model, codexRequestBody, 'Image Edits', undefined, signal));
         const settled = await Promise.allSettled(imageRequests);
         signal.throwIfAborted();
+        const rejected = settled.flatMap((item,index) => item.status === 'rejected' ? [index] : []);
+        if (isCodex && rejected.length && !editState.seen520
+            && rejected.every(index => rejectedImageCredential(settled[index].reason))) {
+            const next = await rotateImageCredential({config:CONFIG, manager:providerPoolManager, slot:authSlot, model,
+                signal, res, error:settled[rejected[0]].reason, deadline:editState.deadline,
+                retriesLeft:maxRetries-Math.max(currentRetry,editState.retryCount), children:rejected.length});
+            slotUuid = next.uuid;
+            slotCustomName = next.serviceConfig?.customName || null;
+            slotAccountIdentity = next.serviceConfig?.codexAccountKey || null;
+            slotAccountEmail = next.serviceConfig?.codexEmail || null;
+            editState.replayClaimed = true;
+            const recovered = await Promise.allSettled(rejected.map(index =>
+                generateCodexImageEdit(next.service, model, {...codexRequestBody,[IMAGE_AUTH_RETRY]:authSlot.guard}, editState, res, index + 1, currentRetry + 1)));
+            signal.throwIfAborted();
+            rejected.forEach((index,i) => { settled[index] = recovered[i]; });
+        }
         const errors = settled.filter(item => item.status === 'rejected').map(item => item.reason);
-        if (errors.length) throw errors.find(error => error.imageEditUpstreamStatus === 520) ?? errors[0];
+        authSlot.mixedFailure = isCodex && errors.length > 0 && errors.length < n;
+        if (errors.length) throw errors.find(error => error.imageEditUpstreamStatus === 520)
+            ?? errors.find(error => error.response?.status === 401) ?? errors[0];
         const responses = settled.map(item => item.value);
         const data = [];
 
@@ -1427,15 +1578,14 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
                 const { getPluginManager } = await import('../core/plugin-manager.js');
                 const pluginManager = getPluginManager();
                 if (pluginManager) {
+                    const usageOwner = imageUsageOwner(authSlot, currentConfig, slotUuid, slotCustomName, slotAccountIdentity, slotAccountEmail);
+                    await meterSwitchedImages(pluginManager, authSlot, responses, currentConfig._monitorRequestId, model, fromProvider, usageOwner);
                     await pluginManager.executeHook('onUnaryResponse', {
                         nativeResponse: responses.length === 1 ? responses[0] : responses,
                         clientResponse,
                         fromProvider,
                         toProvider,
-                        providerUuid: slotUuid || currentConfig.uuid,
-                        providerName: slotCustomName || currentConfig.customName,
-                        accountIdentity: slotAccountIdentity || currentConfig.codexAccountKey || currentConfig.codexAccountId || null,
-                        accountEmail: slotAccountEmail || currentConfig.codexEmail || null,
+                        ...usageOwner,
                         model,
                         requestId: currentConfig._monitorRequestId
                     });
@@ -1446,10 +1596,7 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
                         processedRequestBody: codexRequestBody,
                         fromProvider,
                         toProvider,
-                        providerUuid: slotUuid || currentConfig.uuid,
-                        providerName: slotCustomName || currentConfig.customName,
-                        accountIdentity: slotAccountIdentity || currentConfig.codexAccountKey || currentConfig.codexAccountId || null,
-                        accountEmail: slotAccountEmail || currentConfig.codexEmail || null,
+                        ...usageOwner,
                         model,
                         isStream: false
                     });
@@ -1473,7 +1620,9 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
             res.end(JSON.stringify({ error: { message: error.message, type: error.type } }));
             return;
         }
-        if (editState.seen520) {
+        if (editState.seen520 || authSlot.switched || authSlot.mixedFailure || (slotProviderType?.startsWith('openai-codex-oauth')
+            && error.response?.status === 401)) {
+            isolateRejectedImageCredential(providerPoolManager, authSlot, error);
             recordImageEditFailure(error, editState.audit);
             writeImageRequestError(res, error);
             return;
@@ -1544,9 +1693,10 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         writeImageRequestError(res, finalError);
     } finally {
         if (!retryContext) editState.abort.cleanup();
+        if (authSlot.switched) slotUuid = authSlot.uuid;
         if (ownsCapacityTicket && capacityTicket) await runtimeImageCapacity.release(capacityTicket);
         if (providerPoolManager && slotProviderType && slotUuid) {
-            providerPoolManager.releaseSlot(slotProviderType, slotUuid);
+            await providerPoolManager.releaseSlot(slotProviderType, slotUuid);
         }
     }
 }

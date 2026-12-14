@@ -1,5 +1,5 @@
-import { getNoContentPolicy, readObservedCodexResponse, noContentError, remainingNoContentBudget } from '../../runtime/codex-no-content.js';
-import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort } from '../../runtime/request-abort.js';
+import { getNoContentPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime } from '../../runtime/codex-no-content.js';
+import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort, REQUEST_ROUTING_MODE, IMAGE_AUTH_RETRY } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
 import { normalizeCodexPageContext } from './codex-page-context.js';
@@ -367,6 +367,18 @@ function editResponseFields(response) {
         server: header('server'),
         upstreamRequestId: upstreamId ? crypto.createHash('sha256').update(upstreamId).digest('hex').slice(0, 24) : null
     };
+}
+
+function checkImageAuthRetry(body, config) {
+    const guard = body[IMAGE_AUTH_RETRY];
+    if (!guard) return;
+    const remaining = guard.deadline - Date.now();
+    if (guard.responseStarted() || remaining < guard.minRemainingMs) {
+        throw Object.assign(new Error('Image authentication retry unavailable'), {
+            status:504, code:'IMAGE_AUTH_RETRY_STOPPED', skipRetry:true, skipErrorCount:true
+        });
+    }
+    config.timeout = Math.min(config.timeout, remaining);
 }
 
 async function sendCodexImageEdit(config, options, attempt, beforeSend) {
@@ -767,7 +779,7 @@ export class CodexApiService {
         // });
         const headers = this.buildHeaders(body.prompt_cache_key, true, fingerprintState, body.model || selectedModel, body.service_tier);
 
-        const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit);
+        const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit, body.model || selectedModel);
         const noContentEntrySends = noContentPolicy?.sends || 0;
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
@@ -777,7 +789,7 @@ export class CodexApiService {
             throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
             if (noContentPolicy?.sends > 0) {
-                if (noContentPolicy.sends >= 2 || remainingNoContentBudget(noContentPolicy) < noContentPolicy.timeoutMs) {
+                if (noContentPolicy.sends >= 2 || !hasNoContentRetryTime(noContentPolicy)) {
                     throw noContentError('attempt_budget', false);
                 }
                 if (fingerprintState.policy.retryPolicy !== 'strict' && noContentPolicy.sends > noContentEntrySends
@@ -795,7 +807,10 @@ export class CodexApiService {
                 throwIfRequestAborted(requestAbortSignal);
                 imageEdit?.signal.throwIfAborted();
                 const attempt = beginRequestAttempt(requestBody, {
-                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel),
+                    ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel, headers),
+                    ...(!imageEdit && !noContentPolicy && requestContext.get('codexClientTextIntent')
+                        ? { protectionSkipped: requestContext.get('codexClientTextIntent').reason ||
+                            (requestBody[REQUEST_ROUTING_MODE] === 'pool' ? 'converted_shape' : 'routing') } : {}),
                     providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                     providerUuid: this.config.uuid || null,
                     plannedModel: selectedModel,
@@ -825,6 +840,7 @@ export class CodexApiService {
                         ...config
                     };
                     this._applySidecar(axiosRequestConfig);
+                    checkImageAuthRetry(requestBody, axiosRequestConfig);
 
                     const upstreamStartedAt = performance.now();
                     const response = imageEdit
@@ -1520,6 +1536,7 @@ export class CodexApiService {
                 const config = { method: 'post', url: `${this.baseUrl}${prepared.path}`, data: prepared.body,
                     headers: this.buildHeaders(undefined, false, nativeHeaderState, unified ? model : '', '', false), timeout: 300000, signal };
                 this._applySidecar(config);
+                checkImageAuthRetry(requestBody, config);
                 const result = imageEdit
                     ? await sendCodexImageEdit(config, imageEdit, attempt, () => reservation.commit())
                     : await (reservation.commit(), sendCapturedRequest(axios, config));

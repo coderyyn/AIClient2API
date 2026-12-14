@@ -27,7 +27,7 @@ test.each([['openai',ENDPOINT_TYPE.OPENAI_CHAT],['openaiResponses',ENDPOINT_TYPE
    let policy,converted;
    service.generateContent=async(_model,data)=>{converted=data;policy=getNoContentPolicy(data,config);return {type:'response.completed',response:{model:'gpt-6-luna',output:[]}};};
    try{await handleContentGenerationRequest(req,res,service,endpoint,config,'',null,'a');
-    expect(converted.stream).toBe(true);expect(policy).not.toBeNull();expect(policy.timeoutMs).toBe(45000);
+    expect(converted.stream).toBe(true);expect(policy).not.toBeNull();expect(policy.timeoutMs).toBe(40000);
    }finally{service.stopCacheCleanup();}
   });
  });

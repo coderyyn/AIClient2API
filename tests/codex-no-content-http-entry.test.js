@@ -285,17 +285,37 @@ test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s converts client int
  }finally{await f.close();}
 });
 
-test('real 45s wall clock timeout outlives 40s selection deadline and completes on account b',async()=>{
+test('real 40s Luna deadline outlives the selection deadline and completes on account b',async()=>{
  const f=await fixture({timeout:undefined});delete f.config.CODEX_NO_CONTENT_TIMEOUT_MS;
  // Cached adapters must see the actual default too.
  f.adapters.forEach(a=>{delete a.codexApiService.config.CODEX_NO_CONTENT_TIMEOUT_MS;});
  const started=performance.now();try{
   const response=await post(f,'/v1/chat/completions',source('/chat/'));expect(response.status).toBe(200);await response.text();
-  expect(performance.now()-started).toBeGreaterThanOrEqual(44900);expect(f.wires).toHaveLength(2);
+  expect(performance.now()-started).toBeGreaterThanOrEqual(39900);expect(f.wires).toHaveLength(2);
+  expect(f.stores[0].requestAudit.attempts[0].durationMs).toBeLessThan(44500);
   expect(f.stores[0].providerQueueDeadlineAt).toBeLessThan(Date.now());
   expect(getCodexNoContentAlternative.mock.calls[0][2].allowExpiredDeadline).toBe(true);
  }finally{await f.close();}
 },65000);
+
+test('Luna discards only buffered unfinished text, switches once and delivers only the second answer',async()=>{
+ const f=await fixture({timeout:180,upstream:({res},n)=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n===1){
+   res.write(frame({type:'response.output_text.delta',item_id:'m',delta:'discard-me'}));
+   setTimeout(()=>{if(!res.destroyed)res.end(frame(completed('late-first')));},380);
+  } else setTimeout(()=>res.end(frame(completed('second-answer'))),250);
+ }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/'));const payload=await response.text();
+  expect(response.status).toBe(200);expect(payload).toContain('second-answer');expect(payload).not.toMatch(/discard-me|late-first/);
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',noContentReason:'completion_timeout',noContentRetryResult:'switched'});
+  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(1);
+  expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(1);
+  expect(f.release.mock.calls.map(([id])=>id)).toEqual(['a','b']);
+ }finally{await f.close();}
+});
 
 test('HTTP business disconnect aborts live transport without retry or billing',async()=>{
  const f=await fixture({timeout:500});const controller=new AbortController();
@@ -305,7 +325,7 @@ test('HTTP business disconnect aborts live transport without retry or billing',a
  }finally{await f.close();}
 });
 
-test.each([401,429,503])('HTTP %i retains bounded same-channel recovery before content',async status=>{
+test.each([401,429,502,503,504])('HTTP %i retains bounded same-channel recovery before content',async status=>{
  const f=await fixture({upstream:(wire,n)=>{if(n===1){wire.res.writeHead(status,{'content-type':'application/json','retry-after':'0'});wire.res.end(JSON.stringify({error:{code:status===401?'token_invalidated':'offline_error',message:'synthetic failure'}}));}
   else{wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed()));}}});
  try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();expect(f.wires).toHaveLength(2);
@@ -330,10 +350,55 @@ test.each([false,true])('empty terminal replays once; second empty=%s never send
  }finally{await f.close();}
 });
 
-test('visible text disarms the timer for a longer HTTP response',async()=>{
+test('5.6 Luna retries a complete reasoning-only snapshot with the remaining budget',async()=>{
+ const f=await fixture({timeout:250,entry:s=>{s.requestEnteredAt=performance.now()-109550;},
+  upstream:({res},n)=>{
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   if(n===2)return res.end(frame(completed('recovered')));
+   res.write(frame({type:'response.in_progress',response_id:'r',response:{id:'r',status:'in_progress',output:[],
+    usage:{input_tokens:12,output_tokens:8,total_tokens:20,output_tokens_details:{reasoning_tokens:8}}}}));
+  }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/',{model:'gpt-5.6-luna'}));
+  expect(response.status).toBe(200);expect(await response.text()).toContain('recovered');
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({reasoningProgress:true,noContentReason:'timeout',
+   replayDisabled:false,usage:{total_tokens:20},noContentRetryResult:'switched'});
+  expect(mockHooks.filter(([n])=>n==='onStreamChunk')).toHaveLength(1);
+  expect(mockHooks.filter(([n])=>n==='onContentGenerated')).toHaveLength(1);
+ }finally{await f.close();}
+});
+
+test.each(['inline','remote','tool','unknown'])('Luna protection reports or recovers %s chat input',async kind=>{
+ const timers=[];
+ const f=await fixture({timeout:150,upstream:({res},n)=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n===2)return res.end(frame(completed()));
+  res.write(frame({type:'response.created',response:{status:'in_progress',output:[]}}));
+  timers.push(setTimeout(()=>{if(!res.destroyed)res.end(frame(completed()));},300));
+ }});
+ const payload=source('/chat/');
+ if(kind==='tool')payload.tools=[];
+ else if(kind==='unknown')payload.future_private_marker=true;
+ else payload.messages[0].content.push({type:'image_url',image_url:{url:kind==='remote'?'https://example.invalid/x.png':
+  'data:image/png;base64,'+Buffer.alloc(160000,1).toString('base64')}});
+ try{
+  const response=await post(f,'/v1/chat/completions',payload);await response.text();
+  expect(response.status).toBe(200);
+  expect(f.wires.map(w=>w.account)).toEqual(kind==='inline'?['a','b']:['a']);
+  const attempt=f.stores[0].requestAudit.attempts[0];
+  if(kind==='inline'){
+   expect(attempt.noContentRetryResult).toBe('switched');
+   expect(f.wires[0].body.input[0].content[1].image_url.length).toBeGreaterThan(200000);
+   expect(f.wires[1].body.input).toEqual(f.wires[0].body.input);
+  }else expect(attempt.protectionSkipped).toBe({remote:'media',tool:'tools',unknown:'request_fields'}[kind]);
+ }finally{timers.forEach(clearTimeout);await f.close();}
+});
+
+test('5.6 Luna visible text disarms the timer for a longer HTTP response',async()=>{
  let timer;const f=await fixture({timeout:30,upstream:wire=>{wire.res.writeHead(200,{'content-type':'text/event-stream'});
   wire.res.write(frame({type:'response.output_text.delta',item_id:'m',delta:'synthetic'}));timer=setTimeout(()=>wire.res.end(frame(completed())),120);}});
- try{const response=await post(f,'/v1/responses',source('/responses'));expect(response.status).toBe(200);await response.text();
+ try{const response=await post(f,'/v1/responses',source('/responses',{model:'gpt-5.6-luna'}));expect(response.status).toBe(200);await response.text();
   expect(f.wires).toHaveLength(1);expect(f.stores[0].requestAudit.attempts[0].ttftMs).toBeLessThan(100);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
  }finally{clearTimeout(timer);await f.close();}
 });
@@ -341,7 +406,8 @@ test('visible text disarms the timer for a longer HTTP response',async()=>{
 
 test.each(['strict', 'no-alternative', 'empty-empty', 'timeout-timeout', 'retry-error', 'retry-cancel'])(
  'undelivered active policy %s skips generation success and preserves terminal audit', async mode => {
- const f=await fixture({timeout:60,retryPolicy:mode==='strict'?'strict':'legacy',upstream:(wire,n)=>{
+ const f=await fixture({timeout:60,retryPolicy:mode==='strict'?'strict':'legacy',
+  entry:store=>{if(mode==='timeout-timeout')store.requestEnteredAt=performance.now()-109500;},upstream:(wire,n)=>{
   if(mode==='retry-error' && n===2){wire.res.writeHead(503,{'content-type':'application/json'});wire.res.end(JSON.stringify({error:{message:'synthetic retry failed'}}));return;}
   wire.res.writeHead(200,{'content-type':'text/event-stream'});
   if(mode==='timeout-timeout'||(mode==='retry-cancel'&&n===2)){wire.res.write(frame({type:'response.created',response:{output:[]}}));return;}

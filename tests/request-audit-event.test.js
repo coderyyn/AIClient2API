@@ -4,6 +4,14 @@ import { buildAuditSummary } from '../src/plugins/request-audit/api-routes.js';
 import { getPricingDiagnostics, resetPricingDiagnostics } from '../src/plugins/api-potluck/cost-estimator.js';
 
 describe('request audit event', () => {
+  test('only stores fixed input and protocol guard categories', () => {
+    const event = buildRequestAuditEvent({requestAttempts:[
+      {status:'error',protectionSkipped:'media',protocolGuard:'active_usage'},
+      {status:'error',protectionSkipped:'private-marker',protocolGuard:'private-marker'}
+    ]});
+    expect(event.attempts[0]).toMatchObject({protectionSkipped:'media',protocolGuard:'active_usage'});
+    expect(JSON.stringify(event)).not.toContain('private-marker');
+  });
   test('no-content replay safety persists fixed categories and drops upstream strings', () => {
     for (const [value, expected] of [['unknown_event', 'unknown_event'], ['pre_output_overload', 'pre_output_overload'], ['incomplete_line', 'incomplete_line'], ['never-retain-upstream-body', null]]) {
       const event = buildRequestAuditEvent({ requestAttempts: [{ status: 'error', noContentReplaySafety: value, rawEvent: 'never-retain-upstream-body' }] });
