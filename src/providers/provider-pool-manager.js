@@ -7009,13 +7009,14 @@ export class ProviderPoolManager {
      * @private
      */
     getProviderStateBacklog() {
+        const redis = this.coordination?.getStatus?.();
         return { pending: [...this.pendingStateEvents.values()].reduce((sum, entries) => sum + entries.size, 0),
             pendingTypes: new Set([...this.pendingSaves, ...this.pendingPolicySaves.keys(), ...this.activeSaveTypes]).size,
             activeWrites: this.activeSaveTypes.size,
             failed: this.statePersistenceFailure !== null,
             failureCode: this.statePersistenceFailure?.code || (this.statePersistenceFailure ? 'PROVIDER_STATE_WRITE_FAILED' : null),
-            redisPending: this.coordination?.getStatus?.().pendingOperations ?? 0,
-            redisFailed: (this.coordination?.getStatus?.().failedOperations ?? 0) + (this.coordination?.getStatus?.().uncertainReleases ?? 0) };
+            redisPending: redis?.pendingOperations ?? 0,
+            redisFailed: (redis?.unresolvedOperations ?? redis?.failedOperations ?? 0) + (redis?.uncertainReleases ?? 0) };
     }
 
     _captureRuntimeChanges(providerType) {
@@ -7060,12 +7061,17 @@ export class ProviderPoolManager {
 
     async flushPendingSaves({ waitForAck = false, timeoutMs = 5000 } = {}) {
         for (const type of Object.keys(this.providerStatus)) this._captureRuntimeChanges(type);
-        await this.coordination?.drainPending?.();
+        // An unrelated Redis failure must not discard a completed request.
+        // Finish local delivery and persistence, then report the failed drain.
+        let redisFailure;
+        try { await this.coordination?.drainPending?.(); }
+        catch (error) { redisFailure = error || stateError('failed Redis drain'); }
         if (!this.persistenceEnabled) {
             for (const snapshots of this.pendingStateEvents.values()) for (const event of snapshots.values()) this.stateEventSink?.(waitForAck ? { ...event, flushRequested: true } : event);
             this._scheduleStateDelivery();
             if (!waitForAck || !this.pendingStateEvents.size) {
                 if (this.statePersistenceFailure) throw this.statePersistenceFailure;
+                if (redisFailure) throw redisFailure;
                 return;
             }
             await new Promise((resolve, reject) => {
@@ -7077,6 +7083,7 @@ export class ProviderPoolManager {
                 this.stateAckWaiters.add(complete);
             });
             if (this.statePersistenceFailure) throw this.statePersistenceFailure;
+            if (redisFailure) throw redisFailure;
             return;
         }
         // Capturing final changes can create events without a debounce timer.
@@ -7086,6 +7093,7 @@ export class ProviderPoolManager {
         while (waitForAck && (this.pendingSaves.size || this.pendingPolicySaves.size));
         if (waitForAck && this.pendingStateEvents.size) throw stateError('unacknowledged writer events at shutdown');
         if (this.statePersistenceFailure) throw this.statePersistenceFailure;
+        if (redisFailure) throw redisFailure;
     }
     
     /**

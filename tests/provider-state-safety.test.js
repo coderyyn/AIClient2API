@@ -2,11 +2,158 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
+import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
 import { ensureRuntimeState, runtimeSnapshot, recordRuntimeChange, mergeRuntimeEvent, mergeProviderPolicy } from '../src/runtime/provider-runtime-state.js';
 import { validateRuntimePools } from '../src/runtime/provider-state-validation.js';
 jest.mock('../src/providers/adapter.js', () => ({ getServiceAdapter: jest.fn(), getRegisteredProviders: () => [], invalidateServiceAdapter: jest.fn() }));
 const type = 'openaiResponses-custom';
 const dirs = [], managers = [];
+
+function redisFixture(manager) {
+    const redis = { evalScript: jest.fn() };
+    const coordinator = new RedisLeaseCoordinator({ redis, workerId: 'control-1', instance: 'worker-one',
+        expectedWorkers: 4, fleetId: 'sample-fleet', epoch: 'isolated-incident' });
+    const roster = { 'control-1': 'worker-one', 'execution-1': 'two', 'execution-2': 'three', 'execution-3': 'four' };
+    coordinator.setRoster({members: roster, revision: 1, fleetId: 'sample-fleet'});
+    manager.coordination = coordinator;
+    const ready = { ready: true, readyWorkers: 4, bootId: 'same-redis' };
+    const timeout = Object.assign(new Error('synthetic socket timeout'), { code: 'ETIMEDOUT' });
+    return {redis, coordinator, roster, ready, timeout};
+}
+
+test('a lost heartbeat and 35 group reads recover without suppressing later writes or erasing diagnostics', async () => {
+    const {manager, config, file} = setup();
+    const {redis, coordinator: c, ready, timeout} = redisFixture(manager);
+    redis.evalScript.mockResolvedValueOnce(ready);
+    await c.synchronize();
+    redis.evalScript.mockRejectedValue(timeout);
+    const burst = await Promise.allSettled([c.synchronize(),
+        ...Array.from({length:35}, (_, i) => c.getCodexGroupRuntime({uuid: 'fixture-' + i, rpmLimit:180}))]);
+    expect(burst.filter(x => x.status === 'rejected')).toHaveLength(36);
+    expect(c.getStatus().failedOperations).toBe(36);
+    expect(manager.getProviderStateBacklog().redisFailed).toBeGreaterThan(0);
+    await expect(c.drainPending()).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+    redis.evalScript.mockResolvedValueOnce({...ready,ready:false,readyWorkers:3});
+    await c.synchronize();
+    expect(manager.getProviderStateBacklog().redisFailed).toBeGreaterThan(0);
+    redis.evalScript.mockResolvedValueOnce(ready);
+    await c.synchronize();
+    expect(manager.getProviderStateBacklog().redisFailed).toBe(0);
+    expect(c.getStatus()).toMatchObject({failedOperations:36,unresolvedOperations:0,failedReads:35,failedSamples:1});
+    manager.markProviderRequestSucceeded(type,manager.captureProviderConfig(config));
+    await manager.flushPendingSaves({waitForAck:true});
+    expect(JSON.parse(fs.readFileSync(file))[type][0].usageCount).toBe(8);
+});
+
+test('a diagnostic failure alone leaves no Redis mutations pending', async () => {
+    const {manager} = setup();
+    const {coordinator:c,redis,ready,timeout}=redisFixture(manager);
+    redis.evalScript.mockResolvedValueOnce(ready).mockRejectedValueOnce(timeout);
+    await c.synchronize();
+    await expect(c.getCodexGroupRuntime({uuid:'fixture'})).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+    expect(c.getStatus()).toMatchObject({failedOperations:1,failedReads:1,unresolvedOperations:0});
+    expect(manager.getProviderStateBacklog().redisFailed).toBe(0);
+    await c.drainPending();
+});
+
+test('a delayed sample, a changed boot, or a different roster cannot acknowledge a newer lost heartbeat', async () => {
+    const {manager} = setup();
+    const {coordinator:c,redis,ready,timeout,roster}=redisFixture(manager);
+    redis.evalScript.mockResolvedValueOnce(ready);
+    await c.synchronize();
+    let complete;
+    const early = new Promise(resolve => { complete=resolve; });
+    redis.evalScript.mockReturnValueOnce(early).mockRejectedValueOnce(timeout);
+    const late = c.synchronize();
+    await expect(c.synchronize()).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+    complete(ready);
+    expect((await late).ready).toBe(false);
+    expect(c.getStatus()).toMatchObject({ready:false, recovering:true, unresolvedOperations:1});
+    const newBoot = {...ready,bootId:'unknown-boot'};
+    redis.evalScript.mockResolvedValueOnce(newBoot);
+    expect((await c.synchronize()).ready).toBe(false);
+    expect(manager.getProviderStateBacklog().redisFailed).toBe(1);
+    redis.evalScript.mockImplementationOnce(async () => {
+        c.setRoster({members:{...roster,'execution-3':'new-worker'},fleetId:'sample-fleet',revision:2});
+        return newBoot;
+    });
+    expect((await c.synchronize()).ready).toBe(false);
+    expect(c.getStatus().unresolvedOperations).toBe(1);
+    redis.evalScript.mockResolvedValueOnce(newBoot);
+    expect((await c.synchronize()).ready).toBe(true);
+    await c.drainPending();
+});
+
+test.each(['expiredLease','invalidLeaseOwner','ownerMismatch','staleRoster'])('new %s rejection must supersede concurrent recovery', async reason => {
+    const {manager}=setup();
+    const {coordinator:c,redis,ready,timeout}=redisFixture(manager);
+    redis.evalScript.mockResolvedValueOnce(ready).mockRejectedValueOnce(timeout);
+    await c.synchronize();
+    await expect(c.synchronize()).rejects.toThrow();
+    let finish;
+    const slow=new Promise(resolve=>{finish=resolve;});
+    redis.evalScript.mockResolvedValueOnce(ready).mockReturnValueOnce(slow);
+    const first=c.synchronize(), second=c.synchronize();
+    expect((await first).ready).toBe(true);
+    finish({bootId:ready.bootId,ready:false,[reason]:true});
+    expect((await second).ready).toBe(false);
+    expect(c.getStatus()).toMatchObject({ready:false,recovering:true,unresolvedOperations:1});
+    await expect(c.drainPending()).rejects.toThrow();
+});
+
+test('a complete re-registration on a new Redis boot recovers after confirmation, never from an older in-flight result', async () => {
+    const {manager}=setup();
+    const {coordinator:c,redis,ready,timeout}=redisFixture(manager);
+    let finish;
+    const late=new Promise(resolve=>{finish=resolve;});
+    const replacement={...ready,bootId:'replacement'};
+    redis.evalScript.mockResolvedValueOnce(ready).mockReturnValueOnce(late).mockRejectedValueOnce(timeout)
+        .mockResolvedValueOnce(replacement).mockResolvedValueOnce(replacement);
+    await c.synchronize();
+    const obsolete=c.synchronize();
+    await expect(c.synchronize()).rejects.toThrow();
+    expect((await c.synchronize()).ready).toBe(false);
+    expect(c.getStatus().bootId).toBe('replacement');
+    expect((await c.synchronize()).ready).toBe(true);
+    finish({ ...ready, ready:false, expiredLease:true });
+    expect((await obsolete).ready).toBe(false);
+    expect(c.getStatus()).toMatchObject({ready:true,bootId:'replacement',unresolvedOperations:0});
+    await c.drainPending();
+});
+
+test('a subsequent successful sample never clears uncertain writes, malformed quota or an active lease recovery error', async () => {
+    for (const op of ['write','bad-quota','in-flight','release']) {
+        const {manager}=setup();
+        const {coordinator:c,redis,ready,timeout}=redisFixture(manager);
+        redis.evalScript.mockResolvedValueOnce(ready);
+        await c.synchronize();
+        redis.evalScript.mockRejectedValue(timeout);
+        if(op==='write') await expect(c.setRuntimeSnapshot('fixture', {count:1}, {ttlMs:10000})).rejects.toThrow();
+        if(op==='bad-quota'){
+            redis.evalScript.mockResolvedValueOnce('not-json');
+            await expect(c.getOpenAIQuotaState('fixture')).rejects.toThrow();
+        }
+        if(op==='in-flight')await expect(c.synchronize([{leaseId:'leased',providerKey:'type:test'}])).rejects.toThrow();
+        if(op==='release'){
+            c.activeLeases.set('leased',{leaseId:'leased'});
+            await expect(c.release('leased')).rejects.toThrow();
+            expect(c.getStatus().uncertainReleases).toBe(1);
+        }
+        redis.evalScript.mockResolvedValueOnce(ready);
+        await c.synchronize();
+        expect(manager.getProviderStateBacklog().redisFailed).toBeGreaterThan(0);
+        await expect(c.drainPending()).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+    }
+});
+
+test('a failed Redis drain still checkpoints the local writer and propagates the failure', async () => {
+    const {manager,config,file}=setup();
+    const error=new Error('unknown Redis write');
+    manager.coordination={drainPending:jest.fn().mockRejectedValue(error)};
+    config.usageCount=8;
+    await expect(manager.flushPendingSaves({waitForAck:true})).rejects.toBe(error);
+    expect(JSON.parse(fs.readFileSync(file))[type][0].usageCount).toBe(8);
+});
 function setup() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'state-safety-'));
     dirs.push(dir);

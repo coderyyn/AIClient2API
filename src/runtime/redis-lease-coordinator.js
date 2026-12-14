@@ -912,16 +912,46 @@ export class RedisLeaseCoordinator {
         this.redisMemoryCheckedAt = 0;
         this.pendingOperations = new Set();
         this.failedOperations = 0;
+        this.failedReads = 0;
+        this.failedSamples = 0;
+        this.unresolvedWrites = 0;
+        this.sampleFailure = false;
+        this.syncSequence = 0;
+        this.appliedSync = 0;
         this.uncertainReleases = new Map();
     }
 
-    async _eval(name, script, args) {
+    get unresolvedOperations() {
+        return this.unresolvedWrites + Number(this.sampleFailure);
+    }
+
+    async _eval(name, script, args, sampleSequence = 0) {
         const operation = Promise.resolve().then(() => this.redis.evalScript(name, script, [this.namespace, this.providerRpmNamespace], args));
         this.pendingOperations.add(operation);
         try {
             return await operation;
         } catch (error) {
             this.failedOperations++;
+            // Keep the historical count for diagnostics. A group-status read
+            // never mutates Redis. Only a fresh, complete registration can
+            // supersede a failed roster heartbeat with no leases to restore.
+            if (script === CODEX_GROUP_STATUS_SCRIPT || script === LIST_PROVIDER_LEASES_SCRIPT
+                || script === GET_PROVIDER_MODEL_COOLDOWN_SCRIPT || script === GET_RUNTIME_SNAPSHOT_SCRIPT
+                || script === GET_POTLUCK_DAILY_QUOTA_SCRIPT
+                || (script === OPENAI_QUOTA_STATE_SCRIPT && args[1] === 'read')) {
+                this.failedReads++;
+            } else if (script === RECOVER_WORKER_LEASES_SCRIPT && args[5] === '[]'
+                && this.instance && args[6] === this.instance && args[7] && args[2] && sampleSequence) {
+                this.failedSamples++;
+                if (sampleSequence > this.appliedSync) {
+                    this.appliedSync = sampleSequence;
+                    this.sampleFailure = true;
+                    this.ready = false;
+                    this.recovering = true;
+                }
+            } else {
+                this.unresolvedWrites++;
+            }
             throw new CoordinationUnavailableError('Redis runtime coordination is unavailable', error);
         } finally {
             this.pendingOperations.delete(operation);
@@ -930,7 +960,7 @@ export class RedisLeaseCoordinator {
 
     async drainPending() {
         while (this.pendingOperations.size) await Promise.allSettled([...this.pendingOperations]);
-        if (this.failedOperations || this.uncertainReleases.size) throw new CoordinationUnavailableError('Unresolved Redis operation failure during drain');
+        if (this.unresolvedOperations || this.uncertainReleases.size) throw new CoordinationUnavailableError('Unresolved Redis operation failure during drain');
     }
 
     async _checkRedisMemoryPressure() {
@@ -1426,7 +1456,11 @@ export class RedisLeaseCoordinator {
             const state = typeof result === 'string' ? JSON.parse(result) : result;
             if (state !== null) validateOpenAIQuotaState(state);
             return state;
-        } catch (error) { this.failedOperations++; throw error; }
+        } catch (error) {
+            this.failedOperations++;
+            this.unresolvedWrites++;
+            throw error;
+        }
     }
 
     async compareOpenAIQuotaState(uuid, expectedVersion, state) {
@@ -1747,6 +1781,9 @@ export class RedisLeaseCoordinator {
             return { ready: false, readyWorkers: 0, recovering: true };
         }
         const proposedBootId = randomUUID();
+        const sequence = ++this.syncSequence;
+        const revision = this.rosterRevision;
+        const previousBoot = this.bootId;
         const result = await this._eval('recover-worker-leases', RECOVER_WORKER_LEASES_SCRIPT, [
             this.workerId,
             String(this.expectedWorkers),
@@ -1754,13 +1791,36 @@ export class RedisLeaseCoordinator {
             String(this.leaseTtlMs),
             proposedBootId,
             JSON.stringify(activeLeases), this.instance, this.roster ? JSON.stringify(this.roster) : '', String(this.rosterRevision), this.fleetId
-        ]);
-        const state = typeof result === 'string' ? JSON.parse(result) : result;
-        if (this.bootId && this.bootId !== state.bootId) this.recovering = true;
-        this.bootId = state.bootId;
-        this.ready = state.ready === true;
-        if (this.ready) this.recovering = false;
-        return { ...state, recovering: this.recovering };
+        ], sequence);
+        if (sequence <= this.appliedSync || revision !== this.rosterRevision) {
+            return { ready: false, readyWorkers: 0, recovering: true };
+        }
+        this.appliedSync = sequence;
+        let state;
+        try {
+            state = typeof result === 'string' ? JSON.parse(result) : result;
+        } catch (error) {
+            this.ready = false;
+            this.recovering = true;
+            this.unresolvedWrites++;
+            this.failedOperations++;
+            throw new CoordinationUnavailableError('Invalid Redis coordination reply', error);
+        }
+        // Failed registration is not proof of a new boot. A successful
+        // registration on a replacement Redis must be confirmed again with
+        // that boot and the complete roster before a lost sample is resolved.
+        const validBoot = typeof state?.bootId === 'string' && state.bootId.length > 0;
+        if (validBoot) this.bootId = state.bootId;
+        const complete = state?.ready === true && (!this.instance || (validBoot
+            && state.readyWorkers === this.expectedWorkers && this.roster?.[this.workerId] === this.instance));
+        if (complete && previousBoot === state.bootId && previousBoot === this.bootId) this.sampleFailure = false;
+        if (this.instance && !complete && (state?.expiredLease || state?.invalidLeaseOwner
+            || state?.invalidProbeOwner || state?.ownerMismatch || state?.staleRoster || state?.invalidOwner || state?.rosterConflict)) {
+            this.sampleFailure = true;
+        }
+        this.ready = complete && !this.sampleFailure;
+        this.recovering = !this.ready;
+        return { ...state, ready: this.ready, recovering: this.recovering };
     }
 
     setRoster({ members, revision, fleetId } = {}) {
@@ -1813,6 +1873,9 @@ export class RedisLeaseCoordinator {
         return {
             pendingOperations: this.pendingOperations.size,
             failedOperations: this.failedOperations,
+            failedReads: this.failedReads,
+            failedSamples: this.failedSamples,
+            unresolvedOperations: this.unresolvedOperations,
             uncertainReleases: this.uncertainReleases.size,
             ready: this.ready,
             epoch: this.epoch,

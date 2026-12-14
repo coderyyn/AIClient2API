@@ -21,6 +21,37 @@ suite('state safety against task-owned Redis', () => {
         for (const coordinator of coordinators) coordinator.setRoster({ members, revision: 1, fleetId: 'synthetic-fleet' });
         return members;
     }
+    test('real Redis reconciles a lost empty heartbeat and group-status replies but not an unconfirmed write',async () => {
+        fleet();
+        const [control]=coordinators;
+        for(const worker of coordinators)await worker.synchronize();
+        expect((await control.synchronize()).ready).toBe(true);
+        const original=redis.evalScript.bind(redis);
+        const lost=jest.spyOn(redis,'evalScript').mockImplementation(async (...args)=>{
+            await original(...args);
+            throw new Error('synthetic response loss');
+        });
+        try{
+            const reports=await Promise.allSettled([control.synchronize(),
+                ...Array.from({length:35},(_,index)=>control.getCodexGroupRuntime({uuid:epoch+'-'+index,rpmLimit:180}))]);
+            expect(reports.filter(v=>v.status==='rejected')).toHaveLength(36);
+            expect(control.getStatus()).toMatchObject({failedOperations:36,failedReads:35,failedSamples:1,unresolvedOperations:1});
+            await expect(control.drainPending()).rejects.toThrow();
+        }finally{lost.mockRestore();}
+        expect((await control.synchronize()).ready).toBe(true);
+        await control.drainPending();
+        expect(control.getStatus()).toMatchObject({failedOperations:36,unresolvedOperations:0,uncertainReleases:0});
+        jest.spyOn(redis,'evalScript').mockImplementationOnce(async (...args)=>{
+            await original(...args);
+            throw new Error('synthetic mutation response loss');
+        });
+        try{
+            await expect(control.setRuntimeSnapshot('example',{version:1})).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+        }finally{redis.evalScript.mockRestore();}
+        await control.synchronize();
+        expect(control.getStatus().unresolvedOperations).toBe(1);
+        await expect(control.drainPending()).rejects.toThrow();
+    });
     test('same epoch stale slot, prior roster and invalid owner cannot manufacture current fleet readiness', async () => {
         const members = fleet();
         expect((await coordinators[0].synchronize()).ready).toBe(false);
