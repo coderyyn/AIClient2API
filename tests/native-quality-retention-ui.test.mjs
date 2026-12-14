@@ -6,7 +6,7 @@ import path from 'node:path';
 import { QUALITY_WINDOW_MS as W, QUALITY_MODEL, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
-import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity } from '../static/app/native-quality-monitor.js';
+import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualityManualPreviewHtml } from '../static/app/native-quality-monitor.js';
 const start = Date.UTC(2026, 10, 1), at = i => start + i * W + 500;
 const p = (i, kind = 'matched', prediction = kind === 'matched' ? QUALITY_MODEL : 'other', extra = {}) => ({ window: start + i * W, at: at(i), kind, prediction, ...extra });
 const series = text => [...text].map((c, i) => p(i, c === 's' ? 'matched' : c === 'a' ? 'mismatch' : c === 'l' ? 'low_confidence' : 'missing'));
@@ -230,6 +230,46 @@ test('Chinese compact detail is escaped; historical cards are read only and unkn
     assert.match(allUnknown, /<td>未知<br>0.0%/);
     const partial = qualityPanelHtml({ retention: [{ hours: 24, matured: 4, retained: 1, anomalous: 1, unknown: 2, retention: .25, coverage: .5 }] });
     assert.match(partial, /25.0–75.0%/);
+});
+
+test('compact automatic state preserves missing/error evidence and keeps manual results separate', () => {
+    assert.equal(compactQualityState().label, '未知');
+    assert.equal(compactQualityState({ history: { state: 'normal' }, records: [p(0, 'missing')] }).label, '缺测');
+    assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0, 'error') } }).label, '失败');
+    assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0) } }).label, '匹配');
+    assert.equal(compactQualityState({ history: { state: 'recovered', lastObservation: p(0) } }).label, '恢复');
+    const html = qualityPanelHtml({ enabled: true, running: false, latestAuto: { slot: start, counts: { matched: 2, mismatch: 1, missing: 1 } }, identities: [], manualJobs: [{ accounts: [{ result: { kind: 'matched' } }] }] });
+    assert.match(html, /匹配 2/); assert.match(html, /偏离 1/); assert.match(html, /跳过 1/); assert.match(html, /失败 0/);
+    assert.match(html, /每 3 小时/); assert.match(html, /data-quality-action="records"/); assert.match(html, /data-quality-action="trend"/);
+    assert.doesNotMatch(html, /data-quality-action="parallel"/);
+});
+
+test('manual preview lists eligible count, disabled skip reasons, explicit confirmation and request ceiling', () => {
+    const preview = { eligible: [{ uuid: 'a' }], skipped: [{ uuid: 'b', reason: 'AUTH_REQUIRED' }] };
+    const html = qualityManualPreviewHtml(preview, [{ uuid: 'a', name: '<script>' }, { uuid: 'b', name: 'B' }], 'a');
+    assert.match(html, /可选 1 个/); assert.match(html, /每号最多 3 次请求/); assert.match(html, /不影响自动保持率/);
+    assert.match(html, /value="a" checked/); assert.match(html, /value="b" disabled/); assert.match(html, /登录失效/);
+    assert.match(html, /&lt;script&gt;/); assert.doesNotMatch(html, /<script>/);
+    assert.match(html, /data-quality-action="select-all"/); assert.match(html, /data-quality-action="confirm" disabled/);
+});
+
+test('offscreen skips are grouped while offscreen eligible accounts retain distinct masked labels', () => {
+    const html = qualityManualPreviewHtml({ eligible: [{ uuid: 'hidden-123456' }, { uuid: 'hidden-789012' }], skipped: [
+        ...Array.from({ length: 25 }, (_, index) => ({ uuid: 'archived-' + index, reason: 'DISABLED' })), { uuid: 'no-auth', reason: 'AUTH_REQUIRED' }
+    ] }, []);
+    assert.equal((html.match(/type="checkbox"/g) || []).length, 2);
+    assert.match(html, /未显示账号 01 · …123456/); assert.match(html, /未显示账号 02 · …789012/);
+    assert.match(html, /另有 26 个未显示账号已跳过/); assert.match(html, /账号已停用：25 个/); assert.match(html, /登录失效：1 个/);
+    assert.doesNotMatch(html, /archived-0|其他账号/);
+});
+
+test('automatic detail translates only known stage and reason and never invents legacy failure causes', () => {
+    const item = { history: {}, records: [p(0, 'error', undefined, { stage: 'not_sent', reason: 'QUOTA_STALE' }), p(1, 'error', undefined, { stage: 'dispatch_failed', reason: 'TIMEOUT' })] };
+    const html = qualityCardHtml(item);
+    assert.match(html, /未发送 · 额度数据已过期/); assert.match(html, /发送失败 · 检测超时/);
+    assert.doesNotMatch(qualityCardHtml({ history: {}, records: [p(0, 'error')] }), /检测超时|网络连接失败/);
+    assert.doesNotMatch(qualityCardHtml({ history: {}, records: [p(0, 'error', undefined, { reason: 'raw-private-error' })] }), /raw-private-error/);
+    assert.match(qualityPanelHtml({ latestAuto: { counts: { missing: 10 }, skippedCount: 27 } }), /跳过 27/);
 });
 
 test('monitor annotations and evidence gaps stay with the subject and the observed range', () => {

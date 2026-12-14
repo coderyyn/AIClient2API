@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import requestContext from '../utils/context.js';
 import { NativeQualityStore } from './native-quality-store.js';
+import { ManualQuality, recentManual, recoverManual } from './native-quality-manual.js';
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
@@ -83,10 +84,12 @@ export class NativeQualityMonitor {
         this.lastError = null;
         this.timer = null;
         this.maxParallel = 2;
+        this.manual = new ManualQuality(this);
     }
     start() {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         if (!this.store.bindOwner(this.token, this.now())) throw qualityError('OWNER_BUSY');
+        recoverManual(this.store, this.now());
         this.store.db.prepare("UPDATE windows SET status='abandoned_unknown' WHERE status='running' AND owner<>?").run(this.token);
         // A runtime binding is regenerated for each control process. A copied
         // enabled settings file cannot enable a candidate or a new process.
@@ -106,7 +109,7 @@ export class NativeQualityMonitor {
             && Number.isSafeInteger(marker.effectiveFrom) && marker.effectiveFrom % QUALITY_WINDOW_MS === 0
             && marker.effectiveFrom >= this.binding.startedWindow + QUALITY_WINDOW_MS;
     }
-    async tick({ manual = false } = {}) {
+    async tick() {
         if (!NATIVE_QUALITY_ENABLED) return { outcome: 'disabled' };
         if (this.stopped) return { outcome: 'disabled' };
         if (!this.store.renewOwner(this.token, this.now())) { this.controller?.abort(); throw qualityError('OWNER_LOST'); }
@@ -118,7 +121,7 @@ export class NativeQualityMonitor {
         if (!this.store.claimWindow(slot, this.token, this.now())) return { outcome: 'window_already_claimed' };
         this.controller = new AbortController();
         this.running = requestContext.run({}, () => this.runWindow(slot, this.controller.signal));
-        try { const complete = await this.running; return { outcome: complete === false ? 'failed_unknown' : 'finished', manual, window: slot }; }
+        try { const complete = await this.running; return { outcome: complete === false ? 'failed_unknown' : 'finished', manual: false, window: slot }; }
         finally { this.running = null; this.controller = null; }
     }
     async runWindow(slot, signal) {
@@ -132,11 +135,20 @@ export class NativeQualityMonitor {
             for (const row of this.store.db.prepare('SELECT id FROM identities').all()) this.store.observation(row.id, slot, at, result);
         };
         try {
+            // Headline scope is independent of historical cohort observations.
+            // A failed discovery leaves eligibility unknown, never a fabricated zero.
+            this.store.set('automatic-scope:' + slot, { version: 1, selectedIds: [], eligibilitySkipped: null });
             const bank = await this.loadBank();
             const discovered = await this.discover();
-            this.discoveryStatus = { eligible: discovered.identities.length, unavailable: discovered.failures.length,
+            this.store.assertOwner(this.token, this.now());
+            this.discoveryStatus = { slot, eligible: discovered.identities.length, skipped: discovered.skipped || [], unavailable: discovered.failures.length,
                 conflicts: discovered.conflicts?.length || 0, at: this.now() };
             this.store.set('discovery', this.discoveryStatus);
+            const selectedUuids = new Set(discovered.identities.flatMap(identity => identity.uuids || [identity.uuid]));
+            const skippedUuids = new Set((discovered.skipped || []).filter(row => row.reason !== 'DISABLED'
+                && typeof row.uuid === 'string' && row.uuid && !selectedUuids.has(row.uuid)).map(row => row.uuid));
+            this.store.set('automatic-scope:' + slot, { version: 1,
+                selectedIds: [...new Set(discovered.identities.map(identity => identity.id))], eligibilitySkipped: skippedUuids.size });
             const ids = new Set();
             for (const identity of discovered.identities) {
                 this.store.register(identity, this.now());
@@ -176,7 +188,7 @@ export class NativeQualityMonitor {
     async acquireIdle(identity, candidate, limits, slot, signal) {
         const deadline = performance.now() + 180000;
         const stillValid = () => {
-            if (signal.aborted || !this.enabled() || qualityWindow(this.now()) !== slot
+            if (signal.aborted || !this.enabled() || (slot !== null && qualityWindow(this.now()) !== slot)
                 || !this.fleetReady() || this.fleetBoot?.() !== candidate.qualityBoot) throw qualityError('CANCELLED');
             if (performance.now() >= deadline) throw qualityError('CAPACITY_UNAVAILABLE');
         };
@@ -190,22 +202,31 @@ export class NativeQualityMonitor {
             if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
         }
     }
-    async runIdentity(identity, slot, bank, signal) {
+    async runIdentity(identity, slot, bank, signal, progress) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const challenges = qualityChallenges();
         // Ambiguous writes throw; no send follows a failed commit. All three
         // reservations survive crash/cancel and can never be filled by a retry.
-        if (!this.store.preclaim(identity.id, slot, challenges.map(c => c.id), this.token, this.now())) return;
+        const manual = slot === null;
+        if (manual && (!progress || challenges.length !== 3 || new Set(challenges.map(c => c.id)).size !== 3)) throw qualityError('INVALID_BUDGET');
+        if (!manual && !this.store.preclaim(identity.id, slot, challenges.map(c => c.id), this.token, this.now())) return;
+        const expired = () => !manual && qualityWindow(this.now()) !== slot;
+        const claim = (item, state) => {
+            this.store.assertOwner(this.token, this.now());
+            return manual ? progress(challenges.indexOf(item), state) : this.store.claimResult(identity.id, slot, item.id, state);
+        };
         const samples = [];
+        let dispatched = 0;
         let outcome = null;
         for (const challenge of challenges) {
+            let sent = false;
             let lease = null, renewTimer = null;
             const guards = new Set();
             const attemptController = new AbortController();
             const cancel = () => attemptController.abort();
             signal.addEventListener('abort', cancel, { once: true });
             try {
-                if (signal.aborted || !this.enabled() || qualityWindow(this.now()) !== slot) throw qualityError('CANCELLED');
+                if (signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
                 if (!this.fleetReady()) throw qualityError('COORDINATION_UNAVAILABLE');
                 const { proxy, fresh } = await this.transport.verify(identity);
                 identity.proxyHash ??= proxyRouteHash(proxy);
@@ -218,30 +239,37 @@ export class NativeQualityMonitor {
                     groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal);
                 if (!lease?.leaseId) throw qualityError('CAPACITY_UNAVAILABLE');
                 const guard = async () => {
-                    if (signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || qualityWindow(this.now()) !== slot
+                    if (signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
                         || !this.store.renewOwner(this.token, this.now()) || !await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('CANCELLED');
                     const current = await this.transport.verify(identity);
                     if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
-                    if (!this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || qualityWindow(this.now()) !== slot
+                    if (!this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
                         || signal.aborted) throw qualityError('CANCELLED');
+                    this.store.assertOwner(this.token, this.now());
                 };
                 renewTimer = setInterval(() => {
                     const operation = guard(); guards.add(operation);
                     operation.catch(cancel).finally(() => guards.delete(operation));
                 }, 1000);
                 renewTimer.unref?.();
-                const sample = await this.transport.execute(identity, challenge, attemptController.signal, guard);
+                const sample = await this.transport.execute(identity, challenge, attemptController.signal, guard, () => {
+                    if (sent || signal.aborted || attemptController.signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
+                    this.store.assertOwner(this.token, this.now());
+                    claim(challenge, 'dispatching');
+                    sent = true;
+                    dispatched++;
+                });
                 await guard();
                 samples.push(sample);
-                this.store.claimResult(identity.id, slot, challenge.id, 'complete');
+                claim(challenge, 'complete');
             } catch (error) {
                 const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
                         : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT'].includes(error.code) ? 'invalid' : 'error';
-                outcome ||= { kind, reason: error.code };
-                this.store.claimResult(identity.id, slot, challenge.id, kind);
+                outcome ||= { kind, reason: error.code, stage: kind === 'invalid' ? 'invalid' : dispatched ? 'dispatch_failed' : 'not_sent' };
+                claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind);
                 for (const pending of challenges.slice(challenges.indexOf(challenge) + 1)) {
-                    this.store.claimResult(identity.id, slot, pending.id, 'missing');
+                    claim(pending, 'missing');
                 }
                 // A failed challenge ends this identity's round. The remaining
                 // reservations are spent/unknown, never a catch-up opportunity.
@@ -259,17 +287,21 @@ export class NativeQualityMonitor {
                         this.lastError = 'LEASE_RELEASE_UNKNOWN'; this.fatalFailure = true;
                         this.controller?.abort();
                         this.store.set('releaseUncertain', true);
-                        this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: slot + QUALITY_WINDOW_MS });
+                        this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: qualityWindow(this.now()) + QUALITY_WINDOW_MS });
                         throw qualityError('LEASE_RELEASE_UNKNOWN');
                     }
                 }
             }
         }
         const tokens = samples.map(s => s.outputTokens).filter(Number.isSafeInteger);
-        this.store.observation(identity.id, slot, this.now(), { ...(outcome || this.score(samples, bank)),
-            ...(tokens.length ? { observedOutputTokens: tokens.reduce((a, b) => a + b, 0), maxObservedOutputTokens: Math.max(...tokens) } : {}) });
+        const result = { ...(outcome || this.score(samples, bank)), dispatched, completed: samples.length,
+            ...(tokens.length ? { observedOutputTokens: tokens.reduce((a, b) => a + b, 0), maxObservedOutputTokens: Math.max(...tokens) } : {}) };
+        result.stage ||= result.kind === 'invalid' ? 'invalid' : 'complete';
+        if (!manual) this.store.observation(identity.id, slot, this.now(), result);
+        return result;
     }
     async pause() {
+        this.manual.invalidate();
         this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: qualityWindow(this.now()) + QUALITY_WINDOW_MS });
         this.controller?.abort();
         await this.running;
@@ -284,7 +316,26 @@ export class NativeQualityMonitor {
         if (this.fatalFailure) throw qualityError('LEASE_RELEASE_UNKNOWN');
     }
     status() {
+        const slot = qualityWindow(this.now());
+        const latest = this.store.db.prepare('SELECT slot,status FROM windows ORDER BY slot DESC LIMIT 1').get();
+        const nextAt = Math.max(this.store.get('control', {}).effectiveFrom || 0, latest?.slot === slot ? slot + QUALITY_WINDOW_MS : slot);
+        const latestRows = latest ? this.store.db.prepare('SELECT identity,result FROM observations WHERE slot=?').all(latest.slot) : [];
+        const scope = latest ? this.store.get('automatic-scope:' + latest.slot) : null;
+        const selectedIds = scope?.version === 1 && Array.isArray(scope.selectedIds) ? new Set(scope.selectedIds) : null;
+        const selectedRows = selectedIds ? latestRows.filter(row => selectedIds.has(row.identity)) : latestRows;
+        const selectedResults = selectedRows.map(row => JSON.parse(row.result));
+        const skippedKinds = new Set(['capacity', 'cancelled', 'missing', 'identity_conflict']);
+        const latestResults = selectedIds ? selectedResults.filter(result => !skippedKinds.has(result.kind)) : selectedResults;
+        const skipped = selectedIds && Number.isInteger(scope.eligibilitySkipped) && scope.eligibilitySkipped >= 0
+            ? { skippedCount: scope.eligibilitySkipped + selectedResults.filter(result => skippedKinds.has(result.kind)).length
+                + (latest.status === 'running' ? 0 : selectedIds.size - selectedRows.length) } : {};
+        const manualActive = this.store.get('manualActive');
         return { enabled: this.enabled(), running: Boolean(this.running), quiescent: !this.running && !this.fatalFailure,
+            nextAt, latestAuto: latest ? { ...latest, ...skipped, counts: latestResults.reduce((counts, r) => {
+                counts[r.kind] = (counts[r.kind] || 0) + 1;
+                return counts;
+            }, {}) } : null,
+            manualActive, manualJobs: recentManual(this.store),
             releaseUncertain: this.fatalFailure === true, effectiveFrom: this.store.get('control', {}).effectiveFrom,
             formalTarget: qualityFormalTarget(this.env), error: this.lastError,
             discovery: this.store.get('discovery', { eligible: 0, unavailable: 0, conflicts: 0 }),
@@ -294,10 +345,10 @@ export class NativeQualityMonitor {
     // capacity or sending a challenge. Never promote a previous UUID owner.
     async currentStatus() {
         const snapshot = this.status();
-        if (!snapshot.identities.length) return snapshot;
         const confirmed = Object.create(null);
         try {
             const current = await this.discover();
+            snapshot.eligibility = { eligible: current.identities.map(({uuid,generation,segment}) => ({uuid,generation,segment})), skipped: current.skipped || [] };
             for (const item of current.identities) {
                 const stored = snapshot.currentBindings[item.uuid];
                 if (stored?.generation === item.generation && stored.segment === item.segment) confirmed[item.uuid] = stored;

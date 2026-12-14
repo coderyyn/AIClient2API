@@ -1021,9 +1021,7 @@ function updateSingleProviderGroup(providerType, providerData) {
     const newGroup = createProviderGroup(providerType, { ...providerData, instances });
     if (existingGroup) {
         // 保留展开/折叠状态
-        if (!existingGroup.classList.contains('collapsed')) {
-            newGroup.classList.remove('collapsed');
-        }
+        newGroup.classList.toggle('collapsed', existingGroup.classList.contains('collapsed'));
         container.replaceChild(newGroup, existingGroup);
     } else {
         // 如果原本没有，则按顺序插入或直接追加
@@ -1078,7 +1076,7 @@ function renderUsageData(data, container) {
  */
 function createProviderGroup(providerType, providerData) {
     const group = document.createElement('div');
-    group.className = 'usage-provider-group is-full-width collapsed';
+    group.className = `usage-provider-group is-full-width${providerType === 'openai-codex-oauth' ? ' codex-compact-group' : ' collapsed'}`;
     group.setAttribute('data-provider', providerType);
 
     const instances = providerData.instances || [];
@@ -1105,6 +1103,7 @@ function createProviderGroup(providerType, providerData) {
                 <span class="success-count ${successCount === successTotal ? 'all-success' : ''}">${t('usage.group.success', { count: successCount, total: successTotal })}</span>
             </div>
             <div class="usage-group-actions">
+                ${providerType === 'openai-codex-oauth' ? '<button type="button" class="btn btn-sm btn-quality-batch" data-quality-action="batch" disabled>批量检测</button>' : ''}
                 <span class="provider-last-update" title="${escapeHtml(refreshTimeText)}">${escapeHtml(refreshTimeText)}</span>
                 <button class="btn-refresh-provider" type="button"></button>
                 <button class="btn-toggle-cards" type="button" aria-label="${t('usage.group.expandAll')}" title="${t('usage.group.expandAll')}"><i class="fas fa-expand-alt" aria-hidden="true"></i></button>
@@ -1222,7 +1221,35 @@ function createInstanceUsageCard(instance, providerType) {
         </div>
     `;
 
-    card.querySelector('.usage-card-collapsed-summary').onclick = () => card.classList.toggle('collapsed');
+    if (providerType === 'openai-codex-oauth') {
+        const base = getBaseStatusState(instance);
+        const dateLabel = formatCodexSubscriptionUntilLabel(instance.subscription_active_until);
+        const used = hasVisibleUsage && Number.isFinite(summary.usedPercent) ? Math.min(100, Math.max(0, summary.usedPercent)) : null;
+        card.querySelector('.usage-card-collapsed-summary').innerHTML = `
+            <div class="collapsed-summary-row collapsed-summary-name-row">
+                <button type="button" class="collapsed-name codex-manage-account" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</button>
+                ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}">${escapeHtml(summary.plan)}</span>` : ''}
+            </div>
+            <div class="codex-compact-metadata"><span class="codex-compact-status ${base.isHealthy ? 'quality-good' : 'quality-bad'}" title="${escapeHtml(base.title || base.label)}">${base.isHealthy ? '⊙ 正常' : '⊗ 不可用'}</span>${dateLabel ? `<span class="collapsed-subscription-until" title="${escapeHtml(instance.subscription_active_until)}">${escapeHtml(dateLabel)} 到期</span>` : ''}</div>
+            <div class="collapsed-summary-row collapsed-summary-usage-row"><div class="collapsed-progress-bar ${summary.status}">${used === null ? '' : `<div class="progress-fill" style="width:${used}%"></div>`}</div><span class="collapsed-percent">${used === null ? '未知' : used.toFixed(used % 1 ? 1 : 0) + '%'}</span></div>
+            <div class="codex-compact-footer"><small>${resetTime === '—' ? '重置时间未知' : escapeHtml(resetTime) + ' 重置'}</small><button type="button" class="native-quality-link" data-quality-action="single" disabled>检测 ›</button></div>`;
+        card.querySelector('.codex-manage-account').onclick = event => {
+            event.stopPropagation(); window.jumpToProviderNode(providerType, instance.uuid, event);
+        };
+    }
+    const cardSummary = card.querySelector('.usage-card-collapsed-summary');
+    if (providerType === 'openai-codex-oauth') {
+        cardSummary.tabIndex = 0;
+        cardSummary.setAttribute('role', 'button');
+        cardSummary.setAttribute('aria-label', `${displayName}，展开或收起详情`);
+        cardSummary.addEventListener('keydown', event => {
+            if (event.target === cardSummary && ['Enter', ' '].includes(event.key)) { event.preventDefault(); card.classList.toggle('collapsed'); }
+        });
+    }
+    cardSummary.onclick = event => {
+        if (event.target.closest('[data-quality-action],button')) return;
+        card.classList.toggle('collapsed');
+    };
     
     if (instance.configFilePath) {
         card.querySelector('.btn-download-config').onclick = (e) => { e.stopPropagation(); downloadConfigFile(instance.configFilePath); };
@@ -1233,6 +1260,13 @@ function createInstanceUsageCard(instance, providerType) {
         refreshSingleInstanceUsage(providerType, instance.uuid, displayName); 
     };
     const contentArea = card.querySelector('.usage-instance-content');
+    if (depletionLabel) {
+        const forecast = document.createElement('p');
+        forecast.className = 'codex-collapsed-timing';
+        forecast.textContent = depletionLabel;
+        forecast.title = t('usage.codex.forecastHelp');
+        contentArea.appendChild(forecast);
+    }
     const refreshWarning = renderUsageRefreshWarning(instance);
     if (refreshWarning) {
         contentArea.appendChild(refreshWarning);

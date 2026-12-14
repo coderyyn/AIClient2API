@@ -4,7 +4,6 @@ const utcSlot = value => new Date(value).toISOString().slice(5, 16).replace('T',
 const duration = value => Number.isFinite(value) ? value < 3600000 ? `${Math.floor(value / 60000)} 分钟` : `${(value / 3600000).toFixed(1)} 小时` : '未知';
 const states = { normal: '归因正常', anomalous: '持续异常', pending: '待复核', recovered: '已恢复（曾异常）', unknown: '未知' };
 const kinds = { matched: 'Sol 归因', mismatch: '其他模型归因', low_confidence: '置信不足', invalid: '无效样本', capacity: '容量不足', error: '执行错误', missing: '缺测', cancelled: '已取消', identity_conflict: '身份冲突' };
-const outcomes = { disabled: '监测已关闭', overlap_rejected: '已有轮次运行，未重复派发', next_window: '从下一个 UTC 窗口开始', coordination_unavailable: '协调服务未就绪', window_already_claimed: '本窗口已占用，不补发', finished: '本轮已结束' };
 const controllers = new WeakMap();
 const retentionText = row => {
     if (!row.matured || row.retention == null) return '暂无成熟样本';
@@ -38,6 +37,7 @@ export function qualityCardHtml(identity, { editable = true, uuid } = {}) {
     return `<details class="native-quality-details"><summary>质量指纹：${escape(states[history.state] || '未知')}${annotation.label ? ` · ${escape(annotation.label)}` : ''}</summary>
         <p class="native-quality-continuous">有证据的连续正常时长 <strong>${escape(duration(history.continuousNormalMs))}</strong></p>
         <dl><dt>上次观测</dt><dd>${escape(when(latest?.at))} · ${escape(kinds[latest?.kind] || '未知')}</dd>
+        <dt>检测阶段 / 原因</dt><dd>${escape(resultInfo(latest) || '记录未提供阶段或原因')}</dd>
         <dt>最近归因</dt><dd>${escape(attribution?.prediction || '未知')} · ${escape(when(attribution?.at))}</dd>
         <dt>最近缺口</dt><dd>${history.lastGap ? `${escape(when(history.lastGap.from))} 至 ${escape(when(history.lastGap.to))} · ${escape(kinds[history.lastGap.kind] || '缺测')}` : latest ? '已观测范围内未见缺口' : '未知 · 尚无观测'}</dd>
         <dt>恢复 / 复发</dt><dd>${number(history.recoveryCount)} / ${number(history.recurrences)} 次</dd></dl>
@@ -57,21 +57,17 @@ export function qualityCardHtml(identity, { editable = true, uuid } = {}) {
             + '、缓存 ' + number(after.cached) + ' token。</p></details>' : ''}
         <details class="native-quality-subdetails"><summary>近期质量观测（UTC 窗口）</summary>
         <div class="native-quality-records" role="region" aria-label="近期质量观测" tabindex="0"><table><thead><tr><th>UTC 窗口</th><th>结果 / 归因模型</th><th>权重 / 分差</th></tr></thead><tbody>
-        ${records.slice(-8).reverse().map(r => `<tr><td>${escape(utcSlot(r.window))}</td><td>${escape(kinds[r.kind] || '未知')}<br>${escape(r.prediction || '—')}</td><td>${Number.isFinite(r.probability) && Number.isFinite(r.margin) ? `${(r.probability * 100).toFixed(1)}% / ${(r.margin * 100).toFixed(1)}%` : '—'}</td></tr>`).join('') || '<tr><td colspan="3">暂无观测</td></tr>'}</tbody></table></div>
+        ${records.slice(-8).reverse().map(r => `<tr><td>${escape(utcSlot(r.window))}</td><td>${escape(kinds[r.kind] || '未知')}<br>${escape(r.prediction || '—')}${resultInfo(r) ? `<br><small>${escape(resultInfo(r))}</small>` : ''}</td><td>${Number.isFinite(r.probability) && Number.isFinite(r.margin) ? `${(r.probability * 100).toFixed(1)}% / ${(r.margin * 100).toFixed(1)}%` : '—'}</td></tr>`).join('') || '<tr><td colspan="3">暂无观测</td></tr>'}</tbody></table></div>
         <p>代际 ${escape(identity.generation)} · 分段 ${escape((identity.segment || '').slice(0, 12))}</p></details>
         ${editable ? `<form class="native-quality-annotation" data-quality-subject="${escape(identity.generation)}" data-quality-segment="${escape(identity.segment)}" data-quality-uuid="${escape(uuid || identity.uuids?.[0])}"><label>私有标签 <input name="label" maxlength="32" value="${escape(annotation.label || '')}"></label>
         <label>队列 <select name="cohort">${[['unassigned','未分组'],['normal-control','正常对照'],['excluded','排除正常基线'],['watch','单列观察']].map(([v,l]) => `<option value="${v}"${annotation.cohort === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
         <label><input type="checkbox" name="priorFluctuation"${annotation.priorFluctuation ? ' checked' : ''}>曾波动</label><button type="submit" class="btn btn-sm">保存标签</button></form>` : '<p>历史只读；可在当前账号卡片编辑标签。</p>'}</details>`;
 }
 
-export function qualityPanelHtml(snapshot, locked = false) {
+function qualityReportHtml(snapshot) {
     const rows = snapshot.retention || [];
-    return `<div class="native-quality-heading"><strong>起初正常的账号，维持了多久？</strong><span>${snapshot.available === false ? '状态未知' : snapshot.enabled ? '已启用' : '已关闭'}${snapshot.running ? ' · 运行中' : ''}</span>
-        <button type="button" class="btn btn-sm" data-quality-action="refresh">回读状态</button>
-        <button type="button" class="btn btn-sm" data-quality-action="trigger"${snapshot.enabled === true && !snapshot.running && snapshot.available !== false && !locked ? '' : ' disabled'}>手动巡检</button>
-        <button type="button" class="btn btn-sm" data-quality-action="pause"${snapshot.enabled === true && snapshot.available !== false && !locked ? '' : ' disabled'}>暂停</button></div>
-        <p>统计估计，非模型真值。缺测记为未知，恢复后仍保留历史异常。</p>
-        ${snapshot.releaseUncertain ? '<p role="alert">上次巡检的占用释放尚未确认。已停止派发，请先核对运行状态。</p>' : ''}
+    return `        <p>统计估计，非模型真值。缺测记为未知，恢复后仍保留历史异常。</p>
+        ${snapshot.releaseUncertain ? '<p role="alert">上次检测尚未结束确认，已暂停新检测，请刷新查看。</p>' : ''}
         <div class="native-quality-retention" role="region" aria-label="成熟队列保持率" tabindex="0"><table><thead><tr><th>基线后</th><th>保持范围<br>覆盖率</th><th>保持 / 异常 / 未知</th><th>成熟分母</th></tr></thead><tbody>
         ${rows.map(r => `<tr><td>${r.hours === 168 ? '7天' : `${r.hours}小时`}</td><td>${retentionText(r)}<br>${r.coverage == null ? '未知' : (r.coverage * 100).toFixed(1) + '%'}</td><td>${r.retained} / ${r.anomalous} / <strong>${r.unknown}</strong></td><td>${r.matured}</td></tr>`).join('') || '<tr><td colspan="4">尚无成熟队列</td></tr>'}</tbody></table></div>
         <p class="native-quality-definition">分母：已到时限的正常基线账号分段，退出仍保留。未知计入分母，显示可能保持范围；全未知不报零。</p>
@@ -82,7 +78,70 @@ export function qualityPanelHtml(snapshot, locked = false) {
             .flatMap(s => s.retention.map(r => `<tr><td>${escape(s.key)}</td><td>${r.hours === 168 ? '7天' : r.hours + '小时'}</td><td>${r.retained} / ${r.anomalous} / ${r.unknown}</td></tr>`)).join('') || '<tr><td colspan="3">暂无分段观测</td></tr>'}</tbody></table></div></details>
         <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时固定 UTC 窗口；每号最多 3 条，不补发。有效终态且连续两轮同归因才建立基线、确认异常或恢复；缺测、无效、低置信度打断连续性。</p>
         <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。输出 token 无上游硬上限，本地限制 90 秒和 2 MiB。</p></details>
-        ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}<span class="native-quality-feedback" role="status" aria-live="polite"></span>`;
+        ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}`;
+}
+
+const shortTime = value => Number.isFinite(value) ? new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '暂无';
+const fingerprint = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 17-3 M3 14c.2-8 6-11 12-9 6 2 6 8 5 13 M6 17c2-3-1-8 5-9 7-1 7 6 6 12 M9 20c2-3-1-9 3-9 4 0 1 7 3 11 M12 14v4"/></svg>';
+const taskIdPattern = /^[a-f0-9-]{36}$/;
+const taskStates = { running: '检测中', finished: '已结束', cancelled: '已取消', failed_unknown: '结果未知', abandoned_unknown: '结果未知' };
+const skipReasons = { DISABLED: '账号已停用', AUTH_REQUIRED: '登录失效', QUOTA_EXHAUSTED: '额度已用完', COOLDOWN: '冷却中', UNHEALTHY: '账号暂不可用', ACCOUNT_UNAVAILABLE: '账号暂不可用', SOL_DISABLED: '检测模型不可用', INVALID_TARGET: '接口不符合检测条件', QUOTA_UNKNOWN: '额度未知', QUOTA_STALE: '额度数据已过期', IDENTITY_DRIFT: '账号身份已变化', IDENTITY_CONFLICT: '账号身份冲突' };
+const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
+const resultStages = { not_sent: '未发送', dispatch_failed: '发送失败', invalid: '结果无效', complete: '已完成', unknown: '阶段未知' };
+function resultInfo(result) {
+    if (!result) return '';
+    return [resultStages[result.stage], resultReasons[result.reason], Number.isInteger(result.dispatched) && Number.isInteger(result.completed) ? `已发送 ${result.dispatched}/3 · 完成 ${result.completed}/3` : ''].filter(Boolean).join(' · ');
+}
+let pendingTaskId = null;
+const pointerKey = 'native-quality-manual-task';
+function rememberedTask() {
+    try { return pendingTaskId || sessionStorage.getItem(pointerKey); } catch { return pendingTaskId; }
+}
+function rememberTask(id) {
+    pendingTaskId = id;
+    try { if (id) sessionStorage.setItem(pointerKey, id); else sessionStorage.removeItem(pointerKey); } catch { /* The in-memory pointer still fences this page. */ }
+}
+export function compactQualityState(identity) {
+    if (!identity) return { label: '未知', tone: 'muted' };
+    const latest = identity.history?.lastObservation || recordsFor(identity).at(-1);
+    if (!latest) return { label: '未测', tone: 'muted' };
+    if (latest.kind === 'missing') return { label: '缺测', tone: 'muted' };
+    if (latest.kind === 'error') return { label: '失败', tone: 'bad' };
+    if (!['matched', 'mismatch'].includes(latest.kind)) return { label: '待复核', tone: 'warn' };
+    return ({ normal: { label: '匹配', tone: 'good' }, anomalous: { label: '异常', tone: 'bad' }, pending: { label: '待复核', tone: 'warn' }, recovered: { label: '恢复', tone: 'good' } })[identity.history?.state] || { label: '待复核', tone: 'warn' };
+}
+
+export function qualityPanelHtml(snapshot = {}, locked = false) {
+    const disabled = snapshot.enabled !== true || snapshot.running || snapshot.available === false || locked;
+    const counts = snapshot.latestAuto?.counts || {};
+    const matched = counts.matched || 0, mismatch = counts.mismatch || 0;
+    const failed = (counts.error || 0) + (counts.invalid || 0);
+    const skipped = Number.isSafeInteger(snapshot.latestAuto?.skippedCount) ? snapshot.latestAuto.skippedCount : (counts.missing || 0) + (counts.capacity || 0) + (counts.cancelled || 0) + (counts.identity_conflict || 0);
+    const matured = (snapshot.retention || []).filter(row => row.matured > 0);
+    return `<div class="native-quality-heading"><span class="native-quality-logo" aria-hidden="true">${fingerprint}</span><strong>指纹检测</strong>
+        <span class="native-quality-auto-state">${snapshot.available === false ? '状态未知' : snapshot.enabled ? '● 自动运行中' : '自动已暂停'}</span>
+        <small class="native-quality-schedule">每 3 小时 · 下次 ${escape(shortTime(snapshot.nextAt))}</small>
+        <div class="native-quality-actions"><button type="button" class="btn btn-sm native-quality-primary" data-quality-action="trigger"${disabled ? ' disabled' : ''}>立即检测</button><button type="button" class="btn btn-sm" data-quality-action="records">检测记录</button><button type="button" class="btn btn-sm" data-quality-action="settings" aria-label="检测设置">•••</button></div></div>
+        <div class="native-quality-summary"><div aria-label="上次自动检测"><small>上次 ${escape(shortTime(snapshot.latestAuto?.slot))}</small>${snapshot.latestAuto ? `<b class="quality-good">匹配 ${matched}</b><b class="quality-warn">偏离 ${mismatch}</b><b class="quality-bad">失败 ${failed}</b><small>跳过 ${skipped}</small>${counts.low_confidence ? `<small>待复核 ${counts.low_confidence}</small>` : ''}` : '<small>暂无自动记录</small>'}<button type="button" class="native-quality-link" data-quality-action="records">详情 ›</button></div>
+        <div><b>正常保持率</b><small>${matured.length ? `${matured[0].hours === 168 ? '7天' : matured[0].hours + 'h'} ${retentionText(matured[0])}` : '等待连续两轮匹配及成熟样本'}</small><button type="button" class="native-quality-link" data-quality-action="trend">趋势 ›</button></div></div>
+        ${snapshot.releaseUncertain ? '<p role="alert">上次检测结果未确认，已暂停新检测，请刷新查看。</p>' : ''}
+        ${snapshot.error ? '<p role="alert">检测服务暂不可用，请刷新后重试。</p>' : ''}<span class="native-quality-feedback" role="status" aria-live="polite"></span>
+        <template data-quality-report>${qualityReportHtml(snapshot)}</template>`;
+}
+
+export function qualityManualPreviewHtml(preview, accounts, selectedUuid) {
+    const eligible = new Set(preview.eligible.map(row => row.uuid));
+    const skipped = new Map((preview.skipped || []).map(row => [row.uuid, row.reason]));
+    const rows = new Map(accounts.map(row => [row.uuid, row]));
+    let extra = 0;
+    for (const row of preview.eligible) if (!rows.has(row.uuid)) rows.set(row.uuid, { uuid: row.uuid, name: `未显示账号 ${String(++extra).padStart(2, '0')} · …${row.uuid.slice(-6)}` });
+    const offscreenSkipped = (preview.skipped || []).filter(row => !rows.has(row.uuid));
+    const skipCounts = new Map();
+    for (const row of offscreenSkipped) { const label = skipReasons[row.reason] || '暂不可检测'; skipCounts.set(label, (skipCounts.get(label) || 0) + 1); }
+    return `<p class="native-quality-notice">手动检测使用订阅额度，每号最多 3 次请求。结果单独记录，不影响自动保持率。</p><div class="native-quality-selection-tools"><button type="button" class="native-quality-link" data-quality-action="select-all">全选可用账号</button><button type="button" class="native-quality-link" data-quality-action="select-none">取消全选</button><small>可选 ${eligible.size} 个</small></div>
+        ${[...rows.values()].map(row => `<label class="native-quality-choice"><input type="checkbox" name="quality-account" value="${escape(row.uuid)}"${eligible.has(row.uuid) ? selectedUuid === row.uuid ? ' checked' : '' : ' disabled'}><b>${escape(row.name)}</b><small>${eligible.has(row.uuid) ? '可检测' : escape(skipReasons[skipped.get(row.uuid)] || '暂不可检测')}</small></label>`).join('') || '<p>暂无可检测账号</p>'}
+        ${offscreenSkipped.length ? `<details class="native-quality-subdetails"><summary>另有 ${offscreenSkipped.length} 个未显示账号已跳过</summary>${[...skipCounts].map(([label, count]) => `<p>${escape(label)}：${count} 个</p>`).join('')}</details>` : ''}
+        <footer class="native-quality-dialog-footer"><span data-quality-estimate></span><button type="button" class="btn native-quality-primary" data-quality-action="confirm" disabled>确认检测</button></footer>`;
 }
 
 export async function mountNativeQuality(container, getAuthHeaders, fetcher = fetch) {
@@ -90,17 +149,21 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
     if (controller && !container.contains(controller.section)) { controller.dispose(); controller = null; }
     if (controller) return controller.refresh();
     const section = document.createElement('section');
-    section.className = 'native-quality-panel';
-    section.setAttribute('aria-label', 'Sol 质量指纹');
-    container.prepend(section);
-    let sequence = 0, busy = false, uncertain = false, snapshot = null;
+    section.className = 'native-quality-panel'; section.setAttribute('aria-label', '指纹检测');
+    const view = document.createElement('div'), dialog = document.createElement('dialog');
+    dialog.className = 'native-quality-dialog'; dialog.setAttribute('aria-label', '检测详情');
+    section.append(view, dialog); container.prepend(section);
+    let sequence = 0, busy = false, uncertain = false, snapshot = null, preview = null, task = null;
+    let taskId = rememberedTask(), timer = null, mode = '', cancelSent = false;
+    if (!taskIdPattern.test(taskId || '')) taskId = null;
     const live = () => controllers.get(container) === controller && container.contains(section);
+    const accounts = () => [...container.querySelectorAll('.codex-usage-card')].map(card => ({ uuid: card.dataset.uuid, name: card.querySelector('.collapsed-name')?.textContent || '账号' }));
+    const nameFor = uuid => accounts().find(row => row.uuid === uuid)?.name || '历史账号';
     const request = async (pathname = '', payload) => {
         const response = await fetcher(`/api/native-quality${pathname}`, { method: payload === undefined ? 'GET' : 'POST', cache: 'no-store',
             headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
-        if (!response.ok) throw new Error('QUALITY_REQUEST_FAILED');
-        const value = await response.json();
-        if (payload !== undefined && value?.error) throw new Error('QUALITY_ACTION_REJECTED');
+        let value; try { value = await response.json(); } catch { throw new Error('QUALITY_STATE_UNKNOWN'); }
+        if (!response.ok || payload !== undefined && value?.error) { const error = new Error('QUALITY_REQUEST_FAILED'); error.rejected = response.status >= 400 && response.status < 500 && typeof value?.error === 'string'; throw error; }
         return value;
     };
     const read = async () => {
@@ -108,84 +171,175 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (!value || typeof value.enabled !== 'boolean' || typeof value.running !== 'boolean' || !Array.isArray(value.identities)) throw new Error('QUALITY_STATE_UNKNOWN');
         return value;
     };
+    const put = (title, body, nextMode = '') => {
+        if (!live()) return;
+        mode = nextMode;
+        dialog.innerHTML = `<header><h2>${escape(title)}</h2><button type="button" class="btn" data-quality-action="close" aria-label="关闭检测详情">✕</button></header>${body}`;
+        if (!dialog.open) dialog.showModal();
+    };
+    const progressHtml = job => `<p class="native-quality-notice">手测 · ${escape(taskStates[job.status] || '状态未知')} · 已完成 ${job.accounts.filter(row => row.result).length} / ${job.accounts.length} 个 · 最多 ${job.maxRequests} 次请求</p>
+        ${job.accounts.map(row => `<div class="native-quality-job-row"><b>${escape(nameFor(row.uuid))}</b><span>${escape(row.result ? row.status === 'skipped' ? '跳过：' + (skipReasons[row.result.reason] || '原因未提供') : kinds[row.result.kind] || '结果未知' : row.status === 'running' ? '检测中' : '排队中')}${resultInfo(row.result) ? `<br><small>${escape(resultInfo(row.result))}</small>` : ''}</span></div>`).join('')}
+        <p>手测结果独立保存，自动检测历史及保持率不变。</p><footer class="native-quality-dialog-footer"><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>${job.status === 'running' ? `<button type="button" class="btn" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余检测'}</button>` : ''}</footer>`;
+    const showProgress = () => task ? put('手动检测', progressHtml(task), 'progress') : put('手动检测', '<p role="status">任务状态未知，请刷新查看。不会重复提交检测。</p><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>', 'progress');
     const draw = (value, message = '') => {
         if (!live()) return;
         snapshot = value;
-        section.innerHTML = qualityPanelHtml(value, busy || uncertain);
+        view.innerHTML = qualityPanelHtml(value, busy || uncertain || Boolean(taskId && !task));
         section.setAttribute('aria-busy', String(busy));
-        section.querySelector('.native-quality-feedback').textContent = message;
-        container.querySelectorAll('.native-quality-account,.native-quality-badge').forEach(e => e.remove());
+        view.querySelector('.native-quality-feedback').textContent = message || (task ? `手测 · ${taskStates[task.status] || '状态未知'} · ${task.accounts.filter(row => row.result).length}/${task.accounts.length}` : '');
+        container.querySelectorAll('.native-quality-account,.native-quality-badge').forEach(element => element.remove());
         for (const card of container.querySelectorAll('.codex-usage-card')) {
-            const identities = value.identities.filter(i => i.uuids?.includes(card.dataset.uuid));
             const latest = currentQualityIdentity(value, card.dataset.uuid);
-            const holder = document.createElement('div');
-            holder.className = 'native-quality-account';
+            const eligibleUnobserved = !latest && value.available !== false && value.eligibility?.eligible?.some(row => row.uuid === card.dataset.uuid)
+                && !value.identities.some(item => item.uuids?.includes(card.dataset.uuid));
+            const state = eligibleUnobserved ? { label: '未测', tone: 'muted' } : compactQualityState(latest);
+            const holder = document.createElement('div'); holder.className = 'native-quality-account';
             holder.innerHTML = qualityCardHtml(latest, { uuid: card.dataset.uuid });
-            const older = identities.filter(i => i !== latest);
-            if (older.length) holder.insertAdjacentHTML('beforeend', `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(i => qualityCardHtml(i, { editable: false })).join('')}</details>`);
-            if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(e => { e.disabled = true; });
+            const older = value.identities.filter(item => item.uuids?.includes(card.dataset.uuid) && item !== latest);
+            if (older.length) holder.insertAdjacentHTML('beforeend', `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(item => qualityCardHtml(item, { editable: false })).join('')}</details>`);
+            const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === card.dataset.uuid);
+            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === card.dataset.uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
+            holder.insertAdjacentHTML('beforeend', `<p class="native-quality-manual-last">手测：${manual ? escape(kinds[manual.result?.kind] || taskStates[manual.job.status] || '未知') + ' · ' + escape(when(manual.at || manual.job.startedAt)) : '暂无记录'} <button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button></p>`);
+            if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(element => { element.disabled = true; });
             card.querySelector('.usage-instance-content')?.prepend(holder);
-            const badge = document.createElement('span'); badge.className = 'native-quality-badge';
-            badge.textContent = `质量：${states[latest?.history?.state] || '未知'}`;
-            card.querySelector('.collapsed-summary-name-row')?.append(badge);
+            const badge = document.createElement('button'); badge.type = 'button'; badge.className = `native-quality-badge quality-${state.tone}`;
+            badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `自动检测：${state.label}`; badge.setAttribute('aria-label', `自动检测：${state.label}，查看详情`); badge.dataset.qualityAction = 'account';
+            const metadata = card.querySelector('.codex-compact-metadata');
+            if (metadata) metadata.insertBefore(badge, metadata.querySelector('.collapsed-subscription-until'));
+            else card.querySelector('.collapsed-summary-name-row')?.append(badge);
+            card.querySelectorAll('[data-quality-action="single"]').forEach(button => { button.disabled = value.enabled !== true || value.running || value.available === false || busy || uncertain || Boolean(taskId && !task); });
         }
+        container.querySelectorAll('[data-quality-action="batch"]').forEach(button => { button.disabled = value.enabled !== true || value.running || value.available === false || busy || uncertain || Boolean(taskId && !task); });
+        if (dialog.open && mode === 'progress') showProgress();
     };
-    const unknown = message => draw({ enabled: false, running: false, available: false, identities: [], retention: [] }, message);
+    const stopPolling = () => { clearTimeout(timer); timer = null; };
+    const readTask = async id => {
+        if (!taskIdPattern.test(id || '')) throw new Error('QUALITY_TASK_UNKNOWN');
+        const job = await request(`/manual/${id}`);
+        if (job?.id !== id || job.source !== 'manual' || !Object.hasOwn(taskStates, job.status) || !Array.isArray(job.accounts)
+            || !Number.isSafeInteger(job.maxRequests) || job.maxRequests !== job.accounts.length * 3
+            || job.accounts.some(row => !row || typeof row.uuid !== 'string' || typeof row.generation !== 'string' || typeof row.segment !== 'string')) throw new Error('QUALITY_TASK_UNKNOWN');
+        return job;
+    };
+    const schedulePoll = () => {
+        stopPolling();
+        if (live() && task?.status === 'running') timer = setTimeout(() => { void refresh(); }, 1800);
+    };
     const refresh = async () => {
-        if (busy) return;
+        if (busy || !live()) return;
+        stopPolling();
         const current = ++sequence;
         uncertain = true;
-        unknown('正在回读质量状态…');
+        draw(snapshot || { enabled: false, running: false, available: false, identities: [], retention: [] }, '正在更新检测状态…');
         try {
             const value = await read();
             if (!live() || current !== sequence) return;
-            uncertain = false; draw(value);
+            if (value.manualActive && (!taskId || task && task.status !== 'running')) { taskId = value.manualActive; task = null; cancelSent = false; }
+            if (taskId) { const job = await readTask(taskId); if (!live() || current !== sequence) return; task = job; rememberTask(taskId); }
+            uncertain = false; draw(value); schedulePoll();
         } catch {
-            if (live() && current === sequence) unknown('质量指纹：未知（状态暂不可读取）。请回读状态后再操作。');
+            if (live() && current === sequence) draw({ ...(snapshot || {}), enabled: false, running: false, available: false, identities: [], retention: [] }, taskId ? '任务状态未知，请刷新查看。不会重复提交检测。' : '检测服务暂不可用，请刷新后重试。');
+        }
+    };
+    const selectionCount = () => [...dialog.querySelectorAll('input[name="quality-account"]:checked:not(:disabled)')].map(input => input.value);
+    const updateEstimate = () => {
+        const count = selectionCount().length;
+        const estimate = dialog.querySelector('[data-quality-estimate]');
+        if (estimate) estimate.textContent = `已选 ${count} 个 · 最多 ${count * 3} 次请求`;
+        const confirm = dialog.querySelector('[data-quality-action="confirm"]');
+        if (confirm) confirm.disabled = !count || busy || !preview || Date.now() >= preview.expiresAt;
+    };
+    const choose = async uuid => {
+        if (busy || uncertain || snapshot?.enabled !== true || snapshot.running) return;
+        if (task?.status === 'running' || taskId && !task) { showProgress(); return; }
+        busy = true; stopPolling(); draw(snapshot, '正在核对可检测账号…');
+        try {
+            const value = await request('/manual/preview', {});
+            if (!live()) return;
+            if (!taskIdPattern.test(value?.taskId || '') || !Number.isFinite(value.expiresAt) || !Array.isArray(value.eligible) || !Array.isArray(value.skipped)
+                || value.eligible.some(row => typeof row.uuid !== 'string' || !row.uuid) || new Set(value.eligible.map(row => row.uuid)).size !== value.eligible.length) throw new Error('QUALITY_PREVIEW_UNKNOWN');
+            preview = value; busy = false; draw(snapshot);
+            put('选择检测账号', qualityManualPreviewHtml(value, accounts(), uuid), 'preview'); updateEstimate();
+        } catch { if (live()) { busy = false; draw(snapshot, '暂时无法获取可检测账号，请刷新后重试。'); } }
+    };
+    const confirm = async () => {
+        if (!live() || mode !== 'preview' || busy || uncertain || !preview) return;
+        const uuids = selectionCount(), allowed = new Set(preview.eligible.map(row => row.uuid));
+        if (!uuids.length || uuids.some(uuid => !allowed.has(uuid)) || Date.now() >= preview.expiresAt) { updateEstimate(); return; }
+        const id = preview.taskId; preview = null; taskId = id; task = null; cancelSent = false; rememberTask(id);
+        busy = true; uncertain = true; showProgress(); draw(snapshot, '正在创建手测任务…');
+        let rejected = false;
+        // The task ID is saved before this single POST; an ambiguous result only causes GETs.
+        try { await request('/trigger', { taskId: id, uuids, confirmed: true }); } catch (error) { rejected = error.rejected === true; }
+        if (!live()) return;
+        try {
+            task = await readTask(id);
+            if (!live()) return;
+            const value = await read();
+            if (!live()) return;
+            busy = false; uncertain = false; draw(value); schedulePoll();
+        } catch {
+            if (!live()) return;
+            busy = false;
+            if (rejected) { taskId = null; rememberTask(null); uncertain = false; dialog.close(); await refresh(); draw(snapshot, '本次检测未创建，请重新核对范围后确认。'); }
+            else { uncertain = true; draw(snapshot, '任务状态未知，请刷新查看。不会重复提交检测。'); }
         }
     };
     const mutate = async (action, payload) => {
         if (!live() || busy || uncertain || snapshot?.available === false) return;
-        busy = true;
-        const current = ++sequence;
-        draw(snapshot, '操作中；完成后回读状态…');
-        let result, failed = false;
-        try { result = await request(`/${action}`, payload); } catch { failed = true; }
-        // Exactly one POST. Even an ambiguous POST is followed by a read, never a retry.
+        busy = true; stopPolling(); const current = ++sequence; draw(snapshot, '正在保存，请稍候…');
+        let failed = false; try { await request(`/${action}`, payload); } catch { failed = true; }
         try {
-            const value = await read();
-            if (!live() || current !== sequence) return;
+            const value = await read(); if (!live() || current !== sequence) return;
             busy = false; uncertain = failed;
-            const message = failed ? '操作未确认，已回读状态；不会自动重发。请先回读再操作。'
-                : action === 'pause' ? value.enabled === false ? '已暂停（已回读）' : '暂停未确认，请回读状态'
-                : action === 'annotation' ? '标签已回读，请核对当前注记' : `${outcomes[result?.outcome] || '手动巡检已回读，请核对状态'}`;
             if (action === 'pause' && value.enabled !== false) uncertain = true;
-            if (action === 'trigger' && !Object.hasOwn(outcomes, result?.outcome || '')) uncertain = true;
-            if (action === 'annotation' && !value.identities.some(i => i === currentQualityIdentity(value, payload.uuid) && i.generation === payload.generation && i.segment === payload.segment
-                && (i.history?.annotation?.label || '') === payload.label && i.history?.annotation?.cohort === payload.cohort
-                && Boolean(i.history?.annotation?.priorFluctuation) === payload.priorFluctuation)) uncertain = true;
-            draw(value, uncertain && !failed ? '操作未确认，已回读；请核对状态后再操作。' : message);
-        } catch {
-            if (live() && current === sequence) { busy = false; uncertain = true; unknown('操作状态未知；不会自动重发。请回读状态后再判断。'); }
-        }
+            if (action === 'annotation' && !value.identities.some(item => item === currentQualityIdentity(value, payload.uuid) && item.generation === payload.generation && item.segment === payload.segment
+                && (item.history?.annotation?.label || '') === payload.label && item.history?.annotation?.cohort === payload.cohort && Boolean(item.history?.annotation?.priorFluctuation) === payload.priorFluctuation)) uncertain = true;
+            draw(value, uncertain ? '操作结果未确认，请刷新查看。不会重复提交。' : action === 'pause' ? '已暂停' : '标签已保存');
+            if (action === 'pause') dialog.close(); schedulePoll();
+        } catch { if (live() && current === sequence) { busy = false; uncertain = true; draw({ ...snapshot, available: false, identities: [] }, '操作结果未知，请刷新查看。不会重复提交。'); } }
     };
+    const cancel = async () => {
+        if (busy || cancelSent || task?.status !== 'running' || !taskId) return;
+        cancelSent = true; busy = true; stopPolling(); showProgress();
+        try { await request(`/manual/${taskId}/cancel`, {}); } catch { /* Read the durable job; do not repeat cancellation. */ }
+        if (!live()) return;
+        busy = false; await refresh();
+    };
+    const manualRecords = () => put('手测记录', (snapshot?.manualJobs || []).map(job => `<details class="native-quality-details"><summary>${escape(when(job.startedAt))} · 手测 · ${escape(taskStates[job.status] || '未知')}</summary>${progressHtml(job).replace(/<footer[\s\S]*?<\/footer>/, '')}</details>`).join('') || '<p>暂无手测记录</p>', 'manual-records');
     const click = event => {
         const button = event.target.closest('[data-quality-action]');
-        if (!button || !section.contains(button) || button.disabled || !live()) return;
+        if (!button || !container.contains(button) || button.disabled || !live()) return;
+        event.stopPropagation();
         const action = button.dataset.qualityAction;
+        if (action === 'close') { dialog.close(); return; }
         if (action === 'refresh') { void refresh(); return; }
-        if (['pause', 'trigger'].includes(action)) void mutate(action, {});
+        if (['trigger', 'batch', 'single'].includes(action)) { void choose(action === 'single' ? button.closest('.codex-usage-card')?.dataset.uuid : undefined); return; }
+        if (action === 'confirm') { void confirm(); return; }
+        if (action === 'cancel') { void cancel(); return; }
+        if (action === 'select-all' || action === 'select-none') { dialog.querySelectorAll('input[name="quality-account"]:not(:disabled)').forEach(input => { input.checked = action === 'select-all'; }); updateEstimate(); return; }
+        if (action === 'pause') { void mutate('pause', {}); return; }
+        if (action === 'account') { const card = button.closest('.codex-usage-card'); card?.classList.remove('collapsed'); const details = card?.querySelector('.native-quality-details'); if (details) details.open = true; return; }
+        if (action === 'progress') { showProgress(); return; }
+        if (action === 'manual-records') { manualRecords(); return; }
+        if (action === 'records') {
+            const skipped = snapshot?.discovery?.skipped || [], names = new Map(accounts().map(row => [row.uuid, row.name])), groups = new Map();
+            for (const row of skipped) { const label = names.get(row.uuid) ? `${names.get(row.uuid)} · ${skipReasons[row.reason] || '原因未提供'}` : skipReasons[row.reason] || '原因未提供'; groups.set(label, (groups.get(label) || 0) + 1); }
+            const summary = skipped.length ? `<details class="native-quality-details"><summary>最近自动检测跳过（${skipped.length}）</summary>${[...groups].map(([label, count]) => `<p>${escape(label)}${count > 1 ? `：${count} 个` : ''}</p>`).join('')}</details>` : '';
+            put('检测记录', '<p>自动检测与手测单独记录。</p><button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button>' + (taskId ? '<button type="button" class="native-quality-link" data-quality-action="progress">查看本次任务 ›</button>' : '') + summary + ((snapshot?.identities || []).map(item => `<h3>${escape(nameFor(item.uuids?.[0]))} · 自动</h3>${qualityCardHtml(item, { editable: false })}`).join('') || '<p>暂无自动记录</p>'), 'records'); return;
+        }
+        if (action === 'trend') { put('正常保持率', qualityReportHtml(snapshot || {}), 'trend'); return; }
+        if (action === 'settings') put('检测设置', `<p class="native-quality-notice">自动检测每 3 小时一次。暂停后不再发新题。</p><button type="button" class="btn" data-quality-action="refresh">刷新状态</button><button type="button" class="btn" data-quality-action="pause"${snapshot?.enabled === true && !busy && !uncertain ? '' : ' disabled'}>暂停自动检测</button><details class="native-quality-details"><summary>统计说明</summary><p>统计估计，非模型真值。连续两轮自动匹配后建立正常基线，缺测记为未知；手测不改变自动历史。</p></details>`, 'settings');
     };
     const submit = event => {
         const form = event.target;
         if (!form.matches('.native-quality-annotation') || !container.contains(form) || !live()) return;
         event.preventDefault();
         if (busy || uncertain) return;
-        void mutate('annotation', { uuid: form.dataset.qualityUuid, generation: form.dataset.qualitySubject, segment: form.dataset.qualitySegment, label: form.elements.label.value,
-            cohort: form.elements.cohort.value, priorFluctuation: form.elements.priorFluctuation.checked });
+        void mutate('annotation', { uuid: form.dataset.qualityUuid, generation: form.dataset.qualitySubject, segment: form.dataset.qualitySegment, label: form.elements.label.value, cohort: form.elements.cohort.value, priorFluctuation: form.elements.priorFluctuation.checked });
     };
-    controller = { section, refresh, dispose: () => { ++sequence; container.removeEventListener('click', click); container.removeEventListener('submit', submit); } };
+    controller = { section, refresh, dispose: () => { ++sequence; stopPolling(); dialog.close(); container.removeEventListener('click', click); container.removeEventListener('submit', submit); dialog.removeEventListener('change', updateEstimate); } };
     controllers.set(container, controller);
-    container.addEventListener('click', click); container.addEventListener('submit', submit);
+    container.addEventListener('click', click); container.addEventListener('submit', submit); dialog.addEventListener('change', updateEstimate);
     return refresh();
 }

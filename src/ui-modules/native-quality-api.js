@@ -1,4 +1,5 @@
 import { getNativeQualityMonitor } from '../services/native-quality-monitor.js';
+import { manualRecord } from '../services/native-quality-manual.js';
 
 async function body(req) {
     let bytes = 0, chunks = [];
@@ -22,7 +23,20 @@ export async function handleNativeQualityApi(method, pathname, req, res, manager
     if (!monitor) return reply(503, { error: 'MONITOR_NOT_CONFIGURED' });
     try {
         if (method === 'POST' && pathname === '/api/native-quality/pause') return reply(200, await monitor.pause());
-        if (method === 'POST' && pathname === '/api/native-quality/trigger') return reply(200, await monitor.tick({ manual: true }));
+        if (method === 'POST' && pathname === '/api/native-quality/manual/preview') {
+            return reply(200, await monitor.manual.preview());
+        }
+        if (method === 'POST' && pathname === '/api/native-quality/trigger') {
+            const input = await body(req);
+            if (!monitor.enabled() && !input?.taskId) return reply(200, { outcome: 'disabled' });
+            return reply(202, monitor.manual.start(input));
+        }
+        const task = pathname.match(/^\/api\/native-quality\/manual\/([a-f0-9-]{36})(\/cancel)?$/);
+        if (task && method === 'GET' && !task[2]) {
+            const job = manualRecord(monitor.store, task[1]);
+            return job ? reply(200, job) : reply(404, { error: 'UNKNOWN_TASK' });
+        }
+        if (task && method === 'POST' && task[2]) return reply(202, monitor.manual.cancel(task[1]));
         if (method === 'POST' && pathname === '/api/native-quality/annotation') {
             const value = await body(req);
             if (!(manager?.providerStatus?.['openai-codex-oauth'] || []).some(p => p.config.uuid === value.uuid)) return reply(400, { error: 'UNKNOWN_PROVIDER' });
@@ -42,5 +56,11 @@ export async function handleNativeQualityApi(method, pathname, req, res, manager
             return reply(200, { maxParallel: monitor.store.get('maxParallel') });
         }
         return reply(404, { error: 'NOT_FOUND' });
-    } catch { return reply(400, { error: 'QUALITY_ACTION_REJECTED' }); }
+    } catch (error) {
+        if (['DISABLED', 'BUSY', 'SCOPE_CHANGED', 'PREVIEW_EXPIRED', 'COORDINATION_UNAVAILABLE', 'OWNER_LOST'].includes(error?.code))
+            return reply(409, { error: error.code });
+        if (error?.code === 'UNKNOWN_TASK') return reply(404, { error: error.code });
+        if (error?.code === 'CONFIRMATION_REQUIRED') return reply(400, { error: error.code });
+        return reply(400, { error: 'QUALITY_ACTION_REJECTED' });
+    }
 }

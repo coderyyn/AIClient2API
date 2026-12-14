@@ -10,7 +10,7 @@ const LIMIT = 2 * 1024 * 1024;
 // The business TLS switch does not control this private, per-challenge pipe.
 // The child receives no process credentials, arbitrary command or proxy env.
 // Keep stdin open: an orphan observes EOF and cancels its outbound connection.
-export function qualityPipeOnce({ headers, body, signal, beforeSend, binary = qualityExecutable, timeoutMs = 90000 }) {
+export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch, binary = qualityExecutable, timeoutMs = 90000 }) {
     signal?.throwIfAborted();
     const data = Buffer.from(JSON.stringify({ headers, body }) + '\n');
     if (data.length > 256 * 1024) throw qualityError('INVALID_REQUEST');
@@ -40,6 +40,7 @@ export function qualityPipeOnce({ headers, body, signal, beforeSend, binary = qu
                 await beforeSend();
                 if (signal?.aborted) return cancel();
                 if (failure || !child.stdin.writable || child.exitCode !== null) return stop('QUALITY_PROCESS_UNAVAILABLE');
+                onDispatch?.();
                 sent = true;
                 child.stdin.write(data);
             } catch (error) {

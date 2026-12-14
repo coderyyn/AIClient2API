@@ -88,10 +88,10 @@ export class NativeQualityStore {
         }).immediate();
     }
     claimResult(identity, slot, challenge, status) {
-        if (!['complete', 'invalid', 'capacity', 'error', 'cancelled', 'missing'].includes(status)) throw qualityError('INVALID_STATUS');
+        if (!['dispatching', 'dispatch_failed', 'complete', 'invalid', 'capacity', 'error', 'cancelled', 'missing'].includes(status)) throw qualityError('INVALID_STATUS');
         this.db.prepare('UPDATE claims SET status=? WHERE identity=? AND slot=? AND challenge=?').run(status, identity, slot, challenge);
     }
-    observation(identity, slot, at, result) {
+    safeResult(result) {
         const allowed = ['matched', 'mismatch', 'low_confidence', 'invalid', 'capacity', 'error', 'missing', 'cancelled', 'identity_conflict'];
         if (!allowed.includes(result.kind)) throw qualityError('INVALID_RESULT');
         // Whitelist at the durable boundary: no response text, credentials, errors or addresses.
@@ -102,11 +102,19 @@ export class NativeQualityStore {
             'INVALID_REQUEST', 'TIMEOUT', 'TRANSPORT_REJECTED', 'TRANSPORT_ERROR',
             'RESPONSE_TOO_LARGE', 'INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT',
             'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'COORDINATION_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_UNAVAILABLE',
-            'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(result.reason)) safe.reason = result.reason;
+            'PROVIDER_RPM_LIMIT_EXCEEDED', 'AUTH_REQUIRED', 'QUOTA_UNKNOWN', 'QUOTA_EXHAUSTED', 'QUOTA_STALE',
+            'UNHEALTHY', 'SOL_DISABLED', 'DISABLED', 'IDENTITY_CONFLICT', 'INVALID_TARGET', 'COOLDOWN'].includes(result.reason)) safe.reason = result.reason;
+        if (['not_sent','dispatch_failed','invalid','complete','unknown'].includes(result.stage)) safe.stage = result.stage;
+        for (const key of ['dispatched','completed']) {
+            if (Number.isInteger(result[key]) && result[key] >= 0 && result[key] <= 3) safe[key] = result[key];
+        }
         if (typeof result.prediction === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(result.prediction)) safe.prediction = result.prediction;
         for (const key of ['probability', 'margin']) if (Number.isFinite(result[key])) safe[key] = result[key];
         for (const key of ['observedOutputTokens', 'maxObservedOutputTokens']) if (Number.isSafeInteger(result[key]) && result[key] >= 0) safe[key] = result[key];
-        this.db.prepare('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)').run(identity, slot, at, encode(safe));
+        return safe;
+    }
+    observation(identity, slot, at, result) {
+        this.db.prepare('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)').run(identity, slot, at, encode(this.safeResult(result)));
     }
     finishWindow(slot, token) { this.db.prepare("UPDATE windows SET status='finished' WHERE slot=? AND owner=?").run(slot, token); }
     recordBusiness(events, { id, at, stamp } = {}) {
@@ -239,7 +247,7 @@ export class NativeQualityStore {
             identities, retention: qualityRetention(identities, now), businessCoverage: {
                 known: identities.length > 0 && identities.every(i => i.exposure.coverage === 'known'),
                 reason: 'PER_SOURCE_SEQUENCE_AND_QUIESCENT_WATERMARK_REQUIRED', at: this.get('fleetWatermarks')?.at || null },
-            reservedUnknown: this.db.prepare("SELECT COUNT(*) count FROM claims WHERE status='reserved_unknown'").get().count };
+            reservedUnknown: this.db.prepare("SELECT COUNT(*) count FROM claims WHERE status IN ('reserved_unknown','dispatching')").get().count };
     }
     close() { this.db.close(); }
 }

@@ -8,9 +8,8 @@ import { CodexApiService } from '../providers/openai/codex-core.js';
 import { createCodexEgressPolicy } from '../providers/openai/codex-egress-policy.js';
 import { assertVerifiedCodexProxy, proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { getTLSSidecar } from '../utils/tls-sidecar.js';
-import { getCachedCodexUsageInstance, getCodexPlanStatusForProvider, readFreshUsageCacheSync } from '../utils/codex-plan.js';
+import { getCachedCodexUsageInstance, readFreshUsageCacheSync } from '../utils/codex-plan.js';
 import { getCodexTokenQuotaStatus } from '../providers/provider-pool-manager.js';
-import { extractPersistedCodexSubscriptionWindow } from '../utils/codex-utils.js';
 import { isTLSSidecarEnabledForProvider } from '../utils/proxy-utils.js';
 import { qualityHash, qualityGeneration, qualitySegment, strictQualityNumbers, qualityError, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY } from './native-quality-policy.js';
 
@@ -24,42 +23,101 @@ function qualityConfig(manager, config) {
         .filter(key => manager.globalConfig?.[key] !== undefined).map(key => [key, manager.globalConfig[key]]));
     return { ...globals, ...config };
 }
-export function qualityProviderAllowed(config, now = Date.now()) {
-    if (!config?.uuid || config.isDisabled || config.isArchived || config.needsRefresh || config.isHealthy === false
-        || config.codexQuotaHealth?.general?.isHealthy === false || config.codexRateLimitCooldown?.isCoolingDown === true
-        || config.codexRateLimitCooldown?.general?.isCoolingDown === true
-        || config.openaiQuotaRecovery && config.openaiQuotaRecovery.phase !== 'normal'
-        || config.scheduledRecoveryTime && Date.parse(config.scheduledRecoveryTime) > now) return false;
-    // Luna-only remapping is ignored only by this isolated request. Explicit Sol
-    // denial is still absolute; no shared adapter/config is ever modified.
-    if (config.notSupportedModels?.includes(QUALITY_MODEL)) return false;
-    if (Array.isArray(config.supportedModels) && config.supportedModels.length
-        && !config.supportedModels.includes(QUALITY_MODEL)) return false;
-    return !config.CODEX_BASE_URL || config.CODEX_BASE_URL.replace(/\/$/, '') === TARGET.replace(/\/responses$/, '');
+// Subscription dates and plan names can lag an already renewed credential.
+// They are display hints, never authentication or quota evidence.
+function authDenied(row, now = Date.now()) {
+    if (!row) return false;
+    if (row.needsRefresh) return true;
+    const message = String(row.lastErrorMessage || row.lastRefreshError || row.error || '');
+    const denied = [401, 403].includes(Number(row.httpStatus ?? row.statusCode ?? row.lastErrorStatus))
+        || /\b(?:401|403|unauthorized|invalid_grant|token_revoked|refresh_token_reused)\b/i.test(message);
+    const success = Date.parse(row.lastSuccessTime), failure = Date.parse(row.lastErrorTime);
+    return denied && !(Number.isFinite(success) && success <= now && success > failure);
 }
 
-// Historical quota can remain visible after a failed refresh or downgrade.
-// The monitoring path never turns that display fallback into send permission.
-export function qualityUsageAllowed(config, usage, account, now = Date.now()) {
+function providerReason(config, now = Date.now()) {
+    if (!config?.uuid || config.isDisabled || config.isArchived) return 'DISABLED';
+    if (authDenied(config, now)) return 'AUTH_REQUIRED';
+    if (config.codexQuotaHealth?.general?.isHealthy === false) return 'QUOTA_EXHAUSTED';
+    if (config.codexRateLimitCooldown?.isCoolingDown === true || config.codexRateLimitCooldown?.general?.isCoolingDown === true
+        || config.openaiQuotaRecovery && config.openaiQuotaRecovery.phase !== 'normal'
+        || config.scheduledRecoveryTime && Date.parse(config.scheduledRecoveryTime) > now) return 'COOLDOWN';
+    if (config.isHealthy === false) return 'UNHEALTHY';
+    if (config.notSupportedModels?.includes(QUALITY_MODEL)
+        || Array.isArray(config.supportedModels) && config.supportedModels.length && !config.supportedModels.includes(QUALITY_MODEL)) return 'SOL_DISABLED';
+    if (config.CODEX_BASE_URL && config.CODEX_BASE_URL.replace(/\/$/, '') !== TARGET.replace(/\/responses$/, '')) return 'INVALID_TARGET';
+    return null;
+}
+
+export function qualityProviderAllowed(config, now = Date.now()) {
+    return !providerReason(config, now);
+}
+
+function usageReason(config, usage, account, now) {
     const provider = usage?.providers?.[TYPE];
     const entry = getCachedCodexUsageInstance(TYPE, config.uuid, usage);
-    if (!entry?.usage || !Number.isFinite(Date.parse(usage.timestamp)) || Date.parse(usage.timestamp) > now + 1000
-        || now - Date.parse(usage.timestamp) > 3600000) return false;
-    // A refresh of any other UUID can advance the root timestamp.
+    if (!entry?.usage) return 'QUOTA_UNKNOWN';
     const recorded = Object.hasOwn(entry, 'usageObservedAt') ? entry.usageObservedAt : entry.lastSuccessfulUsageAt;
-    const observedAt = Date.parse(recorded);
-    if (!Number.isFinite(observedAt) || observedAt > now || now - observedAt > 3600000) return false;
-    const rows = [provider, entry, entry.usage, entry.usage.summary, config];
-    for (const row of rows) {
-        if (!row) continue;
-        if (row.staleUsage || row.subscriptionExpired || row.success === false || row.error || row.lastRefreshError
-            || row.isHealthy === false || row.isDisabled || row.needsRefresh || row.isArchived
-            || /^(expired|inactive|downgraded|cancelled|canceled)$/i.test(row.subscriptionStatus || '')) return false;
-        if (row.subscription_active_until && !(Date.parse(row.subscription_active_until) > now)) return false;
-        if (account && row.codexAccountId && row.codexAccountId !== account) return false;
-        if (config.codexAccountKey && row.codexAccountKey && config.codexAccountKey !== row.codexAccountKey) return false;
+    for (const value of [usage.timestamp, recorded]) {
+        const at = Date.parse(value);
+        if (!Number.isFinite(at) || at > now || now - at > 3600000) return 'QUOTA_STALE';
     }
-    return true;
+    for (const row of [provider, entry, entry.usage, entry.usage.summary, config]) {
+        if (!row) continue;
+        if (authDenied(row, now)) return 'AUTH_REQUIRED';
+        if (row.stale || row.staleUsage || row.success === false || row.error || row.lastRefreshError) return 'QUOTA_STALE';
+        if (row.isHealthy === false || row.isDisabled || row.needsRefresh || row.isArchived) return 'UNHEALTHY';
+        if (account && row.codexAccountId && row.codexAccountId !== account) return 'IDENTITY_DRIFT';
+        if (config.codexAccountKey && row.codexAccountKey && config.codexAccountKey !== row.codexAccountKey) return 'IDENTITY_DRIFT';
+    }
+    return null;
+}
+
+export function qualityUsageAllowed(config, usage, account, now = Date.now()) {
+    return !usageReason(config, usage, account, now);
+}
+
+// Require actual numerical evidence, even when a formatted usage summary
+// defaults a missing upstream percentage to zero. Never count reset credits.
+export function qualityEligibilityReason(manager, config, usage, account = config?.codexAccountId, now = Date.now()) {
+    const denied = providerReason(config, now);
+    if (denied) return denied;
+    if (config.isHealthy !== true || manager?.unprovenRuntimeProviders?.has(`${TYPE}/${config.uuid}`)) return 'UNHEALTHY';
+    const problem = usageReason(config, usage, account, now);
+    if (problem) return problem;
+    const entry = getCachedCodexUsageInstance(TYPE, config.uuid, usage);
+    const value = entry.usage;
+    const raw = value.raw?.rate_limit || value.raw?.rateLimit;
+    const additional = value.raw?.additional_rate_limits || value.raw?.additionalRateLimits || [];
+    const solLimits = (Array.isArray(additional) ? additional : []).filter(row =>
+        String(row?.limit_name || row?.limitName || row?.metered_feature || row?.meteredFeature || '').toLowerCase() === QUALITY_MODEL)
+        .map(row => row.rate_limit || row.rateLimit || row);
+    const limits = [raw, ...solLimits].filter(Boolean);
+    const windows = limits.flatMap(row => [row.primary_window ?? row.primaryWindow, row.secondary_window ?? row.secondaryWindow]).filter(Boolean);
+    const reached = row => row?.allowed === false || row?.limitReached === true || row?.limit_reached === true;
+    if (limits.some(reached) || windows.some(reached)) return 'QUOTA_EXHAUSTED';
+    const numeric = n => (typeof n === 'number' || typeof n === 'string' && n.trim() !== '') && Number.isFinite(Number(n)) && Number(n) >= 0;
+    for (const row of windows) {
+        const percent = row.used_percent ?? row.usedPercent ?? row.percent ?? row.used;
+        if (!numeric(percent)) return 'QUOTA_UNKNOWN';
+        if (Number(percent) >= 100) return 'QUOTA_EXHAUSTED';
+    }
+    const items = (Array.isArray(value.items) ? value.items : []).filter(i => i && (i.scope === 'general'
+        || ['primary_window','secondary_window'].includes(i.id) || (i.scope === 'model' && i.limitName === QUALITY_MODEL)));
+    for (const item of items) {
+        const percent = item.percent ?? item.usedPercent ?? item.used;
+        if (reached(item) || Number(percent) >= 100) return 'QUOTA_EXHAUSTED';
+        if (!numeric(percent)) return 'QUOTA_UNKNOWN';
+    }
+    // Configured business quota limits can be zero (disabled). Completeness of
+    // official evidence is still mandatory for this isolated diagnostic path.
+    const general = items.filter(item => item.scope !== 'model');
+    const hasWindow = (kind, id) => general.some(item => item.windowKind ? item.windowKind === kind : item.id === id)
+        || Boolean(raw?.[id] || raw?.[id === 'primary_window' ? 'primaryWindow' : 'secondaryWindow']);
+    if (!hasWindow('weekly', 'secondary_window') || !hasWindow('short', 'primary_window')
+        && value.summary?.quotaApplicability?.general?.short?.status !== 'not_applicable') return 'QUOTA_UNKNOWN';
+    const quota = getCodexTokenQuotaStatus(TYPE, { config }, usage);
+    return quota.exceeded ? 'QUOTA_EXHAUSTED' : quota.reason ? 'QUOTA_UNKNOWN' : null;
 }
 
 export function qualityLimits(config) {
@@ -71,13 +129,7 @@ export function qualityLimits(config) {
 }
 
 export function qualityRuntimeAllowed(manager, config, account) {
-    if (!qualityProviderAllowed(config) || config.isHealthy !== true
-        || manager.unprovenRuntimeProviders?.has(`${TYPE}/${config.uuid}`)) return false;
-    const usage = readFreshUsageCacheSync();
-    if (!qualityUsageAllowed(config, usage, account || config.codexAccountId)) return false;
-    const quota = getCodexTokenQuotaStatus(TYPE, { config }, usage);
-    return getCodexPlanStatusForProvider(TYPE, config.uuid, usage, config).allowed
-        && !quota.exceeded && !quota.reason;
+    return !qualityEligibilityReason(manager, config, readFreshUsageCacheSync(), account);
 }
 
 export async function readQualityIdentity(config, now = Date.now()) {
@@ -89,12 +141,10 @@ export async function readQualityIdentity(config, now = Date.now()) {
     const auth = jwt['https://api.openai.com/auth'];
     const account = credentials.account_id;
     const subject = jwt.sub;
-    const subscription = extractPersistedCodexSubscriptionWindow(credentials);
     if (!account || !subject || !auth?.chatgpt_account_id || auth.chatgpt_account_id !== account
         || !Number.isFinite(jwt.exp) || jwt.exp * 1000 < now + 120000
         || credentials.expired && !(Date.parse(credentials.expired) >= now + 120000)
-        || config.codexAccountId && config.codexAccountId !== account
-        || subscription.subscription_active_until && !(Date.parse(subscription.subscription_active_until) > now)) throw qualityError('IDENTITY_UNPROVEN');
+        || config.codexAccountId && config.codexAccountId !== account) throw qualityError('IDENTITY_UNPROVEN');
     qualityLimits(config);
     const accountHash = qualityHash(account), generation = qualityGeneration(account, credentials.access_token);
     if (!generation) throw qualityError('IDENTITY_UNPROVEN');
@@ -106,10 +156,11 @@ export async function readQualityIdentity(config, now = Date.now()) {
 }
 
 export async function discoverQualityIdentities(manager, readIdentity = readQualityIdentity) {
-    const byAccount = new Map(), byUuid = new Map(), failures = [];
+    const byAccount = new Map(), byUuid = new Map(), failures = [], skipped = new Map();
     for (const provider of manager?.providerStatus?.[TYPE] || []) {
         const config = qualityConfig(manager, provider.config);
-        if (!qualityRuntimeAllowed(manager, config)) continue;
+        const reason = qualityEligibilityReason(manager, config, readFreshUsageCacheSync());
+        if (reason) { if (config?.uuid) skipped.set(config.uuid, reason); continue; }
         try {
             const identity = await readIdentity(config);
             if (!qualityRuntimeAllowed(manager, config, identity.credentials?.account_id)) throw qualityError('ACCOUNT_UNAVAILABLE');
@@ -128,10 +179,17 @@ export async function discoverQualityIdentities(manager, readIdentity = readQual
                 previous.conflict = true;
                 failures.push({ uuid: config.uuid, kind: 'identity_conflict' });
             } else if (!previous.uuids.includes(config.uuid)) previous.uuids.push(config.uuid);
-        } catch { failures.push({ uuid: config.uuid, kind: 'missing' }); }
+        } catch (error) {
+            failures.push({ uuid: config.uuid, kind: 'missing' });
+            skipped.set(config.uuid, ['IDENTITY_UNPROVEN','CREDENTIAL_UNAVAILABLE'].includes(error?.code) ? 'AUTH_REQUIRED' : 'ACCOUNT_UNAVAILABLE');
+        }
     }
     const identities = [...byAccount.values()].filter(identity => !identity.conflict);
-    return { identities, failures, conflicts: [...byAccount.values()].filter(i => i.conflict).map(i => i.uuid) };
+    const conflicts = [...byAccount.values()].filter(i => i.conflict).map(i => i.uuid);
+    for (const row of failures) if (row.kind === 'identity_conflict') skipped.set(row.uuid, 'IDENTITY_CONFLICT');
+    for (const uuid of conflicts) skipped.set(uuid, 'IDENTITY_CONFLICT');
+    return { identities: identities.filter(i => !skipped.has(i.uuid)), failures, conflicts,
+        skipped: Array.from(skipped, ([uuid, reason]) => ({ uuid, reason })) };
 }
 
 // Only pure header preparation is reused. Do not construct/initialize a shared
@@ -190,7 +248,7 @@ export function parseQualityWire(wire) {
 
 // Node HTTP does no redirect/auth/body retries. One request, one new socket,
 // bounded bytes/time. Raw data and error bodies remain in this local scope only.
-export function qualityHttpOnce(url, { headers, body, signal, timeoutMs = 90000 }) {
+export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeoutMs = 90000 }) {
     const parsed = new URL(url);
     if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') throw qualityError('SIDECAR_REQUIRED');
     return new Promise((resolve, reject) => {
@@ -214,7 +272,11 @@ export function qualityHttpOnce(url, { headers, body, signal, timeoutMs = 90000 
         const timer = setTimeout(() => request.destroy(qualityError('TIMEOUT')), timeoutMs);
         request.on('close', () => clearTimeout(timer));
         request.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : 'TRANSPORT_ERROR')));
-        request.end(JSON.stringify(body));
+        try {
+            signal?.throwIfAborted();
+            onDispatch?.();
+            request.end(JSON.stringify(body));
+        } catch (error) { request.destroy(); reject(error); }
     });
 }
 
@@ -241,7 +303,7 @@ export class NativeQualityTransport {
         } else if (!this.sidecar.isReady()) throw qualityError('SIDECAR_REQUIRED');
         return { fresh, proxy, privatePipe };
     }
-    async execute(identity, challenge, signal, beforeSend) {
+    async execute(identity, challenge, signal, beforeSend, onDispatch) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const { proxy, privatePipe } = await this.verify(identity);
         const prepared = qualityRequest(identity, challenge, proxy);
@@ -250,8 +312,8 @@ export class NativeQualityTransport {
         signal?.throwIfAborted();
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const wire = privatePipe
-            ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary })
-            : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal });
+            ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary, onDispatch })
+            : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch });
         const parsed = parseQualityWire(wire);
         if (!strictQualityNumbers(parsed.text, challenge.expectedCount)) throw qualityError('INVALID_OUTPUT');
         return { ...parsed, challengeId: challenge.id, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH };

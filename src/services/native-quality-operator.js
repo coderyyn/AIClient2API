@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { qualityFormalTarget } from './native-quality-monitor.js';
 import { qualityWindow, QUALITY_WINDOW_MS, qualityError } from './native-quality-policy.js';
 
@@ -13,7 +14,7 @@ export function qualityOperator(store, action, { env = process.env, now = Date.n
         || !isAlive(binding.pid)) throw qualityError('RUNTIME_BINDING_MISMATCH');
     const unresolved = store.get('releaseUncertain', false) === true;
     const control = store.get('control', {});
-    const running = Boolean(store.db.prepare("SELECT 1 FROM windows WHERE status='running'").get());
+    const running = Boolean(store.get('manualActive') || store.db.prepare("SELECT 1 FROM windows WHERE status='running'").get());
     const owner = store.db.prepare('SELECT * FROM owner WHERE id=1').get();
     const ownerActive = !!owner && owner.untilMs > now;
     const enabled = ownerActive && !unresolved && binding.formalTarget === true
@@ -24,6 +25,7 @@ export function qualityOperator(store, action, { env = process.env, now = Date.n
         running, quiescent: ownerActive && !running && !unresolved, releaseUncertain: unresolved,
         error: unresolved ? 'LEASE_RELEASE_UNKNOWN' : null, ...store.summary(now) };
     if (action === 'pause') {
+        store.set('manualConfirmation', randomUUID());
         store.set('control', { enabled: false, nonce: binding.nonce, effectiveFrom: qualityWindow(now) + QUALITY_WINDOW_MS });
         return { enabled: false, cancellationPending: true };
     }
@@ -33,6 +35,7 @@ export function qualityOperator(store, action, { env = process.env, now = Date.n
     if (action !== 'enable' || binding.formalTarget !== true || !qualityFormalTarget(runtimeEnv) || target !== binding.hostname || target !== env.NATIVE_QUALITY_MONITOR_TARGET
         || release !== binding.release || release !== env.NATIVE_QUALITY_MONITOR_RELEASE || !legacyQuiesced) throw qualityError('FORMAL_ACTIVATION_DENIED');
     if (unresolved || !ownerActive || running) throw qualityError('QUIESCENCE_UNPROVEN');
+    store.set('manualConfirmation', randomUUID());
     const marker = { enabled: true, nonce: binding.nonce, effectiveFrom: qualityWindow(now) + QUALITY_WINDOW_MS };
     store.set('control', marker);
     return marker;

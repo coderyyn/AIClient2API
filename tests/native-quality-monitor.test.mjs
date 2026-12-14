@@ -136,7 +136,8 @@ test('C2 read-only synthetic OAuth identity, expiry and conflict rejection', asy
     const file = path.join(temporary, 'synthetic-credential.json');
     const token = jwt => `synthetic.${Buffer.from(JSON.stringify(jwt)).toString('base64url')}.synthetic`;
     const jwt = { sub: 'synthetic-subject', exp: Date.now() / 1000 + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-account' } };
-    const creds = { access_token: token(jwt), account_id: 'synthetic-account', expired: new Date(Date.now() + 3600000).toISOString() };
+    const creds = { access_token: token(jwt), account_id: 'synthetic-account', expired: new Date(Date.now() + 3600000).toISOString(),
+        subscription_active_until: '2001-01-01T00:00:00Z' };
     fs.writeFileSync(file, JSON.stringify(creds));
     const c = { uuid: 'synthetic-one', isHealthy: true, lastKnownCodexPlan: 'pro', CODEX_OAUTH_CREDS_FILE_PATH: file };
     const got = await readQualityIdentity(c);
@@ -471,18 +472,63 @@ test('pending startup is cancelled by shutdown and cannot acquire a released sto
     assert.equal(getNativeQualityMonitor(),null);
     assert.equal(seed.db.prepare('SELECT count(*) n FROM owner').get().n,0);
 });
-test('cached paid quota cannot authorize expired, downgraded, stale or unbound identities',async()=>{
+test('subscription dates do not block fresh observations, stale quota and identity drift still do',async()=>{
     const {qualityUsageAllowed} = await import('../src/services/native-quality-transport.js');
     const c={uuid:'sample',isHealthy:true};
     const cache=props=>({timestamp:new Date().toISOString(),providers:{'openai-codex-oauth':{instances:[{uuid:c.uuid,usageObservedAt:new Date().toISOString(),usage:{summary:{plan:'pro'}},...props}]}}});
     assert.equal(qualityUsageAllowed(c,cache({}),'one'),true);
-    for(const props of [{staleUsage:true},{subscriptionExpired:true},{subscriptionStatus:'expired'},{success:false},
-        {lastRefreshError:'subscription_downgrade'},{codexAccountId:'two'},{subscription_active_until:'2020-01-01T00:00:00Z'}]){
+    for(const props of [{subscriptionExpired:true},{subscriptionStatus:'expired'},{subscription_active_until:'2020-01-01T00:00:00Z'}]){
+        assert.equal(qualityUsageAllowed(c,cache(props),'one'),true);
+    }
+    for(const props of [{staleUsage:true},{success:false},{lastRefreshError:'subscription_downgrade'},{codexAccountId:'two'}]){
         assert.equal(qualityUsageAllowed(c,cache(props),'one'),false);
     }
     assert.equal(qualityUsageAllowed(c,null,'one'),false);
     const stale=cache({});stale.providers['openai-codex-oauth'].staleUsage=true;
     assert.equal(qualityUsageAllowed(c,stale,'one'),false);
+});
+test('Sol admission uses fresh account limits and login evidence, not product or Luna routing', async () => {
+    const { qualityEligibilityReason } = await import('../src/services/native-quality-transport.js');
+    const now = Date.now(), at = new Date(now).toISOString();
+    const config = { uuid: 'test', isHealthy: true, codexAllowNonLuna: false, codexAccountId: 'one' };
+    const items = [{ id:'primary_window', percent:10 }, { id:'secondary_window', percent:30 }];
+    const check = (cfg = {}, extra = {}, fields = {}) => qualityEligibilityReason({}, { ...config, ...cfg }, {
+        timestamp: at, providers: { 'openai-codex-oauth': { instances: [{
+            uuid: 'test', usageObservedAt: at, success: true, codexAccountId: 'one', subscription_active_until: '2019-03-10',
+            usage: { summary: { plan: 'new-tier' }, items, ...fields }, ...extra
+        }] } }
+    }, 'one', now);
+    assert.equal(check(), null);
+    assert.equal(check({}, {}, { summary:{plan:'free'} }), null);
+    assert.equal(check({}, {subscription_active_until:null}), null);
+    assert.equal(check({isArchived:true}), 'DISABLED');
+    assert.equal(check({isDisabled:true}), 'DISABLED');
+    assert.equal(check({needsRefresh:true}), 'AUTH_REQUIRED');
+    assert.equal(check({notSupportedModels:['gpt-6-sol']}), 'SOL_DISABLED');
+    assert.equal(check({lastErrorMessage:'HTTP 401 unauthorized'}), 'AUTH_REQUIRED');
+    assert.equal(check({lastErrorMessage:'HTTP 401 unauthorized',httpStatus:401,lastErrorTime:new Date(now-2000).toISOString(),lastSuccessTime:at}), null);
+    assert.equal(check({httpStatus:403,lastErrorTime:at,lastSuccessTime:new Date(now-2000).toISOString()}), 'AUTH_REQUIRED');
+    assert.equal(check({}, {httpStatus:403}), 'AUTH_REQUIRED');
+    assert.equal(check({}, {codexAccountId:'different'}), 'IDENTITY_DRIFT');
+    assert.equal(check({}, {usageObservedAt:new Date(now - 3600001).toISOString()}), 'QUOTA_STALE');
+    assert.equal(check({}, {staleUsage:true}), 'QUOTA_STALE');
+    assert.equal(check({}, {success:false}), 'QUOTA_STALE');
+    assert.equal(check({}, {lastRefreshError:'timeout'}), 'QUOTA_STALE');
+    assert.equal(check({}, {}, {items:[]}), 'QUOTA_UNKNOWN');
+    assert.equal(check({}, {}, {items:[items[1]]}), 'QUOTA_UNKNOWN');
+    assert.equal(check({codexGeneralMax5hPercent:0,codexGeneralMaxWeeklyPercent:0}, {}, {items:[items[1]]}), 'QUOTA_UNKNOWN');
+    assert.equal(check({}, {}, {items:items.map(row=>({...row,percent:0}))}),null);
+    assert.equal(check({}, {}, {items:[items[1]],summary:{quotaApplicability:{general:{short:{status:'not_applicable'}}}}}), null);
+    assert.equal(check({}, {}, {raw:{rate_limit:{allowed:false}}}), 'QUOTA_EXHAUSTED');
+    assert.equal(check({}, {}, {raw:{rate_limit:{primary_window:{},secondary_window:{used_percent:0}}}}), 'QUOTA_UNKNOWN');
+    assert.equal(check({}, {}, {raw:{additional_rate_limits:[{limit_name:'gpt-6-sol',rate_limit:{allowed:false,primary_window:{used_percent:0}}}]}}), 'QUOTA_EXHAUSTED');
+    assert.equal(check({codexGeneralMaxWeeklyPercent:30}), 'QUOTA_EXHAUSTED');
+    for (const i of [0,1]) {
+        for (const percent of [null, '', -1, 'na', 100]) {
+            const updated = items.map((row,j) => i===j ? {...row,percent} : row);
+            assert.equal(check({}, {}, {items:updated}), percent===100 ? 'QUOTA_EXHAUSTED' : 'QUOTA_UNKNOWN');
+        }
+    }
 });
 test('changed capacity after lease stops the physical send without refund or repeat',async()=>{
     const h=harness({accounts:1});h.advance();

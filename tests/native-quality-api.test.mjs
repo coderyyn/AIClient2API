@@ -56,6 +56,37 @@ test('private labels persist with stable UUID without changing account configura
     assert.equal((await request('POST', '/api/native-quality/annotation', true, { uuid: 'unknown', cohort: 'watch' })).status, 400);
     assert.equal((await request('POST', '/api/native-quality/pause')).data.enabled, false);
 });
+test('admin-only manual preview, explicit selection, progress and cancellation never authorize stale automatic buttons', async () => {
+    const base='/api/native-quality', route=base+'/manual/', uuid='synthetic-api';
+    const missing='10000000-0000-4000-8000-000000000000';
+    for(const [method, endpoint] of [['POST',route+'preview'],['GET',route+missing],['POST',route+missing+'/cancel']])
+        assert.equal((await request(method,endpoint,false)).status,401);
+    assert.equal((await request('POST',route+'preview')).status,409);
+    const old={enabled:monitor.enabled, discover:monitor.discover, fleetReady:monitor.fleetReady};
+    Object.assign(monitor, { enabled:()=>true, fleetReady:()=>true, discover:async()=>({
+        identities:[{uuid,generation:'old',segment:'s',credentials:{access_token:'private-fixture'}}],skipped:[] }) });
+    try {
+        assert.equal((await request('POST',base+'/trigger')).status,400);
+        const preview=await request('POST',route+'preview');
+        assert.equal(preview.status,200);
+        assert.equal(preview.data.maxRequests,3);
+        assert.doesNotMatch(JSON.stringify(preview.data),/private-fixture/);
+        const taskId=preview.data.taskId;
+        assert.equal((await request('POST',base+'/trigger',true,{taskId,uuids:[uuid]})).status,400);
+        monitor.discover=async()=>({identities:[],skipped:[{uuid,reason:'AUTH_REQUIRED'}]});
+        const confirmation={taskId,uuids:[uuid],confirmed:true};
+        const started=await request('POST',base+'/trigger',true,confirmation);
+        assert.equal(started.status,202);
+        await monitor.running;
+        const job=await request('GET',route+taskId);
+        assert.equal(job.data.accounts[0].result.reason,'AUTH_REQUIRED');
+        assert.equal(job.data.accounts[0].result.stage,'not_sent');
+        assert.equal((await request('POST',base+'/trigger',true,confirmation)).data.status,'finished');
+        assert.equal((await request('POST',route+taskId+'/cancel')).data.status,'finished');
+        assert.equal((await request('GET',route+missing)).status,404);
+        assert.equal((await request('POST',route+missing+'/cancel')).status,404);
+    } finally {Object.assign(monitor,old);}
+});
 test('independent natural usage source watermark crosses real runtime bridge without raw content', async () => {
     const pendingBefore = qualityBusinessSourceSnapshot().pending;
     const completion = beginQualityCompletion([{ providerType: 'openai-codex-oauth' }]);
