@@ -384,7 +384,83 @@ test('overlapping lease renewal failure stops following sends even after retry o
         const job = await ready(); m.manual.start(job); await m.running;
         assert.equal(counts.calls, 1); assert.equal(counts.released, 1);
         assert.equal(manualRecord(store, job.taskId).status, 'failed_unknown');
+        const row = manualRecord(store, job.taskId).accounts[0];
+        assert.equal(row.result.dispatched, 1); assert.equal(row.result.completed, fail ? 0 : 1);
+        assert.deepEqual(row.claims, [fail ? 'dispatch_failed' : 'complete', 'missing', 'missing']);
+        assert.equal(row.result.diagnostics[0].attempts, 1);
     }
+});
+
+test('followup automatic and manual damaged SSE structured denials send once without backoff', async t => {
+    for (const automatic of [false, true]) for (const code of ['usage_limit_reached', 'invalid_grant', 'account_disabled']) for (const shape of ['complete', 'bad-prefix', 'no-delimiter', 'post-terminal']) {
+        const { monitor:m, ready, counts, store, rows, advance } = harness(t, 1);
+        rows[0].credentials.account_id = 'synthetic-account';
+        m.waitForRetry = async () => assert.fail('denial cannot enter backoff');
+        const transport = new NativeQualityTransport({ sidecar: { getBaseUrl: () => 'http://127.0.0.1:9' }, send: async (_, { onDispatch }) => {
+            onDispatch(); counts.calls++;
+            const denial = `data: ${JSON.stringify({ type: 'response.failed', response: { error: { code, message: 'private-followup-denial' } } })}\n\n`;
+            const terminal = `data: ${JSON.stringify({ type: 'response.completed', response: { model: QUALITY_MODEL, status: 'completed', output: [] } })}\n\n`;
+            return shape === 'complete' ? denial : shape === 'bad-prefix' ? 'data: {broken}\n\n' + denial : shape === 'no-delimiter' ? denial.trimEnd() : terminal + denial.trimEnd();
+        } });
+        transport.verify = async () => ({ proxy: { url: 'http://127.0.0.1:9' }, privatePipe: false }); m.transport = transport;
+        let result;
+        if (automatic) { advance(W); await m.tick(); result = store.summary(m.now()).identities[0].records[0]; }
+        else { const job = await ready(); m.manual.start(job); await m.running; result = manualRecord(store, job.taskId).accounts[0].result; }
+        assert.equal(counts.calls, 1); assert.equal(counts.released, 1); assert.equal(result.dispatched, 1);
+        assert.equal(result.reason, 'TRANSPORT_REJECTED'); assert.equal(result.diagnostics[0].attempts, 1);
+        assert.deepEqual(result.diagnostics[0].retryReasons || [], []); assert.doesNotMatch(JSON.stringify(result), /private-followup-denial/);
+    }
+});
+
+test('followup automatic late failed renewal preserves first success or timeout and closes only later unsent claims', async t => {
+    for (const fail of [false, true]) {
+        const { monitor:m, counts, coord, store, advance, rows } = harness(t, 2);
+        store.set('maxParallel', 1);
+        let resolveRenewal, started, renewals = 0;
+        const pending = new Promise(resolve => { resolveRenewal = resolve; });
+        const entered = new Promise(resolve => { started = resolve; });
+        coord.renewNativeQuality = async () => { if (++renewals === 2) { started(); return pending; } return true; };
+        m.waitForRetry = async () => assert.fail('failed renewal cannot retry');
+        m.transport.execute = async (_id, _q, _signal, guard, dispatch) => {
+            await guard(); dispatch(); counts.calls++; await entered;
+            setImmediate(() => resolveRenewal(false));
+            if (fail) throw Object.assign(new Error('synthetic'), { code: 'TIMEOUT' });
+            return { outputTokens: 1 };
+        };
+        advance(W); assert.equal((await m.tick()).outcome, 'failed_unknown');
+        assert.equal(counts.calls, 1); assert.equal(counts.released, 1);
+        assert.deepEqual(store.db.prepare('SELECT status FROM claims ORDER BY challenge').all().map(row => row.status), [fail ? 'dispatch_failed' : 'complete', 'missing', 'missing']);
+        assert.equal(store.summary(m.now()).reservedUnknown, 0);
+        const result = JSON.parse(store.db.prepare('SELECT result FROM observations WHERE identity=?').get(rows[0].id).result);
+        assert.equal(result.dispatched, 1); assert.equal(result.completed, fail ? 0 : 1);
+        assert.equal(result.diagnostics[0].attempts, 1);
+        assert.equal(result.diagnostics[0].stage, fail ? 'dispatch_failed' : 'complete');
+        if (fail) assert.equal(result.diagnostics[0].reason, 'TIMEOUT');
+        assert.equal((await m.tick()).outcome, 'window_already_claimed'); assert.equal(counts.calls, 1);
+    }
+});
+
+test('followup account eligibility drift stops just that account while other accounts continue', async t => {
+    const { monitor:m, counts, coord, store, advance, rows } = harness(t, 2);
+    store.set('maxParallel', 1);
+    let resolveRenewal, started, renewals = 0, changed = false;
+    const pending = new Promise(resolve => { resolveRenewal = resolve; });
+    const entered = new Promise(resolve => { started = resolve; });
+    coord.renewNativeQuality = async () => { if (++renewals === 2) { started(); return pending; } return true; };
+    m.transport.verify = async id => {
+        if (id.id === rows[0].id && changed) throw Object.assign(new Error('synthetic'), { code: 'AUTH_REQUIRED' });
+        return { proxy: { url: 'http://127.0.0.1:9' } };
+    };
+    m.transport.execute = async (id, _q, _signal, guard, dispatch) => {
+        await guard(); dispatch(); counts.calls++;
+        if (id.id === rows[0].id) { await entered; setImmediate(() => { changed = true; resolveRenewal(true); }); }
+        return { outputTokens: 1 };
+    };
+    advance(W); assert.equal((await m.tick()).outcome, 'finished');
+    assert.equal(counts.calls, 4); assert.equal(counts.released, 4); assert.equal(store.summary(m.now()).reservedUnknown, 0);
+    const first = JSON.parse(store.db.prepare('SELECT result FROM observations WHERE identity=?').get(rows[0].id).result);
+    assert.equal(first.reason, 'AUTH_REQUIRED'); assert.equal(first.dispatched, 1); assert.equal(first.completed, 1);
+    assert.deepEqual(store.db.prepare('SELECT status FROM claims WHERE identity=? ORDER BY challenge').all(rows[0].id).map(row => row.status), ['complete', 'missing', 'missing']);
 });
 
 test('four independent accounts can progress while each account stays serial', async t => {

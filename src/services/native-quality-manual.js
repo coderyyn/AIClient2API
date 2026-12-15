@@ -157,6 +157,7 @@ export class ManualQuality {
                         save();
                         const progress = (i, state, attempt) => {
                             if (!Number.isInteger(i) || i < 0 || i >= row.claims.length) throw qualityError('INVALID_BUDGET');
+                            if (state === 'missing' && (row.attempts[i] !== 0 || row.claims[i] !== 'reserved_unknown')) return;
                             if (state === 'dispatching') {
                                 const eligible = row.attempts[i] === 0 ? row.claims[i] === 'reserved_unknown'
                                     : ['invalid', 'dispatch_failed'].includes(row.claims[i]);
@@ -166,7 +167,15 @@ export class ManualQuality {
                             row.claims[i] = state;
                             save();
                         };
-                        const result = await m.runIdentity(item, null, bank, signal, progress);
+                        let result;
+                        try { result = await m.runIdentity(item, null, bank, signal, progress); }
+                        catch (error) {
+                            if (error.qualityResult) {
+                                store.assertOwner(m.token, m.now());
+                                row.result = store.safeResult(error.qualityResult); row.status = 'unknown'; row.at = m.now(); save();
+                            }
+                            throw error;
+                        }
                         row.result = store.safeResult(result);
                         row.status = 'finished';
                         row.at = m.now();

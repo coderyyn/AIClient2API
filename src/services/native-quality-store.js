@@ -120,6 +120,19 @@ export class NativeQualityStore {
             if (changed.changes !== 1) throw qualityError('DUPLICATE_SEND');
         }).immediate();
     }
+    closeUnsentClaims(identity, slot, challenges, token, now) {
+        return this.db.transaction(() => {
+            this.assertOwner(token, now);
+            for (const challenge of challenges) {
+                const key = 'claim-attempt:' + qualityHash(encode([identity, slot, challenge]));
+                if (this.get(key, 0) !== 0) continue;
+                // Only these exact later questions, still reserved and never
+                // dispatched, are known missing. Unknown claims stay unknown.
+                this.db.prepare("UPDATE claims SET status='missing' WHERE identity=? AND slot=? AND challenge=? AND status='reserved_unknown'")
+                    .run(identity, slot, challenge);
+            }
+        }).immediate();
+    }
     safeResult(result) {
         const allowed = ['matched', 'mismatch', 'low_confidence', 'invalid', 'capacity', 'error', 'missing', 'cancelled', 'identity_conflict'];
         if (!allowed.includes(result.kind)) throw qualityError('INVALID_RESULT');

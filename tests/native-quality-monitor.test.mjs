@@ -68,6 +68,31 @@ test('automatic attempt ledger survives reopen and rejects skipped stale or exce
     assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', 4), /DUPLICATE_SEND/);
     assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', 5), /INVALID_BUDGET/);
 });
+
+test('followup structured denials take precedence over corrupt truncated and post-terminal SSE without blocking transient errors', () => {
+    for (const code of ['usage_limit_reached', 'subscription_sharing_usage_limit_exceeded', 'insufficient_quota', 'credit_balance_exhausted',
+        'invalid_grant', 'token_invalidated', 'token_revoked', 'refresh_token_reused', 'deactivated_workspace', 'account_deactivated', 'account_banned', 'account_disabled', 'organization_deactivated', 'verification_required']) {
+        const denial = wire({ type: 'response.failed', response: { error: { code, message: 'private-followup-denial' } } });
+        for (const input of [denial, 'data: {broken}\n\n' + denial, denial.trimEnd(), wire(complete()) + denial.trimEnd()]) {
+            assert.throws(() => parseQualityWire(input), failure => {
+                assert.equal(failure.code, 'TRANSPORT_REJECTED'); assert.doesNotMatch(JSON.stringify(failure), /private-followup-denial/); return true;
+            });
+        }
+    }
+    for (const code of ['server_is_overloaded', 'service_unavailable_error', 'server_error']) {
+        assert.throws(() => parseQualityWire(wire({ type: 'response.failed', response: { error: { code } } })), { code: 'INVALID_TERMINAL' });
+    }
+    assert.throws(() => parseQualityWire(wire({ type: 'response.failed', response: { error: { code: 'server_error', message: 'invalid_grant usage_limit_reached' } } })), { code: 'INVALID_TERMINAL' });
+});
+
+test('followup closing known unsent questions preserves dispatched unknown positions and owner gate', () => {
+    const db = store(); db.bindOwner('close-owner', slot); db.preclaim('close-id', slot, ['1', '2', '3'], 'close-owner', slot);
+    db.claimResult('close-id', slot, '2', 'dispatching', 1);
+    assert.throws(() => db.closeUnsentClaims('close-id', slot, ['1', '3'], 'other-owner', slot), /OWNER_LOST/);
+    db.closeUnsentClaims('close-id', slot, ['2', '3'], 'close-owner', slot);
+    assert.deepEqual(db.db.prepare('SELECT status FROM claims ORDER BY challenge').all().map(row => row.status), ['reserved_unknown', 'dispatching', 'missing']);
+    assert.throws(() => db.claimResult('close-id', slot, '2', 'dispatching', 1), /DUPLICATE_SEND/);
+});
 test.after(() => {
     for (const entry of stores) if (entry.db.open) entry.close();
     process.chdir(originalCwd);

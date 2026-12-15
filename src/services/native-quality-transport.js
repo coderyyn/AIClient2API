@@ -5,6 +5,7 @@ import { NATIVE_QUALITY_ENABLED } from '../runtime/application-capabilities.js';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { CodexApiService } from '../providers/openai/codex-core.js';
+import { applyStrictCodexError } from '../providers/openai/codex-retry-policy.js';
 import { createCodexEgressPolicy } from '../providers/openai/codex-egress-policy.js';
 import { assertVerifiedCodexProxy, proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { getTLSSidecar } from '../utils/tls-sidecar.js';
@@ -233,6 +234,27 @@ export function parseQualityWire(wire) {
         textEvents.push(value);
     };
     wire = typeof wire === 'string' ? wire.replace(/\r\n/g, '\n') : wire;
+    // Inspect every received parseable structured event before any format error
+    // wins. A denial remains terminal after a bad frame, a completed snapshot,
+    // or a truncated final delimiter. Never inspect free-form error messages.
+    const denied = value => {
+        if (!value || typeof value !== 'object') return false;
+        const code = typeof value.code === 'string' ? value.code.trim().toLowerCase() : '';
+        const type = typeof value.type === 'string' ? value.type.trim().toLowerCase() : '';
+        const statuses = [value.status, value.status_code, value.statusCode, value.http_status, value.httpStatus, value.code];
+        if (statuses.some(status => [401, 403, 429].includes(Number(status)))) return true;
+        if ([code, type].some(name => /^(?:authentication(?:_error)?|permission(?:_error|_denied)?|invalid_api_key|invalid_grant|token_invalidated|token_revoked|refresh_token_reused|deactivated_workspace|unauthorized|forbidden|rate_limit_exceeded|rate_limit_error|insufficient_quota|credit_balance_exhausted|quota_exceeded)$/.test(name))) return true;
+        // Reuse the native Codex categories with sanitized structured fields.
+        const category = applyStrictCodexError({ response: { data: { error: { code, type } } } });
+        return ['banned', 'verification_required', 'quota_exhausted', 'rate_limit', 'credential_invalid'].includes(category);
+    };
+    if (typeof wire === 'string') for (const frame of wire.split('\n\n')) {
+        const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+        let event;
+        try { event = JSON.parse(data); } catch { continue; }
+        if (event && typeof event === 'object' && !Array.isArray(event)
+            && [event, event.error, event.response, event.response?.error].some(denied)) throw qualityError('TRANSPORT_REJECTED');
+    }
     if (typeof wire !== 'string' || !wire.endsWith('\n\n')) throw qualityError('INCOMPLETE_WIRE');
     for (const frame of wire.replace(/\r\n/g, '\n').split('\n\n')) {
         if (!frame.trim()) continue;
@@ -246,14 +268,6 @@ export function parseQualityWire(wire) {
         try { event = JSON.parse(data); } catch { throw qualityError('INVALID_WIRE'); }
         if (!event || typeof event !== 'object' || Array.isArray(event)) throw qualityError('INVALID_WIRE');
         if (terminal) throw qualityError('POST_TERMINAL_EVENT');
-        // Explicit upstream denials can arrive inside an HTTP 200 SSE stream.
-        // Inspect finite codes/status only; never retain the upstream message.
-        const denied = value => value && typeof value === 'object' && (
-            [value.status, value.status_code, value.statusCode, value.http_status, value.httpStatus, value.code]
-                .some(status => [401, 403, 429].includes(Number(status)))
-            || [value.type, value.code].some(code => typeof code === 'string'
-                && /^(?:authentication(?:_error)?|permission(?:_error|_denied)?|invalid_api_key|unauthorized|forbidden|rate_limit_exceeded|insufficient_quota|quota_exceeded)$/.test(code.toLowerCase())));
-        if ([event, event.error, event.response, event.response?.error].some(denied)) throw qualityError('TRANSPORT_REJECTED');
         if (event.response?.model && event.response.model !== QUALITY_MODEL) throw qualityError('INVALID_TERMINAL');
         const eventName = typeof event.type === 'string' && event.type.startsWith('response.') ? event.type.slice(9).split('.', 1)[0] : '';
         if (isTool(eventName) || hasUnsupportedOutput(event.item) || hasUnsupportedOutput(event.part)) throw invalidOutput();

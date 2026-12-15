@@ -222,6 +222,15 @@ export class NativeQualityMonitor {
         const diagnostics = [];
         let dispatched = 0;
         let outcome = null;
+        let terminalFailure = null;
+        const accountFailures = new Set(['AUTH_REQUIRED', 'QUOTA_EXHAUSTED', 'QUOTA_UNKNOWN', 'QUOTA_STALE', 'ACCOUNT_UNAVAILABLE',
+            'IDENTITY_DRIFT', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'UNHEALTHY', 'SOL_DISABLED', 'DISABLED', 'COOLDOWN', 'PROVIDER_RPM_LIMIT_EXCEEDED']);
+        const closePending = index => {
+            this.store.assertOwner(this.token, this.now());
+            const pending = challenges.slice(index + 1);
+            if (manual) { for (const item of pending) claim(item, 'missing', 0); }
+            else this.store.closeUnsentClaims(identity.id, slot, pending.map(item => item.id), this.token, this.now());
+        };
         for (let index = 0; index < challenges.length;) {
             const challenge = challenges[index];
             const previous = diagnostics[index];
@@ -231,6 +240,8 @@ export class NativeQualityMonitor {
             let sent = false;
             let lease = null, renewTimer = null;
             let guardFailure = null;
+            let closeAfterRelease = false;
+            let retry = false, stop = false;
             const guards = new Set();
             const attemptController = new AbortController();
             const cancel = () => attemptController.abort();
@@ -250,12 +261,14 @@ export class NativeQualityMonitor {
                     groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal);
                 if (!lease?.leaseId) throw qualityError('CAPACITY_UNAVAILABLE');
                 const guard = async () => {
-                    if (guardFailure || attemptController.signal.aborted || signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
-                        || !this.store.renewOwner(this.token, this.now()) || !await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('CANCELLED');
+                    if (guardFailure || attemptController.signal.aborted || signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
+                    if (!this.fleetReady() || this.fleetBoot?.() !== qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
+                    if (!this.store.renewOwner(this.token, this.now())) throw qualityError('OWNER_LOST');
+                    if (!await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('COORDINATION_UNAVAILABLE');
                     const current = await this.transport.verify(identity);
                     if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
-                    if (!this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
-                        || signal.aborted || guardFailure || attemptController.signal.aborted) throw qualityError('CANCELLED');
+                    if (!this.enabled() || expired() || signal.aborted || guardFailure || attemptController.signal.aborted) throw qualityError('CANCELLED');
+                    if (!this.fleetReady() || this.fleetBoot?.() !== qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
                     this.store.assertOwner(this.token, this.now());
                 };
                 renewTimer = setInterval(() => {
@@ -286,13 +299,14 @@ export class NativeQualityMonitor {
                 claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind, priorSends + Number(sent));
                 // continue runs finally first. Never retry admission failures,
                 // authentication denials, lost leases or a cancelled request.
-                if (sent && kind !== 'cancelled' && priorSends < QUALITY_RETRIES
-                    && QUALITY_RETRYABLE.includes(error.code) && this.enabled() && !expired()) continue;
-                outcome = { kind, reason: error.code, stage };
-                for (const pending of challenges.slice(index + 1)) {
-                    claim(pending, 'missing');
+                retry = sent && kind !== 'cancelled' && priorSends < QUALITY_RETRIES
+                    && QUALITY_RETRYABLE.includes(error.code) && this.enabled() && !expired();
+                if (!retry) {
+                    outcome = { kind, reason: error.code, stage };
+                    if (['COORDINATION_UNAVAILABLE', 'OWNER_LOST', 'QUALITY_GUARD_DENIED'].includes(error.code)) terminalFailure = error;
+                    closeAfterRelease = true;
+                    stop = true;
                 }
-                break;
             } finally {
                 clearInterval(renewTimer);
                 await Promise.allSettled([...guards]);
@@ -317,8 +331,17 @@ export class NativeQualityMonitor {
                 }
                 // An overlapping renewal can settle after execute/catch. Its
                 // failure must still stop this run before any following send.
-                if (guardFailure) throw qualityError('QUALITY_GUARD_DENIED');
+                if (closeAfterRelease || guardFailure) closePending(index);
+                if (guardFailure) {
+                    outcome = { kind: guardFailure.code === 'CANCELLED' ? 'cancelled' : 'error', reason: guardFailure.code || 'QUALITY_GUARD_DENIED', stage: 'not_sent' };
+                    if (!accountFailures.has(guardFailure.code)) terminalFailure = guardFailure;
+                    // Override a previously chosen retry/success only after all
+                    // guards settled and release succeeded. Keep this attempt.
+                    stop = true;
+                }
             }
+            if (stop) break;
+            if (retry) continue;
             index++;
         }
         const tokens = samples.map(s => s.outputTokens).filter(Number.isSafeInteger);
@@ -326,6 +349,7 @@ export class NativeQualityMonitor {
             ...(tokens.length ? { observedOutputTokens: tokens.reduce((a, b) => a + b, 0), maxObservedOutputTokens: Math.max(...tokens) } : {}) };
         result.stage ||= result.kind === 'invalid' ? 'invalid' : 'complete';
         if (!manual) this.store.observation(identity.id, slot, this.now(), result);
+        if (terminalFailure) throw Object.assign(qualityError(terminalFailure.code || 'QUALITY_GUARD_DENIED'), { qualityResult: result });
         return result;
     }
     async pause() {
