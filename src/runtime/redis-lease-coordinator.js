@@ -116,9 +116,9 @@ for _, candidate in ipairs(candidates) do
     group_active = redis.call('ZCARD', group_key)
   end
   local group_allowed = group_limit <= 0 or group_active < group_limit
-  -- The monitor never enters a weighted queue. A target with business work is
-  -- unavailable, and queued business work anywhere in this fleet takes priority.
-  if diagnostic_only and active > 0 then group_allowed = false end
+  -- The monitor never enters a weighted queue. It only takes a free slot under
+  -- the normal limits below, and queued business work anywhere in this fleet
+  -- (the 'queued' check above) takes priority.
   if not group_allowed then table.insert(blocked_groups, candidate) end
   if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate

@@ -49,14 +49,27 @@ test('C3 global business waiters have priority, no queue or debit for monitor', 
     assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 0);
     await client.command(['DEL', waiting]);
 });
-test('C3 active business work blocks diagnostic without changing business lease', async () => {
-    const business = await coordinator.acquire([{ ...candidate, rpmLimit: 0, groupRpmLimit: 0 }], { requestedModel: 'gpt-6-sol' });
+const lunaBusiness = { ...candidate, rpmLimit: 0, groupRpmLimit: 0, limitGroup: 'luna', groupConcurrencyLimit: 0 };
+test('C3 diagnostic uses a free slot beside active business work without changing the business lease', async () => {
+    await resetRpm();
+    const business = await coordinator.acquire([lunaBusiness], { requestedModel: 'gpt-6-sol' });
     assert.ok(business?.leaseId);
+    const lease = await coordinator.acquireNativeQuality(candidate);
+    assert.ok(lease?.leaseId, 'one of two slots is free');
+    assert.equal(await coordinator.renew(business.leaseId), true);
+    await coordinator.release(lease.leaseId);
+    await coordinator.release(business.leaseId);
+});
+test('C3 diagnostic never exceeds the account concurrency limit', async () => {
+    await resetRpm();
+    const first = await coordinator.acquire([lunaBusiness], { requestedModel: 'gpt-6-sol' });
+    const second = await coordinator.acquire([lunaBusiness], { requestedModel: 'gpt-6-sol' });
+    assert.ok(first?.leaseId && second?.leaseId);
     assert.equal(await coordinator.acquireNativeQuality(candidate), null);
     assert.deepEqual(await coordinator.acquireNativeQuality(candidate, { reportBusy: true }), { busy: true });
     assert.equal(Number(await client.command(['ZCARD', rpmWindow])), 0);
-    assert.equal(await coordinator.renew(business.leaseId), true);
-    await coordinator.release(business.leaseId);
+    await coordinator.release(first.leaseId);
+    await coordinator.release(second.leaseId);
 });
 test('C3 nonLuna RPM is shared with business and cancellation never refunds', async () => {
     const a = await coordinator.acquireNativeQuality(candidate); assert.ok(a); await coordinator.release(a.leaseId);
