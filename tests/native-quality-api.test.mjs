@@ -69,12 +69,16 @@ test('admin-only manual preview, explicit selection, progress and cancellation n
         assert.equal((await request('POST',base+'/trigger')).status,400);
         const preview=await request('POST',route+'preview');
         assert.equal(preview.status,200);
-        assert.equal(preview.data.maxRequests,3);
+        assert.equal(preview.data.requestsPerAccount,12);
+        assert.equal(preview.data.maxRequests,12);
         assert.doesNotMatch(JSON.stringify(preview.data),/private-fixture/);
         const taskId=preview.data.taskId;
         assert.equal((await request('POST',base+'/trigger',true,{taskId,uuids:[uuid]})).status,400);
         monitor.discover=async()=>({identities:[],skipped:[{uuid,reason:'AUTH_REQUIRED'}]});
-        const confirmation={taskId,uuids:[uuid],confirmed:true};
+        const confirmation={taskId,uuids:[uuid],confirmed:true,maxRequests:12};
+        for (const maxRequests of [undefined, 3, 13]) {
+            assert.equal((await request('POST',base+'/trigger',true,{...confirmation,maxRequests})).status,400);
+        }
         const started=await request('POST',base+'/trigger',true,confirmation);
         assert.equal(started.status,202);
         await monitor.running;

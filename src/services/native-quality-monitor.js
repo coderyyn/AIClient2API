@@ -10,7 +10,7 @@ import { ManualQuality, recentManual, recoverManual } from './native-quality-man
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
-import { QUALITY_WINDOW_MS, QUALITY_MODEL, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
+import { QUALITY_WINDOW_MS, QUALITY_MODEL, QUALITY_RETRIES, QUALITY_RETRYABLE, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
 
 let activeMonitor = null;
 export const getNativeQualityMonitor = () => activeMonitor;
@@ -83,7 +83,7 @@ export class NativeQualityMonitor {
         this.stopped = false;
         this.lastError = null;
         this.timer = null;
-        this.maxParallel = 2;
+        this.maxParallel = 4;
         this.manual = new ManualQuality(this);
     }
     start() {
@@ -202,33 +202,41 @@ export class NativeQualityMonitor {
             if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
         }
     }
+    async waitForRetry(number, signal) {
+        await delay(1000 * 2 ** (number - 1), undefined, { signal });
+    }
     async runIdentity(identity, slot, bank, signal, progress) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const challenges = qualityChallenges();
-        // Ambiguous writes throw; no send follows a failed commit. All three
-        // reservations survive crash/cancel and can never be filled by a retry.
+        // A retry stays inside the original live reservation. Crashed or
+        // cancelled jobs never resume and cannot reclaim a window.
         const manual = slot === null;
         if (manual && (!progress || challenges.length !== 3 || new Set(challenges.map(c => c.id)).size !== 3)) throw qualityError('INVALID_BUDGET');
         if (!manual && !this.store.preclaim(identity.id, slot, challenges.map(c => c.id), this.token, this.now())) return;
         const expired = () => !manual && qualityWindow(this.now()) !== slot;
-        const claim = (item, state) => {
+        const claim = (item, state, attempt) => {
             this.store.assertOwner(this.token, this.now());
-            return manual ? progress(challenges.indexOf(item), state) : this.store.claimResult(identity.id, slot, item.id, state);
+            return manual ? progress(challenges.indexOf(item), state, attempt) : this.store.claimResult(identity.id, slot, item.id, state, attempt);
         };
         const samples = [];
         const diagnostics = [];
         let dispatched = 0;
         let outcome = null;
-        for (const challenge of challenges) {
+        for (let index = 0; index < challenges.length;) {
+            const challenge = challenges[index];
+            const previous = diagnostics[index];
+            const priorSends = previous?.attempts || 0;
             const started = performance.now();
-            let diagnostic = { challengeIndex: challenges.indexOf(challenge) + 1, expectedCount: challenge.expectedCount, stage: 'not_sent' };
+            let diagnostic = { challengeIndex: index + 1, expectedCount: challenge.expectedCount, stage: 'not_sent' };
             let sent = false;
             let lease = null, renewTimer = null;
+            let guardFailure = null;
             const guards = new Set();
             const attemptController = new AbortController();
             const cancel = () => attemptController.abort();
             signal.addEventListener('abort', cancel, { once: true });
             try {
+                if (priorSends) await this.waitForRetry(priorSends, signal);
                 if (signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
                 if (!this.fleetReady()) throw qualityError('COORDINATION_UNAVAILABLE');
                 const { proxy, fresh } = await this.transport.verify(identity);
@@ -242,23 +250,23 @@ export class NativeQualityMonitor {
                     groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal);
                 if (!lease?.leaseId) throw qualityError('CAPACITY_UNAVAILABLE');
                 const guard = async () => {
-                    if (signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
+                    if (guardFailure || attemptController.signal.aborted || signal.aborted || !this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
                         || !this.store.renewOwner(this.token, this.now()) || !await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('CANCELLED');
                     const current = await this.transport.verify(identity);
                     if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
                     if (!this.enabled() || !this.fleetReady() || this.fleetBoot?.() !== qualityBoot || expired()
-                        || signal.aborted) throw qualityError('CANCELLED');
+                        || signal.aborted || guardFailure || attemptController.signal.aborted) throw qualityError('CANCELLED');
                     this.store.assertOwner(this.token, this.now());
                 };
                 renewTimer = setInterval(() => {
                     const operation = guard(); guards.add(operation);
-                    operation.catch(cancel).finally(() => guards.delete(operation));
+                    operation.catch(error => { guardFailure ||= error; cancel(); }).finally(() => guards.delete(operation));
                 }, 1000);
                 renewTimer.unref?.();
                 const sample = await this.transport.execute(identity, challenge, attemptController.signal, guard, () => {
                     if (sent || signal.aborted || attemptController.signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
                     this.store.assertOwner(this.token, this.now());
-                    claim(challenge, 'dispatching');
+                    claim(challenge, 'dispatching', priorSends + 1);
                     sent = true;
                     dispatched++;
                 });
@@ -268,25 +276,31 @@ export class NativeQualityMonitor {
                 }
                 samples.push(sample);
                 diagnostic = { ...diagnostic, ...safeQualityDiagnostic(sample.diagnostic), stage: 'complete' };
-                claim(challenge, 'complete');
+                claim(challenge, 'complete', priorSends + 1);
             } catch (error) {
                 const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
                         : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS'].includes(error.code) ? 'invalid' : 'error';
                 const stage = kind === 'invalid' ? 'invalid' : sent ? 'dispatch_failed' : 'not_sent';
                 diagnostic = { ...diagnostic, ...safeQualityDiagnostic(error.diagnostic), reason: error.code, stage };
-                outcome ||= { kind, reason: error.code, stage };
-                claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind);
-                for (const pending of challenges.slice(challenges.indexOf(challenge) + 1)) {
+                claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind, priorSends + Number(sent));
+                // continue runs finally first. Never retry admission failures,
+                // authentication denials, lost leases or a cancelled request.
+                if (sent && kind !== 'cancelled' && priorSends < QUALITY_RETRIES
+                    && QUALITY_RETRYABLE.includes(error.code) && this.enabled() && !expired()) continue;
+                outcome = { kind, reason: error.code, stage };
+                for (const pending of challenges.slice(index + 1)) {
                     claim(pending, 'missing');
                 }
-                // A failed challenge ends this identity's round. The remaining
-                // reservations are spent/unknown, never a catch-up opportunity.
                 break;
             } finally {
                 clearInterval(renewTimer);
                 await Promise.allSettled([...guards]);
-                diagnostics.push({ ...diagnostic, elapsedMs: Math.round(performance.now() - started) });
+                // A failed readmission is not another physical retry. Keep the
+                // preceding failed attempt's finite evidence in that case.
+                diagnostics[index] = { ...(previous && !sent ? previous : diagnostic), attempts: priorSends + Number(sent),
+                    retryReasons: previous ? [...previous.retryReasons, ...(sent ? [previous.reason] : [])] : [],
+                    elapsedMs: (previous?.elapsedMs || 0) + Math.round(performance.now() - started) };
                 signal.removeEventListener('abort', cancel);
                 if (lease?.leaseId) {
                     try {
@@ -301,7 +315,11 @@ export class NativeQualityMonitor {
                         throw qualityError('LEASE_RELEASE_UNKNOWN');
                     }
                 }
+                // An overlapping renewal can settle after execute/catch. Its
+                // failure must still stop this run before any following send.
+                if (guardFailure) throw qualityError('QUALITY_GUARD_DENIED');
             }
+            index++;
         }
         const tokens = samples.map(s => s.outputTokens).filter(Number.isSafeInteger);
         const result = { ...(outcome || this.score(samples, bank)), dispatched, completed: samples.length, diagnostics,
@@ -341,6 +359,7 @@ export class NativeQualityMonitor {
                 + (latest.status === 'running' ? 0 : selectedIds.size - selectedRows.length) } : {};
         const manualActive = this.store.get('manualActive');
         return { enabled: this.enabled(), running: Boolean(this.running), quiescent: !this.running && !this.fatalFailure,
+            maxParallel: this.store.get('maxParallel', this.maxParallel),
             nextAt, latestAuto: latest ? { ...latest, ...skipped, counts: latestResults.reduce((counts, r) => {
                 counts[r.kind] = (counts[r.kind] || 0) + 1;
                 return counts;

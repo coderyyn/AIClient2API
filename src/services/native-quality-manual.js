@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import requestContext from '../utils/context.js';
-import { qualityError } from './native-quality-policy.js';
+import { qualityError, QUALITY_MAX_REQUESTS, QUALITY_RETRIES } from './native-quality-policy.js';
 
 const jobKey = id => 'manual-job:' + id;
 const validId = id => typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id);
@@ -21,7 +21,8 @@ export function recentManual(store, limit = 20) {
 function endJob(store, job, status, at) {
     for (const row of job.accounts) {
         if (row.result) continue;
-        const dispatched = row.claims?.filter(v => ['dispatching', 'complete', 'invalid', 'dispatch_failed'].includes(v)).length || 0;
+        const dispatched = row.attempts?.reduce((n, count) => n + count, 0)
+            ?? row.claims?.filter(v => ['dispatching', 'complete', 'invalid', 'dispatch_failed'].includes(v)).length ?? 0;
         const completed = row.claims?.filter(v => v === 'complete').length || 0;
         const cancelled = status === 'cancelled';
         row.status = cancelled ? 'cancelled' : 'unknown';
@@ -67,10 +68,11 @@ export class ManualQuality {
         while (this.tickets.size >= 64) this.tickets.delete(this.tickets.keys().next().value);
         const taskId = randomUUID(), expiresAt = now + 180000;
         this.tickets.set(taskId, { eligible, expiresAt, revision });
-        return { taskId, expiresAt, eligible, skipped, maxRequests: eligible.length * 3 };
+        return { taskId, expiresAt, eligible, skipped, requestsPerAccount: QUALITY_MAX_REQUESTS,
+            maxRequests: eligible.length * QUALITY_MAX_REQUESTS };
     }
 
-    start({ taskId, uuids, confirmed } = {}) {
+    start({ taskId, uuids, confirmed, maxRequests } = {}) {
         if (!validId(taskId) || confirmed !== true || !Array.isArray(uuids) || !uuids.length
             || uuids.some(id => typeof id !== 'string' || !id) || new Set(uuids).size !== uuids.length)
             throw qualityError('CONFIRMATION_REQUIRED');
@@ -87,7 +89,9 @@ export class ManualQuality {
         if (!m.fleetReady()) throw qualityError('COORDINATION_UNAVAILABLE');
         const wanted = ticket.eligible.filter(row => uuids.includes(row.uuid));
         if (wanted.length !== uuids.length) throw qualityError('SCOPE_CHANGED');
-        const job = { id: taskId, source: 'manual', status: 'running', startedAt: m.now(), maxRequests: wanted.length * 3,
+        // An old page promising only three requests must refresh before authorizing retries.
+        if (maxRequests !== wanted.length * QUALITY_MAX_REQUESTS) throw qualityError('CONFIRMATION_REQUIRED');
+        const job = { id: taskId, source: 'manual', status: 'running', startedAt: m.now(), maxRequests,
             accounts: wanted.map(row => ({ ...row, status: 'queued' })) };
         // Atomic claim precedes all asynchronous work, including identity rediscovery.
         store.db.transaction(() => {
@@ -146,13 +150,19 @@ export class ManualQuality {
                             save();
                             continue;
                         }
-                        // All three positions are spent even on a partial/ambiguous result.
+                        // Keep the three logical questions and count each physical send before dispatch.
                         row.status = 'running';
                         row.claims = ['reserved_unknown', 'reserved_unknown', 'reserved_unknown'];
+                        row.attempts = [0, 0, 0];
                         save();
-                        const progress = (i, state) => {
+                        const progress = (i, state, attempt) => {
                             if (!Number.isInteger(i) || i < 0 || i >= row.claims.length) throw qualityError('INVALID_BUDGET');
-                            if (state === 'dispatching' && row.claims[i] !== 'reserved_unknown') throw qualityError('DUPLICATE_SEND');
+                            if (state === 'dispatching') {
+                                const eligible = row.attempts[i] === 0 ? row.claims[i] === 'reserved_unknown'
+                                    : ['invalid', 'dispatch_failed'].includes(row.claims[i]);
+                                if (!eligible || attempt !== row.attempts[i] + 1 || attempt > QUALITY_RETRIES + 1) throw qualityError('DUPLICATE_SEND');
+                                row.attempts[i] = attempt;
+                            }
                             row.claims[i] = state;
                             save();
                         };

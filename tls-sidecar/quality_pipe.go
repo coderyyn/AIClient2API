@@ -71,6 +71,11 @@ func runQualityPipe(in io.Reader, out io.Writer) int {
 		return 2
 	}
 	defer resp.Body.Close()
+	// Report transient upstream failures to the monitor. Only it may retry
+	// after a fresh admission. Never replay inside the transport.
+	if resp.StatusCode == http.StatusRequestTimeout || (resp.StatusCode >= 500 && resp.StatusCode < 600) {
+		return 2
+	}
 	if resp.StatusCode != http.StatusOK {
 		return 3
 	}

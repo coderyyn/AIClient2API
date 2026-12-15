@@ -248,6 +248,9 @@ test('manual preview lists eligible count, disabled skip reasons, explicit confi
     const preview = { eligible: [{ uuid: 'a' }], skipped: [{ uuid: 'b', reason: 'AUTH_REQUIRED' }] };
     const html = qualityManualPreviewHtml(preview, [{ uuid: 'a', name: '<script>' }, { uuid: 'b', name: 'B' }], 'a');
     assert.match(html, /可选 1 个/); assert.match(html, /每号最多 3 次请求/); assert.match(html, /不影响自动保持率/);
+    const updated = qualityManualPreviewHtml({ ...preview, requestsPerAccount: 12, maxRequests: 12 }, []);
+    assert.match(updated, /每号最多 12 次请求/);
+    assert.match(updated, /失败题最多重试 3 次/);
     assert.match(html, /value="a" checked/); assert.match(html, /value="b" disabled/); assert.match(html, /登录失效/);
     assert.match(html, /&lt;script&gt;/); assert.doesNotMatch(html, /<script>/);
     assert.match(html, /data-quality-action="select-all"/); assert.match(html, /data-quality-action="confirm" disabled/);
@@ -363,6 +366,20 @@ test('v2 diagnostics are bounded, rendered honestly, and cannot persist raw outp
     assert.doesNotMatch(html, /private-raw/);
     const panel = qualityPanelHtml({ retention: [], transportLimits: { clientTimeoutMs: 180000 } });
     assert.match(panel, /180 秒/); assert.match(panel, /全部历史策略/); assert.match(panel, /不代表当前策略单独保持率/);
+});
+
+test('display the real retry count and separate physical requests from completed questions', () => {
+    const db = store();
+    const result = db.safeResult({ kind: 'matched', dispatched: 6, completed: 3, diagnostics: [
+        { challengeIndex: 2, stage: 'complete', attempts: 4, retryReasons: ['TIMEOUT','INVALID_OUTPUT','RESPONSE_TOO_LARGE','raw-secret'] },
+        { challengeIndex: 3, stage: 'complete', attempts: 10, retryReasons: ['raw-secret'] }
+    ] });
+    const html = qualityCardHtml({history:{},records:[p(0,'matched',undefined,result)]});
+    assert.match(html,/已发送 6 次 · 完成 3\/3 题/);
+    assert.match(html,/重试 3 次/);
+    assert.match(html,/上次响应超出大小限制/);
+    assert.doesNotMatch(JSON.stringify(result),/raw-secret/);
+    assert.equal(result.diagnostics[1].attempts,undefined);
 });
 
 test('v3 finite original/effective/removed counts and exact rejection reasons render without exposing any sequence', () => {

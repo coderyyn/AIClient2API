@@ -76,7 +76,7 @@ function qualityReportHtml(snapshot) {
         <details class="native-quality-details"><summary>按策略分段与队列查看</summary><div class="native-quality-records" tabindex="0"><table><thead><tr><th>分段 / 队列</th><th>时限</th><th>保持 / 异常 / 未知</th></tr></thead><tbody>
         ${[...(snapshot.segments || []).map(s => ({ key: `${s.segment.slice(0, 12)} · ${s.policies?.join(' / ') || '历史未标明'}`, retention: s.retention })), ...(snapshot.cohorts || []).map(s => ({ key: ({ 'prior-fluctuation': '曾波动', watch: '单列观察', excluded: '排除对照', 'normal-control': '正常对照', unassigned: '未分组' }[s.cohort] || s.cohort), retention: s.retention }))]
             .flatMap(s => s.retention.map(r => `<tr><td>${escape(s.key)}</td><td>${r.hours === 168 ? '7天' : r.hours + '小时'}</td><td>${r.retained} / ${r.anomalous} / ${r.unknown}</td></tr>`)).join('') || '<tr><td colspan="3">暂无分段观测</td></tr>'}</tbody></table></div></details>
-        <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时固定 UTC 窗口；每号最多 3 条，不补发。有效终态且连续两轮同归因才建立基线、确认异常或恢复；缺测、无效、低置信度打断连续性。</p>
+        <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时自动检测。每号 3 题，每道失败题最多重试 3 次，已成功的题不重发。连续两轮相同归因才建立基线、确认异常或恢复。缺测、无效、低置信度打断连续性。</p>
         <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。当前策略输出 token 无上游硬上限，每题客户端限制 180 秒和 2 MiB，发题前最多等待空闲容量 180 秒；旧记录沿用当时策略。</p></details>
         ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}`;
 }
@@ -95,6 +95,8 @@ const diagnosticRows = result => (Array.isArray(result?.diagnostics) ? result.di
 function questionInfo(row) {
     const ms = value => Number.isSafeInteger(value) && value >= 0 && value <= 86400000;
     const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 2097152;
+    const retries = Number.isInteger(row.attempts) && row.attempts > 1 && row.attempts <= 4 ? row.attempts - 1 : 0;
+    const previous = retries && Array.isArray(row.retryReasons) ? resultReasons[row.retryReasons[retries - 1]] : '';
     return {
         label: `第 ${row.challengeIndex} 题`,
         status: diagnosticDetails[row.detail] || resultReasons[row.reason] || resultStages[row.stage] || '未知',
@@ -102,13 +104,14 @@ function questionInfo(row) {
             ? count(row.effectiveCount) && count(row.removedCount)
                 ? `原始 ${row.observedCount} · 有效 ${row.effectiveCount}/${row.expectedCount} · 剔除 ${row.removedCount}`
                 : `数量 ${row.observedCount}/${row.expectedCount} · 剔除未知` : '',
-        times: [numberFormats[row.format], ms(row.elapsedMs) ? `总耗时 ${(row.elapsedMs / 1000).toFixed(1)} 秒` : '',
+        times: [retries ? `重试 ${retries} 次` : '', previous ? `上次${previous}` : '',
+            numberFormats[row.format], ms(row.elapsedMs) ? `总耗时 ${(row.elapsedMs / 1000).toFixed(1)} 秒` : '',
             ms(row.transportMs) ? `请求耗时 ${(row.transportMs / 1000).toFixed(1)} 秒` : ''].filter(Boolean).join(' · ')
     };
 }
 function resultCount(result) {
     return Number.isInteger(result?.dispatched) && Number.isInteger(result?.completed)
-        ? `已发送 ${result.dispatched}/3 · 完成 ${result.completed}/3` : '';
+        ? `已发送 ${result.dispatched} 次 · 完成 ${result.completed}/3 题` : '';
 }
 function resultInfo(result) {
     if (!result) return '';
@@ -173,6 +176,7 @@ export function qualityPanelHtml(snapshot = {}, locked = false) {
 }
 
 export function qualityManualPreviewHtml(preview, accounts, selectedUuid) {
+    const budget = preview.requestsPerAccount === 12 ? '每号 3 题，失败题最多重试 3 次，每号最多 12 次请求' : '每号最多 3 次请求';
     const eligible = new Set(preview.eligible.map(row => row.uuid));
     const skipped = new Map((preview.skipped || []).map(row => [row.uuid, row.reason]));
     const rows = new Map(accounts.map(row => [row.uuid, row]));
@@ -181,7 +185,7 @@ export function qualityManualPreviewHtml(preview, accounts, selectedUuid) {
     const offscreenSkipped = (preview.skipped || []).filter(row => !rows.has(row.uuid));
     const skipCounts = new Map();
     for (const row of offscreenSkipped) { const label = skipReasons[row.reason] || '暂不可检测'; skipCounts.set(label, (skipCounts.get(label) || 0) + 1); }
-    return `<p class="native-quality-notice">手动检测使用订阅额度，每号最多 3 次请求。结果单独记录，不影响自动保持率。</p><div class="native-quality-selection-tools"><button type="button" class="native-quality-link" data-quality-action="select-all">全选可用账号</button><button type="button" class="native-quality-link" data-quality-action="select-none">取消全选</button><small>可选 ${eligible.size} 个</small></div>
+    return `<p class="native-quality-notice">手动检测使用订阅额度，${budget}。结果单独记录，不影响自动保持率。</p><div class="native-quality-selection-tools"><button type="button" class="native-quality-link" data-quality-action="select-all">全选可用账号</button><button type="button" class="native-quality-link" data-quality-action="select-none">取消全选</button><small>可选 ${eligible.size} 个</small></div>
         ${[...rows.values()].map(row => `<label class="native-quality-choice"><input type="checkbox" name="quality-account" value="${escape(row.uuid)}"${eligible.has(row.uuid) ? selectedUuid === row.uuid ? ' checked' : '' : ' disabled'}><b>${escape(row.name)}</b><small>${eligible.has(row.uuid) ? '可检测' : escape(skipReasons[skipped.get(row.uuid)] || '暂不可检测')}</small></label>`).join('') || '<p>暂无可检测账号</p>'}
         ${offscreenSkipped.length ? `<details class="native-quality-subdetails"><summary>另有 ${offscreenSkipped.length} 个未显示账号已跳过</summary>${[...skipCounts].map(([label, count]) => `<p>${escape(label)}：${count} 个</p>`).join('')}</details>` : ''}
         <footer class="native-quality-dialog-footer"><span data-quality-estimate></span><button type="button" class="btn native-quality-primary" data-quality-action="confirm" disabled>确认检测</button></footer>`;
@@ -260,7 +264,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (!taskIdPattern.test(id || '')) throw new Error('QUALITY_TASK_UNKNOWN');
         const job = await request(`/manual/${id}`);
         if (job?.id !== id || job.source !== 'manual' || !Object.hasOwn(taskStates, job.status) || !Array.isArray(job.accounts)
-            || !Number.isSafeInteger(job.maxRequests) || job.maxRequests !== job.accounts.length * 3
+            || !Number.isSafeInteger(job.maxRequests) || ![3, 12].some(limit => job.maxRequests === job.accounts.length * limit)
             || job.accounts.some(row => !row || typeof row.uuid !== 'string' || typeof row.generation !== 'string' || typeof row.segment !== 'string')) throw new Error('QUALITY_TASK_UNKNOWN');
         return job;
     };
@@ -288,7 +292,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
     const updateEstimate = () => {
         const count = selectionCount().length;
         const estimate = dialog.querySelector('[data-quality-estimate]');
-        if (estimate) estimate.textContent = `已选 ${count} 个 · 最多 ${count * 3} 次请求`;
+        if (estimate) estimate.textContent = `已选 ${count} 个 · 最多 ${count * (preview?.requestsPerAccount ?? 3)} 次请求`;
         const confirm = dialog.querySelector('[data-quality-action="confirm"]');
         if (confirm) confirm.disabled = !count || busy || !preview || Date.now() >= preview.expiresAt;
     };
@@ -300,6 +304,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             const value = await request('/manual/preview', {});
             if (!live()) return;
             if (!taskIdPattern.test(value?.taskId || '') || !Number.isFinite(value.expiresAt) || !Array.isArray(value.eligible) || !Array.isArray(value.skipped)
+                || ![3, 12].includes(value.requestsPerAccount ?? 3) || value.maxRequests !== value.eligible.length * (value.requestsPerAccount ?? 3)
                 || value.eligible.some(row => typeof row.uuid !== 'string' || !row.uuid) || new Set(value.eligible.map(row => row.uuid)).size !== value.eligible.length) throw new Error('QUALITY_PREVIEW_UNKNOWN');
             preview = value; busy = false; draw(snapshot);
             put('选择检测账号', qualityManualPreviewHtml(value, accounts(), uuid), 'preview'); updateEstimate();
@@ -309,11 +314,12 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (!live() || mode !== 'preview' || busy || uncertain || !preview) return;
         const uuids = selectionCount(), allowed = new Set(preview.eligible.map(row => row.uuid));
         if (!uuids.length || uuids.some(uuid => !allowed.has(uuid)) || Date.now() >= preview.expiresAt) { updateEstimate(); return; }
+        const maxRequests = uuids.length * (preview.requestsPerAccount ?? 3);
         const id = preview.taskId; preview = null; taskId = id; task = null; cancelSent = false; rememberTask(id);
         busy = true; uncertain = true; showProgress(); draw(snapshot, '正在创建手测任务…');
         let rejected = false;
         // The task ID is saved before this single POST; an ambiguous result only causes GETs.
-        try { await request('/trigger', { taskId: id, uuids, confirmed: true }); } catch (error) { rejected = error.rejected === true; }
+        try { await request('/trigger', { taskId: id, uuids, confirmed: true, maxRequests }); } catch (error) { rejected = error.rejected === true; }
         if (!live()) return;
         try {
             task = await readTask(id);

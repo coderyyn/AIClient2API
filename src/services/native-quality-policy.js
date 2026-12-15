@@ -6,8 +6,15 @@ import { analyzeModelTraceOutputs, modelTraceChallenges } from '../plugins/reque
 export const QUALITY_MODEL = 'gpt-6-sol';
 export const QUALITY_WINDOW_MS = 3 * 60 * 60 * 1000;
 export const QUALITY_POLICY = 'native-sol-v3-count10-filter1-exact-guards-complete';
+// The monitor retries one failed question at a time. Each transport still sends once.
+export const QUALITY_RETRIES = 3;
+export const QUALITY_MAX_REQUESTS = 3 * (1 + QUALITY_RETRIES);
+export const QUALITY_RETRYABLE = Object.freeze([
+    'RESPONSE_TOO_LARGE', 'TIMEOUT', 'TRANSPORT_ERROR', 'INCOMPLETE_WIRE', 'INVALID_WIRE',
+    'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS'
+]);
 export const QUALITY_TRANSPORT_LIMITS = Object.freeze({ outputTokenTarget: 8192, hardOutputTokenLimit: null,
-    clientTimeoutMs: 180000, responseByteLimit: 2097152, retries: 0 });
+    clientTimeoutMs: 180000, responseByteLimit: 2097152, retries: QUALITY_RETRIES });
 export const QUALITY_BANK_HASH = '1c2cb74d372f9f0f30d0dabbb7b7a838660d2f769a88d0c8489e4c662e088c21';
 export const qualityHash = value => createHash('sha256').update(String(value)).digest('hex');
 // Private monitoring identity, independent of scheduling, provider UUIDs and

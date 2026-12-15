@@ -36,6 +36,38 @@ const text = count => Array.from({ length: count }, (_, i) => i % 355 + 1).join(
 const complete = (count = 294, extra = {}) => ({ type: 'response.completed', response: { model: QUALITY_MODEL, status: 'completed',
     output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: text(count) }] }], ...extra } });
 const wire = event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+
+test('explicit SSE authentication quota and rate denials are terminal without raw messages', () => {
+    for (const type of ['error', 'response.error', 'response.failed', 'response.completed']) {
+        for (const error of [{ type: 'authentication_error' }, { type: 'permission_error' }, { code: 'invalid_api_key' },
+            { code: 'rate_limit_exceeded' }, { code: 'insufficient_quota' }, ...[401, 403, 429].map(status => ({ status }))]) {
+            const denial = { ...error, message: 'private-upstream-message' };
+            const event = type.startsWith('response.') ? { type, response: { model: QUALITY_MODEL, status: 'failed', error: denial } }
+                : { type, error: denial };
+            assert.throws(() => parseQualityWire(wire(event)), failure => {
+                assert.equal(failure.code, 'TRANSPORT_REJECTED');
+                assert.doesNotMatch(JSON.stringify(failure), /private-upstream-message/); return true;
+            });
+        }
+    }
+    assert.throws(() => parseQualityWire(wire({ type: 'response.failed', response: { error: { code: 'server_error' } } })), { code: 'INVALID_TERMINAL' });
+});
+
+test('automatic attempt ledger survives reopen and rejects skipped stale or excessive sends', () => {
+    const db = store(); db.bindOwner('ledger', slot); db.preclaim('synthetic-ledger', slot, ['1', '2', '3'], 'ledger', slot);
+    db.claimResult('synthetic-ledger', slot, '1', 'dispatching', 1);
+    db.claimResult('synthetic-ledger', slot, '1', 'dispatch_failed', 1);
+    assert.throws(() => db.claimResult('synthetic-ledger', slot, '1', 'dispatching', 3), /DUPLICATE_SEND/);
+    const folder = db.directory; db.close(); const reopened = new NativeQualityStore(folder); stores.push(reopened);
+    assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', 1), /DUPLICATE_SEND/);
+    for (let attempt = 2; attempt <= 4; attempt++) {
+        reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', attempt);
+        assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatch_failed', attempt - 1), /DUPLICATE_SEND/);
+        reopened.claimResult('synthetic-ledger', slot, '1', 'dispatch_failed', attempt);
+    }
+    assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', 4), /DUPLICATE_SEND/);
+    assert.throws(() => reopened.claimResult('synthetic-ledger', slot, '1', 'dispatching', 5), /INVALID_BUDGET/);
+});
 test.after(() => {
     for (const entry of stores) if (entry.db.open) entry.close();
     process.chdir(originalCwd);
@@ -368,6 +400,24 @@ test('C1 real loopback HTTP 307 never follows redirect or replays', async () => 
         assert.equal(sends, 1);
     } finally { await new Promise(resolve => server.close(resolve)); }
 });
+test('one HTTP attempt classifies transient failures without replaying a rejection', async () => {
+    let status=503, calls=0;
+    const server=http.createServer((req,res)=>{
+        calls++;req.resume();
+        res.writeHead(status,{'X-Aiclient-Quality-Transport':'once-v1'});
+        res.end(status===200 ? Buffer.alloc(2097153) : 'synthetic');
+    });
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try {
+        const url=`http://127.0.0.1:${server.address().port}`;
+        for(const code of [408,502,503,401,403,429,200]){
+            status=code;
+            const reason = code === 200 ? 'RESPONSE_TOO_LARGE' : [408,502,503].includes(code) ? 'TRANSPORT_ERROR' : 'TRANSPORT_REJECTED';
+            await assert.rejects(qualityHttpOnce(url,{headers:{},body:{}}),{code:reason});
+        }
+        assert.equal(calls,7);
+    } finally { await new Promise(resolve=>server.close(resolve)); }
+});
 test('C1 real loopback incomplete body is rejected; original complete stream accepted', async () => {
     let broken = false, sends = 0;
     const server = http.createServer((req, res) => {
@@ -430,10 +480,10 @@ function harness({ fail = false, block = false, accounts = 3 } = {}) {
         release: async () => { released++; } } };
     let release;
     const barrier = block ? new Promise(resolve => { release = resolve; }) : Promise.resolve();
-    const transport = { verify: async () => ({ proxy: { url: 'http://127.0.0.1:9' } }), execute: async (item, challenge, signal, before) => {
+    const transport = { verify: async () => ({ proxy: { url: 'http://127.0.0.1:9' } }), execute: async (item, challenge, signal, before, dispatch) => {
         assert.equal(db.db.prepare('SELECT COUNT(*) count FROM claims WHERE identity=?').get(item.id).count, 3);
         assert.equal(seen.has(item.id), false); seen.add(item.id); active++; maximum = Math.max(maximum, active); sends++;
-        try { await before(); await barrier; signal.throwIfAborted(); if (fail) throw new Error('synthetic-upstream-failure');
+        try { await before(); dispatch(); await barrier; signal.throwIfAborted(); if (fail) throw new Error('synthetic-upstream-failure');
             return { challengeId: challenge.id }; }
         finally { active--; seen.delete(item.id); }
     } };
@@ -447,15 +497,15 @@ function harness({ fail = false, block = false, accounts = 3 } = {}) {
     }, stats: () => ({ sends, maximum, released }), release };
 }
 test('C3/C5 per-identity serial, bounded global concurrency, same budget manual/auto', async () => {
-    const h = harness();
+    const h = harness({ accounts: 5 });
     assert.equal((await h.monitor.tick()).outcome, 'next_window'); h.advance();
     assert.equal((await h.monitor.tick({ manual: true })).outcome, 'finished');
-    assert.deepEqual(h.stats(), { sends: 9, maximum: 2, released: 9 });
+    assert.deepEqual(h.stats(), { sends: 15, maximum: 4, released: 15 });
     assert.equal((await h.monitor.tick()).outcome, 'window_already_claimed');
-    assert.equal(h.db.summary(slot + W).identities.length, 3);
+    assert.equal(h.db.summary(slot + W).identities.length, 5);
     await h.monitor.stop();
 });
-test('C1 no retries/fallback after a failed challenge, all reservations remain spent', async () => {
+test('C1 unclassified pre-dispatch failures do not retry, all reservations remain spent', async () => {
     const h = harness({ fail: true, accounts: 2 }); h.advance(); await h.monitor.tick();
     assert.equal(h.stats().sends, 2);
     assert.equal(h.db.db.prepare('SELECT COUNT(*) count FROM claims').get().count, 6);
@@ -782,17 +832,18 @@ test('UUID conflict rejects every participant including duplicate-first order',a
         assert.equal(result.identities.length,seq==='aa'?1:0,seq);
     }
 });
-test('incomplete challenge stops after the first physical response and leaves the entire slot spent',async()=>{
+test('incomplete challenge exhausts its own retries and leaves the entire slot spent',async()=>{
     const h=harness({accounts:1});h.advance();
     const item=h.items[0];item.config={...item.config,identity:'fixed',identityVersion:'0.175.0',session:'off'};
     item.credentials={access_token:'synthetic-token',account_id:'synthetic-account'};
     let calls=0;
     const t=new NativeQualityTransport({manager:h.monitor.manager,sidecar:{getBaseUrl:()=> 'http://127.0.0.1:1'},
-        send:async()=>{calls++;return wire(complete(3));}});
+        send:async(_url,{onDispatch})=>{onDispatch();calls++;return wire(complete(3));}});
     t.verify=async()=>({fresh:item,proxy:{url:'http://127.0.0.1:9'}});
     h.monitor.transport=t;
+    h.monitor.waitForRetry=async()=>{};
     try{
-        await h.monitor.tick();assert.equal(calls,1);
+        await h.monitor.tick();assert.equal(calls,4);
         assert.equal(h.db.db.prepare("SELECT count(*) n FROM claims WHERE status='invalid'").get().n,1);
         assert.equal(h.db.db.prepare("SELECT count(*) n FROM claims WHERE status='missing'").get().n,2);
         assert.equal((await h.monitor.tick()).outcome,'window_already_claimed');

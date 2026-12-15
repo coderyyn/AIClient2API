@@ -43,17 +43,17 @@ function harness(t, count = 2) {
     const advance = ms => {
         while (ms > 0) { const step = Math.min(60000, ms); now += step; ms -= step; assert.equal(store.renewOwner(monitor.token, now), true); }
     };
-    const ready = async () => ({ taskId: (await monitor.manual.preview()).taskId, confirmed: true, uuids: rows.map(row => row.uuid) });
+    const ready = async () => ({ taskId: (await monitor.manual.preview()).taskId, confirmed: true, uuids: rows.map(row => row.uuid), maxRequests: rows.length * 12 });
     return { monitor, store, rows, counts, advance, ready, coord };
 }
 
 test('single or all accounts: idempotent explicit confirmation, including across an occupied slot and a restarted controller', async t => {
     const { monitor: m, store, ready, counts, advance } = harness(t);
     const preview = await m.manual.preview();
-    assert.equal(preview.maxRequests, 6);
+    assert.equal(preview.maxRequests, 24);
     assert.equal(preview.skipped[0].reason, 'AUTH_REQUIRED');
     assert.doesNotMatch(JSON.stringify(preview), /synthetic-private-value/);
-    const data = { taskId: preview.taskId, uuids: ['synthetic-0'], confirmed: true };
+    const data = { taskId: preview.taskId, uuids: ['synthetic-0'], confirmed: true, maxRequests: 12 };
     assert.throws(() => m.manual.start({ ...data, confirmed: false }), /CONFIRMATION_REQUIRED/);
     assert.throws(() => m.manual.start({ ...data, uuids: ['expired'] }), /SCOPE_CHANGED/);
     assert.throws(() => m.manual.start({ ...data, uuids: ['synthetic-0','synthetic-0'] }), /CONFIRMATION_REQUIRED/);
@@ -61,7 +61,7 @@ test('single or all accounts: idempotent explicit confirmation, including across
     assert.equal((await m.tick()).outcome, 'next_window');
     const earlier = await ready();
     const job = m.manual.start(data);
-    assert.equal(job.maxRequests, 3);
+    assert.equal(job.maxRequests, 12);
     assert.equal(m.manual.start(data).id, job.id);
     assert.throws(() => m.manual.start(earlier), /PREVIEW_EXPIRED|BUSY/);
     assert.equal((await m.tick()).outcome, 'overlap_rejected');
@@ -109,6 +109,7 @@ test('expired ticket, changed binding and changed eligibility never switch accou
 
 test('manual cancellation leaves automatic scheduling enabled and all acquired leases released', async t => {
     const { monitor:m, ready, counts, store } = harness(t, 3);
+    store.set('maxParallel', 2);
     const job = await ready();
     m.transport.execute = async (_, q, signal, guard, dispatch) => {
         await guard(); dispatch(); counts.calls++;
@@ -140,6 +141,7 @@ test('a manual job can span a slot and cannot displace an in-progress automatic 
 
 test('no dispatch, transport failure, incomplete answer and exhausted budget remain distinct', async t => {
     const { monitor:m, ready, counts, store } = harness(t, 1);
+    m.waitForRetry = async () => {};
     for (const [code,stage] of [['SIDECAR_REQUIRED','not_sent'],['TRANSPORT_REJECTED','dispatch_failed'],['INVALID_OUTPUT','invalid']]) {
         const job = await ready();
         m.transport.execute = async (_, q, signal, guard, dispatch) => {
@@ -153,8 +155,8 @@ test('no dispatch, transport failure, incomplete answer and exhausted budget rem
         assert.equal(row.claims.filter(s => s==='missing').length,2);
         assert.doesNotMatch(JSON.stringify(row),/raw-private/);
     }
-    assert.equal(counts.calls,2);
-    assert.equal(counts.released,3);
+    assert.equal(counts.calls,5);
+    assert.equal(counts.released,6);
 });
 
 test('later pre-send failure stays not_sent and persists only finite per-question diagnostics', async t => {
@@ -176,10 +178,11 @@ test('later pre-send failure stays not_sent and persists only finite per-questio
     assert.equal(counts.calls, 1); assert.equal(store.db.prepare('SELECT COUNT(*) n FROM observations').get().n, 0);
 });
 
-for (const scenario of ['valid-filtered', 'constant', 'periodic', 'duplicate']) test(`v3 manual and auto share real parsing, first diagnostics and first-failure stopping: ${scenario}`, async t => {
+for (const scenario of ['valid-filtered', 'constant', 'periodic', 'duplicate']) test(`v3 manual and automatic retry only the failed output: ${scenario}`, async t => {
     const { monitor: m, ready, counts, store, rows, advance } = harness(t, 1);
     rows[0].credentials = { access_token: 'synthetic-only', account_id: 'synthetic-account' };
     m.loadBank = loadQualityBank; m.score = scoreQualitySamples;
+    m.waitForRetry = async () => {};
     const transport = new NativeQualityTransport({ sidecar: { getBaseUrl: () => 'http://127.0.0.1:9' }, send: async (_, { onDispatch }) => {
         onDispatch(); counts.calls++;
         const max = scenario === 'duplicate' ? 2 : scenario === 'valid-filtered' ? 3 : 1;
@@ -210,17 +213,195 @@ for (const scenario of ['valid-filtered', 'constant', 'periodic', 'duplicate']) 
             });
         } else {
             assert.equal(result.kind, 'invalid');
-            assert.equal(result.dispatched, scenario === 'duplicate' ? 2 : 1);
-            assert.equal(result.diagnostics.length, result.dispatched);
+            assert.equal(result.dispatched, scenario === 'duplicate' ? 5 : 4);
+            assert.equal(result.diagnostics.length, scenario === 'duplicate' ? 2 : 1);
+            assert.equal(result.diagnostics.at(-1).attempts, 4);
             if (scenario === 'duplicate') assert.equal(result.reason, 'DUPLICATE_OUTPUTS');
             else assert.equal(result.diagnostics[0].detail, scenario === 'constant' ? 'NUMBER_CONSTANT' : 'NUMBER_PERIODIC');
         }
     }
-    const expectedCalls = scenario === 'valid-filtered' ? 6 : scenario === 'duplicate' ? 4 : 2;
+    const expectedCalls = scenario === 'valid-filtered' ? 6 : scenario === 'duplicate' ? 10 : 8;
     assert.equal(counts.calls, expectedCalls); assert.equal(counts.released, expectedCalls);
     const claims = store.db.prepare('SELECT status FROM claims ORDER BY challenge').all().map(r => r.status);
     assert.deepEqual(claims, scenario === 'valid-filtered' ? ['complete', 'complete', 'complete']
         : scenario === 'duplicate' ? ['complete', 'invalid', 'missing'] : ['invalid', 'missing', 'missing']);
+});
+
+test('manual and automatic retry just the oversized question after releasing capacity', async t => {
+    const {monitor:m, counts, store, ready, advance} = harness(t, 1);
+    const ids = [], waits = [];
+    m.waitForRetry = async n => {
+        assert.equal(counts.leases, counts.released);
+        waits.push(n);
+    };
+    m.transport.execute = async (id, question, signal, guard, dispatch) => {
+        await guard(); dispatch(); ids.push(question.id);
+        if (ids.length % 4 === 2) throw Object.assign(new Error('private body'), {code:'RESPONSE_TOO_LARGE'});
+        return {outputTokens: 12};
+    };
+    const cmd = await ready();
+    m.manual.start(cmd); await m.running;
+    const job = manualRecord(store,cmd.taskId);
+    assert.deepEqual(job.accounts[0].attempts, [1,2,1]);
+    assert.equal(m.manual.start(cmd).status, 'finished');
+    assert.equal(store.summary(m.now()).identities.length, 0);
+    advance(W); await m.tick();
+    const [a,b,,d] = ids;
+    assert.equal(new Set([a,b,d]).size,3);
+    assert.deepEqual(ids,[a,b,b,d,a,b,b,d]);
+    assert.deepEqual(waits,[1,1]);
+    assert.equal(counts.released,8);
+    assert.equal((await m.tick()).outcome,'window_already_claimed');
+    for (const r of [job.accounts[0].result,store.summary(m.now()).identities[0].records[0]]) {
+        assert.equal(r.dispatched,4); assert.equal(r.completed,3); assert.equal(r.kind,'matched');
+        assert.deepEqual(r.diagnostics.map(row=>row.attempts),[1,2,1]);
+        assert.deepEqual(r.diagnostics[1].retryReasons,['RESPONSE_TOO_LARGE']);
+        assert.doesNotMatch(JSON.stringify(r),/private body/);
+    }
+});
+
+test('retry ceiling is four physical sends per question, including the original', async t => {
+    const {monitor:m,ready,counts,store,advance}=harness(t,1);
+    const waits=[];
+    m.waitForRetry=async n=>{waits.push(n);};
+    m.transport.execute=async (_id,_q,_signal,guard,dispatch)=>{
+        await guard(); dispatch();
+        const code=['TIMEOUT','TRANSPORT_ERROR','INCOMPLETE_WIRE',null][counts.calls++ % 4];
+        if(code)throw Object.assign(new Error('private'),{code});
+        return {outputTokens:9};
+    };
+    const cmd=await ready();m.manual.start(cmd);await m.running;
+    const job=manualRecord(store,cmd.taskId);
+    assert.deepEqual(job.accounts[0].attempts,[4,4,4]);
+    assert.equal(job.maxRequests,12);
+    advance(W);await m.tick();
+    for(const row of [job.accounts[0].result,store.summary(m.now()).identities[0].records[0]]){
+        assert.equal(row.dispatched,12);assert.equal(row.completed,3);
+        assert.equal(row.kind,'matched');
+        assert.deepEqual(row.diagnostics.map(step=>step.attempts),[4,4,4]);
+    }
+    assert.equal(counts.calls,24);assert.equal(counts.released,24);
+    assert.deepEqual(waits,Array(6).fill([1,2,3]).flat());
+});
+
+test('cancel during retry backoff releases the lease and prevents a second send', async t => {
+    const {monitor:m,ready,counts,store}=harness(t,1);
+    let notify;
+    const sleeping=new Promise(resolve=>{notify=resolve;});
+    const wait=m.waitForRetry.bind(m);
+    m.waitForRetry=async (n,signal)=>{notify();await wait(n,signal);};
+    m.transport.execute=async (_id,_q,_signal,guard,dispatch)=>{
+        await guard();dispatch();counts.calls++;
+        throw Object.assign(new Error('synthetic'),{code:'RESPONSE_TOO_LARGE'});
+    };
+    const cmd=await ready();m.manual.start(cmd);
+    await sleeping;
+    assert.equal(counts.released,1);
+    m.manual.cancel(cmd.taskId);await m.running;
+    const job=manualRecord(store,cmd.taskId);
+    assert.equal(job.status,'cancelled');
+    assert.equal(job.accounts[0].result.dispatched,1);
+    assert.equal(counts.calls,1);assert.equal(counts.leases,1);
+});
+
+test('an automatic retry cannot cross a slot or survive changed account eligibility', async t => {
+    for(const why of ['rollover','AUTH_REQUIRED','QUOTA_EXHAUSTED','IDENTITY_DRIFT']){
+        const {monitor:m,counts,store,advance}=harness(t,1);
+        m.waitForRetry=async ()=>{
+            if(why==='rollover')advance(W);
+            else m.transport.verify=async()=>{throw Object.assign(new Error('synthetic'),{code:why});};
+        };
+        m.transport.execute=async (_id,_q,_signal,guard,dispatch)=>{
+            await guard();dispatch();counts.calls++;throw Object.assign(new Error('synthetic'),{code:'TIMEOUT'});
+        };
+        advance(W);await m.tick();
+        assert.equal(counts.calls,1);assert.equal(counts.released,1);
+        assert.equal(store.summary(m.now()).reservedUnknown,0);
+    }
+});
+
+test('failed retry readmission retains only actual send counts reasons and prior failure evidence', async t => {
+    for (const automatic of [false, true]) for (const physical of [1, 2]) for (const stop of ['AUTH_REQUIRED', 'CANCELLED', 'capacity']) {
+        const { monitor:m, ready, counts, store, advance } = harness(t, 1);
+        m.waitForRetry = async n => {
+            if (n !== physical) return;
+            if (stop === 'capacity') m.manager.coordination.acquireNativeQuality = async () => null;
+            else m.transport.verify = async () => { throw Object.assign(new Error('private-readmission'), { code: stop }); };
+        };
+        m.transport.execute = async (_id, _q, _signal, guard, dispatch) => {
+            await guard(); dispatch(); counts.calls++;
+            throw Object.assign(new Error('private-upstream'), { code: 'TIMEOUT', diagnostic: { expectedCount: 294, transportMs: 7 } });
+        };
+        let result;
+        if (automatic) { advance(W); await m.tick(); result = store.summary(m.now()).identities[0].records[0]; }
+        else { const job = await ready(); m.manual.start(job); await m.running; result = manualRecord(store, job.taskId).accounts[0].result; }
+        assert.equal(counts.calls, physical); assert.equal(result.dispatched, physical);
+        assert.equal(result.diagnostics[0].attempts, physical);
+        assert.equal(result.diagnostics[0].reason, 'TIMEOUT'); assert.equal(result.diagnostics[0].stage, 'dispatch_failed');
+        assert.equal(result.diagnostics[0].transportMs, 7);
+        assert.deepEqual(result.diagnostics[0].retryReasons || [], Array(physical - 1).fill('TIMEOUT'));
+        assert.doesNotMatch(JSON.stringify(result), /private-readmission|private-upstream/);
+    }
+});
+
+test('automatic and manual HTTP 200 SSE explicit denials never retry or retain messages', async t => {
+    for (const automatic of [false, true]) for (const code of ['authentication_error', 'permission_error', 'invalid_api_key', 'rate_limit_exceeded', 'insufficient_quota', 401, 403, 429]) {
+        const { monitor:m, ready, counts, store, rows, advance } = harness(t, 1);
+        rows[0].credentials.account_id = 'synthetic-account';
+        m.waitForRetry = async () => assert.fail('explicit denials cannot retry');
+        const transport = new NativeQualityTransport({ sidecar: { getBaseUrl: () => 'http://127.0.0.1:9' }, send: async (_, { onDispatch }) => {
+            onDispatch(); counts.calls++;
+            return `data: ${JSON.stringify({ type: 'response.failed', response: { model: QUALITY_MODEL, error: { code, message: 'private-denial' } } })}\n\n`;
+        } });
+        transport.verify = async () => ({ proxy: { url: 'http://127.0.0.1:9' }, privatePipe: false }); m.transport = transport;
+        let result;
+        if (automatic) { advance(W); await m.tick(); result = store.summary(m.now()).identities[0].records[0]; }
+        else { const job = await ready(); m.manual.start(job); await m.running; result = manualRecord(store, job.taskId).accounts[0].result; }
+        assert.equal(counts.calls, 1); assert.equal(counts.released, 1); assert.equal(result.dispatched, 1);
+        assert.equal(result.reason, 'TRANSPORT_REJECTED'); assert.equal(result.diagnostics[0].attempts, 1);
+        assert.deepEqual(result.diagnostics[0].retryReasons || [], []); assert.doesNotMatch(JSON.stringify(result), /private-denial/);
+    }
+});
+
+test('overlapping lease renewal failure stops following sends even after retry or success was selected', async t => {
+    for (const fail of [false, true]) {
+        const { monitor:m, ready, counts, coord, store } = harness(t, 1);
+        let resolveRenewal, started;
+        const pending = new Promise(resolve => { resolveRenewal = resolve; });
+        const entered = new Promise(resolve => { started = resolve; });
+        let renewals = 0;
+        coord.renewNativeQuality = async () => {
+            if (++renewals === 2) { started(); return pending; }
+            return true;
+        };
+        m.waitForRetry = async () => assert.fail('failed renewal cannot reach retry backoff');
+        m.transport.execute = async (_id, _q, _signal, guard, dispatch) => {
+            await guard(); dispatch(); counts.calls++; await entered;
+            setImmediate(() => resolveRenewal(false));
+            if (fail) throw Object.assign(new Error('synthetic'), { code: 'TIMEOUT' });
+            return { outputTokens: 1 };
+        };
+        const job = await ready(); m.manual.start(job); await m.running;
+        assert.equal(counts.calls, 1); assert.equal(counts.released, 1);
+        assert.equal(manualRecord(store, job.taskId).status, 'failed_unknown');
+    }
+});
+
+test('four independent accounts can progress while each account stays serial', async t => {
+    const {monitor:m,ready,store,counts}=harness(t,6);
+    assert.equal(m.status().maxParallel,4);
+    let peak=0;
+    const active=new Set();
+    m.transport.execute=async (id,_q,_signal,guard,dispatch)=>{
+        await guard();dispatch();counts.calls++;
+        assert.equal(active.has(id.uuid),false);
+        active.add(id.uuid);peak=Math.max(peak,active.size);
+        await new Promise(resolve=>setImmediate(resolve));
+        active.delete(id.uuid);
+        return {outputTokens:1};
+    };
+    m.manual.start(await ready());await m.running;
+    assert.equal(peak,4);assert.equal(counts.calls,18);assert.equal(counts.released,18);
 });
 
 test('a lost manual lease acknowledgement blocks further admission and never authorizes a replay', async t => {
@@ -234,6 +415,20 @@ test('a lost manual lease acknowledgement blocks further admission and never aut
     assert.equal(m.manual.start(job).status,'failed_unknown');
     assert.equal(m.status().quiescent,false);
     assert.equal(store.get('releaseUncertain'),true);
+});
+
+test('a retryable error cannot retry if its lease release was not acknowledged', async t => {
+    const {monitor:m,ready,counts,coord}=harness(t,1);
+    m.waitForRetry=async()=>assert.fail('must stop before backoff');
+    coord.release=async()=>false;
+    m.transport.execute=async (_id,_q,_signal,guard,dispatch)=>{
+        await guard();dispatch();counts.calls++;
+        throw Object.assign(new Error('synthetic'),{code:'RESPONSE_TOO_LARGE'});
+    };
+    m.manual.start(await ready());await m.running;
+    assert.equal(counts.calls,1);
+    assert.equal(m.enabled(),false);
+    assert.equal(m.status().releaseUncertain,true);
 });
 
 test('pause, CLI reactivation and a competing start invalidate suspended previews', async t => {

@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
-import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_WINDOW_MS, QUALITY_POLICY, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_TRANSPORT_LIMITS, qualityError, safeQualityDiagnostic } from './native-quality-policy.js';
+import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_WINDOW_MS, QUALITY_POLICY, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_TRANSPORT_LIMITS, QUALITY_RETRIES, QUALITY_MAX_REQUESTS, QUALITY_RETRYABLE, qualityError, safeQualityDiagnostic } from './native-quality-policy.js';
 
 const encode = value => JSON.stringify(value);
 const decode = value => JSON.parse(value);
@@ -101,9 +101,24 @@ export class NativeQualityStore {
             return true;
         }).immediate();
     }
-    claimResult(identity, slot, challenge, status) {
+    claimResult(identity, slot, challenge, status, attempt) {
         if (!['dispatching', 'dispatch_failed', 'complete', 'invalid', 'capacity', 'error', 'cancelled', 'missing'].includes(status)) throw qualityError('INVALID_STATUS');
-        this.db.prepare('UPDATE claims SET status=? WHERE identity=? AND slot=? AND challenge=?').run(status, identity, slot, challenge);
+        // No schema migration: the counter and claim transition commit together.
+        // A legacy failed claim without a counter cannot authorize a retry.
+        return this.db.transaction(() => {
+            const key = 'claim-attempt:' + qualityHash(encode([identity, slot, challenge]));
+            const previous = this.get(key, 0);
+            const row = this.db.prepare('SELECT status FROM claims WHERE identity=? AND slot=? AND challenge=?').get(identity, slot, challenge);
+            if (status === 'dispatching') {
+                if (!Number.isInteger(attempt) || attempt < 1 || attempt > 1 + QUALITY_RETRIES) throw qualityError('INVALID_BUDGET');
+                const allowed = previous === 0 ? row?.status === 'reserved_unknown' : ['dispatch_failed', 'invalid'].includes(row?.status);
+                if (!allowed || attempt !== previous + 1) throw qualityError('DUPLICATE_SEND');
+                this.set(key, attempt);
+            } else if (attempt !== undefined && (attempt !== previous || !row
+                || !['reserved_unknown', 'dispatching', 'dispatch_failed', 'invalid'].includes(row.status))) throw qualityError('DUPLICATE_SEND');
+            const changed = this.db.prepare('UPDATE claims SET status=? WHERE identity=? AND slot=? AND challenge=?').run(status, identity, slot, challenge);
+            if (changed.changes !== 1) throw qualityError('DUPLICATE_SEND');
+        }).immediate();
     }
     safeResult(result) {
         const allowed = ['matched', 'mismatch', 'low_confidence', 'invalid', 'capacity', 'error', 'missing', 'cancelled', 'identity_conflict'];
@@ -119,8 +134,8 @@ export class NativeQualityStore {
             'PROVIDER_RPM_LIMIT_EXCEEDED', 'AUTH_REQUIRED', 'QUOTA_UNKNOWN', 'QUOTA_EXHAUSTED', 'QUOTA_STALE',
             'UNHEALTHY', 'SOL_DISABLED', 'DISABLED', 'IDENTITY_CONFLICT', 'INVALID_TARGET', 'COOLDOWN'].includes(result.reason)) safe.reason = result.reason;
         if (['not_sent','dispatch_failed','invalid','complete','unknown'].includes(result.stage)) safe.stage = result.stage;
-        for (const key of ['dispatched','completed']) {
-            if (Number.isInteger(result[key]) && result[key] >= 0 && result[key] <= 3) safe[key] = result[key];
+        for (const [key, limit] of [['dispatched', QUALITY_MAX_REQUESTS], ['completed', 3]]) {
+            if (Number.isInteger(result[key]) && result[key] >= 0 && result[key] <= limit) safe[key] = result[key];
         }
         if (typeof result.prediction === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(result.prediction)) safe.prediction = result.prediction;
         for (const key of ['probability', 'margin']) if (Number.isFinite(result[key])) safe[key] = result[key];
@@ -131,7 +146,12 @@ export class NativeQualityStore {
                 if (!value || !Number.isInteger(value.challengeIndex) || value.challengeIndex < 1 || value.challengeIndex > 3 || seen.has(value.challengeIndex)) return [];
                 seen.add(value.challengeIndex);
                 const enums = this.safeResult({ kind: 'error', reason: value.reason, stage: value.stage });
+                const attempts = Number.isInteger(value.attempts) && value.attempts >= 0 && value.attempts <= QUALITY_RETRIES + 1
+                    ? value.attempts : undefined;
+                const retryReasons = Array.isArray(value.retryReasons)
+                    ? value.retryReasons.slice(0, QUALITY_RETRIES).filter(code => QUALITY_RETRYABLE.includes(code)) : [];
                 return [{ challengeIndex: value.challengeIndex, ...safeQualityDiagnostic(value),
+                    ...(attempts !== undefined ? { attempts } : {}), ...(retryReasons.length ? { retryReasons } : {}),
                     ...(enums.reason ? { reason: enums.reason } : {}), ...(enums.stage ? { stage: enums.stage } : {}) }];
             });
         }

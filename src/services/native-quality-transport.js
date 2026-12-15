@@ -246,6 +246,14 @@ export function parseQualityWire(wire) {
         try { event = JSON.parse(data); } catch { throw qualityError('INVALID_WIRE'); }
         if (!event || typeof event !== 'object' || Array.isArray(event)) throw qualityError('INVALID_WIRE');
         if (terminal) throw qualityError('POST_TERMINAL_EVENT');
+        // Explicit upstream denials can arrive inside an HTTP 200 SSE stream.
+        // Inspect finite codes/status only; never retain the upstream message.
+        const denied = value => value && typeof value === 'object' && (
+            [value.status, value.status_code, value.statusCode, value.http_status, value.httpStatus, value.code]
+                .some(status => [401, 403, 429].includes(Number(status)))
+            || [value.type, value.code].some(code => typeof code === 'string'
+                && /^(?:authentication(?:_error)?|permission(?:_error|_denied)?|invalid_api_key|unauthorized|forbidden|rate_limit_exceeded|insufficient_quota|quota_exceeded)$/.test(code.toLowerCase())));
+        if ([event, event.error, event.response, event.response?.error].some(denied)) throw qualityError('TRANSPORT_REJECTED');
         if (event.response?.model && event.response.model !== QUALITY_MODEL) throw qualityError('INVALID_TERMINAL');
         const eventName = typeof event.type === 'string' && event.type.startsWith('response.') ? event.type.slice(9).split('.', 1)[0] : '';
         if (isTool(eventName) || hasUnsupportedOutput(event.item) || hasUnsupportedOutput(event.part)) throw invalidOutput();
@@ -271,7 +279,7 @@ export function parseQualityWire(wire) {
         }
         if (event.item && !['message', 'reasoning'].includes(event.item.type)
             || event.part?.type === 'refusal' || event.item?.status === 'incomplete') throw invalidOutput();
-        if (['error', 'response.failed', 'response.incomplete', 'response.refusal.delta', 'response.refusal.done'].includes(event.type)) throw qualityError('INVALID_TERMINAL');
+        if (['error', 'response.error', 'response.failed', 'response.incomplete', 'response.refusal.delta', 'response.refusal.done'].includes(event.type)) throw qualityError('INVALID_TERMINAL');
         if (event.type === 'response.completed') { terminal = event.response; count += 1; }
     }
     if (count !== 1 || terminal?.status !== 'completed' || terminal.model !== QUALITY_MODEL
@@ -356,7 +364,8 @@ export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeou
         let bytes = 0, chunks = [], failure = null;
         const request = http.request(parsed, { method: 'POST', headers, agent: false, signal }, response => {
             if (response.statusCode !== 200 || response.headers['x-aiclient-quality-transport'] !== 'once-v1') {
-                response.destroy(); reject(qualityError('TRANSPORT_REJECTED')); return;
+                const transient = response.statusCode === 408 || (response.statusCode >= 500 && response.statusCode < 600);
+                response.destroy(); reject(qualityError(transient ? 'TRANSPORT_ERROR' : 'TRANSPORT_REJECTED')); return;
             }
             response.on('data', chunk => {
                 bytes += chunk.length;
