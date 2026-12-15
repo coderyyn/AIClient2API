@@ -235,10 +235,16 @@ export function qualityTaskBarHtml(job, busy = false, cancelSent = false) {
         <button type="button" class="btn btn-sm" data-quality-action="dismiss">知道了</button></div>`;
 }
 
+export function currentQualityTaskRow(task, uuid, subject) {
+    if (!subject?.generation || !subject?.segment) return undefined;
+    return task?.accounts.find(row => row.uuid === uuid && row.generation === subject.generation && row.segment === subject.segment);
+}
+
 function popoverHtml(state, identity, manual) {
     const latest = identity?.history?.lastObservation || (identity ? recordsFor(identity).at(-1) : null);
     const source = manual ? `手测 · ${when(manual.at || manual.job.startedAt)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
-    const detail = manual?.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
+    const detail = manual ? manual.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
+        : manual.job.status === 'running' ? manual.status === 'running' ? '检测中' : '排队中' : '手测未完成'
         : latest ? [kinds[latest.kind], resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
     const baseline = identity?.history?.baselineAt != null ? `正常基线已于 ${when(identity.history.baselineAt)} 建立。`
         : '连续两轮自动匹配后建立正常基线。';
@@ -342,7 +348,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 && !value.identities.some(item => item.uuids?.includes(uuid));
             const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === uuid);
             const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
-            const taskRow = task?.accounts.find(row => row.uuid === uuid);
+            const taskRow = currentQualityTaskRow(task, uuid, currentSubject);
             const state = taskRow ? taskRow.result ? { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind) } : { label: task.status === 'running' ? '检测中…' : '手测·未完成', tone: task.status === 'running' ? 'run' : 'muted' }
                 : eligibleUnobserved ? { label: '未测', tone: 'muted' } : compactQualityState(latest);
             const holder = document.createElement('div'); holder.className = 'native-quality-account';
@@ -372,7 +378,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 }
             }
             if (pop === uuid && !selecting) {
-                badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, taskRow?.result ? { ...taskRow, job: task } : manual));
+                badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, taskRow ? { ...taskRow, job: task } : null));
                 const single = card.querySelector('.native-quality-pop [data-quality-action="single"]');
                 if (single) single.disabled = value.enabled !== true || value.running || value.available === false || locked();
             }

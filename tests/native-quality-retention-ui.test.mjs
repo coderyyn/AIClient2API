@@ -518,3 +518,16 @@ test('live binding check never substitutes a previous account or another policy 
         assert.equal(Boolean(currentQualityIdentity(view,'u')),expected);
     }
 });
+
+
+test('remembered task rows cannot cross account generation or policy bindings', async () => {
+    const { currentQualityTaskRow } = await import('../static/app/native-quality-monitor.js');
+    const row = { uuid: 'u', generation: 'g1', segment: 's1', status: 'finished', result: { kind: 'mismatch' } };
+    const task = { source: 'manual', status: 'finished', accounts: [row] };
+    assert.equal(currentQualityTaskRow(task, 'u', { generation: 'g1', segment: 's1' }), row);
+    for (const subject of [null, {}, { generation: 'g2', segment: 's1' }, { generation: 'g1', segment: 's2' }]) {
+        assert.equal(currentQualityTaskRow(task, 'u', subject), undefined);
+    }
+    assert.equal(currentQualityTaskRow(task, 'other', { generation: 'g1', segment: 's1' }), undefined);
+    assert.equal(currentQualityTaskRow(null, 'u', { generation: 'g1', segment: 's1' }), undefined);
+});
