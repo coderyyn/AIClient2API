@@ -6,7 +6,7 @@ import path from 'node:path';
 import { QUALITY_WINDOW_MS as W, QUALITY_MODEL, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
-import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualitySelectionBarHtml, qualityTaskBarHtml, qualityTriggerHtml } from '../static/app/native-quality-monitor.js';
+import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualitySelectionBarHtml, qualityTaskBarHtml, qualityTriggerHtml, latestManualRow, qualityBadgeState, qualityViewSignature } from '../static/app/native-quality-monitor.js';
 const start = Date.UTC(2026, 10, 1), at = i => start + i * W + 500;
 const p = (i, kind = 'matched', prediction = kind === 'matched' ? QUALITY_MODEL : 'other', extra = {}) => ({ window: start + i * W, at: at(i), kind, prediction, ...extra });
 const series = text => [...text].map((c, i) => p(i, c === 's' ? 'matched' : c === 'a' ? 'mismatch' : c === 'l' ? 'low_confidence' : 'missing'));
@@ -278,7 +278,9 @@ test('selection bar states the request ceiling, offscreen accounts and an explic
 
 test('task bar shows progress while running and a tally once finished', () => {
     const running = qualityTaskBarHtml({ status: 'running', maxRequests: 6, accounts: [{ uuid: 'a', result: { kind: 'matched' } }, { uuid: 'b' }] });
-    assert.match(running, /1 \/ 2 个完成/); assert.match(running, /aria-valuenow="1"/); assert.match(running, /data-quality-action="cancel">取消剩余/);
+    assert.match(running, /1 \/ 2 个完成/); assert.match(running, /aria-valuenow="1"/); assert.match(running, /排队 1/); assert.doesNotMatch(running, /检测中 \d/);
+    const mixed = qualityTaskBarHtml({ status: 'running', maxRequests: 12, accounts: [{ uuid: 'a', status: 'running' }, { uuid: 'b', status: 'running' }, { uuid: 'c', status: 'queued' }, { uuid: 'd', result: { kind: 'matched' } }] });
+    assert.match(mixed, /1 \/ 4 个完成 · 检测中 2 · 排队 1/); assert.match(running, /data-quality-action="cancel">取消剩余/);
     assert.match(qualityTaskBarHtml({ status: 'running', maxRequests: 6, accounts: [{ uuid: 'a' }] }, false, true), /正在确认取消/);
     const done = qualityTaskBarHtml({ status: 'finished', maxRequests: 9, accounts: [{ uuid: 'a', result: { kind: 'matched' } }, { uuid: 'b', result: { kind: 'matched' } }, { uuid: 'c', result: { kind: 'error' } }] });
     assert.match(done, /本次手测已结束/); assert.match(done, /Sol 归因 2 · 执行错误 1/); assert.match(done, /不计入自动保持率/); assert.match(done, /data-quality-action="dismiss"/);
@@ -530,4 +532,48 @@ test('remembered task rows cannot cross account generation or policy bindings', 
     }
     assert.equal(currentQualityTaskRow(task, 'other', { generation: 'g1', segment: 's1' }), undefined);
     assert.equal(currentQualityTaskRow(null, 'u', { generation: 'g1', segment: 's1' }), undefined);
+});
+
+test('a manual result stays visible after another task, and only a newer observation replaces it', () => {
+    const subject = { generation: 'g1', segment: 's1' };
+    const row = (uuid, kind, at, extra = {}) => ({ uuid, ...subject, status: 'finished', at, result: { kind }, ...extra });
+    const older = { id: 'old', startedAt: 1000, accounts: [row('w8', 'matched', 2000), row('koc', 'low_confidence', 2100)] };
+    const newer = { id: 'new', startedAt: 5000, accounts: [row('koc', 'matched', 6000)] };
+    // Newest job first, as the server lists them: the single-account job must not hide the earlier batch.
+    const snapshot = { manualJobs: [newer, older] };
+    assert.equal(latestManualRow(snapshot, 'w8', subject).job.id, 'old');
+    assert.equal(latestManualRow(snapshot, 'koc', subject).job.id, 'new');
+    assert.equal(latestManualRow(snapshot, 'koc', { generation: 'g2', segment: 's1' }), undefined);
+    assert.equal(latestManualRow(snapshot, 'koc', null), undefined);
+    // "No capacity" says nothing about the account, so it must not hide an earlier real result.
+    const idle = { id: 'idle', startedAt: 9000, accounts: [row('w8', 'capacity', 9500)] };
+    assert.equal(latestManualRow({ manualJobs: [idle, older] }, 'w8', subject).job.id, 'old');
+
+    const manual = latestManualRow(snapshot, 'w8', subject);
+    assert.deepEqual({ ...qualityBadgeState({ latest: undefined, eligibleUnobserved: false, manual }) }, { label: '手测·匹配', tone: 'good', source: 'manual', at: 2000 });
+    const auto = (kind, atMs) => ({ records: [p(0, kind, undefined, { at: atMs })], history: { lastObservation: { at: atMs, kind }, state: kind === 'matched' ? 'normal' : 'pending' } });
+    assert.equal(qualityBadgeState({ latest: auto('error', 1500), manual }).label, '手测·匹配');
+    const newerAuto = qualityBadgeState({ latest: auto('error', 3000), manual });
+    assert.equal(newerAuto.label, '失败'); assert.equal(newerAuto.source, 'auto');
+    assert.equal(qualityBadgeState({ latest: undefined, eligibleUnobserved: true }).label, '未测');
+});
+
+test('a running task shows queued accounts separately from the one being tested', () => {
+    const task = { status: 'running' };
+    assert.equal(qualityBadgeState({ task, taskRow: { status: 'running' } }).label, '检测中…');
+    assert.equal(qualityBadgeState({ task, taskRow: { status: 'queued' } }).label, '排队中');
+    assert.equal(qualityBadgeState({ task: { status: 'finished' }, taskRow: { status: 'finished' } }).label, '手测·未完成');
+});
+
+test('quiet polling ignores exposure counters but sees every visible change', () => {
+    const base = () => ({ enabled: true, available: true, at: 1, manualJobs: [{ id: 'j', accounts: [{ uuid: 'a', status: 'running' }] }],
+        identities: [{ id: 'i', uuids: ['a'], generation: 'g', segment: 's', records: [], history: { state: 'pending' }, exposure: { requests: 10, input: 100 } }] });
+    const first = qualityViewSignature(base(), { status: 'running' });
+    const moved = base(); moved.at = 2; moved.identities[0].exposure = { requests: 99, input: 5000 };
+    assert.equal(qualityViewSignature(moved, { status: 'running' }), first);
+    const finished = base(); finished.manualJobs[0].accounts[0] = { uuid: 'a', status: 'finished', result: { kind: 'matched' } };
+    assert.notEqual(qualityViewSignature(finished, { status: 'running' }), first);
+    const observed = base(); observed.identities[0].history = { state: 'normal', lastObservation: { at: 5, kind: 'matched' } };
+    assert.notEqual(qualityViewSignature(observed, { status: 'running' }), first);
+    assert.notEqual(qualityViewSignature(base(), { status: 'finished' }), first);
 });

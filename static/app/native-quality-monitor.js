@@ -222,9 +222,10 @@ export function qualitySelectionBarHtml(preview, selectedCount, displayedEligibl
 
 export function qualityTaskBarHtml(job, busy = false, cancelSent = false) {
     const done = job.accounts.filter(row => row.result).length, total = job.accounts.length;
+    const running = job.accounts.filter(row => !row.result && row.status === 'running').length, queued = total - done - running;
     if (job.status === 'running') return `<div class="native-quality-bar-text"><strong>手动检测中</strong>
         <span class="native-quality-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}"><span style="width:${total ? Math.round(done / total * 100) : 0}%"></span></span>
-        <small>${done} / ${total} 个完成 · 最多 ${job.maxRequests} 次请求 · 业务请求优先</small></div>
+        <small>${done} / ${total} 个完成${running ? ` · 检测中 ${running}` : ''}${queued ? ` · 排队 ${queued}` : ''} · 最多 ${job.maxRequests} 次请求 · 业务请求优先</small></div>
         <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="progress">查看明细 ›</button>
         <button type="button" class="btn btn-sm" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余'}</button></div>`;
     const tally = new Map();
@@ -235,12 +236,52 @@ export function qualityTaskBarHtml(job, busy = false, cancelSent = false) {
         <button type="button" class="btn btn-sm" data-quality-action="dismiss">知道了</button></div>`;
 }
 
+// What the badges, bar and menu actually show. Exposure counters and generation time move on every
+// request, so they are left out: a quiet poll only redraws when something visible changed.
+export function qualityViewSignature(snapshot, task) {
+    const { enabled, running, available, releaseUncertain, error, nextAt, latestAuto, manualActive, manualJobs, currentBindings, eligibility, discovery, retention } = snapshot || {};
+    const identities = (snapshot?.identities || []).map(item => [item.id, item.uuids, item.generation, item.segment, item.history?.state, item.history?.lastObservation,
+        item.history?.baselineAt, item.history?.annotation, item.records?.length, item.records?.at(-1)]);
+    return JSON.stringify([enabled, running, available, releaseUncertain, error, nextAt, latestAuto, manualActive, manualJobs, currentBindings, eligibility, discovery, retention, identities, task]);
+}
+
 export function currentQualityTaskRow(task, uuid, subject) {
     if (!subject?.generation || !subject?.segment) return undefined;
     return task?.accounts.find(row => row.uuid === uuid && row.generation === subject.generation && row.segment === subject.segment);
 }
 
-function popoverHtml(state, identity, manual) {
+// A manual result only counts when it says something about the account (not "no capacity").
+const conclusiveManual = ['matched', 'mismatch', 'low_confidence', 'error', 'invalid'];
+const observationAt = identity => identity ? (identity.history?.lastObservation?.at ?? recordsFor(identity).at(-1)?.at ?? -Infinity) : -Infinity;
+
+// Newest conclusive manual result for this exact account identity, from any recent manual job.
+export function latestManualRow(snapshot, uuid, subject) {
+    if (!subject?.generation || !subject?.segment) return undefined;
+    let best;
+    for (const job of snapshot?.manualJobs || []) {
+        const row = job.accounts?.find(item => item.uuid === uuid && item.generation === subject.generation && item.segment === subject.segment
+            && conclusiveManual.includes(item.result?.kind));
+        const at = row ? row.at ?? job.startedAt ?? 0 : -Infinity;
+        if (row && (!best || at > best.at)) best = { ...row, at, job };
+    }
+    return best;
+}
+
+// One badge per card: a running/queued task first, then whichever of manual or automatic is newer.
+export function qualityBadgeState({ latest, eligibleUnobserved = false, task = null, taskRow = null, manual = null }) {
+    if (taskRow && !taskRow.result) {
+        return task?.status === 'running'
+            ? taskRow.status === 'running' ? { label: '检测中…', tone: 'run' } : { label: '排队中', tone: 'muted' }
+            : { label: '手测·未完成', tone: 'muted' };
+    }
+    if (taskRow?.result) return { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind), source: 'manual', at: taskRow.at };
+    if (manual && manual.at >= observationAt(latest)) return { label: manualLabels[manual.result.kind] || '手测·结果未知', tone: manualTone(manual.result.kind), source: 'manual', at: manual.at };
+    if (eligibleUnobserved) return { label: '未测', tone: 'muted' };
+    const auto = compactQualityState(latest);
+    return Number.isFinite(observationAt(latest)) ? { ...auto, source: 'auto', at: observationAt(latest) } : auto;
+}
+
+function popoverHtml(state, identity, manual, other = '') {
     const latest = identity?.history?.lastObservation || (identity ? recordsFor(identity).at(-1) : null);
     const source = manual ? `手测 · ${when(manual.at || manual.job.startedAt)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
     const detail = manual ? manual.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
@@ -251,7 +292,7 @@ function popoverHtml(state, identity, manual) {
     return `<div class="native-quality-pop" role="dialog" aria-label="指纹检测结果">
         <div class="native-quality-pop-head"><strong class="quality-${state.tone}">${escape(state.label)}</strong><small>${escape(source)}</small>
         <button type="button" class="native-quality-pop-close" data-quality-action="close-pop" aria-label="关闭">×</button></div>
-        <p>${escape(detail)}</p><p>${escape(baseline)}${manual ? '手测结果不改变自动保持率。' : ''}</p>
+        <p>${escape(detail)}</p>${other ? `<p>${escape(other)}</p>` : ''}<p>${escape(baseline)}${manual ? '手测结果不改变自动保持率。' : ''}</p>
         <div class="native-quality-pop-actions"><button type="button" class="btn btn-sm native-quality-primary" data-quality-action="single">只测这个号</button>
         <button type="button" class="native-quality-link" data-quality-action="history">完整历史 ›</button></div></div>`;
 }
@@ -349,8 +390,9 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === uuid);
             const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
             const taskRow = currentQualityTaskRow(task, uuid, currentSubject);
-            const state = taskRow ? taskRow.result ? { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind) } : { label: task.status === 'running' ? '检测中…' : '手测·未完成', tone: task.status === 'running' ? 'run' : 'muted' }
-                : eligibleUnobserved ? { label: '未测', tone: 'muted' } : compactQualityState(latest);
+            const lastManual = latestManualRow(value, uuid, currentSubject);
+            const state = qualityBadgeState({ latest, eligibleUnobserved, task, taskRow, manual: lastManual });
+            const autoAt = observationAt(latest);
             const holder = document.createElement('div'); holder.className = 'native-quality-account';
             holder.innerHTML = qualityCardHtml(latest, { uuid });
             const older = value.identities.filter(item => item.uuids?.includes(uuid) && item !== latest);
@@ -359,7 +401,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(element => { element.disabled = true; });
             card.querySelector('.usage-instance-content')?.prepend(holder);
             const badge = document.createElement('button'); badge.type = 'button'; badge.className = `native-quality-badge quality-${state.tone}`;
-            badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `指纹：${state.label}`;
+            badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `指纹：${state.label}${state.at ? ` · ${when(state.at)}` : ''}`;
             badge.setAttribute('aria-label', `指纹：${state.label}，查看结果`); badge.setAttribute('aria-expanded', String(pop === uuid)); badge.dataset.qualityAction = 'account';
             const metadata = card.querySelector('.codex-compact-metadata');
             if (metadata) metadata.insertBefore(badge, metadata.querySelector('.collapsed-subscription-until'));
@@ -378,7 +420,10 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 }
             }
             if (pop === uuid && !selecting) {
-                badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, taskRow ? { ...taskRow, job: task } : null));
+                const shown = taskRow ? { ...taskRow, job: task } : state.source === 'manual' ? lastManual : null;
+                const other = shown ? Number.isFinite(autoAt) ? `最近自动：${compactQualityState(latest).label} · ${when(autoAt)}` : ''
+                    : lastManual ? `最近手测：${manualLabels[lastManual.result.kind] || '结果未知'} · ${when(lastManual.at)}` : '';
+                badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, shown, other));
                 const single = card.querySelector('.native-quality-pop [data-quality-action="single"]');
                 if (single) single.disabled = value.enabled !== true || value.running || value.available === false || locked();
             }
@@ -394,23 +439,32 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             || job.accounts.some(row => !row || typeof row.uuid !== 'string' || typeof row.generation !== 'string' || typeof row.segment !== 'string')) throw new Error('QUALITY_TASK_UNKNOWN');
         return job;
     };
+    // Background polling is quiet: no status text, no lock, and no redraw unless something changed.
+    const pollMs = 5000;
+    let lastSignature = '';
     const schedulePoll = () => {
         stopPolling();
-        if (live() && task?.status === 'running') timer = setTimeout(() => { void refresh(); }, 1800);
+        if (live() && task?.status === 'running') timer = setTimeout(() => { void refresh({ quiet: true }); }, pollMs);
     };
-    const refresh = async () => {
+    const refresh = async ({ quiet = false } = {}) => {
         if (busy || !live()) return;
         stopPolling();
         const current = ++sequence;
-        uncertain = true;
-        draw(snapshot || { enabled: false, running: false, available: false, identities: [], retention: [] }, '正在更新检测状态…');
+        if (!quiet) {
+            uncertain = true;
+            draw(snapshot || { enabled: false, running: false, available: false, identities: [], retention: [] }, '正在更新检测状态…');
+        }
         try {
             const value = await read();
             if (!live() || current !== sequence) return;
             if (value.manualActive && (!taskId || task && task.status !== 'running')) { taskId = value.manualActive; task = null; cancelSent = false; }
             if (taskId) { const job = await readTask(taskId); if (!live() || current !== sequence) return; task = job; rememberTask(taskId); }
-            uncertain = false; draw(value); schedulePoll();
+            uncertain = false;
+            const signature = qualityViewSignature(value, task);
+            if (!quiet || signature !== lastSignature) draw(value);
+            lastSignature = signature; schedulePoll();
         } catch {
+            lastSignature = ''; uncertain = true;
             if (live() && current === sequence) draw({ ...(snapshot || {}), enabled: false, running: false, available: false, identities: [], retention: [] }, taskId ? '任务状态未知，请刷新查看。不会重复提交检测。' : '检测服务暂不可用，请刷新后重试。');
         }
     };
