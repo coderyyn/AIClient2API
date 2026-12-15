@@ -2,17 +2,17 @@
 
 ## Branch Scope
 
-- Custom/private work lives on `yyn/customized-branch`.
+- Private changes belong to the customized line. In the main checkout the local branch is `customized-branch` and its upstream is `fork/yyn/customized-branch`. Verify the actual checkout and tracking ref before working. A branch name does not authorize switching or pushing.
 - Upstream strategy is soft hard-fork (decided 2026-07-06): do NOT spend effort keeping `origin/main` mergeable. Review the upstream log roughly quarterly and only cherry-pick protocol/security fixes that matter to the production deployment (Codex + Antigravity Gemini models). Re-evaluate a one-time merge only if upstream ships a needed major feature (new provider support, Codex protocol change).
 - Last upstream review baseline: `origin/main` `342f1ebc` (2026-12-10). Selected partial ports: Key log sanitization and log-download errors (`b9cf9a30`, `6f48fde0`), plugin route authentication/path boundaries (`f0ad3891`), Gemini stream termination/SSE tails (`1309f051`, relevant `344bbe8e`), and UTF-8 auth body decoding (`59f3a7f2`). Preserve local security-hardening, public Potluck routes, thoughtSignature empty blocks and provider scheduling customizations.
 - Explicitly excluded: system prompt override/append (`47248747`); new Gemini CLI User-Agent model additions (account risk); static free-tier whitelist and per-account model UI; full trusted-plugin/model-spec/quota refactors; optional Codex recovery/reasoning/retry changes. TOS persistence, quota parsing and dynamic catalog changes require a separate plan.
 - Treat request body limit from upstream `main` as baseline. Keep local-only features here: log stats/sanitization, image interface enhancements, provider weight, usage/cache observability, and future private customizations.
 
-## 开发与验收
+## 项目交接与验收
 
-- 在本仓根确认当前分支、跟踪分支和实际目标，区分常规仓与出口加固工作树。不得仅凭旧记忆切分支。父目录启动也须先读取本文件。
-- 规划、风险及模型按用户级规则。同一主控已掌握上下文且拆分无收益时直接完成连续工作，独立线按需并行，同一文件或可变状态保持唯一写入者。按功能批次独立审查，生产、计费、安全与数据迁移另做独立最终验收。
-- 先取代表性失败证据，定向验证后对固定候选完整回归。自然观察、主动验证、已部署与真实业务通过分开报告。发布先读 `docs/ops-release-fast-path.md`，以下项目边界与回退要求继续生效。
+- 在目标仓核对根目录、当前分支、上游和已有差异。以 `git worktree list` 为准，各工作树分别留证。旧外围目录和历史工作树路径不代表当前仓库。通用分工、审查、授权和停止条件遵循用户级规则。
+- 按请求入口、实际派发、响应终态和审计回执核对受影响的链路。区分自然观察、模拟负载、真实上游验证、部署和业务交付。交接保留候选版本、验证条件、失败证据和下一步，按缺口恢复。
+- 获得发布授权后先读 `docs/ops-release-fast-path.md`。下列部署、验收与回退条件继续生效。
 
 ## Safety
 
@@ -41,10 +41,9 @@
 
 ## Testing
 
-- Prefer focused Jest tests before implementation changes.
-- Run targeted tests for touched modules, then broader tests when feasible.
+- 行为变更先用对应 Jest、Node 或集成用例复现。改动后先定向验证，再对最终业务候选完成项目约定的完整回归。镜像构建测试仅覆盖部分路径。
 - `scripts/ops/build-image.sh` gates the build on `tests/provider-pool-`, `tests/antigravity-`, and `tests/runtime-`. It runs with `--runInBand` because several pool suites share the real `configs/usage-cache.json` fixture and race in parallel workers; `tests/runtime-usage-event-store.test.js` is excluded because the Windows host has no compiled `better-sqlite3` binding. `SKIP_TEST_GATE=1` is for emergency rebuilds of an already-verified commit only.
-- `package.json` 的 `test:unit`、`test:integration`、`test:summary` 依赖的 `run-tests.js`、`test-summary.js` 不在仓库中，不要直接跑；用 `npx jest <路径>` 或 `build-image.sh` 的测试门禁。
+- `package.json` 中的 `test:unit`、`test:integration`、`test:summary` 引用的 `run-tests.js`、`test-summary.js` 当前缺失。已有依赖可用时用 `npm test -- --runInBand <路径>` 运行 Jest。Node、Redis、HTTP 等专项按实际改动和项目门禁另验。
 
 ## Docker Build Notes
 
