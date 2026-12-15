@@ -226,10 +226,14 @@ export class EdgeAuthService {
         return { allowed: true, statusCode: 204, failOpen: true, keyHash, failOpenLease: true, leaseId, leaseMode: 'fail-open', requestId };
     }
 
-    async authorize({ headers = {}, clientIp = 'unknown', requestId = null, signal = null } = {}) {
-        this.metrics.authorize += 1;
+    async authorize(input = {}) {
         // Never trust client IDs for lease identity or idempotency.
-        requestId = crypto.randomUUID();
+        const requestId = crypto.randomUUID();
+        return { ...(await this._authorize({ ...input, requestId })), requestId };
+    }
+
+    async _authorize({ headers = {}, clientIp = 'unknown', requestId, signal = null } = {}) {
+        this.metrics.authorize += 1;
         const deadline = Date.now() + this.authorizeBudgetMs;
         const protectedRequest = isEdgeAdmissionProtectedRequest(
             headers['x-edge-original-method'] || headers['X-Edge-Original-Method'],

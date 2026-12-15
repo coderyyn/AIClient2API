@@ -3,6 +3,8 @@ import { resolveClientNetwork } from '../utils/client-network.js';
 import http from 'node:http';
 import { EdgeAuthService, loadPoliciesFromFile, extractApiKey, hashKeyId } from './edge-auth-service.js';
 import { RedisRespClient } from '../runtime/redis-resp-client.js';
+import { randomUUID } from 'node:crypto';
+import { readTrustedIngress } from './ingress-context.js';
 
 function redisFromUrl(value) {
     if (!value) return null;
@@ -132,6 +134,20 @@ export function createEdgeAuthServer(options = {}) {
             }
         }
         if (req.method !== 'GET' || req.url !== '/authorize') return json(res, 404, { error: 'not_found' });
+        const startedAt = performance.now();
+        const ingress = readTrustedIngress(req, { TRUSTED_PROXY_IPS: options.trustedProxyIps || process.env.EDGE_AUTH_TRUSTED_PROXY_IPS || [] });
+        let authorizationRequestId = randomUUID();
+        res.setHeader('x-edge-request-id', authorizationRequestId);
+        let audited = false;
+        const audit = () => {
+            if (audited) return;
+            audited = true;
+            const event = { event: 'edge_authorization_terminal', ingressRequestId: ingress.correlation.ingressRequestId,
+                edgeRequestId: authorizationRequestId, httpStatus: res.headersSent ? res.statusCode : null,
+                completed: res.writableFinished === true, durationMs: Math.max(0, performance.now() - startedAt) };
+            try { (options.onAudit || (value => console.info(JSON.stringify(value))))(event); } catch { /* diagnostics never change authorization */ }
+        };
+        res.once('finish', audit); res.once('close', audit);
         const clientKey=extractApiKey(req.headers,req.headers['x-edge-original-uri'] || '');
         if(mainlandRequired(options.config || {}) && clientKey?.startsWith('maki_')) {
             const network=resolveClientNetwork({...req,headers:{'x-real-ip':req.headers['x-edge-client-ip']}},{TRUST_PROXY:true,TRUSTED_PROXY_IPS:options.trustedProxyIps || process.env.EDGE_AUTH_TRUSTED_PROXY_IPS || []},{detailed:true});
@@ -149,6 +165,9 @@ export function createEdgeAuthServer(options = {}) {
                 // Client request IDs are diagnostic metadata only; service generates identity.
                 signal: abortController.signal
             });
+            // Includes denied authorizations; the service creates this identity.
+            if (result.requestId) authorizationRequestId = result.requestId;
+            res.setHeader('x-edge-request-id', authorizationRequestId);
             if (result.allowed) {
                 res.writeHead(204, {
                     'x-edge-key-hash': result.keyHash || '',

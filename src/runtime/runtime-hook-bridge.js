@@ -6,6 +6,7 @@ import { compactAntigravitySourceAvailability } from '../utils/gemini-diagnostic
 import { getRequestAttempts } from '../utils/request-attempts.js';
 import { compactQualityBusinessStamp } from './native-quality-business-source.js';
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../providers/openai/codex-fingerprint.js';
+import { safeAuditStages, safeLuna, safeLunaRouting, safeCorrelation, safeUpstreamTerminal } from '../plugins/request-audit/request-diagnostics.js';
 
 function hashSecret(value, length = 32) {
     if (!value) return null;
@@ -98,15 +99,6 @@ function compactCodexRouting(routing) {
 }
 
 function compactMetadata(context = {}) {
-    const allowedStages = new Set([
-        'providerFilterMs', 'keyQueueWaitMs', 'selectionComputeMs',
-        'redisLeaseMs', 'elasticQueueWaitMs', 'availabilityRefreshMs', 'elasticAttemptCount',
-        'selectionPlanFilterMs', 'selectionRankMs', 'selectionHydrateMs',
-        'identityReadMs', 'identityPersistLockWaitMs',
-        'identityPersistIoMs', 'requestConvertMs', 'systemPromptPersistMs',
-        'upstreamFirstByteMs', 'clientFirstOutputMs', 'upstreamCompleteMs', 'responseFinalizeMs', 'complete',
-        'bodyParsed', 'bodyAbortedMs'
-    ]);
     const bodyMetadata = context.runtime?.metadata && typeof context.runtime.metadata === 'object'
         ? Object.fromEntries(['requestBodyContentLength', 'requestBodyReceivedBytes', 'requestBodyComplete']
             .filter(name => context.runtime.metadata[name] !== undefined && context.runtime.metadata[name] !== null)
@@ -118,12 +110,15 @@ function compactMetadata(context = {}) {
         durationMs: Number.isFinite(Number(context.runtime.durationMs)) && Number(context.runtime.durationMs) >= 0 ? Number(context.runtime.durationMs) : undefined,
         outputBytes: Number.isFinite(Number(context.runtime.outputBytes)) && Number(context.runtime.outputBytes) >= 0 ? Number(context.runtime.outputBytes) : undefined,
         backpressureMs: Number.isFinite(Number(context.runtime.backpressureMs)) && Number(context.runtime.backpressureMs) >= 0 ? Number(context.runtime.backpressureMs) : undefined,
-        stages: context.runtime.stages && typeof context.runtime.stages === 'object' ? Object.fromEntries(Object.entries(context.runtime.stages).filter(([name, value]) => allowedStages.has(name) && Number.isFinite(Number(value)) && Number(value) >= 0).map(([name, value]) => [name, Number(value)])) : undefined,
+        stages: context.runtime.stages ? safeAuditStages(context.runtime.stages) : undefined,
         metadata: bodyMetadata && Object.keys(bodyMetadata).length ? bodyMetadata : undefined
     } : undefined;
     const metadata = {
         requestId: context.requestId || context._monitorRequestId || null,
         _monitorRequestId: context._monitorRequestId || context.requestId || null,
+        correlation: safeCorrelation(context.correlation),
+        luna: safeLuna(context.luna),
+        lunaRouting: safeLunaRouting(context.lunaRouting),
         _requestAuditLifecycle: context._requestAuditLifecycle === true,
         model: context.model || null,
         usagePricingModel: context.usagePricingModel || null,
@@ -156,9 +151,12 @@ function compactMetadata(context = {}) {
         processedRequestBody: context.processedRequestBody?.model
             ? { model: context.processedRequestBody.model }
             : undefined,
-        requestAttempts: Array.isArray(context.requestAttempts)
+        requestAttempts: (Array.isArray(context.requestAttempts)
             ? context.requestAttempts
-            : getRequestAttempts(context.processedRequestBody),
+            : getRequestAttempts(context.processedRequestBody)).map(attempt => {
+                const upstreamTerminal = safeUpstreamTerminal(attempt);
+                return upstreamTerminal === undefined ? attempt : { ...attempt, upstreamTerminal };
+            }),
         qualityBusinessStamp: compactQualityBusinessStamp(context.qualityBusinessStamp),
         codexEvidence: context.processedRequestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY] ? {
             upstreamResponseModel: context.processedRequestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel || null,
@@ -182,6 +180,12 @@ function compactMetadata(context = {}) {
             bytes: context.response.bytes,
             completed: context.response.completed,
             clientAborted: context.response.clientAborted,
+            serverHttpStatus: [503, 504].includes(context.response.serverHttpStatus) ? context.response.serverHttpStatus : undefined,
+            streamObserved: typeof context.response.streamObserved === 'boolean' ? context.response.streamObserved : undefined,
+            streamTerminalObserved: typeof context.response.streamTerminalObserved === 'boolean' ? context.response.streamTerminalObserved : undefined,
+            streamTerminal: ['completed', 'failed', 'incomplete', 'unknown'].includes(context.response.streamTerminal) ? context.response.streamTerminal : undefined,
+            streamObservationComplete: typeof context.response.streamObservationComplete === 'boolean' ? context.response.streamObservationComplete : undefined,
+            contentTruncated: typeof context.response.contentTruncated === 'boolean' ? context.response.contentTruncated : undefined,
             hasImageResult: context.response.hasImageResult,
             durationMs: Number.isFinite(Number(context.response.durationMs)) && Number(context.response.durationMs) >= 0 ? Number(context.response.durationMs) : undefined,
             errorCode: context.response.errorCode,

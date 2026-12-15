@@ -13,6 +13,7 @@ import { handleUnaryRequest } from '../src/utils/common.js';
 import { getRequestAttempts } from '../src/utils/request-attempts.js';
 import { getNoContentPolicy, NO_CONTENT_POLICY, isReplayableText, readObservedCodexResponse } from '../src/runtime/codex-no-content.js';
 import { getCodexNoContentAlternative } from '../src/services/service-manager.js';
+import { activateLunaDeadline } from '../src/runtime/luna-deadline.js';
 jest.mock('../src/core/plugin-manager.js', () => ({ getPluginManager:()=>({executeHook:mockExecuteHook}) }));
 const mockExecuteHook=jest.fn();
 jest.mock('axios', () => ({ request: jest.fn() }));
@@ -29,6 +30,25 @@ const text=()=>completed([{type:'message',role:'assistant',content:[{type:'outpu
 const response=(events)=>({status:200,data:Readable.from(events.map(frame))});
 const overload=()=>({type:'response.failed',response:{status:'failed',output:[],error:{code:'server_is_overloaded',type:'service_unavailable_error',message:'synthetic overload'}}});
 afterEach(()=>{services.splice(0).forEach(s=>s.stopCacheCleanup());axios.request.mockReset();getCodexNoContentAlternative.mockReset();mockExecuteHook.mockReset();});
+
+test('Luna deadline after partial downstream headers never writes a second response or replays',async()=>{
+ jest.useFakeTimers({doNotFake:['nextTick']});
+ try{await requestContext.run({requestEnteredAt:performance.now()-109900,requestAudit:{}},async()=>{
+  const deadline=activateLunaDeadline({model:'gpt-6-luna'},config);
+  const body={input:'synthetic'},data=new Readable({read(){}});
+  axios.request.mockResolvedValue({status:200,data});
+  const res=responseObject();res.headersSent=true;res.destroy=jest.fn(()=>{res.destroyed=true;});
+  const end=jest.spyOn(res,'end'),manager={releaseAccountSlot:jest.fn()};
+  const result=handleUnaryRequest(res,service(),'gpt-6-luna',body,'openai-codex-oauth','openai-codex-oauth','none',null,manager,'a',null,{CONFIG:config});
+  data.push(frame({type:'response.output_text.delta',delta:'synthetic'}));
+  await jest.advanceTimersByTimeAsync(101);await result;
+  expect(res.destroy).toHaveBeenCalledTimes(1);expect(end).not.toHaveBeenCalled();
+  expect(manager.releaseAccountSlot).toHaveBeenCalledTimes(1);expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(requestContext.get('lunaDeadlineExpired')).toBe(true);
+  expect(getRequestAttempts(body)[0]).toMatchObject({status:'error',errorCode:'LUNA_DEADLINE_EXCEEDED'});
+  deadline.clear();
+ });}finally{jest.useRealTimers();}
+});
 
 const hintedError=()=>({code:'server_is_overloaded',type:'service_unavailable_error',param:null,message:'synthetic overload',headers:{'retry-after':'1','retry-after-ms':'1000'}});
 const hintedFailure=()=>({type:'response.failed',response:{id:'synthetic',model:'gpt-6-sol',status:'failed',output:[],usage:{output_tokens:0},error:hintedError()}});
@@ -231,6 +251,10 @@ test('initial queue time consumes monotonic 110s budget; no send with insufficie
  axios.request.mockResolvedValue(response([text()]));await expect(service().generateContent('gpt-6-sol',{input:'offline'})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(axios.request).not.toHaveBeenCalled();
 }));
 
+test('initial queue time consumes the Luna monotonic 110s budget before any send',async()=>requestContext.run({requestEnteredAt:performance.now()-110001},async()=>{
+ axios.request.mockResolvedValue(response([text()]));await expect(service().generateContent('gpt-6-luna',{input:'offline'})).rejects.toMatchObject({code:'LUNA_DEADLINE_EXCEEDED'});expect(axios.request).not.toHaveBeenCalled();
+}));
+
 test('nested rejected-field and overload retries cannot send a third request',async()=>{
  const body={input:'offline',temperature:1};axios.request.mockRejectedValue(Object.assign(new Error('overloaded'),{isCodexOverload:true,response:{status:503}}));
  await expect(service('a',{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:5,CODEX_OVERLOAD_RETRY_DELAY_MS:0}).generateContent('gpt-6-sol',body)).rejects.toMatchObject({skipRetry:true});expect(axios.request).toHaveBeenCalledTimes(2);
@@ -364,8 +388,8 @@ test.each(['busy','half-frame','second-half','second-valid'])(
   await jest.advanceTimersByTimeAsync(40001);expect(data.destroyed).toBe(false);
   await jest.advanceTimersByTimeAsync(70000);
   expect(data.destroyed).toBe(true);
-  expect(await result).toMatchObject({noContentReason:'completion_timeout',shouldSwitchCredential:false});
-  expect(policy.outputObserved).toBe(false);
+  expect(await result).toMatchObject({code:'LUNA_DEADLINE_EXCEEDED',shouldSwitchCredential:false});
+  expect(policy.outputObserved).toBe(true);
   if(kind.includes('half'))expect(attempt.noContentReplaySafety).toBe('incomplete_line');
  }finally{jest.useRealTimers();}
 });
@@ -405,9 +429,9 @@ test('reasoning-only incomplete output cannot become an empty successful unary r
 });
 
 
-test('verified edge admission queue time is deducted once from the entry budget',async()=>requestContext.run({requestEnteredAt:performance.now()-45000,edgeAdmissionLease:{verified:true,waitedMs:40000}},async()=>{
+test('trusted entry already includes edge admission time and is never deducted twice',async()=>requestContext.run({requestEnteredAt:performance.now()-70000,edgeAdmissionLease:{verified:true,waitedMs:40000}},async()=>{
  const body={input:'offline'},policy=getNoContentPolicy(body,{...config,CODEX_NO_CONTENT_TIMEOUT_MS:45000});
- expect(performance.now()-policy.startedAt).toBeGreaterThanOrEqual(85000);policy.sends=1;
+ expect(policy.startedAt).toBe(requestContext.get('requestEnteredAt'));policy.sends=1;
  const send=jest.fn();await expect(readObservedCodexResponse(send,{},policy,{})).rejects.toMatchObject({noContentReason:'attempt_budget'});expect(send).not.toHaveBeenCalled();
  expect(getNoContentPolicy(body,config)).toBe(policy);
 }));

@@ -77,7 +77,7 @@ function qualityReportHtml(snapshot) {
         ${[...(snapshot.segments || []).map(s => ({ key: `${s.segment.slice(0, 12)} · ${s.policies?.join(' / ') || '历史未标明'}`, retention: s.retention })), ...(snapshot.cohorts || []).map(s => ({ key: ({ 'prior-fluctuation': '曾波动', watch: '单列观察', excluded: '排除对照', 'normal-control': '正常对照', unassigned: '未分组' }[s.cohort] || s.cohort), retention: s.retention }))]
             .flatMap(s => s.retention.map(r => `<tr><td>${escape(s.key)}</td><td>${r.hours === 168 ? '7天' : r.hours + '小时'}</td><td>${r.retained} / ${r.anomalous} / ${r.unknown}</td></tr>`)).join('') || '<tr><td colspan="3">暂无分段观测</td></tr>'}</tbody></table></div></details>
         <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时自动检测。每号 3 题，每道失败题最多重试 3 次，已成功的题不重发。连续两轮相同归因才建立基线、确认异常或恢复。缺测、无效、低置信度打断连续性。</p>
-        <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。当前策略输出 token 无上游硬上限，每题客户端限制 180 秒和 2 MiB，发题前最多等待空闲容量 180 秒；旧记录沿用当时策略。</p></details>
+        <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。每号总截止 300 秒，含验证、等槽与重试；每次传输最多 90 秒和 16 MiB，发题前每次最多等槽 60 秒，并受账号剩余时间限制；旧记录沿用当时策略。</p></details>
         ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}`;
 }
 
@@ -86,7 +86,7 @@ const fingerprint = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a
 const taskIdPattern = /^[a-f0-9-]{36}$/;
 const taskStates = { running: '检测中', finished: '已结束', cancelled: '已取消', failed_unknown: '结果未知', abandoned_unknown: '结果未知' };
 const skipReasons = { DISABLED: '账号已停用', AUTH_REQUIRED: '登录失效', QUOTA_EXHAUSTED: '额度已用完', COOLDOWN: '冷却中', UNHEALTHY: '账号暂不可用', ACCOUNT_UNAVAILABLE: '账号暂不可用', SOL_DISABLED: '检测模型不可用', INVALID_TARGET: '接口不符合检测条件', QUOTA_UNKNOWN: '额度未知', QUOTA_STALE: '额度数据已过期', IDENTITY_DRIFT: '账号身份已变化', IDENTITY_CONFLICT: '账号身份冲突' };
-const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', DUPLICATE_OUTPUTS: '跨题数列完全相同', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
+const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', ACCOUNT_BUSY: '该账号检测尚未结束', ACCOUNT_DEADLINE: '账号总检测时间已到', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', DUPLICATE_OUTPUTS: '跨题数列完全相同', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
 const resultStages = { not_sent: '未发送', dispatch_failed: '发送失败', invalid: '结果无效', complete: '已完成', unknown: '阶段未知' };
 const diagnosticDetails = { NUMBER_EMPTY: '数列为空', NUMBER_FORMAT: '数列格式不符', NUMBER_RANGE: '整数超出 1–355', NUMBER_RANGE_LIMIT: '越界整数超过 1% 上限', NUMBER_RANGE_ADJACENT: '越界整数相邻', NUMBER_COUNT: '原始或有效数量偏差超过 10%', NUMBER_CONSTANT: '长数列全部相同', NUMBER_PERIODIC: '长数列完全重复短周期', OUTPUT_ENCODING: '输出含无效编码', WIRE_DELTA_MISMATCH: '流片段与终态文本不一致', WIRE_OUTPUT_SHAPE: '响应输出结构不符' };
 const numberFormats = { plain: '纯数列', array: '扁平数组', fence: '数字代码围栏', fence_array: '围栏内数组' };
@@ -152,7 +152,10 @@ export function compactQualityState(identity) {
     const latest = identity.history?.lastObservation || recordsFor(identity).at(-1);
     if (!latest) return { label: '未测', tone: 'muted' };
     if (latest.kind === 'missing') return { label: '缺测', tone: 'muted' };
+    if (['capacity', 'cancelled', 'identity_conflict'].includes(latest.kind)) return { label: kinds[latest.kind], tone: 'muted' };
+    if (['QUOTA_STALE', 'AUTH_REQUIRED', 'CREDENTIAL_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_DEADLINE'].includes(latest.reason)) return { label: '未完成', tone: 'muted' };
     if (latest.kind === 'error') return { label: '失败', tone: 'bad' };
+    if (latest.kind === 'invalid') return { label: '无效', tone: 'warn' };
     if (!['matched', 'mismatch'].includes(latest.kind)) return { label: '待复核', tone: 'warn' };
     // A single observation is not yet a pair: say what was seen instead of a vague "pending".
     if (identity.history?.state === 'pending') return latest.kind === 'matched'
@@ -242,7 +245,7 @@ export function qualityViewSignature(snapshot, task) {
     const { enabled, running, available, releaseUncertain, error, nextAt, latestAuto, manualActive, manualJobs, currentBindings, eligibility, discovery, retention } = snapshot || {};
     const identities = (snapshot?.identities || []).map(item => [item.id, item.uuids, item.generation, item.segment, item.history?.state, item.history?.lastObservation,
         item.history?.baselineAt, item.history?.annotation, item.records?.length, item.records?.at(-1)]);
-    return JSON.stringify([enabled, running, available, releaseUncertain, error, nextAt, latestAuto, manualActive, manualJobs, currentBindings, eligibility, discovery, retention, identities, task]);
+    return JSON.stringify([enabled, running, available, releaseUncertain, error, nextAt, latestAuto, manualActive, manualJobs, snapshot?.retainedManual, snapshot?.retainedManualUnavailable, currentBindings, eligibility, discovery, retention, identities, task]);
 }
 
 export function currentQualityTaskRow(task, uuid, subject) {
@@ -252,19 +255,25 @@ export function currentQualityTaskRow(task, uuid, subject) {
 
 // A manual result only counts when it says something about the account (not "no capacity").
 const conclusiveManual = ['matched', 'mismatch', 'low_confidence', 'error', 'invalid'];
+const validConclusion = result => ['matched', 'mismatch', 'low_confidence'].includes(result?.kind)
+    && (result.completed === undefined || result.completed === 3);
+const automaticConclusion = identity => identity?.lastValidConclusion
+    || (identity ? [...recordsFor(identity)].reverse().find(validConclusion)
+        || (validConclusion(identity.history?.lastObservation) ? identity.history.lastObservation : null) : null);
 const observationAt = identity => identity ? (identity.history?.lastObservation?.at ?? recordsFor(identity).at(-1)?.at ?? -Infinity) : -Infinity;
 
 // Newest conclusive manual result for this exact account identity, from any recent manual job.
 export function latestManualRow(snapshot, uuid, subject) {
     if (!subject?.generation || !subject?.segment) return undefined;
-    let best;
-    for (const job of snapshot?.manualJobs || []) {
+    let best, fallback;
+    for (const job of [...(snapshot?.manualJobs || []), ...(snapshot?.retainedManual || [])]) {
         const row = job.accounts?.find(item => item.uuid === uuid && item.generation === subject.generation && item.segment === subject.segment
             && conclusiveManual.includes(item.result?.kind));
         const at = row ? row.at ?? job.startedAt ?? 0 : -Infinity;
-        if (row && (!best || at > best.at)) best = { ...row, at, job };
+        if (row && (!fallback || at > fallback.at)) fallback = { ...row, at, job };
+        if (row && validConclusion(row.result) && (!best || at > best.at)) best = { ...row, at, job };
     }
-    return best;
+    return best || fallback;
 }
 
 // One badge per card: a running/queued task first, then whichever of manual or automatic is newer.
@@ -274,19 +283,39 @@ export function qualityBadgeState({ latest, eligibleUnobserved = false, task = n
             ? taskRow.status === 'running' ? { label: '检测中…', tone: 'run' } : { label: '排队中', tone: 'muted' }
             : { label: '手测·未完成', tone: 'muted' };
     }
-    if (taskRow?.result) return { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind), source: 'manual', at: taskRow.at };
-    if (manual && manual.at >= observationAt(latest)) return { label: manualLabels[manual.result.kind] || '手测·结果未知', tone: manualTone(manual.result.kind), source: 'manual', at: manual.at };
+    const conclusion = automaticConclusion(latest);
+    const hasValid = conclusion || validConclusion(manual?.result);
+    if (taskRow?.result && (validConclusion(taskRow.result) || !hasValid)) return { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind), source: 'manual', at: taskRow.at };
+    if (manual && (validConclusion(manual.result) || !conclusion) && (!conclusion || manual.at >= conclusion.at)) return { label: manualLabels[manual.result.kind] || '手测·结果未知', tone: manualTone(manual.result.kind), source: 'manual', at: manual.at };
     if (eligibleUnobserved) return { label: '未测', tone: 'muted' };
+    if (conclusion) {
+        if (identityLatestKind(latest) === conclusion.kind && observationAt(latest) === conclusion.at && latest.history?.state !== 'unknown') {
+            return { ...compactQualityState(latest), source: 'auto', at: conclusion.at };
+        }
+        const state = conclusion.kind === 'matched' ? { label: '匹配', tone: 'good' }
+            : conclusion.kind === 'mismatch' ? { label: '偏离', tone: 'warn' } : { label: '待复核', tone: 'warn' };
+        // Gaps remain explicit in history and the popover. They cannot replace
+        // the most recent completed conclusion on the existing badge.
+        return { ...state, source: 'auto', at: conclusion.at };
+    }
     const auto = compactQualityState(latest);
     return Number.isFinite(observationAt(latest)) ? { ...auto, source: 'auto', at: observationAt(latest) } : auto;
 }
 
+function identityLatestKind(identity) {
+    return identity?.history?.lastObservation?.kind || (identity ? recordsFor(identity).at(-1)?.kind : null);
+}
+
 function popoverHtml(state, identity, manual, other = '') {
     const latest = identity?.history?.lastObservation || (identity ? recordsFor(identity).at(-1) : null);
-    const source = manual ? `手测 · ${when(manual.at || manual.job.startedAt)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
+    const conclusion = automaticConclusion(identity);
+    const source = state.source === 'manual' ? `手测 · ${when(state.at)}`
+        : state.source === 'auto' ? `自动 · ${when(state.at)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
     const detail = manual ? manual.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
         : manual.job.status === 'running' ? manual.status === 'running' ? '检测中' : '排队中' : '手测未完成'
-        : latest ? [kinds[latest.kind], resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
+        : conclusion && state.at === conclusion.at ? [kinds[conclusion.kind], resultInfo(conclusion),
+            latest && latest.at !== conclusion.at ? `最近自动尝试 ${when(latest.at)}：${kinds[latest.kind] || '未知'} · ${resultInfo(latest)}` : ''].filter(Boolean).join(' · ')
+            : latest ? [kinds[latest.kind], resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
     const baseline = identity?.history?.baselineAt != null ? `正常基线已于 ${when(identity.history.baselineAt)} 建立。`
         : '连续两轮自动匹配后建立正常基线。';
     return `<div class="native-quality-pop" role="dialog" aria-label="指纹检测结果">
@@ -377,7 +406,8 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         drawMenu();
         section.setAttribute('aria-busy', String(busy));
         strip.querySelector('.native-quality-alerts').innerHTML = (value.releaseUncertain ? '<p role="alert">上次检测结果未确认，已暂停新检测，请刷新查看。</p>' : '')
-            + (value.error ? '<p role="alert">检测服务暂不可用，请刷新后重试。</p>' : '');
+            + (value.error ? '<p role="alert">检测服务暂不可用，请刷新后重试。</p>' : '')
+            + (value.retainedManualUnavailable ? '<p role="alert">部分手测历史暂时无法读取。</p>' : '');
         strip.querySelector('.native-quality-feedback').textContent = message;
         drawBar();
         container.querySelectorAll('.native-quality-account,.native-quality-badge,.native-quality-check,.native-quality-skip,.native-quality-pop').forEach(element => element.remove());
@@ -388,9 +418,9 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             const eligibleUnobserved = !latest && value.available !== false && value.eligibility?.eligible?.some(row => row.uuid === uuid)
                 && !value.identities.some(item => item.uuids?.includes(uuid));
             const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === uuid);
-            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
             const taskRow = currentQualityTaskRow(task, uuid, currentSubject);
             const lastManual = latestManualRow(value, uuid, currentSubject);
+            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment) || lastManual;
             const state = qualityBadgeState({ latest, eligibleUnobserved, task, taskRow, manual: lastManual });
             const autoAt = observationAt(latest);
             const holder = document.createElement('div'); holder.className = 'native-quality-account';
@@ -420,7 +450,8 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 }
             }
             if (pop === uuid && !selecting) {
-                const shown = taskRow ? { ...taskRow, job: task } : state.source === 'manual' ? lastManual : null;
+                const shown = state.source === 'manual' ? taskRow?.at === state.at && validConclusion(taskRow.result)
+                    ? { ...taskRow, job: task } : lastManual : null;
                 const other = shown ? Number.isFinite(autoAt) ? `最近自动：${compactQualityState(latest).label} · ${when(autoAt)}` : ''
                     : lastManual ? `最近手测：${manualLabels[lastManual.result.kind] || '结果未知'} · ${when(lastManual.at)}` : '';
                 badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, shown, other));

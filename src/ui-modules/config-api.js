@@ -14,6 +14,7 @@ import { validateCredentials } from './auth.js';
 import { ANTIGRAVITY_ELASTIC_MODEL_ORDER } from '../providers/antigravity-model-order.js';
 import { buildCodexRuntimeConfigEvent, CODEX_RUNTIME_CONFIG_KEYS } from '../runtime/codex-runtime-config-sync.js';
 import { normalizeCodexImageHelperModel } from '../providers/openai/codex-image-helper.js';
+import { normalizeLunaRetryConfig } from '../runtime/luna-retry-config.js';
 
 function snapshotCodexRuntimeConfig(config) {
     return JSON.stringify(CODEX_RUNTIME_CONFIG_KEYS.map(key => config?.[key] ?? null));
@@ -204,6 +205,7 @@ export async function handleGetConfig(req, res, currentConfig) {
         providerFallbackChain: currentConfig.providerFallbackChain,
         modelFallbackMapping: currentConfig.modelFallbackMapping,
         antigravityElasticRouting: currentConfig.antigravityElasticRouting,
+        lunaRetry: normalizeLunaRetryConfig(currentConfig.lunaRetry),
         PROXY_URL: currentConfig.PROXY_URL,
         PROXY_ENABLED_PROVIDERS: currentConfig.PROXY_ENABLED_PROVIDERS,
         TLS_SIDECAR_ENABLED: currentConfig.TLS_SIDECAR_ENABLED,
@@ -253,11 +255,19 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
         const nextImageHelperModel = Object.hasOwn(newConfig, 'CODEX_IMAGE_HELPER_MODEL')
             ? normalizeCodexImageHelperModel(newConfig.CODEX_IMAGE_HELPER_MODEL)
             : currentConfig.CODEX_IMAGE_HELPER_MODEL;
+        // Requests carry snapshots made before taking the file lock. A queued
+        // unrelated save must read the policy/reset from the live control state.
+        const previousLunaRetry = normalizeLunaRetryConfig(Object.hasOwn(CONFIG,'lunaRetry')
+            ? CONFIG.lunaRetry : currentConfig.lunaRetry);
+        const nextLunaRetry = Object.hasOwn(newConfig, 'lunaRetry')
+            ? normalizeLunaRetryConfig(newConfig.lunaRetry, {strict:true})
+            : previousLunaRetry;
         ignoreRetiredRoutingConfig(currentConfig);
         // A reload may have finished while the request body or file lock was pending.
         copyCurrentChatSchemaRollout(currentConfig);
         const previousProxyRuntimeConfig = snapshotProxyRuntimeConfig(currentConfig);
-        const previousCodexRuntimeConfig = snapshotCodexRuntimeConfig(currentConfig);
+        const previousCodexRuntimeConfig = snapshotCodexRuntimeConfig({...currentConfig,lunaRetry:previousLunaRetry});
+        currentConfig.lunaRetry = nextLunaRetry;
 
         // Update config values in memory（含类型校验）
         if (newConfig.REQUIRED_API_KEY !== undefined) {
@@ -561,6 +571,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 providerFallbackChain: currentConfig.providerFallbackChain,
                 modelFallbackMapping: currentConfig.modelFallbackMapping,
                 antigravityElasticRouting: currentConfig.antigravityElasticRouting,
+                lunaRetry: currentConfig.lunaRetry,
                 PROXY_URL: currentConfig.PROXY_URL,
                 PROXY_ENABLED_PROVIDERS: currentConfig.PROXY_ENABLED_PROVIDERS,
                 LOG_ENABLED: currentConfig.LOG_ENABLED,

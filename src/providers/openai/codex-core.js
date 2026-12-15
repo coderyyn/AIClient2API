@@ -1,4 +1,6 @@
-import { getNoContentPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime } from '../../runtime/codex-no-content.js';
+import { getNoContentPolicy, getLunaObservationPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime, UPSTREAM_TERMINAL_UNTRUSTED } from '../../runtime/codex-no-content.js';
+import { reserveLunaInternalRetry } from '../../runtime/luna-retry-guard.js';
+import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline } from '../../runtime/luna-deadline.js';
 import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort, REQUEST_ROUTING_MODE, IMAGE_AUTH_RETRY } from '../../runtime/request-abort.js';
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { isImage26, prepareNativeImageRequest, streamNativeImages, nativeImageResponse } from './native-image.js';
@@ -210,6 +212,19 @@ function parseCodexRetryAfterMs(errorBody) {
     return null;
 }
 
+const UPSTREAM_TERMINAL = Symbol('codex.upstreamTerminal');
+function nativeTerminal(event) {
+    if (event?.type === 'error' || event?.type === 'response.failed') return 'failed';
+    if (!['response.completed','response.incomplete'].includes(event?.type)) return 'unknown';
+    const response = event.response;
+    if (['max_output_tokens','length'].includes(response?.incomplete_details?.reason)
+        || [event.finish_reason,response?.finish_reason].includes('length')) return 'truncated';
+    if (event.type === 'response.incomplete' || response?.status === 'incomplete') return 'incomplete';
+    if (response?.status === 'failed') return 'failed';
+    return response?.status === 'completed' && Array.isArray(response.output)
+        && response.error == null && response.incomplete_details == null ? 'completed' : 'unknown';
+}
+
 function createCodexTerminalError(parsed) {
     const errorBody = normalizeCodexTerminalError(parsed);
     if (!errorBody) return null;
@@ -217,6 +232,7 @@ function createCodexTerminalError(parsed) {
     const isRetryableLimit = isCodexUsageLimitError(errorBody) || isCodexModelCapacityError(errorBody);
     const isOverload = isCodexOverloadErrorBody(errorBody);
     const error = new Error(`Codex API error: ${errorBody.message}`);
+    error.upstreamTerminal = nativeTerminal(parsed);
     error.origin = 'upstream_codex';
     error.response = {
         status: isOverload ? 503 : (isRetryableLimit ? 429 : 400),
@@ -749,9 +765,20 @@ export class CodexApiService {
      * 生成内容（非流式）
      */
     async generateContent(model, requestBody, imageEdit) {
+        if (!requestContext.storage.getStore()) return requestContext.run({}, () => this.generateContent(model, requestBody, imageEdit));
+        const ownsDeadline = !requestContext.get('lunaDeadline');
+        const deadline = imageEdit ? null : activateLunaDeadline(requestBody, this.config, {model, isStream:false});
+        try {
+            return await this._generateContent(model, requestBody, imageEdit);
+        } finally {
+            if (ownsDeadline) deadline?.clear();
+        }
+    }
+
+    async _generateContent(model, requestBody, imageEdit) {
         assertGpt63Speed(model, requestBody?.service_tier);
         if (!this.isInitialized) {
-            await this.initialize();
+            await withLunaDeadline(() => this.initialize());
         }
 
         if (isImage26(model)) return this.generateNativeImage(model, requestBody, imageEdit);
@@ -772,7 +799,7 @@ export class CodexApiService {
 
         const url = `${this.baseUrl}/responses`;
         const fingerprintState = this.resolveFingerprintState(requestBody);
-        const body = await this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids);
+        const body = await withLunaDeadline(() => this.prepareRequestBody(selectedModel, requestBody, true, fingerprintState.ids));
         if (body.service_tier === 'ultrafast' && (isGpt62Model(selectedModel) || isGpt62Model(body.model))
             && !(await this.getCodex62UltrafastModels(fingerprintState.policy)).has(body.model)) {
             throw codex62UltrafastUnavailable(selectedModel);
@@ -787,13 +814,16 @@ export class CodexApiService {
         // });
         const headers = this.buildHeaders(body.prompt_cache_key, true, fingerprintState, body.model || selectedModel, body.service_tier);
 
-        const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit, body.model || selectedModel);
+        const noContentPolicy = getNoContentPolicy(requestBody, this.config, imageEdit, body.model || selectedModel)
+            || (!imageEdit && getLunaObservationPolicy(requestBody, this.config, body.model || selectedModel));
         const noContentEntrySends = noContentPolicy?.sends || 0;
         let overloadRetryCount = 0;
         let rateLimitRetryCount = 0;
         let rejectedFieldRetryCount = 0;
+        let internalRetryError = null;
         const requestAbortSignal = getRequestAbortSignal(requestBody, imageEdit?.signal);
         while (true) {
+            assertLunaDeadline();
             throwIfRequestAborted(requestAbortSignal);
             imageEdit?.signal.throwIfAborted();
             if (noContentPolicy?.sends > 0) {
@@ -810,13 +840,21 @@ export class CodexApiService {
                 }
             }
             const reservation = this.reserveStrictAttempt(fingerprintState, selectedModel);
+            let internalRetryReservation;
             try {
-                await this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy);
+                if (internalRetryError && !imageEdit && requestContext.get('lunaDeadline')) {
+                    internalRetryReservation = await reserveLunaInternalRetry({providerUuid:this.config.uuid,signal:requestAbortSignal});
+                    throwIfRequestAborted(requestAbortSignal);
+                    if (!internalRetryReservation.allowed) {
+                        throw Object.assign(internalRetryError, {skipRetry:true,shouldSwitchCredential:false});
+                    }
+                }
+                await withLunaDeadline(() => this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy));
                 throwIfRequestAborted(requestAbortSignal);
                 imageEdit?.signal.throwIfAborted();
                 const attempt = beginRequestAttempt(requestBody, {
                     ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel, headers),
-                    ...(!imageEdit && !noContentPolicy && requestContext.get('codexClientTextIntent')
+                    ...(!imageEdit && (!noContentPolicy || noContentPolicy.replayDisabled) && requestContext.get('codexClientTextIntent')
                         ? { protectionSkipped: requestContext.get('codexClientTextIntent').reason ||
                             (requestBody[REQUEST_ROUTING_MODE] === 'pool' ? 'converted_shape' : 'routing') } : {}),
                     providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
@@ -851,21 +889,25 @@ export class CodexApiService {
                     checkImageAuthRetry(requestBody, axiosRequestConfig);
 
                     const upstreamStartedAt = performance.now();
+                    let upstreamReceivedAt;
                     const response = imageEdit
                         ? await sendCodexImageEdit(axiosRequestConfig, imageEdit, attempt, () => reservation.commit())
                         : noContentPolicy
-                            ? await readObservedCodexResponse(c => {
+                            ? await readObservedCodexResponse(async c => {
                                 reservation.commit();
                                 // The unary entry counts the first legacy dispatch. Internal retries
                                 // must also consume the shared request budget at the actual send.
                                 if (fingerprintState.policy.retryPolicy !== 'strict' && noContentPolicy.sends > noContentEntrySends + 1) {
                                     requestContext.set('upstreamAttempts', Math.max(Number(requestContext.get('upstreamAttempts') || 0), noContentPolicy.sends - 1) + 1);
                                 }
-                                return sendCapturedRequest(axios, c);
+                                const opened = await sendCapturedRequest(axios, c);
+                                // This resolves at headers. The observer itself can wait for the entire SSE body.
+                                upstreamReceivedAt = performance.now();
+                                return opened;
                             }, axiosRequestConfig, noContentPolicy, attempt, requestAbortSignal)
                             : await (reservation.commit(), sendCapturedRequest(axios, axiosRequestConfig));
                     this.observeTurnStateFromResponse(response?.headers, fingerprintState);
-                    const upstreamReceivedAt = performance.now();
+                    upstreamReceivedAt ??= performance.now();
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
                     const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
@@ -881,10 +923,14 @@ export class CodexApiService {
                         fingerprintState.context.upstreamResponseModel = upstreamResponseModel;
                     }
                     runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
+                    runtimeRequest?.mark?.('upstreamFinishedAtMs');
                     finishRequestAttempt(attempt, {
                         status: 'success',
                         ...(noContentPolicy?.retried ? { noContentRetryResult: 'succeeded' } : {}),
                         qualityUsage: qualityBusinessUsage(parsed),
+                        upstreamTerminal: attempt[UPSTREAM_TERMINAL_UNTRUSTED]
+                            || (upstreamResponseModel && upstreamResponseModel !== body.model)
+                            ? 'unknown' : parsed?.[UPSTREAM_TERMINAL] || 'unknown',
                         httpStatus: Number(response?.status || 200),
                         upstreamResponseModel
                     });
@@ -901,7 +947,9 @@ export class CodexApiService {
                         finishRequestAttempt(attempt, {
                             ...(noContentPolicy?.transportInterrupted && noContentPolicy.failedTerminal
                                 ? requestAttemptErrorFields(error, cancellationDiagnostic) : {}),
-                            status: 'client_aborted', httpStatus: error.imageEditUpstreamStatus || error.response?.status
+                            status: requestAbortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED' ? 'error' : 'client_aborted',
+                            ...(requestAbortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED' ? {errorCode:'LUNA_DEADLINE_EXCEEDED'} : {}),
+                            httpStatus: requestAbortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED' ? 504 : error.imageEditUpstreamStatus || error.response?.status
                         });
                         const aborted = requestAbortedError(requestAbortSignal);
                         if (error.response?.status) {
@@ -933,11 +981,17 @@ export class CodexApiService {
                     const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                     finishRequestAttempt(attempt, {
                         status: 'error',
+                        upstreamTerminal: error.upstreamTerminal || 'unknown',
                         ...requestAttemptErrorFields(error, diagnostic),
                         ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
                     });
                     error.origin = error.origin || 'upstream_codex';
                     this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                    if (error.isCodexSafeReset) {
+                        error.shouldSwitchCredential = fingerprintState.policy.retryPolicy !== 'strict';
+                        error.skipRetry = true;
+                        throw error;
+                    }
                     // Classification retains cooldown metadata, but cannot reopen a
                     // replay boundary already closed by the no-content observer.
                     if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
@@ -952,6 +1006,7 @@ export class CodexApiService {
                     });
                     if ((!noContentPolicy || !error.skipRetry) && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                         rejectedFieldRetryCount += 1;
+                        internalRetryError = error;
                         logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
                         continue;
                     }
@@ -984,6 +1039,7 @@ export class CodexApiService {
                             await waitWithAbort(delayMs, requestAbortSignal);
                         }
                         if (imageEdit?.hasSeen520()) throw error;
+                        internalRetryError = error;
                         continue;
                     }
 
@@ -996,6 +1052,7 @@ export class CodexApiService {
                         logger.warn(`[Codex] Upstream rate limited; retrying same credential once after ${delayMs}ms`);
                         if (delayMs > 0) await waitWithAbort(delayMs, requestAbortSignal);
                         if (imageEdit?.hasSeen520()) throw error;
+                        internalRetryError = error;
                         continue;
                     }
 
@@ -1026,7 +1083,10 @@ export class CodexApiService {
                     throw error;
                 }
             } catch (error) { reservation.reject(error); throw error; }
-            finally { reservation.release(); }
+            finally {
+                await internalRetryReservation?.release?.();
+                reservation.release();
+            }
         }
     }
 
@@ -1172,6 +1232,7 @@ export class CodexApiService {
                     }
                     // [turn-state-disabled 2026-09-23] if (sawCompleted) this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     runtimeRequest?.recordStage?.('upstreamCompleteMs', performance.now() - upstreamStartedAt);
+                    runtimeRequest?.mark?.('upstreamFinishedAtMs');
                     finishRequestAttempt(attempt, {
                         status: 'success',
                         httpStatus: Number(response?.status || 200),
@@ -2108,6 +2169,7 @@ export class CodexApiService {
      * 解析非流式响应
      */
     parseNonStreamResponse(data, { redactError = false } = {}) {
+        let upstreamTerminal = 'unknown';
         const captureSchemaEvidence = clearCodexChatSchemaEvidence();
         let schemaTerminal = null;
         const schemaDone = [];
@@ -2166,12 +2228,18 @@ export class CodexApiService {
 
             try {
                 let parsed = JSON.parse(jsonData);
+                // Keep the first response and its usage, but contradictory
+                // terminals cannot certify complete delivery, even without an observer.
+                if (completedTerminalSeen && ['response.completed', 'response.incomplete'].includes(parsed.type)) {
+                    upstreamTerminal = 'unknown';
+                }
                 // Freeze the material for delivery at the first terminal, but still surface later failures.
                 if (completedEvent && !['error', 'response.failed', 'response.incomplete'].includes(parsed.type)) continue;
                 switch (parsed.type) {
                     case 'error':
                     case 'response.failed':
                     case 'response.incomplete': {
+                        if (!completedEvent || parsed.type !== 'response.incomplete') upstreamTerminal = nativeTerminal(parsed);
                         const error = createCodexTerminalError(parsed);
                         if (error) {
                             if (!redactError) logger.error('[Codex] Non-stream terminal response rejected');
@@ -2206,6 +2274,7 @@ export class CodexApiService {
                         collectFragment(parsed);
                         break;
                     case 'response.completed':
+                        upstreamTerminal = nativeTerminal(parsed);
                         if (captureSchemaEvidence) schemaTerminal = {
                             status: parsed.response?.status,
                             // The legacy recovery path can push added-only items
@@ -2318,6 +2387,7 @@ export class CodexApiService {
         }
 
         recordCodexChatSchemaEvidence(completedEvent, schemaTerminal, schemaDone, schemaUnsafe);
+        Object.defineProperty(completedEvent, UPSTREAM_TERMINAL, {value:upstreamTerminal});
         return completedEvent;
     }
 

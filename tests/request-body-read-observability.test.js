@@ -32,7 +32,9 @@ describe('request body read observability', () => {
         req.emit('close');
 
         await expect(pending).resolves.toEqual({ model: 'a' });
-        expect(runtimeRequest.stages).toEqual(['bodyParsed']);
+        expect(runtimeRequest.stages).toEqual([
+            'bodyReadStart', 'bodyFirstChunk', 'bodyReadEnd', 'bodyParseStart', 'bodyParsed'
+        ]);
         expect(runtimeRequest.metadata).toMatchObject({
             requestBodyContentLength: 15,
             requestBodyReceivedBytes: 13,
@@ -48,7 +50,7 @@ describe('request body read observability', () => {
         req.emit('error', new Error('aborted'));
 
         await expect(pending).rejects.toThrow('aborted');
-        expect(runtimeRequest.stages).toEqual(['bodyAbortedMs']);
+        expect(runtimeRequest.stages).toEqual(['bodyReadStart', 'bodyFirstChunk', 'bodyAbortedMs']);
         expect(runtimeRequest.metadata).toMatchObject({
             requestBodyContentLength: 1000,
             requestBodyReceivedBytes: 9,
@@ -76,10 +78,12 @@ test('client capture receives intact multibyte input when the UTF-8 sequence cro
     const bytes = Buffer.from(JSON.stringify(input));
     const split = bytes.indexOf(Buffer.from('测')) + 1;
     const capture = { input: jest.fn() };
-    const pending = requestContext.run({ioCapture:capture}, () => getRequestBody(req));
+    const runtimeRequest = createRuntimeRequest();
+    const pending = requestContext.run({ioCapture:capture, runtimeRequest}, () => getRequestBody(req));
     req.emit('data', bytes.subarray(0,split));
     req.emit('data', bytes.subarray(split));
     req.emit('end');
     expect(await pending).toEqual(input);
+    expect(runtimeRequest.stages.filter(name => name === 'bodyFirstChunk')).toHaveLength(1);
     expect(capture.input).toHaveBeenCalledWith(input,bytes.length);
 });

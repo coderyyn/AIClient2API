@@ -95,6 +95,43 @@ test('control borrows a live execution boot without joining or advancing the bus
     } finally { assert.equal(await observer.release(lease.leaseId), true); }
 });
 
+test('C zero total/group limits remain unlimited beside business while a separate atomic marker admits only one diagnostic', async () => {
+    for (const limits of [{ concurrencyLimit: 0, groupConcurrencyLimit: 0 },
+        { concurrencyLimit: 0, groupConcurrencyLimit: 2 }, { concurrencyLimit: 2, groupConcurrencyLimit: 0 }]) {
+        const target = { ...candidate, ...limits, uuid: 'unlimited-' + randomUUID(), rpmLimit: 0, groupRpmLimit: 0 };
+        const business = await coordinator.acquire([target], { requestedModel: 'gpt-6-sol' });
+        assert.ok(business?.leaseId);
+        const claims = await Promise.all(Array.from({ length: 100 }, () => coordinator.acquireNativeQuality(target)));
+        const leases = claims.filter(row => row?.leaseId);
+        assert.equal(leases.length, 1, 'diagnostic-only mutex must not be simulated by clamping a business limit');
+        const key = `${coordinator.namespace}:quality-active:${type}:${target.uuid}`;
+        assert.equal(await client.command(['GET', key]), leases[0].leaseId);
+        assert.equal(coordinator.renewTimers.has(leases[0].leaseId), false, 'a stopped monitor cannot reserve capacity forever');
+        assert.equal(await coordinator.renewNativeQuality(leases[0].leaseId), true);
+        if (limits.concurrencyLimit === 0 && limits.groupConcurrencyLimit === 0) {
+            const anotherBusiness = await coordinator.acquire([target], { requestedModel: 'gpt-6-sol' });
+            assert.ok(anotherBusiness?.leaseId, 'unlimited business remains unlimited while a diagnostic is active');
+            await coordinator.release(anotherBusiness.leaseId);
+        } else await assert.rejects(coordinator.acquire([target], { requestedModel: 'gpt-6-sol' }),
+            { status: 429, code: 'PROVIDER_CONCURRENCY_EXHAUSTED' }, 'positive total/group business limits still apply');
+        await coordinator.release(leases[0].leaseId);
+        assert.equal(await client.command(['GET', key]), null);
+        assert.equal(await coordinator.renew(business.leaseId), true);
+        await coordinator.release(business.leaseId);
+    }
+});
+
+test('C positive account or group limits cannot be bypassed when the other limit is unlimited', async () => {
+    for (const limits of [{ concurrencyLimit: 1, groupConcurrencyLimit: 0 }, { concurrencyLimit: 0, groupConcurrencyLimit: 1 }]) {
+        const target = { ...candidate, ...limits, uuid: 'bounded-' + randomUUID(), rpmLimit: 0, groupRpmLimit: 0 };
+        const business = await coordinator.acquire([target], { requestedModel: 'gpt-6-sol' });
+        assert.ok(business?.leaseId);
+        assert.deepEqual(await coordinator.acquireNativeQuality(target, { reportBusy: true }), { busy: true });
+        assert.equal(await client.command(['GET', `${coordinator.namespace}:quality-active:${type}:${target.uuid}`]), null);
+        await coordinator.release(business.leaseId);
+    }
+});
+
 test('C3 lost boot/coordination invalidates monitor renewal before any further send', async () => {
     // A fresh synthetic target avoids the exhausted group above.
     const lease = await coordinator.acquireNativeQuality({ ...candidate, uuid: 'synthetic-second' });

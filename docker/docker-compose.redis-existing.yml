@@ -1,0 +1,10 @@
+# Overlay for an EXISTING instance only, after backup + isolated restore checks.
+# Use with either base template; never run the base alone to migrate live data.
+# The selected external volume must already exist and contain the verified data.
+# Example (configuration validation only):
+# docker compose -f docker/docker-compose.yml -f docker/docker-compose.redis-existing.yml config --quiet
+# No project-scoped empty fallback. Never mount one volume in two Redis writers.
+volumes:
+  redis-data:
+    external: true
+    name: ${REDIS_DATA_VOLUME:?Set REDIS_DATA_VOLUME to a verified existing volume; see docs/redis-persistence.md}

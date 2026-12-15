@@ -6,6 +6,8 @@ const jobKey = id => 'manual-job:' + id;
 const validId = id => typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id);
 const stamp = row => ({ uuid: row.uuid, generation: row.generation, segment: row.segment });
 const matches = (a, b) => a && b && a.uuid === b.uuid && a.generation === b.generation && a.segment === b.segment;
+const subjectKey = row => JSON.stringify([row.uuid, row.generation, row.segment]);
+const historyLimit = 20;
 
 export function manualRecord(store, id) {
     return validId(id) ? store.get(jobKey(id)) : null;
@@ -13,9 +15,26 @@ export function manualRecord(store, id) {
 
 // Only durable, non-secret summaries live in the existing private settings DB.
 // No manual task inserts into automatic windows, claims, identities or observations.
-export function recentManual(store, limit = 20) {
-    return store.db.prepare("SELECT value FROM settings WHERE key GLOB 'manual-job:*' ORDER BY rowid DESC LIMIT ?")
-        .all(limit).map(row => JSON.parse(row.value));
+function historyJob(value) {
+    try {
+        const job = JSON.parse(value);
+        if (typeof job?.id === 'string' && Array.isArray(job.accounts)
+            && job.accounts.every(row => row && typeof row.uuid === 'string')) return job;
+    } catch { /* Only the read-only history view can skip a damaged entry. */ }
+    return null;
+}
+
+export function recentManual(store, limit = historyLimit, onUnavailable = () => {}) {
+    const jobs = [];
+    try {
+        const records = store.db.prepare("SELECT value FROM settings WHERE key GLOB 'manual-job:*' ORDER BY rowid DESC LIMIT ?").all(limit);
+        for (const record of records) {
+            const job = historyJob(record.value);
+            if (job) jobs.push(job);
+            else onUnavailable();
+        }
+    } catch { onUnavailable(); }
+    return jobs;
 }
 
 function endJob(store, job, status, at) {
@@ -47,6 +66,42 @@ export class ManualQuality {
     constructor(monitor) {
         this.monitor = monitor;
         this.tickets = new Map();
+    }
+
+    rememberConclusion(job, row, index = this.conclusions) {
+        if (!index || !validId(job.id) || !['matched', 'mismatch', 'low_confidence'].includes(row.result?.kind)
+            || (row.result.completed !== undefined && row.result.completed !== 3)) return;
+        const key = subjectKey(row);
+        const at = row.at ?? job.startedAt;
+        if (Number.isFinite(at) && (index.get(key)?.at ?? -Infinity) <= at) {
+            index.set(key, { id: job.id, at });
+        }
+    }
+
+    // The history page is bounded, but a badge follows the current identity.
+    // Index only pointers once per monitor, then maintain them on successful saves.
+    retainedFor(eligible, recent, partial = false) {
+        if (!eligible.length || (!partial && recent.length < historyLimit)) return [];
+        if (!this.conclusions) {
+            const index = new Map();
+            for (const record of this.monitor.store.db.prepare("SELECT value FROM settings WHERE key GLOB 'manual-job:*' ORDER BY rowid").iterate()) {
+                const job = historyJob(record.value);
+                if (!job) continue;
+                for (const row of job.accounts) this.rememberConclusion(job, row, index);
+            }
+            this.conclusions = index;
+        }
+        const visible = new Set(recent.map(job => job.id));
+        const retained = [];
+        for (const subject of eligible) {
+            const pointer = this.conclusions.get(subjectKey(subject));
+            if (!pointer || visible.has(pointer.id)) continue;
+            const job = manualRecord(this.monitor.store, pointer.id);
+            const row = job?.accounts.find(item => matches(item, subject));
+            if (row) retained.push({ id: job.id, startedAt: job.startedAt, status: job.status,
+                accounts: [{ ...stamp(row), status: row.status, at: pointer.at, result: row.result }] });
+        }
+        return retained;
     }
 
     invalidate() {
@@ -85,7 +140,7 @@ export class ManualQuality {
         const ticket = this.tickets.get(taskId);
         if (!ticket || ticket.expiresAt <= m.now() || ticket.revision !== store.get('manualConfirmation')) throw qualityError('PREVIEW_EXPIRED');
         if (!m.enabled()) throw qualityError('DISABLED');
-        if (m.running || store.get('manualActive')) throw qualityError('BUSY');
+        if (m.running || m.cleanupTasks.size || store.get('manualActive')) throw qualityError('BUSY');
         if (!m.fleetReady()) throw qualityError('COORDINATION_UNAVAILABLE');
         const wanted = ticket.eligible.filter(row => uuids.includes(row.uuid));
         if (wanted.length !== uuids.length) throw qualityError('SCOPE_CHANGED');
@@ -180,6 +235,8 @@ export class ManualQuality {
                         row.status = 'finished';
                         row.at = m.now();
                         save();
+                        this.rememberConclusion(job, row);
+                        await Promise.allSettled([...m.cleanupTasks]);
                     }
                 } catch {
                     failed = true;

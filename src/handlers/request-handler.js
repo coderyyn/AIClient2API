@@ -33,6 +33,9 @@ import { extractPotluckKey } from '../plugins/api-potluck/middleware.js';
 import { getKeyEdgeAdmissionMode, getKeyAllowAnyPublicIp, getKeyConfigSyncState, isTrustedColdKeyValidation } from '../plugins/api-potluck/key-manager.js';
 import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
+import { readTrustedIngress } from '../edge-auth/ingress-context.js';
+import { observeStreamDelivery } from '../plugins/request-audit/stream-delivery.js';
+import { safeLuna, safeLunaRouting } from '../plugins/request-audit/request-diagnostics.js';
 
 function logRequestCompletion(completion, config = {}) {
     if (!completion) return;
@@ -194,7 +197,9 @@ async function renewEdgeAdmissionLease(lease) { return mutateEdgeAdmissionLease(
  */
 export function createRequestHandler(config, providerPoolManager) {
     return async function requestHandler(req, res) {
-        const requestEnteredAt = performance.now();
+        const applicationEnteredAt = performance.now();
+        const ingress = readTrustedIngress(req, config, { monotonicNow: applicationEnteredAt });
+        const requestEnteredAt = ingress.requestEnteredAt;
         const network = getClientIp(req, config, { detailed: true });
         const requestId = ensureRequestId(req);
         res.setHeader('X-Request-ID', requestId);
@@ -231,7 +236,30 @@ export function createRequestHandler(config, providerPoolManager) {
             runtimeCompletion ||= runtimeRequest.end({ statusCode });
             return runtimeCompletion;
         };
-        const requestStore = { requestEnteredAt, requestId, runtimeRequest, requestAudit: { requestId, ...network, originalPath }, edgeAdmissionLease: null };
+        const requestStore = { requestEnteredAt, requestId, runtimeRequest, requestAudit: { requestId, ...network, originalPath, correlation: ingress.correlation }, edgeAdmissionLease: null };
+        requestStore.lunaDeadlineHttpOwned = true;
+        let responseLifecycleEnded = false;
+        const clearDeadlineOnce = () => {
+            // A normal response can emit both finish and close. Consume the
+            // registered callback before invoking it, including on error paths.
+            const clear = requestStore.clearLunaDeadline;
+            if (!clear) return;
+            requestStore.clearLunaDeadline = undefined;
+            clear();
+        };
+        requestStore.onLunaDeadlineExpired = error => {
+            if (res.writableFinished || res.destroyed) return;
+            requestStore.requestAudit.terminal = { ...requestStore.requestAudit.terminal,
+                outcome:'deadline_exceeded', errorClass:'LUNA_DEADLINE_EXCEEDED' };
+            if (!res.headersSent) {
+                res.writeHead(504, {'Content-Type':'application/json'});
+                res.end(JSON.stringify({error:{code:error.code,message:error.message}}));
+                // Give a normal Node response its finish turn before terminating
+                // a downstream that no longer drains its queued end().
+                setImmediate(() => { if (!res.writableFinished && !res.destroyed) res.destroy?.(); });
+            } else res.destroy?.();
+        };
+        if (ingress.correlation.ingressRequestId) res.setHeader('X-Ingress-ID', ingress.correlation.ingressRequestId);
         getProviderLeaseScope(requestStore);
         const releaseProviderResources = reason => closeProviderLeaseScope(requestStore, reason);
         const keyLeaseSignal = getProviderLeaseScope(requestStore).abortController.signal;
@@ -251,24 +279,39 @@ export function createRequestHandler(config, providerPoolManager) {
             if (res.writableFinished) return;
             admissionAbort.abort();
             releaseProviderResources('request_aborted').catch(()=>{});
-            res.statusCode = 499;
-            requestStore.requestAudit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+            const terminal = requestStore.requestAudit.terminal;
+            const terminalCodes = [terminal?.errorClass, terminal?.code, terminal?.failure?.code, keyLeaseSignal.reason?.code];
+            const deadline = requestStore.lunaDeadlineExpired === true || terminalCodes.includes('LUNA_DEADLINE_EXCEEDED');
+            const serverFault = deadline || terminalCodes.includes('COORDINATION_UNAVAILABLE');
+            if (deadline) requestStore.requestAudit.terminal = { ...terminal, outcome: 'deadline_exceeded', errorClass: 'LUNA_DEADLINE_EXCEEDED' };
+            else if (!serverFault) requestStore.requestAudit.terminal = { outcome: 'client_aborted', errorClass: 'client_aborted' };
+            if (!res.headersSent) res.statusCode = deadline ? 504 : serverFault ? 503 : 499;
             releaseEdgeLeaseOnce();
         };
         req.once?.('aborted', abortAdmission);
         if (typeof res.once === 'function') {
-                res.once('finish', () => {
-                    req.off?.('aborted', abortAdmission);
-                    releaseProviderResources('response_finish').catch(() => {});
-                    logOnce(res.statusCode);
-                    releaseEdgeLeaseOnce();
-                });
-                res.once('close', () => {
-                    abortAdmission();
-                    req.off?.('aborted', abortAdmission);
-                    releaseProviderResources('response_close').catch(() => {});
-                    logOnce(res.writableFinished ? res.statusCode : 499);
-                    releaseEdgeLeaseOnce();
+            res.once('finish', () => {
+                responseLifecycleEnded = true;
+                clearDeadlineOnce();
+                req.off?.('aborted', abortAdmission);
+                releaseProviderResources('response_finish').catch(() => {});
+                logOnce(res.statusCode);
+                releaseEdgeLeaseOnce();
+            });
+            res.once('close', () => {
+                responseLifecycleEnded = true;
+                clearDeadlineOnce();
+                abortAdmission();
+                req.off?.('aborted', abortAdmission);
+                releaseProviderResources('response_close').catch(() => {});
+                logOnce(res.statusCode);
+                releaseEdgeLeaseOnce();
+            });
+            res.once('error', () => {
+                responseLifecycleEnded = true;
+                clearDeadlineOnce();
+                releaseProviderResources('response_error').catch(() => {});
+                releaseEdgeLeaseOnce();
             });
         }
 
@@ -282,6 +325,7 @@ export function createRequestHandler(config, providerPoolManager) {
                 currentConfig._requestAuditLifecycle = true;
                 if(mainlandRequired(currentConfig))currentConfig.REQUEST_AUDIT_NETWORK_METADATA_ENABLED=true;
                 runtimeRequest.setMetadata({ providerType: currentConfig.MODEL_PROVIDER });
+                const streamDelivery = observeStreamDelivery(res);
                 const auditLifecycle = instrumentResponseForAudit(res, async ({ normalizedPath, response, errorClass }) => {
                     const qualityCompletion = beginQualityCompletion(requestStore.requestAudit?.attempts || []);
                     try {
@@ -299,7 +343,14 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     const pluginManager = getPluginManager();
                     const auditContext = requestContext.get('requestAudit') || {};
-                    const terminal = auditContext.terminal || {};
+                    let terminal = auditContext.terminal || {};
+                    const terminalCodes = [terminal.errorClass, terminal.code, terminal.failure?.code, errorClass, response.errorCode, keyLeaseSignal.reason?.code];
+                    const deadline = requestStore.lunaDeadlineExpired === true || terminalCodes.includes('LUNA_DEADLINE_EXCEEDED');
+                    if (deadline) terminal = { ...terminal, outcome: 'deadline_exceeded', errorClass: 'LUNA_DEADLINE_EXCEEDED' };
+                    else if (terminalCodes.includes('COORDINATION_UNAVAILABLE')) terminal = { ...terminal, outcome: 'failed', errorClass: 'COORDINATION_UNAVAILABLE' };
+                    const serverStatus = deadline ? 504 : terminalCodes.includes('COORDINATION_UNAVAILABLE') ? 503 : null;
+                    const observedResponse = { ...response, ...streamDelivery.snapshot(),
+                        ...(serverStatus ? { serverHttpStatus: serverStatus, clientAborted: false } : {}) };
                     await pluginManager.executeHook('onRequestCompleted', {
                         ...currentConfig,
                         requestId,
@@ -311,8 +362,11 @@ export function createRequestHandler(config, providerPoolManager) {
                         potluckKeyHash: auditContext.potluckKeyHash || currentConfig.potluckKeyHash || null,
                         mainlandPolicy: auditContext.mainlandPolicy || null,
                         response: officialDirectFailureWithoutOutput(requestStore)
-                            ? { ...response, errorClass: 'official_direct_no_output_failure', [OFFICIAL_DIRECT_NO_OUTPUT_FAILURE]: true }
-                            : response,
+                            ? { ...observedResponse, errorClass: 'official_direct_no_output_failure', [OFFICIAL_DIRECT_NO_OUTPUT_FAILURE]: true }
+                            : observedResponse,
+                        correlation: auditContext.correlation,
+                        luna: safeLuna(auditContext.luna),
+                        lunaRouting: safeLunaRouting(auditContext.lunaRouting),
                         runtime: runtimeCompletion || finalizeRuntime(response.httpStatus ?? 499),
                         requestAttempts: (auditContext.attempts || []).filter(attempt => attempt.imageEditSent !== false),
                         qualityBusinessStamp: qualityCompletion?.stamp(),
@@ -399,7 +453,9 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     // Runtime, audit and cleanup ownership exist before any internal wait.
                     // Do not read the incoming body until admission succeeds (Node backpressure).
+                    runtimeRequest.mark('admissionStart');
                     validatedEdgeLease = edgeLease?.statusCode ? edgeLease : await validateEdgeAdmissionLease(edgeLease, admissionAbort.signal);
+                    runtimeRequest.mark('admissionEnd');
                     if (admissionAbort.signal.aborted || req.aborted || res.destroyed) {
                         releaseEdgeLeaseOnce();
                         return;
@@ -412,6 +468,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     if (validatedEdgeLease?.verified) {
                         requestStore.edgeAdmissionLease = validatedEdgeLease;
+                        requestStore.requestAudit.correlation.edgeRequestId = validatedEdgeLease.requestId;
                         accumulateRoutingWait('keyQueueWaitMs', validatedEdgeLease.waitedMs);
                         let renewing = false;
                         let lastRenewedAt = Date.now();
@@ -449,7 +506,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     res.setHeader('Access-Control-Allow-Origin', '*');
                     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH');
                     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-goog-api-key, Model-Provider, X-Requested-With, Accept, Origin');
-                    res.setHeader('Access-Control-Expose-Headers', 'X-Request-ID');
+                    res.setHeader('Access-Control-Expose-Headers', 'X-Request-ID, X-Ingress-ID');
                     res.setHeader('Access-Control-Max-Age', '86400'); // 24 hours cache for preflight
 
                     // Handle CORS preflight requests
@@ -604,7 +661,9 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
 
                     // 1. 执行认证流程（只有 type='auth' 的插件参与）
+                    runtimeRequest.mark('authenticationStart');
                     const authResult = await pluginManager.executeAuth(req, res, requestUrl, currentConfig);
+                    runtimeRequest.mark('authenticationEnd');
                     if (authResult.handled) {
                         // 认证插件已处理请求（如发送了错误响应）
                         return;
@@ -680,20 +739,37 @@ export function createRequestHandler(config, providerPoolManager) {
 
                     try {
                         // Handle API requests
+                        runtimeRequest.mark('dispatchStart');
                         const apiHandled = await handleAPIRequests(method, path, req, res, currentConfig, apiService, providerPoolManager, PROMPT_LOG_FILENAME);
                         if (apiHandled) return;
 
                         // Fallback for unmatched routes
                         handleError(res, { status: 404, message: 'Not Found' }, currentConfig.MODEL_PROVIDER, null, req);
                     } catch (error) {
-                        handleError(res, error, currentConfig.MODEL_PROVIDER, null, req);
+                        if (!(requestStore.lunaDeadlineExpired && (res.writableEnded || res.destroyed))) {
+                            handleError(res, error, currentConfig.MODEL_PROVIDER, null, req);
+                        }
                     }
                 } finally {
+                    // writableEnded only means end() was called; delivery is not
+                    // complete until finish. Close/error must remain observable.
+                    if ((res.writableEnded || requestStore.lunaDeadline) && !responseLifecycleEnded && !res.writableFinished && !res.destroyed && typeof res.once === 'function') {
+                        await new Promise(resolve => {
+                            const signal = requestStore.lunaDeadline?.controller.signal;
+                            const done = () => { res.off?.('finish', done); res.off?.('close', done); res.off?.('error', done); signal?.removeEventListener('abort', abort); resolve(); };
+                            const abort = () => setImmediate(() => { if (!res.writableFinished && !res.destroyed) res.destroy?.(); done(); });
+                            res.once('finish', done); res.once('close', done); res.once('error', done);
+                            signal?.addEventListener('abort', abort, {once:true});
+                            if (signal?.aborted) abort();
+                            if (responseLifecycleEnded || res.writableFinished || res.destroyed) done();
+                        });
+                    }
                     await auditLifecycle.complete();
                     auditLifecycle.dispose();
                 }
             });
             } finally {
+                clearDeadlineOnce();
                 await releaseProviderResources('handler_return');
             }
         });

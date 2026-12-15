@@ -13,7 +13,9 @@ test('direct and durable hook audit summaries preserve safe policy metrics throu
    const id = `${transport}-${stream}`;
    const context = {eventId:id,requestId:id,isStream:stream,path:'/v1/responses',model:'gpt-6-luna',retryCount:0,
     originalRequestBody:{model:'gpt-6-luna',retryCount:0,input:'private input'},_codexRouting:{routingMode:'pool'},
-    response:{httpStatus:200,completed:true,clientAborted:false},usage:{promptTokens:10,completionTokens:2,totalTokens:12},
+    response:{httpStatus:200,completed:true,clientAborted:false,
+      ...(stream === true ? {streamObserved:true,streamTerminal:'completed',streamTerminalObserved:true,streamObservationComplete:true} : {})},
+    usage:{promptTokens:10,completionTokens:2,totalTokens:12},
     requestAttempts:[{attemptId:id,startedAt:new Date().toISOString(),status:'success',httpStatus:200,
      stream,ttftMs:12,reasoningProgress:false,noContentReason:null,noContentRetryResult:null,replayDisabled:false,
      rawOutput:'private output'}]};
@@ -28,6 +30,12 @@ test('direct and durable hook audit summaries preserve safe policy metrics throu
    audit.capture={status:'complete',missingFields:[]};
    const compact=compactAuditRecord(audit,false,true);
    assert.equal(compact.detailLevel,'luna-summary',JSON.stringify(audit));
+   if (stream === true) {
+    const withoutTerminal=buildRequestAuditEvent({...source,response:{httpStatus:200,completed:true,clientAborted:false}});
+    withoutTerminal.capture={status:'complete',missingFields:[]};
+    assert.equal(withoutTerminal.status.outcome,'unknown');
+    assert.equal(compactAuditRecord(withoutTerminal,false,true).detailLevel,undefined);
+   }
    store.append(JSON.parse(JSON.stringify(compact)));
    const read=store.get(id);
    assert.equal(read.request.stream,typeof stream==='boolean'?stream:null);

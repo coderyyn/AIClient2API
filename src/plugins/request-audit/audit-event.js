@@ -5,6 +5,7 @@ import { getRequestAttempts, tieredCodexBillingModel } from '../../utils/request
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { estimateUsageCost } from '../api-potluck/cost-estimator.js';
 import { captureStatus } from './capture-status.js';
+import { safeAuditStages, safeLuna, safeLunaRouting, safeCorrelation, buildAuditTimeline, safeUpstreamTerminal } from './request-diagnostics.js';
 
 function toNumber(value) {
     const number = Number(value);
@@ -123,18 +124,40 @@ function normalizeFailure(context = {}) {
 function normalizeResponse(context = {}) {
     const source = context.response || {};
     const rawStatus = source.httpStatus ?? context.httpStatus;
-    const httpStatus = Number.isInteger(Number(rawStatus)) ? Number(rawStatus) : null;
+    const httpStatus = rawStatus != null && Number.isInteger(Number(rawStatus)) ? Number(rawStatus) : null;
     const rawImageResult = source.hasImageResult ?? context.hasImageResult;
     const durationMs = normalizeDurationMs(source.durationMs, context.durationMs, context.runtime?.durationMs);
     const errorCode = sanitizeDiagnosticCode(source.errorCode ?? context.errorCode);
+    const streaming = context.isStream === true || source.streamObserved === true;
+    const streamTerminal = ['completed', 'failed', 'incomplete', 'unknown'].includes(source.streamTerminal) ? source.streamTerminal : 'unknown';
+    const serverHttpStatus = [503, 504].includes(source.serverHttpStatus) ? source.serverHttpStatus
+        : [context.errorClass, source.errorCode, context.failure?.code].includes('LUNA_DEADLINE_EXCEEDED') ? 504
+        : [context.errorClass, context.failure?.code].includes('COORDINATION_UNAVAILABLE') ? 503 : null;
+    const attempts = Array.isArray(context.requestAttempts) ? context.requestAttempts : getRequestAttempts(context.processedRequestBody);
+    const last = attempts.at(-1);
+    const upstreamTerminal = safeUpstreamTerminal(last);
+    const upstreamOutcome = ['error', 'failed'].includes(last?.status) ? 'failed'
+        : upstreamTerminal !== undefined ? upstreamTerminal === 'completed' ? 'success' : upstreamTerminal
+        : last?.status === 'success' ? 'success' : 'unknown';
+    const deliveryOutcome = serverHttpStatus || streamTerminal === 'failed' || errorCode || upstreamTerminal === 'failed' ? 'failed'
+        : source.clientAborted === true ? 'client_cancelled' : source.completed !== true ? 'incomplete'
+        : streaming ? streamTerminal === 'completed' ? 'completed' : streamTerminal
+        : upstreamTerminal !== undefined && upstreamTerminal !== 'completed' ? upstreamTerminal
+        : httpStatus >= 200 && httpStatus < 300 ? 'completed' : 'failed';
     return {
         httpStatus,
         bytes: Math.max(0, toNumber(source.bytes ?? context.responseBytes)),
         completed: source.completed === true,
-        clientAborted: source.clientAborted === true,
+        clientAborted: serverHttpStatus ? false : source.clientAborted === true,
         hasImageResult: typeof rawImageResult === 'boolean' ? rawImageResult : null,
         durationMs,
-        errorCode
+        errorCode,
+        serverHttpStatus,
+        upstreamOutcome,
+        ...(upstreamTerminal !== undefined ? { upstreamTerminal } : {}),
+        deliveryOutcome,
+        ...(streaming ? { streamObserved: source.streamObserved === true, streamTerminal, streamTerminalObserved: source.streamTerminalObserved === true,
+            streamObservationComplete: source.streamObservationComplete === true, contentTruncated: source.contentTruncated === true } : {})
     };
 }
 
@@ -150,11 +173,7 @@ function normalizeDurationMs(...candidates) {
 
 function normalizeRuntime(runtime = {}) {
     if (!runtime || typeof runtime !== 'object') return undefined;
-    const stages = runtime.stages && typeof runtime.stages === 'object'
-        ? Object.fromEntries(Object.entries(runtime.stages)
-            .map(([name, value]) => [name, Number(value)])
-            .filter(([, value]) => Number.isFinite(value) && value >= 0))
-        : {};
+    const stages = safeAuditStages(runtime.stages);
     const workerId = typeof runtime.workerId === 'string' && runtime.workerId.length <= 128 ? runtime.workerId : null;
     const requestKind = runtime.kind === 'image' || runtime.kind === 'model' ? runtime.kind : null;
     const outputBytes = Number.isFinite(Number(runtime.outputBytes)) && Number(runtime.outputBytes) >= 0 ? Number(runtime.outputBytes) : null;
@@ -221,6 +240,7 @@ function normalizeAttempts(context = {}) {
             ...(attempt.codexGroupLimit ? { codexGroupLimit: normalizeRuntime({ metadata: { codexGroupLimit: attempt.codexGroupLimit } })?.codexGroupLimit } : {}),
             stream: typeof attempt.stream === 'boolean' ? attempt.stream : null,
             status: attempt.status || 'unknown',
+            ...(safeUpstreamTerminal(attempt) !== undefined ? { upstreamTerminal: safeUpstreamTerminal(attempt) } : {}),
             ttftMs: typeof attempt.ttftMs === 'number' && Number.isFinite(attempt.ttftMs) ? attempt.ttftMs : null,
             reasoningProgress: typeof attempt.reasoningProgress === 'boolean' ? attempt.reasoningProgress : null,
             noContentReason: sanitizeDiagnosticCode(attempt.noContentReason),
@@ -253,7 +273,9 @@ function normalizeAttempts(context = {}) {
 }
 
 function deriveStatus(context, response) {
-    if (context.outcome) {
+    if (response.serverHttpStatus === 504) return { outcome: 'deadline_exceeded', httpStatus: response.httpStatus, serverHttpStatus: 504, errorClass: 'LUNA_DEADLINE_EXCEEDED' };
+    if (response.serverHttpStatus === 503) return { outcome: 'failed', httpStatus: response.httpStatus, serverHttpStatus: 503, errorClass: 'COORDINATION_UNAVAILABLE' };
+    if (context.outcome && context.outcome !== 'success') {
         return {
             outcome: context.outcome,
             httpStatus: response.httpStatus,
@@ -269,6 +291,16 @@ function deriveStatus(context, response) {
     if (response.hasImageResult === false) {
         return { outcome: 'semantic_failure', httpStatus: response.httpStatus, errorClass: context.errorClass || 'missing_image_generation_result' };
     }
+    if (response.upstreamTerminal === 'failed') return { outcome: 'upstream_error', httpStatus: response.httpStatus, errorClass: context.errorClass || response.errorCode || 'upstream_terminal_failed' };
+    if (response.errorCode || response.streamTerminal === 'failed' || response.upstreamOutcome === 'failed') {
+        return { outcome: 'stream_error', httpStatus: response.httpStatus, errorClass: context.errorClass || response.errorCode || 'upstream_stream_error' };
+    }
+    if (['incomplete', 'truncated', 'unknown'].includes(response.upstreamTerminal)) return { outcome: response.upstreamTerminal,
+        httpStatus: response.httpStatus, errorClass: context.errorClass || `upstream_terminal_${response.upstreamTerminal}` };
+    if (response.streamTerminal === 'incomplete') return { outcome: response.streamTerminalObserved ? 'incomplete' : 'unknown', httpStatus: response.httpStatus,
+        errorClass: context.errorClass || (response.streamTerminalObserved ? 'upstream_stream_incomplete' : 'stream_terminal_missing') };
+    if (response.streamTerminal === 'unknown') return { outcome: 'unknown', httpStatus: response.httpStatus, errorClass: context.errorClass || 'stream_terminal_unknown' };
+    if (response.contentTruncated) return { outcome: 'truncated', httpStatus: response.httpStatus, errorClass: context.errorClass || 'stream_content_truncated' };
     if (response.completed && response.httpStatus !== null) {
         return { outcome: 'success', httpStatus: response.httpStatus, errorClass: context.errorClass || null };
     }
@@ -339,6 +371,10 @@ export function buildRequestAuditEvent(context = {}) {
         beijingDate: beijing.date,
         beijingHour: beijing.hour,
         requestId: context.requestId || context._monitorRequestId || null,
+        ...(context.correlation ? { correlation: safeCorrelation(context.correlation) } : {}),
+        ...(context.luna ? { luna: safeLuna(context.luna) } : {}),
+        ...(context.lunaRouting ? { lunaRouting: safeLunaRouting(context.lunaRouting) } : {}),
+        ...((runtime || context.correlation) ? { timeline: buildAuditTimeline(runtime, safeCorrelation(context.correlation), attempts) } : {}),
         prompt_cache_key_hash: cacheAffinityHashes.promptCacheKeyHash || hashSecret(cacheAffinityScope.promptCacheKey, 32),
         thread_id_hash: cacheAffinityHashes.threadIdHash || hashSecret(cacheAffinityScope.threadId, 32),
         session_id_hash: cacheAffinityHashes.sessionIdHash || hashSecret(cacheAffinityScope.sessionId, 32),

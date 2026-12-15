@@ -6,6 +6,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { CodexApiService } from '../providers/openai/codex-core.js';
 import { qualityWireDenied } from './native-quality-wire.js';
+import { qualityAwait } from './native-quality-budget.js';
 import { createCodexEgressPolicy } from '../providers/openai/codex-egress-policy.js';
 import { assertVerifiedCodexProxy, proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { getTLSSidecar } from '../utils/tls-sidecar.js';
@@ -346,7 +347,7 @@ export function parseQualityWire(wire) {
             || event.item.content.some((part, index) => part?.type !== 'output_text' || part.text !== target.content[index].text))) throw inconsistent();
     }
     return { text: texts.join(''), model: terminal.model, wireComplete: true,
-        outputTokens: Number(terminal.usage?.output_tokens) || null, limit: 'upstream_token_cap_unavailable_local_180s_2MiB' };
+        outputTokens: Number(terminal.usage?.output_tokens) || null, limit: 'upstream_token_cap_unavailable_local_90s_16MiB' };
 }
 
 // Node HTTP does no redirect/auth/body retries. One request, one new socket,
@@ -412,19 +413,20 @@ export class NativeQualityTransport {
         } else if (!this.sidecar.isReady()) throw qualityError('SIDECAR_REQUIRED');
         return { fresh, proxy, privatePipe };
     }
-    async execute(identity, challenge, signal, beforeSend, onDispatch) {
+    async execute(identity, challenge, signal, beforeSend, onDispatch, { timeoutMs = QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, remainingMs } = {}) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
-        const { proxy, privatePipe } = await this.verify(identity);
+        const { proxy, privatePipe } = await qualityAwait(() => this.verify(identity), signal);
         const prepared = qualityRequest(identity, challenge, proxy);
         signal?.throwIfAborted();
-        await beforeSend();
+        await qualityAwait(beforeSend, signal);
         signal?.throwIfAborted();
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         const started = performance.now();
         try {
+            timeoutMs = Math.max(1, Math.min(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, timeoutMs, remainingMs?.() ?? Infinity));
             const wire = privatePipe
-                ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary, onDispatch })
-                : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch });
+                ? await qualityPipeOnce({ ...prepared, signal, beforeSend, binary: this.binary, onDispatch, timeoutMs })
+                : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch, timeoutMs });
             const parsed = parseQualityWire(wire);
             const inspected = inspectQualityNumbers(parsed.text, challenge.expectedCount);
             const diagnostic = safeQualityDiagnostic({ ...inspected, responseBytes: Buffer.byteLength(wire), transportMs: Math.round(performance.now() - started) });

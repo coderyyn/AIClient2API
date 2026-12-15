@@ -9,6 +9,8 @@ export const QUALITY_POLICY = 'native-sol-v3-count10-filter1-exact-guards-comple
 // The monitor retries one failed question at a time. Each transport still sends once.
 export const QUALITY_RETRIES = 3;
 export const QUALITY_MAX_REQUESTS = 3 * (1 + QUALITY_RETRIES);
+export const QUALITY_ACCOUNT_TIMEOUT_MS = 300000;
+export const QUALITY_CAPACITY_WAIT_MS = 60000;
 export const QUALITY_RETRYABLE = Object.freeze([
     'RESPONSE_TOO_LARGE', 'TIMEOUT', 'TRANSPORT_ERROR', 'INCOMPLETE_WIRE', 'INVALID_WIRE',
     'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS'
@@ -23,7 +25,8 @@ export const QUALITY_ACCOUNT_FAILURES = Object.freeze([
 // Wire cap per challenge (sidecar quality_pipe.go keeps the same value).
 export const QUALITY_RESPONSE_BYTE_LIMIT = 16 * 1024 * 1024;
 export const QUALITY_TRANSPORT_LIMITS = Object.freeze({ outputTokenTarget: 8192, hardOutputTokenLimit: null,
-    clientTimeoutMs: 180000, responseByteLimit: QUALITY_RESPONSE_BYTE_LIMIT, retries: QUALITY_RETRIES });
+    clientTimeoutMs: 90000, accountTimeoutMs: QUALITY_ACCOUNT_TIMEOUT_MS, capacityWaitMs: QUALITY_CAPACITY_WAIT_MS,
+    responseByteLimit: QUALITY_RESPONSE_BYTE_LIMIT, retries: QUALITY_RETRIES });
 export const QUALITY_BANK_HASH = '1c2cb74d372f9f0f30d0dabbb7b7a838660d2f769a88d0c8489e4c662e088c21';
 export const qualityHash = value => createHash('sha256').update(String(value)).digest('hex');
 // Private monitoring identity, independent of scheduling, provider UUIDs and

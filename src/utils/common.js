@@ -1,5 +1,6 @@
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
+import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision } from '../runtime/luna-deadline.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
@@ -103,8 +104,7 @@ function accountSlotRelease(manager, providerType, uuid) {
 function requestAbortSignal(retryContext) {
     const scopeSignal = getProviderLeaseScope().abortController.signal;
     const provided = retryContext?.abortSignal;
-    if (!provided || provided === scopeSignal) return provided || scopeSignal;
-    return AbortSignal.any([provided, scopeSignal]);
+    return AbortSignal.any([provided, scopeSignal, requestContext.get('lunaDeadline')?.controller.signal].filter(Boolean));
 }
 
 function throwIfGeminiResponseFailed(response, provider) {
@@ -1986,7 +1986,14 @@ export function getRequestBody(req, options = {}) {
         let bodyIncompleteRecorded = false;
         const runtimeRequest = requestContext.get('runtimeRequest');
         const capture = requestContext.get('ioCapture');
+        runtimeRequest?.mark?.('bodyReadStart');
+        let firstChunk = true;
         const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : DEFAULT_REQUEST_BODY_MAX_BYTES;
+        const cleanupSignal = () => options.signal?.removeEventListener('abort', onSignalAbort);
+        const onSignalAbort = () => {
+            recordBodyIncomplete();
+            fail(requestAbortedError(options.signal));
+        };
 
         // 1. Quick check Content-Length header
         const headers = req.headers || {};
@@ -2002,6 +2009,7 @@ export function getRequestBody(req, options = {}) {
         const fail = (error) => {
             if (settled) return;
             settled = true;
+            cleanupSignal();
             if (typeof req.destroy === 'function') {
                 req.destroy();
             }
@@ -2011,6 +2019,7 @@ export function getRequestBody(req, options = {}) {
         const rejectTooLarge = (error) => {
             if (settled) return;
             settled = true;
+            cleanupSignal();
             capture?.invalidInput(receivedBytes, 'body_too_large');
             if (typeof req.resume === 'function') {
                 req.resume();
@@ -2020,6 +2029,7 @@ export function getRequestBody(req, options = {}) {
 
         req.on('data', chunk => {
             if (settled) return;
+            if (firstChunk) { firstChunk = false; runtimeRequest?.mark?.('bodyFirstChunk'); }
             receivedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
             if (maxBytes && receivedBytes > maxBytes) {
                 const error = new Error(`Request body too large. Maximum size is ${maxBytes} bytes.`);
@@ -2040,13 +2050,16 @@ export function getRequestBody(req, options = {}) {
             runtimeRequest?.mark?.('bodyAbortedMs');
             runtimeRequest?.setMetadata?.({ requestBodyReceivedBytes: receivedBytes, requestBodyComplete: false });
         };
-        req.on('aborted', recordBodyIncomplete);
-        req.on('close', recordBodyIncomplete);
+        req.on('aborted', () => { recordBodyIncomplete(); fail(requestAbortedError(options.signal)); });
+        req.on('close', () => { if (!settled) { recordBodyIncomplete(); fail(requestAbortedError(options.signal)); } });
         req.on('end', () => {
             if (settled) return;
             settled = true;
+            cleanupSignal();
+            runtimeRequest?.mark?.('bodyReadEnd');
             runtimeRequest?.setMetadata?.({ requestBodyReceivedBytes: receivedBytes, requestBodyComplete: true });
             body += decoder.end();
+            runtimeRequest?.mark?.('bodyParseStart');
             if (!body) {
                 runtimeRequest?.mark?.('bodyParsed');
                 capture?.input({}, 0);
@@ -2069,6 +2082,8 @@ export function getRequestBody(req, options = {}) {
             recordBodyIncomplete();
             fail(err);
         });
+        options.signal?.addEventListener('abort', onSignalAbort, {once:true});
+        if (options.signal?.aborted) onSignalAbort();
     });
 }
 
@@ -3063,6 +3078,15 @@ async function meterNoContentAttempts(body, config, fields) {
     }
 }
 
+async function deliverLunaDeadline(res, error, fromProvider) {
+    recordTerminalRequestFailure(error);
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+        if (!res.writableEnded && !res.destroyed) res.destroy?.();
+        return;
+    }
+    await handleUnifiedResponse(res, JSON.stringify(createErrorResponse(error, fromProvider)), false, 504);
+}
+
 export async function handleUnaryRequest(res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext = null, accountIdentity = null, accountEmail = null) {
     const capturedProviderUpdate = providerPoolManager?.getCapturedProviderConfig?.(toProvider, pooluuid) || { uuid: pooluuid };
     // 重试上下文：包含 CONFIG 和重试计数
@@ -3131,6 +3155,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             }});
         }
         const nativeResponse = await service.generateContent(model, requestBody);
+        assertLunaDeadline();
         observeOfficialDirectOutput(nativeResponse);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
         const antigravityRequestModel = isAntigravityProvider(toProvider)
@@ -3185,7 +3210,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (hookRequestId) {
             try {
                 const pluginManager = getPluginManager();
-                await pluginManager.executeHook('onUnaryResponse', {
+                await withLunaDeadline(() => pluginManager.executeHook('onUnaryResponse', {
                     nativeResponse,
                     clientResponse,
                     ...(activeNoContentPolicy(requestBody) ? { usageAttempt: unaryNoContentUsageAttempt(requestBody, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail }) } : {}),
@@ -3197,11 +3222,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     accountEmail,
                     model: usageTrackingModel,
                     requestId: hookRequestId
-                });
+                }));
             } catch (e) {}
         }
 
         //logger.info(`[Response] Sending response to client: ${JSON.stringify(clientResponse)}`);
+        assertLunaDeadline();
         await handleUnifiedResponse(res, JSON.stringify(clientResponse), false);
         if (retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'delivered';
         await logConversation('output', responseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
@@ -3230,7 +3256,14 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             error.skipRetry = true;
             error.shouldSwitchCredential = false;
         }
-        if (error.isCodexNoContent || error.isCodexPreOutputOverload) {
+        if (error.code === 'LUNA_DEADLINE_EXCEEDED' || abortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED') {
+            if (retryContext[UNARY_DELIVERY_OUTCOME]) Object.assign(retryContext[UNARY_DELIVERY_OUTCOME], {state:'failed', failureCode:'LUNA_DEADLINE_EXCEEDED'});
+            error = abortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED' ? abortSignal.reason : error;
+            await meterNoContentAttempts(requestBody, CONFIG, {model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail});
+            await deliverLunaDeadline(res, error, fromProvider);
+            return;
+        }
+        if (error.isCodexNoContent || error.isCodexPreOutputOverload || error.isCodexSafeReset) {
             const originalOverload = error.isCodexPreOutputOverload ? error : null;
             if (originalOverload?.recordProviderForNextRequest && pooluuid && CONFIG?._codexOverloadFailoverKey) {
                 codexOverloadFailoverStore.recordFailure(CONFIG._codexOverloadFailoverKey, pooluuid);
@@ -3242,13 +3275,16 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 && hasUpstreamAttemptBudget(CONFIG, error, resolveRetryBudgetModel(retryContext, model))
                 && noContentPolicy.sends < 2 && hasNoContentRetryTime(noContentPolicy)) {
                 noContentPolicy.retried = true;
+                const retryCause = error.isCodexSafeReset ? 'ECONNRESET'
+                    : ['timeout','completion_timeout'].includes(error.noContentReason) ? 'timeout' : undefined;
+                recordLunaDecision({retryDecision:'selecting', ...(retryCause ? {retryCause} : {})});
                 await releaseAccountSlotOnce();
                 try {
                     throwIfRequestAborted(abortSignal);
                     const { getCodexNoContentAlternative } = await import('../services/service-manager.js');
                     const result = await getCodexNoContentAlternative(CONFIG, model, {
                         providerType: toProvider, providerUuid: pooluuid, signal: abortSignal,
-                        allowExpiredDeadline: ['timeout', 'completion_timeout'].includes(error.noContentReason)
+                        allowExpiredDeadline: Boolean(retryCause), ...(retryCause ? {retryCause} : {})
                     });
                     if (abortSignal.aborted || res.headersSent || res.writableEnded || res.destroyed) {
                         await providerPoolManager.releaseAccountSlot(toProvider, result.uuid);
@@ -3259,6 +3295,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         throw noContentError('attempt_budget', false);
                     }
                     getRequestAttempts(requestBody).at(-1).noContentRetryResult = 'switched';
+                    recordLunaDecision({retryDecision:'switched'});
                     return await handleUnaryRequest(res, result.service, model, requestBody, fromProvider, toProvider,
                         PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, result.uuid,
                         result.serviceConfig?.customName, retryContext, result.serviceConfig?.codexAccountKey,
@@ -3266,9 +3303,18 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 } catch (selectionError) {
                     error = originalOverload || selectionError;
                     getRequestAttempts(requestBody).at(-1).noContentRetryResult = selectionError.noContentReason || 'cancelled';
+                    recordLunaDecision({retryDecision:'blocked', retryBlockedReason:selectionError.noContentReason || 'selection_failed'});
                 }
             }
-            if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
+            if (abortSignal.aborted) {
+                const aborted = requestAbortedError(abortSignal);
+                recordTerminalRequestFailure(aborted);
+                if (aborted.code === 'LUNA_DEADLINE_EXCEEDED') {
+                    if (retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].failureCode = 'LUNA_DEADLINE_EXCEEDED';
+                    await deliverLunaDeadline(res, aborted, fromProvider);
+                }
+                return;
+            }
             const response = createErrorResponse(error, fromProvider);
             await handleUnifiedResponse(res, JSON.stringify(response), false, getNumericHttpStatus(error) ?? 504);
             return;
@@ -3825,6 +3871,7 @@ export function createRequestLifecycleAbortController(req, res) {
     req?.once?.('aborted', abortAndCleanup);
     res?.once?.('close', abortAndCleanup);
     res?.once?.('finish', cleanup);
+    controller.cleanup = cleanup;
     return controller;
 }
 
@@ -3840,7 +3887,21 @@ export function createRequestLifecycleAbortController(req, res) {
  * @param {string} PROMPT_LOG_FILENAME - The prompt log filename.
  */
 export async function handleContentGenerationRequest(req, res, service, endpointType, CONFIG, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, requestPath = null) {
-    const originalRequestBody = await getRequestBody(req, { maxBytes: CONFIG.REQUEST_BODY_MAX_BYTES });
+    // Before a complete JSON body identifies model and stream intent, a generic
+    // HTTP entry cannot safely apply a Luna-only cutoff. Reading still consumes
+    // the trusted absolute budget and an expired Luna request sends nothing.
+    if (requestContext.get('requestEnteredAt') == null) requestContext.set('requestEnteredAt', performance.now());
+    const lifecycle = createRequestLifecycleAbortController(req, res);
+    try {
+        return await handleContentGeneration(req, res, service, endpointType, CONFIG, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, requestPath, lifecycle);
+    } finally {
+        lifecycle.cleanup();
+        if (!requestContext.get('lunaDeadlineHttpOwned')) requestContext.get('clearLunaDeadline')?.();
+    }
+}
+
+async function handleContentGeneration(req, res, service, endpointType, CONFIG, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, requestPath, lifecycle) {
+    const originalRequestBody = await getRequestBody(req, { maxBytes: CONFIG.REQUEST_BODY_MAX_BYTES, signal:lifecycle.signal });
 
     if (!originalRequestBody) {
         throw new Error("Request body is missing for content generation.");
@@ -3872,6 +3933,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
 
     // 2. Extract model and determine if the request is for streaming.
     let { model, isStream } = _extractModelAndStreamInfo(req, originalRequestBody, fromProvider);
+    activateLunaDeadline(originalRequestBody, CONFIG, {model, isStream});
     prepareCodexChatSchema(CONFIG, originalRequestBody, { isChat: endpointType === ENDPOINT_TYPE.OPENAI_CHAT, isStream });
     captureCodexClientIntent(originalRequestBody, { isStream, fromProvider,
         inboundHeaders: inboundCodexFingerprintContext.inboundCodexHeaders });
@@ -3932,7 +3994,9 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
             || (['openaiResponses-custom', 'openai-custom'].includes(acquisitionProvider)
                 && providerPoolManager.providerStatus?.[acquisitionProvider]))
     );
-    const selectionAbortController = createRequestLifecycleAbortController(req, res);
+    const selectionAbortController = lifecycle;
+    const selectionSignal = AbortSignal.any([selectionAbortController.signal,
+        requestContext.get('lunaDeadline')?.controller.signal].filter(Boolean));
     const queueIdentity = CONFIG.potluckKeyData?.id || CONFIG.potluckApiKey || req.socket?.remoteAddress || 'anonymous';
     const queueKey = crypto.createHash('sha256').update(String(queueIdentity)).digest('hex').slice(0, 24);
     const contentLength = Number(req.headers?.['content-length']);
@@ -3946,12 +4010,21 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
             model,
             body: originalRequestBody
         });
-        const result = await getApiServiceWithFallback(CONFIG, model, {
+        const result = await withLunaDeadline(async () => {
+            const selected = await getApiServiceWithFallback(CONFIG, model, {
             acquireSlot: shouldSelectByPool,
-            abortSignal: selectionAbortController.signal,
+            abortSignal: selectionSignal,
             queueKey,
             queueRequestBytes,
             ...(routingStrategy ? { routingStrategy } : {})
+            });
+            // Return a grant even if its selector ignored an already-fired abort.
+            // Lease scopes make this idempotent if handler cleanup won first.
+            if (selectionSignal.aborted) {
+                await accountSlotRelease(providerPoolManager, selected.actualProviderType, selected.uuid)();
+                throw requestAbortedError(selectionSignal);
+            }
+            return selected;
         });
 
         service = result.service;
@@ -4033,9 +4106,9 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     }
 
     // 3. Apply system prompt from file if configured.
-    processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider);
+    processedRequestBody = await withLunaDeadline(() => _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider));
     const systemPromptStartedAt = performance.now();
-    await _manageSystemPrompt(processedRequestBody, toProvider);
+    await withLunaDeadline(() => _manageSystemPrompt(processedRequestBody, toProvider));
     requestContext.get('runtimeRequest')?.recordStage?.('systemPromptPersistMs', performance.now() - systemPromptStartedAt);
 
     // 4. Log the incoming prompt (after potential conversion to the backend's format).
@@ -4046,7 +4119,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         _applyCustomModelParameters(processedRequestBody, customModelConfig, toProvider);
     }
 
-    await logConversation('input', promptText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+    await withLunaDeadline(() => logConversation('input', promptText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME));
     
     // 5. Call the appropriate stream or unary handler, passing the provider info.
     // 创建重试上下文，包含 CONFIG 以便在认证错误时切换凭证重试
@@ -4069,7 +4142,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         codexCredentialSwitches: 0,
         maxRetries: credentialSwitchMaxRetries,
         clientRequestedModel,
-        abortSignal: selectionAbortController.signal,
+        abortSignal: selectionSignal,
         queueKey,
         queueRequestBytes,
         ...((
@@ -4122,7 +4195,8 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
     // announce generated content and settle the customer's quota first. Keep
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
-    if (officialDirectFailureWithoutOutput() || (terminalNoContentPolicy && !terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved
+    const undeliveredLuna = !isStream && unaryDeliveryOutcome.failureCode === 'LUNA_DEADLINE_EXCEEDED';
+    if (officialDirectFailureWithoutOutput() || undeliveredLuna || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
         && unaryDeliveryOutcome.state === 'failed')) {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.

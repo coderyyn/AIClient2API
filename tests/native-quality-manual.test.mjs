@@ -11,6 +11,7 @@ import { qualityWindow, QUALITY_WINDOW_MS as W } from '../src/services/native-qu
 import { QUALITY_MODEL, scoreQualitySamples, loadQualityBank } from '../src/services/native-quality-policy.js';
 import { NativeQualityTransport } from '../src/services/native-quality-transport.js';
 import { manualRecord } from '../src/services/native-quality-manual.js';
+import { latestManualRow } from '../static/app/native-quality-monitor.js';
 
 const env = { RUNTIME_WORKER_ROLE: 'control', RUNTIME_MULTI_WORKER_ENABLED: 'true', NATIVE_QUALITY_MONITOR_TARGET: os.hostname(),
     NATIVE_QUALITY_MONITOR_RELEASE: '1'.repeat(40), RUNTIME_DEPLOYMENT_EPOCH: 'isolated-manual' };
@@ -47,6 +48,77 @@ function harness(t, count = 2) {
     const ready = async () => ({ taskId: (await monitor.manual.preview()).taskId, confirmed: true, uuids: rows.map(row => row.uuid), maxRequests: rows.length * 12 });
     return { monitor, store, rows, counts, advance, ready, coord };
 }
+
+function monotonicFixture() {
+    let now = 0, sequence = 0;
+    const timers = new Map();
+    return { now: () => now,
+        setTimeout(fn, ms) { const id = ++sequence; timers.set(id, { fn, at: now + ms }); return id; },
+        clearTimeout(id) { timers.delete(id); },
+        advance(ms) { now += ms; for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.fn(); } } };
+}
+
+test('C formal automatic and manual jobs record an account deadline as incomplete, not low confidence', async t => {
+    for (const automatic of [false, true]) {
+        const { monitor:m, store, advance, ready, counts } = harness(t, 1);
+        const time = monotonicFixture(); m.clock = time;
+        m.transport.verify = () => new Promise(() => {});
+        let running, job;
+        if (automatic) { advance(W); running = m.tick(); }
+        else { job = await ready(); m.manual.start(job); running = m.running; }
+        await new Promise(resolve => setImmediate(resolve)); time.advance(300000); await running;
+        const result = automatic ? store.summary(m.now()).identities[0].records[0] : manualRecord(store, job.taskId).accounts[0].result;
+        assert.equal(result.kind, 'missing'); assert.equal(result.reason, 'ACCOUNT_DEADLINE');
+        assert.equal(result.dispatched, 0); assert.equal(result.completed, 0); assert.equal(counts.leases, 0);
+        assert.equal(m.enabled(), true);
+        if (automatic) {
+            const status = m.status();
+            assert.equal(status.latestAuto.selectedCount, 1); assert.equal(status.latestAuto.validCount, 0);
+            assert.equal(status.latestAuto.skipReasons.ACCOUNT_DEADLINE, 1); assert.equal(status.latestAuto.skippedCount, 2);
+        }
+    }
+});
+
+test('C late lease reclamation stays nonquiescent in API and operator state and blocks activation until release', async t => {
+    const { monitor:m, store, ready, coord } = harness(t, 1);
+    let grant;
+    coord.acquireNativeQuality = () => new Promise(resolve => { grant = resolve; });
+    const job = await ready(); m.manual.start(job);
+    await new Promise(resolve => setImmediate(resolve)); m.manual.cancel(job.taskId);
+    await new Promise(resolve => setImmediate(resolve));
+    const options = { env, now:m.now(), target:os.hostname(), release:env.NATIVE_QUALITY_MONITOR_RELEASE, legacyQuiesced:true };
+    assert.equal(m.status().cleanupPending, 1); assert.equal(m.status().quiescent, false);
+    assert.equal(qualityOperator(store, 'status', options).quiescent, false);
+    assert.throws(() => qualityOperator(store, 'enable', options), /QUIESCENCE_UNPROVEN/);
+    const retry = await ready();
+    assert.throws(() => m.manual.start(retry), /BUSY/);
+    grant({ leaseId: 'late-synthetic' }); await m.running; await Promise.all([...m.cleanupTasks]);
+    assert.equal(m.status().cleanupPending, 0); assert.equal(m.status().quiescent, true);
+    assert.equal(qualityOperator(store, 'status', options).quiescent, true);
+});
+
+test('C cancelled physical workers remain inside the global four-account ceiling until reclaimed', async t => {
+    for (const automatic of [false, true]) {
+        const { monitor:m, ready, advance, counts } = harness(t, 5);
+        const time = monotonicFixture(); m.clock = time;
+        const completions = [];
+        m.transport.execute = async (identity, _question, _signal, guard, dispatch) => {
+            await guard(); dispatch(); counts.calls++;
+            if (identity.uuid === 'synthetic-4') return {};
+            return new Promise(resolve => completions.push(resolve));
+        };
+        let running;
+        if (automatic) { advance(W); running = m.tick(); }
+        else { const job = await ready(); m.manual.start(job); running = m.running; }
+        await new Promise(resolve => setImmediate(resolve)); assert.equal(counts.calls, 4);
+        time.advance(300000); await new Promise(resolve => setImmediate(resolve));
+        assert.equal(counts.calls, 4, 'a fifth account cannot start while four cancelled workers are still active');
+        assert.equal(m.cleanupTasks.size, 4);
+        for (const complete of completions) complete({});
+        await running;
+        assert.equal(counts.calls, 7); assert.equal(counts.released, 7); assert.equal(m.cleanupTasks.size, 0);
+    }
+});
 
 test('single or all accounts: idempotent explicit confirmation, including across an occupied slot and a restarted controller', async t => {
     const { monitor: m, store, ready, counts, advance } = harness(t);
@@ -93,6 +165,46 @@ test('single or all accounts: idempotent explicit confirmation, including across
         assert.equal(restarted.running, null);
         assert.equal(restarted.status().manualJobs.length, 2);
     } finally { await restarted.stop(); }
+});
+
+test('the current badge survives 20 unrelated jobs without widening manual history or crossing identity', async t => {
+    const { monitor, store, ready, rows, advance } = harness(t);
+    const runOne = async () => {
+        const ticket = await ready();
+        monitor.manual.start({ ...ticket, uuids: [rows[0].uuid], maxRequests: 12 });
+        await monitor.running;
+        return ticket.taskId;
+    };
+    const unrelated = prefix => {
+        for (let i = 0; i < 20; i++) store.set('manual-job:' + prefix + i, { id: prefix + i, accounts: [] });
+    };
+    const first = await runOne();
+    unrelated('old');
+    const subject = { generation: rows[0].generation, segment: rows[0].segment };
+    const snapshot = await monitor.currentStatus();
+    assert.equal(snapshot.manualJobs.length, 20);
+    assert.equal(snapshot.retainedManual.length, 1);
+    assert.equal(latestManualRow(snapshot, rows[0].uuid, subject)?.job.id, first);
+    assert.doesNotMatch(JSON.stringify(snapshot.retainedManual), /synthetic-private-value|access_token|credentials/);
+    assert.equal(latestManualRow(snapshot, rows[0].uuid, { ...subject, segment: 'other' }), undefined);
+    advance(1000);
+    const next = await runOne();
+    unrelated('new');
+    assert.equal(latestManualRow(await monitor.currentStatus(), rows[0].uuid, subject)?.job.id, next);
+    rows[0].generation = 'another-owner';
+    assert.deepEqual((await monitor.currentStatus()).retainedManual, []);
+});
+
+test('a corrupted recent manual record does not suppress valid rows or live eligibility', async t => {
+    const { monitor, store, rows } = harness(t);
+    store.set('manual-job:healthy', { id: 'healthy', accounts: [] });
+    store.db.prepare('INSERT INTO settings(key, value) VALUES (?, ?)').run('manual-job:corrupt', '{');
+    store.set('manual-job:missing-accounts', { id: 'incomplete' });
+    const status = await monitor.currentStatus();
+    assert.equal(status.retainedManualUnavailable, true);
+    assert.deepEqual(status.manualJobs.map(job => job.id), ['healthy']);
+    assert.deepEqual(status.eligibility.eligible.map(row => row.uuid), rows.map(row => row.uuid));
+    assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('manual-job:corrupt').value, '{');
 });
 
 test('expired ticket, changed binding and changed eligibility never switch accounts', async t => {
@@ -662,6 +774,8 @@ test('automatic headline excludes historical segments and deduplicates only this
     const first=m.status().latestAuto;
     assert.deepEqual(first.counts,{matched:1,error:1});
     assert.equal(first.skippedCount,6); // 2 ineligible UUIDs + 3 explicit skips + 1 uncompleted selected identity.
+    assert.deepEqual(first.skipReasons,{AUTH_REQUIRED:1,SOL_DISABLED:1,capacity:1,cancelled:1,missing:1,UNCOMPLETED:1});
+    assert.equal(first.selectedCount,6); assert.equal(first.validCount,1);
     assert.equal(store.db.prepare("SELECT count(*) n FROM observations WHERE slot=? AND identity='old-segment'").get(first.slot).n,1);
     assert.equal(m.status().discovery.skipped.length,6);
     // A new window has its own scope; the earlier skip count cannot leak forward.
@@ -669,6 +783,7 @@ test('automatic headline excludes historical segments and deduplicates only this
     advance(W); await m.tick();
     assert.deepEqual(m.status().latestAuto.counts,{matched:1});
     assert.equal(m.status().latestAuto.skippedCount,0);
+    assert.deepEqual(m.status().latestAuto.skipReasons,{});
 });
 
 test('legacy automatic errors remain visible without inventing historical skip counts', async t => {
@@ -688,6 +803,7 @@ test('an undiscovered new window cannot inherit historical results or invent zer
     advance(W); assert.equal((await m.tick()).outcome,'failed_unknown');
     assert.deepEqual(m.status().latestAuto.counts,{});
     assert.equal(Object.hasOwn(m.status().latestAuto,'skippedCount'),false);
+    assert.equal(m.status().latestAuto.selectedCount,null);
 });
 
 

@@ -1,4 +1,5 @@
 import { providerHeld } from '../runtime/provider-transition.js';
+import { LunaRetryGuard, isLunaRetryModel, lunaEgressGroup, recordLunaRouting } from '../runtime/luna-retry-guard.js';
 import { allowsMixedCatalogModel } from '../services/gpt-mixed-catalog.js';
 import { applyObservedHealthRecovery, ensureHealthCausality, noteHealthFailure } from '../runtime/provider-health-causality.js';
 import { ensureRuntimeState, restoreRuntimeCounter, rotateRuntimeState, runtimeSnapshot, runtimeBinding, runtimeStateScope, recordRuntimeChange, mergeRuntimeEvent, mergeRuntimeSnapshot, mergeProviderPolicy, credentialChanged, validateProtectedProviderPools } from '../runtime/provider-runtime-state.js';
@@ -2752,11 +2753,33 @@ export class ProviderPoolManager {
         requestContext.set('localCodexGroups', groups);
     }
 
+    getLunaRetryGuard() {
+        return this._lunaRetryGuard ||= new LunaRetryGuard(this);
+    }
+
+    async _filterLunaPrimaryCandidates(providerType, model, candidates, options) {
+        if (providerType !== 'openai-codex-oauth' || !isLunaRetryModel(model)
+            || options.lunaPoolPrimary !== true || options.lunaRetrySelection
+            || !requestContext.get('lunaDeadline')) return candidates;
+        const guard = this.getLunaRetryGuard();
+        return guard.enabled() ? guard.filterPrimary(candidates, { signal: options.signal || options.abortSignal }) : candidates;
+    }
+
+    _recordLunaPrimarySelection(providerType, model, config, options) {
+        if (providerType === 'openai-codex-oauth' && isLunaRetryModel(model)
+            && options.lunaPoolPrimary && !options.lunaRetrySelection
+            && requestContext.get('lunaDeadline') && this.getLunaRetryGuard().enabled()) {
+            recordLunaRouting({targetGroup:lunaEgressGroup(config)});
+            this.getLunaRetryGuard().primarySelected(config.uuid);
+        }
+    }
+
     async acquireSlot(providerType, requestedModel = null, options = {}) {
         const leaseScope = getProviderLeaseScope();
         if (this.coordination) {
             await this._hydrateCodexPoolSnapshot(providerType, this.providerStatus[providerType] || [], requestedModel);
-            const healthyProviders = await this._getHealthyProvidersForType(providerType, requestedModel, options);
+            const healthyProviders = await this._filterLunaPrimaryCandidates(providerType, requestedModel,
+                await this._getHealthyProvidersForType(providerType, requestedModel, options), options);
             const ordered = this._orderCoordinatedCandidates(
                 healthyProviders,
                 providerType,
@@ -2776,6 +2799,8 @@ export class ProviderPoolManager {
             const candidates = ordered.map((provider, index) => ({
                     providerType,
                     uuid: provider.uuid || provider.config?.uuid,
+                    ...(options.lunaPoolPrimary && !options.lunaRetrySelection && isLunaRetryModel(requestedModel)
+                        ? {lunaHealthRank:requestContext.get('lunaPrimaryHealthRanks')?.get(provider.uuid || provider.config?.uuid)} : {}),
                     ...(isAntigravityProviderType(providerType) ? { cooldownGeneration: runtimeStateScope(provider.config) } : {}),
                     rpmLimit: provider.config?.rpmLimit ?? 0,
                 ...(isCodexProviderType(providerType) ? codexGroupLimits(requestedModel, provider.config, this.globalConfig) : {}),
@@ -2810,6 +2835,7 @@ export class ProviderPoolManager {
                 selected.config.usageCount = (selected.config.usageCount || 0) + 1;
             }
             this._recordProviderSelectionLoad(lease.providerType, selected, Date.now());
+            this._recordLunaPrimarySelection(providerType, requestedModel, selected.config, options);
             return this.captureProviderConfig(selected.config, selected.type || providerType);
         }
         // 使用 selectProvider 进行初次选择（评分逻辑已经包含了并发考虑）
@@ -3215,6 +3241,16 @@ export class ProviderPoolManager {
                     && selectionDiagnostics.concurrencyLimitSkipped === beforeConcurrencyFilter;
             }
         }
+        availableAndHealthyProviders = await this._filterLunaPrimaryCandidates(
+            providerType, requestedModel, availableAndHealthyProviders, options);
+        if (!this.coordination && options.lunaPoolPrimary && !options.lunaRetrySelection && isLunaRetryModel(requestedModel)) {
+            const ranks=requestContext.get('lunaPrimaryHealthRanks');
+            const sendable=availableAndHealthyProviders.filter(p=>this._hasAcquireCapacity(p,{...options,skipCredentialQueue:true}));
+            if (ranks && sendable.length) {
+                const best=Math.min(...sendable.map(p=>ranks.get(p.uuid) ?? 0));
+                availableAndHealthyProviders=sendable.filter(p=>(ranks.get(p.uuid) ?? 0)===best);
+            }
+        }
         if (selectionDiagnostics) {
             selectionDiagnostics.eligibleCandidateCount = availableAndHealthyProviders.length;
         }
@@ -3320,6 +3356,7 @@ export class ProviderPoolManager {
         this._selectionSequence++;
         selected.config._lastSelectionSeq = this._selectionSequence;
         this._recordProviderSelectionLoad(providerType, selected, now);
+        this._recordLunaPrimarySelection(providerType, requestedModel, selected.config, options);
         
         // 强制打印选中日志，方便排查并发问题
         this._log('info', `[Concurrency Control] Atomic selection: ${this._getDisplayName(selected.config)} (Seq: ${this._selectionSequence})`);

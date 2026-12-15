@@ -384,8 +384,9 @@ test('v2 diagnostics are bounded, rendered honestly, and cannot persist raw outp
     assert.match(html, /总耗时 2.5 秒/); assert.match(html, /请求耗时 2.0 秒/);
     assert.match(html, /剔除未知/); assert.doesNotMatch(html, /剔除 0/);
     assert.doesNotMatch(html, /private-raw/);
-    const panel = qualityPanelHtml({ retention: [], transportLimits: { clientTimeoutMs: 180000 } });
-    assert.match(panel, /180 秒/); assert.match(panel, /全部历史策略/); assert.match(panel, /不代表当前策略单独保持率/);
+    const panel = qualityPanelHtml({ retention: [], transportLimits: { clientTimeoutMs: 90000 } });
+    assert.match(panel, /300 秒/); assert.match(panel, /90 秒和 16 MiB/); assert.match(panel, /等槽 60 秒/);
+    assert.match(panel, /全部历史策略/); assert.match(panel, /不代表当前策略单独保持率/);
 });
 
 test('display the real retry count and separate physical requests from completed questions', () => {
@@ -522,6 +523,19 @@ test('live binding check never substitutes a previous account or another policy 
 });
 
 
+test('a manual history read failure does not discard verified live bindings', async () => {
+    const { NativeQualityMonitor } = await import('../src/services/native-quality-monitor.js');
+    const binding = { uuid: 'current', generation: 'g1', segment: 's1' };
+    const view = await NativeQualityMonitor.prototype.currentStatus.call({
+        status: () => ({ currentBindings: { current: binding }, manualJobs: [] }),
+        discover: async () => ({ identities: [binding] }),
+        manual: { retainedFor() { throw new Error('unavailable'); } }
+    });
+    assert.deepEqual(view.currentBindings.current, binding);
+    assert.equal(view.retainedManualUnavailable, true);
+    assert.equal(view.retainedManual, undefined);
+});
+
 test('remembered task rows cannot cross account generation or policy bindings', async () => {
     const { currentQualityTaskRow } = await import('../static/app/native-quality-monitor.js');
     const row = { uuid: 'u', generation: 'g1', segment: 's1', status: 'finished', result: { kind: 'mismatch' } };
@@ -554,7 +568,9 @@ test('a manual result stays visible after another task, and only a newer observa
     const auto = (kind, atMs) => ({ records: [p(0, kind, undefined, { at: atMs })], history: { lastObservation: { at: atMs, kind }, state: kind === 'matched' ? 'normal' : 'pending' } });
     assert.equal(qualityBadgeState({ latest: auto('error', 1500), manual }).label, '手测·匹配');
     const newerAuto = qualityBadgeState({ latest: auto('error', 3000), manual });
-    assert.equal(newerAuto.label, '失败'); assert.equal(newerAuto.source, 'auto');
+    assert.equal(newerAuto.label, '手测·匹配'); assert.equal(newerAuto.source, 'manual');
+    const newerConclusion = qualityBadgeState({ latest: auto('mismatch', 3000), manual });
+    assert.equal(newerConclusion.label, '偏离'); assert.equal(newerConclusion.source, 'auto');
     assert.equal(qualityBadgeState({ latest: undefined, eligibleUnobserved: true }).label, '未测');
 });
 

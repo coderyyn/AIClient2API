@@ -4,9 +4,11 @@ import { isDeepStrictEqual } from 'node:util';
 import requestContext from '../utils/context.js';
 import logger from '../utils/logger.js';
 import { REQUEST_ROUTING_MODE } from './request-abort.js';
+import { assertLunaDeadline, lunaDeadlineError, recordLunaDecision } from './luna-deadline.js';
 
 export const NO_CONTENT_POLICY = Symbol.for('aiclient.codexNoContent');
 export const CAN_REPLACE_BUFFERED_TEXT = Symbol('canReplaceBufferedText');
+export const UPSTREAM_TERMINAL_UNTRUSTED = Symbol('codex.upstreamTerminalUntrusted');
 const BUDGET_MS = 110000;
 const ERROR_BODY_LIMIT_BYTES = 64 * 1024;
 const METADATA_EVENTS = new Set(['codex.rate_limits', 'response.metadata', 'codex.response.metadata', 'keepalive', 'responsesapi.websocket_timing']);
@@ -382,13 +384,22 @@ export function getNoContentPolicy(body, config, imageEdit, model) {
     const target = model || intent?.model || body.model;
     if (imageEdit || mode !== 'pool' || !String(config.MODEL_PROVIDER || '').startsWith('openai-codex-oauth')
         || (intent && !intent.replayable)
-        || !isReplayableText(intent?.replayable ? { ...body, stream: false } : body,
+        || !isReplayableText(intent?.replayable ? {...body, stream:false} : body,
             lunaInputModel(intent?.model) && lunaInputModel(target))) return null;
+    return createObservationPolicy(body, config, target, false);
+}
+
+// Unsafe original intent still needs protocol observation and usage capture,
+// but must never become eligible for the no-content replay contract.
+export function getLunaObservationPolicy(body, config, model) {
+    if (!requestContext.get('lunaDeadline') || !lunaInputModel(model)) return null;
+    return createObservationPolicy(body, config, model, true);
+}
+
+function createObservationPolicy(body, config, target, replayDisabled) {
     const deadline = deadlineFor(target, config);
-    const edge = requestContext.get('edgeAdmissionLease');
-    const edgeWaitMs = edge?.verified === true ? Math.max(0, Number(edge.waitedMs) || 0) : 0;
-    const policy = { startedAt: (requestContext.get('requestEnteredAt') ?? performance.now()) - edgeWaitMs,
-        ...deadline, sends: 0, retried: false, canReplaceBufferedText: body[CAN_REPLACE_BUFFERED_TEXT] };
+    const policy = { startedAt: requestContext.get('requestEnteredAt') ?? performance.now(),
+        ...deadline, sends: 0, retried: false, replayDisabled, canReplaceBufferedText: body[CAN_REPLACE_BUFFERED_TEXT] };
     Object.defineProperty(body, NO_CONTENT_POLICY, { value: policy });
     requestContext.set('codexNoContentPolicy', policy);
     return policy;
@@ -413,6 +424,8 @@ export function noContentError(reason, retry = true) {
 // Keep the original SSE string for the existing aggregation/repair parser.
 // This observer owns only progress, replay safety, and the attempt timeout.
 export async function readObservedCodexResponse(send, config, policy, attempt, requestSignal) {
+    const deadlineState = requestContext.get('lunaDeadline');
+    const requestStore = requestContext.getStore();
     // A fresh credential must not silently remap a partial-turn retry.
     if (policy.lunaRoute && (config.data?.model !== policy.lunaRoute.model ||
         attempt.providerType !== policy.lunaRoute.providerType || attempt.plannedModel !== policy.lunaRoute.plannedModel)) {
@@ -427,28 +440,33 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         throw Object.assign(policy.lastError || noContentError('route_locked', false), { skipRetry: true, shouldSwitchCredential: false });
     }
     const remaining = remainingNoContentBudget(policy);
+    const luna = ['completion', 'first_content'].includes(policy.deadlineMode);
+    const observedOnly = policy.deadlineMode === 'observe';
+    assertLunaDeadline();
+    if (luna && remaining <= 0) throw lunaDeadlineError();
     if (policy.sends >= 2 || remaining <= 0 || (policy.sends > 0 && !hasNoContentRetryTime(policy))) {
         throw noContentError('attempt_budget', false);
     }
     policy.sends++;
     const completion = policy.deadlineMode === 'completion';
     const second = policy.sends > 1;
-    const observedOnly = policy.deadlineMode === 'observe';
     const strict = attempt.codexPolicy?.retryPolicy === 'strict';
     const timeoutReason = () => attempt.ttftMs != null && completion ? 'completion_timeout' : 'timeout';
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const started = performance.now();
-    let timer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
+    let timer, hardTimer, completionTimer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
+    let completedBoundary = false;
     let streamComplete = false, partialLine = false, httpInterrupted = false, deadlineReached = false;
     let outputObserved = false;
-    let valid = false, unsafe = false, terminal = false, failedTerminal = false;
+    let valid = false, unsafe = Boolean(policy.replayDisabled), terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
     let firstFailure = null, failureCount = 0;
     const identity = {};
     const echoGuard = createOverloadEchoGuard(config.data, knownFailedResponse, attempt.plannedModel);
     let lastSequence = -1, doneSeen = false;
     const terminalUnsafe = reason => {
+        if (['duplicate_conflict','identity_conflict','headers','output_usage'].includes(reason)) attempt[UPSTREAM_TERMINAL_UNTRUSTED] = true;
         attempt.protocolGuard ||= reason;
         disableReplay('unknown_terminal_field');
         terminalDiagnostic(reason);
@@ -487,7 +505,8 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         // The delivery parser ignores post-completion fragments. They cannot
         // turn an empty result into success or make the interrupted turn replayable.
         if (terminal && !['error', 'response.failed'].includes(type)) {
-            disableReplay('unknown_terminal_field');
+            if (type === 'response.completed' || type === 'response.incomplete') terminalUnsafe('duplicate_conflict');
+            else disableReplay('unknown_terminal_field');
             return;
         }
         const observingSafety = (!valid || completion) && !unsafe;
@@ -559,9 +578,23 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         } else { disableReplay('unknown_event'); }
     };
     const expire = (hard = false) => {
+        if (hard && luna) {
+            deadlineReached = true;
+            // Both timers represent one server deadline. The transport observer
+            // may win the timer race, so it must seal the shared outcome too.
+            if (deadlineState) deadlineState.expire();
+            else requestStore.lunaDeadlineExpired = true;
+            const error = lunaDeadlineError();
+            controller.abort(error);
+            stream?.destroy?.(error);
+            return;
+        }
+        // A negative retry header forbids another send. By itself it does not
+        // extend an empty first attempt until the transport resets.
+        if (unsafe) return;
         // A complete, refused, tool-bearing or ambiguous turn must never be
         // thrown away just because the non-streaming caller is still waiting.
-        if (valid && (terminal || doneSeen || failedTerminal || unsafe || policy.retryVeto || strict
+        if (valid && (terminal || doneSeen || failedTerminal || policy.retryVeto || strict
             || requestSignal?.aborted)) return;
         if (valid && !hard && (pending.length || decoder?.lastNeed || policy.canReplaceBufferedText?.() === false)) {
             // Never replay half a frame. If a boundary arrives, reconsider;
@@ -580,7 +613,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     };
     let waitingForBoundary = false;
     const hardDeadline = (completion && second) || remaining <= policy.timeoutMs;
+    if (luna) hardTimer = setTimeout(() => expire(true), Math.max(0, remaining));
     if (!observedOnly) timer = setTimeout(() => expire(hardDeadline), hardDeadline ? remaining : policy.timeoutMs);
+    const abortTransport = () => stream?.destroy?.(signal.reason || new Error('Request aborted'));
+    signal.addEventListener('abort', abortTransport, {once:true});
     try {
         response = await send({ ...config, responseType: 'stream', signal });
         stream = response.data;
@@ -589,12 +625,19 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (signal.aborted) { stream?.destroy?.(); throw signal.reason || noContentError('timeout'); }
         decoder = new StringDecoder('utf8');
         const consume = chunk => {
+            clearTimeout(completionTimer);
             text += chunk; pending += chunk;
             let end;
             while ((end = pending.search(/[\r\n]/)) >= 0) {
                 observe(pending.slice(0, end));
                 const width = pending[end] === '\r' && pending[end + 1] === '\n' ? 2 : 1;
                 pending = pending.slice(end + width);
+            }
+            // Inspect every frame already received, including conflicting terminal
+            // frames, before bounding a completed response's idle HTTP tail.
+            if (luna && valid && terminal && !failedTerminal && !pending.trim() && !decoder.lastNeed) {
+                completionTimer = setTimeout(() => { completedBoundary = true; stream?.destroy?.(); },
+                    Math.min(100, Math.max(0, remainingNoContentBudget(policy) - 5)));
             }
             if (waitingForBoundary && !pending.length && !decoder.lastNeed) {
                 waitingForBoundary = false;
@@ -617,6 +660,12 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (!valid && !outputObserved && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
     } catch (error) {
+        partialLine = !streamComplete && (pending.length > 0 || decoder?.lastNeed > 0);
+        if (completedBoundary && !requestSignal?.aborted && !signal.aborted) {
+            streamComplete = true;
+            return {...response, data:text};
+        }
+        if (signal.reason?.code === 'LUNA_DEADLINE_EXCEEDED') throw signal.reason;
         if (error.response?.status) {
             httpError = true;
             const data = error.response.data;
@@ -633,10 +682,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             policy.retryVeto ||= hasRetryVeto(error.response.headers) || inspected.veto;
             if (inspected.firstError) error.response.data = { error: inspected.firstError };
             if (inspected.usage) attempt.usage = inspected.usage;
+            if (signal.reason?.code === 'LUNA_DEADLINE_EXCEEDED') throw signal.reason;
             if (policy.retryVeto || httpInterrupted) { error.skipRetry = true; error.shouldSwitchCredential = false; }
             throw error;
         }
-        partialLine = !streamComplete && (pending.length > 0 || decoder?.lastNeed > 0);
         // Preserve the first received terminal error through interrupted reads;
         // only a normal EOF can prove that no later output or veto was omitted.
         if (failedTerminal && (!requestSignal?.aborted || firstFailure?.error)) {
@@ -645,16 +694,26 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         }
         if (timedOut && !requestSignal?.aborted) {
             const discard = completion && valid && !terminal && !doneSeen && !unsafe && !policy.retryVeto && !strict;
-            error = noContentError(timeoutReason(), !partialLine && !second && !deadlineReached && (!valid || discard));
+            error = noContentError(timeoutReason(), !policy.retryVeto && !unsafe && !partialLine && !second && !deadlineReached && (!valid || discard));
             if (completion || policy.deadlineMode === 'first_content') policy.useRemainingBudget = true;
             // Discard buffered fragments only on our own deadline, never on
             // transport failure. They are not a delivered, billable answer.
             if (discard) { valid = false; outputObserved = false; }
         }
+        if (luna && error.code === 'ECONNRESET' && !valid && !outputObserved && !unsafe && !partialLine
+            && !text.length && !policy.retryVeto && !strict && !second && !requestSignal?.aborted) {
+            policy.useRemainingBudget = true;
+            error.isCodexSafeReset = true;
+            error.skipRetry = true;
+            error.shouldSwitchCredential = true;
+        }
         if (valid || unsafe || partialLine || (!streamComplete && !timedOut && text.length > 0)) { error.skipRetry = true; error.shouldSwitchCredential = false; }
         throw error;
     } finally {
         disarm();
+        clearTimeout(hardTimer);
+        clearTimeout(completionTimer);
+        signal.removeEventListener('abort', abortTransport);
         attempt.noContentReason = failedTerminal || httpError || (partialLine && !timedOut) ? null : timedOut
             ? timeoutReason()
             : (!valid && !unsafe ? (terminal ? 'completed_empty' : 'stream_empty') : null);
@@ -667,5 +726,6 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         // Separate retry closure from observed output safety and billing semantics.
         policy.transportInterrupted = httpInterrupted || (!streamComplete && (failedTerminal || partialLine || (!timedOut && text.length > 0)));
         policy.preOutputOverload = explicitOverload && streamComplete && !valid && !unsafe && !policy.retryVeto;
+        recordLunaDecision({attemptCount:policy.sends});
     }
 }

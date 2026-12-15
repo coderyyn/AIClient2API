@@ -294,6 +294,149 @@ host ports reachable from Docker; no production services are used.
 Run it together with the existing compose file after reviewing the image build
 and volume paths. It does not modify the active production container or NGINX.
 
+## Ingress correlation and headerless failures
+
+The source templates now capture a NGINX-generated `$request_id` and `$msec`
+once in the protected API location's rewrite phase, before `auth_request` and
+upstream/body buffering. `X-Edge-Ingress-ID` and `X-Edge-Ingress-Started-At`
+replace client values on both the authorization subrequest and the application
+proxy. Do not substitute `$http_x_request_id` or another client header.
+The authorization service continues generating its own lease/request ID,
+including for rejected authorizations. Application `requestId` remains the
+existing server-generated billing/deduplication identity. Audit
+`correlation.ingressRequestId` joins the layers; `correlation.edgeRequestId`
+joins the server authorization and lease, and each audit's `attempts[].attemptId`
+joins its upstream attempts. None of these diagnostic fields grants a lease.
+
+The application accepts ingress metadata only from an exact peer in its
+`TRUSTED_PROXY_IPS`. Execution/control workers additionally require the existing
+authenticated runtime network envelope and match its **original** proxy peer;
+worker localhost or a worker role marker alone is insufficient. Configure
+`EDGE_AUTH_TRUSTED_PROXY_IPS` for the authorizer's NGINX peer separately.
+Access to these trusted proxy endpoints must remain restricted, and their
+headers must be replaced by the supplied templates. Untrusted/malformed
+metadata is discarded; a verified lease can still supply its own authorization
+ID without changing application identity or lease ownership.
+
+For pre-application failures, include `docker/nginx-edge-auth-audit-log.conf`
+from `http{}` and explicitly enable the following in each applicable **server{}**
+(not just an API location):
+
+```nginx
+access_log /var/log/nginx/edge-request-audit.jsonl edge_request_audit;
+```
+
+This dedicated JSONL format contains only generated IDs, statuses, timing,
+completion and byte counts. It excludes URI/query, IP, authorization/key,
+user-agent and request/response content. Keep log permissions/rotation aligned
+with the deployment's normal operational policy. The format's
+`ingressRequestId` uses `$request_id` directly and does not depend on response
+headers. A 408 or 499 before authorization/application may therefore have only
+an ingress ID. An empty application ID is explicitly **ingress-only / unknown**;
+do not invent an application audit, join on time proximity, or call it a success.
+When edge-auth runs but the application never responds, its sanitized
+`edge_authorization_terminal` log can provide the ingress-to-authorization join.
+
+These files are deployment templates, not an installed configuration. Deploy
+the HTTP log format plus both location snippets together, inspect the effective
+configuration, run `nginx -t`, and use the normal authorized graceful reload and
+rollback process. Review existing access/error logs separately: adding this
+dedicated format does not sanitize an older log format or NGINX error messages.
+The Jest template test alone checks the field allowlist; it is not evidence that
+production 408/499 logging or NGINX configuration validation has run. The isolated
+NGINX runner also validates the log format with `nginx -t`, replaces forged
+ingress headers, and checks 200/499/408 records without application response
+headers. Run only those added regressions against an **existing** local image:
+
+```powershell
+$env:EDGE_AUTH_NGINX_TEST_IMAGE = 'nginx:1.28-alpine'
+$env:EDGE_AUTH_NGINX_TEST_CORRELATION_ONLY = '1'
+node tests/edge-auth-nginx.integration.mjs
+```
+
+The runner uses `--pull=never` and removes its own temporary container/listeners
+and directory. This proves the local synthetic boundary, not a production rollout.
+
+## Deadline clock and cross-layer audit contract
+
+For valid trusted timestamps (not in the future and no more than 600 seconds
+old), the application maps the rewrite-phase ingress time to its monotonic
+clock: `requestEnteredAt = applicationMonotonicEntry - preApplicationMs`.
+NGINX and the application need compatible wall clocks for this mapping. The
+pre-application interval includes authorization and proxy/buffering waits since
+that rewrite marker; it does not reconstruct earlier slow header receipt.
+NGINX `requestTime` remains the independent total entrance duration.
+Missing, stale, future or untrusted time uses application entry only and records
+`timingSource=application-only`, `ingressTimingKnown=false`; unknown entrance
+delay is never reported as an observed zero.
+
+Budget elapsed is the union from that monotonic start to now. `/await`, body
+read/parse, key/provider waits and retries already occur inside application
+elapsed. `edgeAdmissionLease.waitedMs`, individual stage durations and overlapping
+wait counters are diagnostic data and must **not** be subtracted again.
+
+`timeline.milestones` are offsets from application entry, distinct from
+`timeline.durations`. The audit preserves `bodyReadStart`, `bodyFirstChunk`,
+`bodyReadEnd`, `bodyParseStart`, `bodyParsed`, admission/authentication, dispatch,
+upstream/output/finalization milestones and bounded attempt timestamps.
+For Codex, `upstreamFirstByteMs` and `upstreamCompleteMs` measure the last
+attempt from upstream dispatch. Only `upstreamFinishedAtMs` uses the application
+clock for the end of that attempt. `finalizationMs` measures the gap from that
+milestone to the call to end the response, and `responseFlushMs` measures
+the remaining time to local completion. Neither proves client receipt.
+Unknown/missing stages remain absent. `luna` only admits `elapsedMs`,
+`remainingMs`, `deadlineExceeded`, `retryDecision`, `retryCause`,
+`retryBlockedReason`, `attemptCount`; `lunaRouting` only admits hashed
+`sourceGroup`/`targetGroup`, `eligibleCount`, `crossGroup`, `reason`,
+`budgetRemaining`. Worker transport and compact Luna records retain these
+diagnostics. The producer of routing/retry decisions owns their meaning;
+audit does not infer a switch from missing fields.
+
+`response.httpStatus` is the observed HTTP status, independently of the last
+attempt's `upstreamOutcome` and the server's `deliveryOutcome`. Server deadline
+termination records `serverHttpStatus=504` and `LUNA_DEADLINE_EXCEEDED` even if
+HTTP 200 headers were already sent; coordination loss records 503 separately.
+Neither becomes client cancellation because the response subsequently closes.
+Actual downstream cancellation remains `client_aborted`/`client_cancelled`.
+The handler clears the request deadline on response finish/close.
+
+New non-stream Codex producers attach a safe `attempts[].upstreamTerminal` enum:
+`completed`, `incomplete`, `truncated`, `unknown` or `failed`. The final attempt's
+field is preserved through worker transport, full/compact audit and
+`response.upstreamTerminal`. This native evidence is separate from the compatible
+JSON envelope and HTTP status: a synthetic `completed` envelope does not prove
+that the original upstream sent a completion terminal. Explicit `unknown`
+(including missing native completion from a new producer) stays unknown;
+`incomplete`/`truncated` remain distinct outcomes; `failed` becomes
+`upstream_error`. Known usage and the actual HTTP 200 remain unchanged.
+The field also qualifies `upstreamOutcome` and non-stream `deliveryOutcome`;
+`response.completed` continues describing local HTTP transport completion.
+Legacy attempts without this field retain their previous compatibility behavior.
+Invalid present values become `unknown` and their raw value is not stored.
+Earlier failed/incomplete retries do not replace the final attempt's evidence;
+known cancellation, deadline, coordination and HTTP errors retain precedence.
+
+For SSE, a bounded observer (64 KiB per frame, at most 64 indexes per choice or
+Gemini candidate set)
+retains only terminal flags. HTTP 200/finish and `[DONE]` alone cannot prove
+business completion. Known Responses, Chat, Anthropic and Gemini terminals
+may complete protocol delivery; in-stream errors fail it, and explicit upstream
+incomplete terminals remain incomplete. Missing terminals, unfinished choices,
+malformed/oversized/trailing frames or unavailable observation remain unknown
+in aggregate status rather than successful. Trailing errors override an earlier
+terminal. `length`/`MAX_TOKENS` completion retains `contentTruncated=true` and
+`outcome=truncated`: protocol completion does not claim full business content.
+Unrecognized protocols/events are conservative; no request/response content is
+persisted by this observer, and observation errors do not interrupt writes.
+Gemini candidates are tracked across frames, so an ending for candidate 0 cannot
+finish a previously observed candidate 1. Explicit indexes support reordered
+frames; negative, noninteger, duplicate-in-frame and out-of-range indexes make
+the observation unknown. Legacy index-omitting envelopes use array positions.
+Every observed candidate must finish, even when terminal frames contain only a
+subset. Late `MAX_TOKENS` remains truncated; post-terminal content cannot inherit
+success, and later errors override earlier completion. `[DONE]` alone never
+finishes an uncompleted candidate.
+
 ## Admission regression tests
 
 ```powershell

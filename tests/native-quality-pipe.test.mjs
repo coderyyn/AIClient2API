@@ -64,6 +64,8 @@ test('private worker checks startup, abort, output bounds and process terminatio
     await assert.rejects(run(), /TRANSPORT_REJECTED/);
     install(post + "setInterval(()=>{},10000);" + end);
     await assert.rejects(run({ timeoutMs: 150 }), /TIMEOUT/);
+    install(start + "setInterval(()=>{},10000);");
+    await assert.rejects(run({ timeoutMs: 150, beforeSend: () => new Promise(() => {}) }), /TIMEOUT/);
     const controller = new AbortController();
     let finished = false;
     await assert.rejects(run({ signal: controller.signal, beforeSend: async () => {
@@ -71,5 +73,8 @@ test('private worker checks startup, abort, output bounds and process terminatio
         await new Promise(resolve => setTimeout(resolve, 25));
         finished = true;
     } }), /CANCELLED/);
+    // Cancellation does not wait for an unbounded pre-send read. A late read
+    // cannot write to the killed child's stdin or dispatch another request.
+    await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(finished, true);
 });

@@ -1,0 +1,8 @@
+{"atMs":0,"kind":"luna","firstMs":500,"durationMs":13000}
+{"atMs":0,"kind":"luna","bodyMs":50000,"firstMs":500,"durationMs":13000}
+{"atMs":1000,"kind":"luna","firstMs":55000,"durationMs":65000,"safeToReplay":false}
+{"atMs":2000,"kind":"luna","firstMs":2000,"durationMs":13000,"faultMs":1000,"outcomes":["safe_failure","complete"]}
+{"atMs":3000,"kind":"luna","firstMs":500,"durationMs":13000,"outcomes":["http200_incomplete"]}
+{"atMs":4000,"kind":"luna","firstMs":500,"durationMs":13000,"cancelAfterMs":2000}
+{"atMs":5000,"kind":"image","firstMs":1000,"durationMs":30000,"safeToReplay":false}
+{"atMs":5000,"kind":"probe","firstMs":1000,"durationMs":4000,"preferredAccount":"A1","pinAccount":true}

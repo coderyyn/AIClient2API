@@ -140,7 +140,7 @@ export class NativeQualityStore {
         const safe = { kind: result.kind, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY, model: QUALITY_MODEL };
         // Retain only known stages, never a raw upstream message or arbitrary error code.
         if (['SIDECAR_REQUIRED', 'QUALITY_PROCESS_UNAVAILABLE', 'QUALITY_GUARD_DENIED', 'VERIFIED_PROXY_REQUIRED',
-            'PROXY_GEO_UNVERIFIED', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'CAPACITY_UNAVAILABLE', 'CANCELLED',
+            'PROXY_GEO_UNVERIFIED', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'CAPACITY_UNAVAILABLE', 'ACCOUNT_BUSY', 'ACCOUNT_DEADLINE', 'CANCELLED',
             'INVALID_REQUEST', 'TIMEOUT', 'TRANSPORT_REJECTED', 'TRANSPORT_ERROR',
             'RESPONSE_TOO_LARGE', 'INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT',
             'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS', 'COORDINATION_UNAVAILABLE', 'IDENTITY_DRIFT', 'IDENTITY_UNPROVEN', 'CREDENTIAL_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE',
@@ -289,8 +289,10 @@ export class NativeQualityStore {
                         && (result.requests === 0 || result.allKnown === 1) ? 'known' : 'unknown' };
             };
             const policies = recordedPolicies(records);
+            const lastValidConclusion = [...records].reverse().find(record => ['matched', 'mismatch', 'low_confidence'].includes(record.kind)
+                && (record.completed === undefined || record.completed === 3)) || null;
             return { id: row.id, uuids: decode(row.uuids), generation: row.generation, segment: row.segment, policies,
-                firstSeen: row.firstSeen, lastSeen: row.lastSeen, history, records,
+                firstSeen: row.firstSeen, lastSeen: row.lastSeen, history, records, lastValidConclusion,
                 exposure: exposureFor(Math.min(row.firstSeen, earliest ?? row.firstSeen), cutoff),
                 afterBaselineExposure: history.baselineAt === null ? null
                     : exposureFor(history.baselineAt, history.firstAfterBaseline ?? now) };

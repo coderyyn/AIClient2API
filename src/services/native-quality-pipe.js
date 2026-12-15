@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { qualityWireDenied } from './native-quality-wire.js';
+import { qualityAwait } from './native-quality-budget.js';
 import { qualityError, QUALITY_TRANSPORT_LIMITS, QUALITY_ACCOUNT_FAILURES, QUALITY_RESPONSE_BYTE_LIMIT } from './native-quality-policy.js';
 
 export const qualityExecutable = fileURLToPath(new URL(
@@ -26,10 +27,12 @@ export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch,
         } catch { reject(qualityError('QUALITY_PROCESS_UNAVAILABLE')); return; }
         let failure = null, startup;
         let readyBytes = 0, sent = false, length = 0;
+        const startupController = new AbortController();
         const chunks = [];
         const stop = code => {
             if (failure) return;
             failure = code;
+            startupController.abort();
             child.stdin.destroy();
             if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         };
@@ -38,7 +41,7 @@ export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch,
         const start = async () => {
             try {
                 // Recheck the same lease and identity after process startup.
-                await beforeSend();
+                await qualityAwait(beforeSend, startupController.signal);
                 if (signal?.aborted) return cancel();
                 if (failure || !child.stdin.writable || child.exitCode !== null) return stop('QUALITY_PROCESS_UNAVAILABLE');
                 onDispatch?.();

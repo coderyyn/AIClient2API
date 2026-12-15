@@ -67,6 +67,64 @@ const fetchedPaths = () => global.fetch.mock.calls.map(([url]) => new URL(url).p
 
 describe('Edge Admission lease handling in the API', () => {
     const env = { ...process.env };
+    test.each(['deadline-flag', 'deadline-code', 'coordination'])('server termination %s survives close without client cancellation', async kind => {
+        const clearDeadline = jest.fn();
+        handleAPIRequests.mockImplementation(async (_method, _path, _req, res) => {
+            const store = requestContext.getStore();
+            store.clearLunaDeadline = clearDeadline;
+            if (kind === 'deadline-flag') store.lunaDeadlineExpired = true;
+            else store.requestAudit.terminal = { outcome: 'failed', errorClass: kind === 'deadline-code' ? 'LUNA_DEADLINE_EXCEEDED' : 'COORDINATION_UNAVAILABLE' };
+            res.headersSent = true; res.statusCode = 200; res.emit('close'); return true;
+        });
+        const res = await send(leaseHeaders);
+        expect(res.statusCode).toBe(200);
+        expect(clearDeadline).toHaveBeenCalledTimes(1);
+        expect(mockAuditHook).toHaveBeenCalledWith('onRequestCompleted', expect.objectContaining({
+            outcome: kind === 'coordination' ? 'failed' : 'deadline_exceeded',
+            errorClass: kind === 'coordination' ? 'COORDINATION_UNAVAILABLE' : 'LUNA_DEADLINE_EXCEEDED',
+            response: expect.objectContaining({ httpStatus: 200, serverHttpStatus: kind === 'coordination' ? 503 : 504, clientAborted: false })
+        }));
+    });
+    test('finish clears deadline and carries admission/body milestones plus safe diagnostics', async () => {
+        const clearDeadline = jest.fn();
+        handleAPIRequests.mockImplementation(async (_method, _path, _req, res) => {
+            const store = requestContext.getStore(); store.clearLunaDeadline = clearDeadline;
+            for (const name of ['bodyReadStart', 'bodyFirstChunk', 'bodyReadEnd', 'bodyParseStart', 'bodyParsed']) store.runtimeRequest.mark(name);
+            store.requestAudit.luna = { elapsedMs: 100, remainingMs: 1000, attemptCount: 1, raw: 'private-marker' };
+            store.requestAudit.lunaRouting = { sourceGroup: 'private-source-group', targetGroup: 'private-target-group', crossGroup: true, eligibleCount: 12, raw: 'private-marker' };
+            res.end('{}'); return true;
+        });
+        const completed = await send(leaseHeaders);
+        completed.emit('close');
+        expect(clearDeadline).toHaveBeenCalledTimes(1);
+        const context = mockAuditHook.mock.calls.find(([hook]) => hook === 'onRequestCompleted')[1];
+        expect(context.correlation).toMatchObject({ edgeRequestId: 'req-1', ingressTimingKnown: false });
+        expect(context.runtime.stages).toMatchObject({ admissionStart: expect.any(Number), admissionEnd: expect.any(Number), bodyReadStart: expect.any(Number), bodyFirstChunk: expect.any(Number), bodyReadEnd: expect.any(Number), bodyParseStart: expect.any(Number), bodyParsed: expect.any(Number) });
+        expect(context.luna).toEqual({ elapsedMs: 100, remainingMs: 1000, attemptCount: 1 });
+        expect(context.lunaRouting.sourceGroup).toMatch(/^sha256:/);
+        expect(JSON.stringify(context.lunaRouting)).not.toContain('private-');
+    });
+    test('await is already inside application elapsed; lease waitedMs never backdates the budget', async () => {
+        global.fetch.mockImplementation(async url => ({ ok: true, status: 200, json: async () => new URL(url).pathname === '/await'
+            ? { ok: true, status: 'active', keyHash: hashKeyId(KEY), requestId: 'req-1', leaseId: 'lease-1', waitedMs: 60000 } : { ok: true } }));
+        let elapsed;
+        handleAPIRequests.mockImplementation(async (_method, _path, _req, res) => {
+            elapsed = performance.now() - requestContext.get('requestEnteredAt'); res.end('{}'); return true;
+        });
+        await send({ ...leaseHeaders, 'x-edge-lease-mode': 'queued' });
+        expect(elapsed).toBeLessThan(1000);
+        expect(elapsed).toBeGreaterThanOrEqual(0);
+    });
+    test('end queued for delivery does not count as finish when the transport closes first', async () => {
+        handleAPIRequests.mockImplementation(async (_method, _path, _req, res) => {
+            res.headersSent = true; res.writableEnded = true; res.writableFinished = false;
+            setImmediate(() => res.emit('close')); return true;
+        });
+        await send(leaseHeaders);
+        expect(mockAuditHook).toHaveBeenCalledWith('onRequestCompleted', expect.objectContaining({
+            outcome: 'client_aborted', response: expect.objectContaining({ httpStatus: 200, completed: false, clientAborted: true })
+        }));
+    });
     test.each([undefined,123])('edge mixed version waitedMs %s is normalized for provider budget',async waitedMs=>{
         global.fetch=jest.fn(async url=>({ok:true,json:async()=>new URL(url).pathname==='/status'
             ? {status:'active',keyHash:hashKeyId(KEY),requestId:'req-1',...(waitedMs===undefined?{}:{waitedMs})}:{ok:true}}));

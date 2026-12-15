@@ -124,7 +124,7 @@ test('v2 accepts only finite lossless numeric formats and exposes bounded failur
     const start = performance.now();
     assert.equal(inspectQualityNumbers(' '.repeat(1000000) + 'bad', 294).detail, 'NUMBER_FORMAT');
     assert.ok(performance.now() - start < 2000, 'large malformed input must not cause pathological regex backtracking');
-    assert.equal(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, 180000);
+    assert.equal(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, 90000);
 });
 
 test('v3 only removes bounded isolated 0/356–999 after full lexical validation, preserving order and duplicates', () => {

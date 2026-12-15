@@ -5,6 +5,7 @@ import { MODEL_PROVIDER } from '../utils/constants.js';
 import { normalizeAspectMismatchThreshold } from '../utils/image-size-normalizer.js';
 import { ANTIGRAVITY_ELASTIC_MODEL_ORDER } from '../providers/antigravity-model-order.js';
 import logger from '../utils/logger.js';
+import { normalizeLunaRetryConfig } from '../runtime/luna-retry-config.js';
 
 export let CONFIG = {}; // Make CONFIG exportable
 export let PROMPT_LOG_FILENAME = ''; // Make PROMPT_LOG_FILENAME exportable
@@ -293,7 +294,8 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         TLS_SIDECAR_PORT: 9090,     // sidecar 监听端口
         TLS_SIDECAR_BINARY_PATH: null, // 自定义二进制路径（默认自动搜索）
         TLS_SIDECAR_PROXY_URL: null,    // TLS Sidecar 专用的上游代理地址
-        UI_ENABLED: true           // 是否启用前端管理界面
+        UI_ENABLED: true,           // 是否启用前端管理界面
+        lunaRetry: undefined       // Opt-in; undefined also explicitly resets execution workers.
     };
 
     let currentConfig = { ...defaultConfig };
@@ -486,6 +488,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         PROMPT_LOG_FILENAME = ''; // Clear if not logging to file
     }
 
+    currentConfig.lunaRetry = normalizeLunaRetryConfig(currentConfig.lunaRetry);
     // Assign to the exported CONFIG
     Object.assign(ignoreRetiredRoutingConfig(CONFIG), currentConfig);
 

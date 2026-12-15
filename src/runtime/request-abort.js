@@ -18,7 +18,7 @@ export const REQUEST_ABORT_SIGNAL = Symbol.for('aiclient.requestAbortSignal');
 export const IMAGE_AUTH_RETRY = Symbol('imageAuthRetry');
 
 export function requestAbortedError(signal) {
-    if (signal?.reason?.code === 'COORDINATION_UNAVAILABLE') return signal.reason;
+    if (['COORDINATION_UNAVAILABLE', 'LUNA_DEADLINE_EXCEEDED'].includes(signal?.reason?.code)) return signal.reason;
     return Object.assign(new Error('Request aborted'), {
         name: 'AbortError', status: 499, statusCode: 499, code: 'REQUEST_ABORTED',
         skipRetry: true, skipErrorCount: true, details: { reason: 'request_aborted' }
@@ -31,6 +31,7 @@ export function throwIfRequestAborted(signal) {
 
 export function getRequestAbortSignal(body, signal) {
     const signals = [body?.[REQUEST_ABORT_SIGNAL], signal,
+        requestContext.get('lunaDeadline')?.controller.signal,
         requestContext.get('providerLeaseScope')?.abortController?.signal].filter(Boolean);
     return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 }

@@ -1,6 +1,7 @@
 import { withProviderTransition } from '../runtime/provider-transition.js';
 import { assertOfficialDirectReselection, officialDirectSelectionOptions, bindOfficialDirectSelection, assertOfficialDirectAdapter } from './openai-official-direct.js';
-import { noContentError, assertNoContentFallbackAllowed } from '../runtime/codex-no-content.js';
+import { noContentError, assertNoContentFallbackAllowed, remainingNoContentBudget } from '../runtime/codex-no-content.js';
+import { isLunaRetryModel, lunaEgressGroup, recordLunaRouting } from '../runtime/luna-retry-guard.js';
 import { selectWithCodexPoolWait } from '../runtime/codex-pool-wait.js';
 import { providerQueueError } from '../runtime/provider-weighted-queue.js';
 import { getRequestAbortSignal, throwIfRequestAborted, requestAbortedError } from '../runtime/request-abort.js';
@@ -494,6 +495,7 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
     // 全部可用凭据 + 会话粘性：同一会话固定到同一凭据，新会话在授权池内动态分配。
     const poolOptions = withStickyProviderAffinity(config, providerType, {
         ...options,
+        lunaPoolPrimary: true,
         selectionDiagnostics,
         requestedModel,
         preferredProviderUuid: null
@@ -2216,21 +2218,36 @@ export async function getProviderStatus(config, options = {}) {
 
 // The only post-deadline direct selection exception. Keep the original deadline
 // untouched; weighted admission still decides whether a newcomer may take a slot.
-export async function getCodexNoContentAlternative(config, model, { providerType, providerUuid, signal, allowExpiredDeadline = false } = {}) {
+export async function getCodexNoContentAlternative(config, model, { providerType, providerUuid, signal, allowExpiredDeadline = false, retryCause } = {}) {
+    signal = getRequestAbortSignal(null, signal);
     throwIfRequestAborted(signal);
     if ((config._codexRouting?.routingMode || config.potluckKeyData?.routingMode) !== 'pool') throw noContentError('pool_required', false);
+    const store = requestContext.getStore();
+    const candidateGuard = providerType === MODEL_PROVIDER.CODEX_API && isLunaRetryModel(model)
+        && (['timeout', 'ECONNRESET'].includes(retryCause) || store.lunaDeadline)
+        ? providerPoolManager?.getLunaRetryGuard?.() : null;
+    const guard = candidateGuard?.enabled() ? candidateGuard : null;
     const originalDeadline = requestContext.get('providerQueueDeadlineAt');
-    if (Number.isFinite(originalDeadline) && Date.now() >= originalDeadline && !allowExpiredDeadline) throw noContentError('queue_deadline', false);
+    if (Number.isFinite(originalDeadline) && Date.now() >= originalDeadline && !allowExpiredDeadline) {
+        if (guard) recordLunaRouting({reason:'queue_deadline',eligibleCount:0});
+        throw noContentError('queue_deadline', false);
+    }
     const providers = providerPoolManager?.providerStatus?.[providerType] || [];
     const source = providers.find(p => (p.uuid || p.config?.uuid) === providerUuid);
-    if (!source) throw noContentError('account_identity_unknown', false);
+    if (!source) {
+        if (guard) recordLunaRouting({reason:'account_identity_unknown',eligibleCount:0});
+        throw noContentError('account_identity_unknown', false);
+    }
     const identity = async p => {
         const value = { ...(p.config || p) };
         await ensureCodexIdentityForServiceConfig(value, providerType, p.uuid || value.uuid);
         return String(value.codexAccountKey || '').trim().toLowerCase();
     };
     const sourceIdentity = await identity(source);
-    if (!sourceIdentity) throw noContentError('account_identity_unknown', false);
+    if (!sourceIdentity) {
+        if (guard) recordLunaRouting({reason:'account_identity_unknown',eligibleCount:0});
+        throw noContentError('account_identity_unknown', false);
+    }
     const allowed = [];
     for (const p of providers) {
         throwIfRequestAborted(signal);
@@ -2238,39 +2255,132 @@ export async function getCodexNoContentAlternative(config, model, { providerType
         throwIfRequestAborted(signal);
         if (key && key !== sourceIdentity) allowed.push(p.uuid || p.config.uuid);
     }
-    if (!allowed.length) throw noContentError('no_different_account', false);
-    const store = requestContext.getStore();
+    if (!allowed.length) {
+        if (guard) recordLunaRouting({reason:'no_different_account',eligibleCount:0});
+        throw noContentError('no_different_account', false);
+    }
     setProviderLeaseKey(config, store);
     const checkpoint = new Set(getProviderLeaseScope(store).leases.keys());
+    const sourceGroup = lunaEgressGroup(source.config || source);
+    const selectionController = guard && [guard.settings().egressMode,guard.settings().budgetMode].includes('enforce')
+        ? new AbortController() : null;
+    const selectionSignal = selectionController
+        ? signal ? AbortSignal.any([signal, selectionController.signal]) : selectionController.signal : signal;
+    // This is an immediate handoff, never another queue. Bound feature-specific
+    // work and release any late permit/account grant through the normal path.
+    const policy = store.codexNoContentPolicy;
+    const remaining = () => Math.min(policy ? remainingNoContentBudget(policy) : 110000,
+        store.lunaDeadline ? 110000 - (performance.now() - store.lunaDeadline.startedAt) : 110000);
+    const timer = selectionController ? setTimeout(() => selectionController.abort(), Math.max(1, Math.min(750, remaining()))) : null;
     let localAcquisition;
+    let reservation;
+    let retryEligible = [];
+    if (guard) recordLunaRouting({sourceGroup,eligibleCount:0,reason:'retry_selecting'});
     try {
+        let groups = [{group: null, providers: providers.filter(p => allowed.includes(p.uuid || p.config?.uuid))}];
+        if (guard) {
+            const eligible = await providerPoolManager._getHealthyProvidersForType(providerType, model, {
+                allowedProviderUuids: allowed,
+                excludeProviderUuids: [providerUuid, ...(store.providerRpmExcludedUuids || [])],
+                serviceTier: config._codexRequestedServiceTier, skipCredentialQueue: true,
+                lunaRetrySelection: true
+            });
+            retryEligible = eligible;
+            groups = await guard.retryGroups(eligible, {...source,config:{...(source.config || source),codexAccountKey:sourceIdentity}},
+                { signal: selectionSignal, retryCause });
+            if (guard.settings().budgetMode === 'enforce' && groups.some(g => !g.group)) {
+                // Account/exit accounting must describe the account actually
+                // selected, even when egress preference is independently off.
+                const split = new Map();
+                for (const p of groups.flatMap(g => g.providers)) {
+                    const group = lunaEgressGroup(p.config || p);
+                    if (!split.has(group)) split.set(group, { group, providers: [] });
+                    split.get(group).providers.push(p);
+                }
+                groups = [...split.values()];
+            }
+        }
         config.MODEL_PROVIDER = providerType;
-        const service = await getApiServiceInternal(config, model, {
-            acquireSlot: true, signal, abortSignal: signal,
-            allowedProviderUuids: allowed, excludeProviderUuids: [providerUuid],
-            disableProviderFallback: true, noContentImmediateOnly: true,
-            allowExpiredImmediateSelection: true
-        }, selected => {
-            // Redis leases are rolled back by checkpoint. A local Codex slot
-            // has no lease record and must be released on its original owner.
-            const owner = !providerPoolManager.coordination && (providerPoolManager.localAcquisitionOwners?.get(selected)
-                || providers.find(p => p.config === selected));
-            if (owner) localAcquisition = {owner,uuid:selected.uuid};
-        });
-        const uuid = config.uuid;
-        const provider = providers.find(p => (p.uuid || p.config?.uuid) === uuid);
-        const serviceConfig = { ...(provider?.config || provider) };
-        await ensureCodexIdentityForServiceConfig(serviceConfig, providerType, uuid);
-        const selectedIdentity = String(serviceConfig.codexAccountKey || '').trim().toLowerCase();
-        if (!service || config.MODEL_PROVIDER !== providerType || !allowed.includes(uuid)
-            || !selectedIdentity || selectedIdentity === sourceIdentity) throw noContentError('no_different_account', false);
-        throwIfRequestAborted(signal);
-        finalizeCodexRouteResult(config, {selectedProviderUuid: uuid, actualProviderType: providerType, serviceConfig, actualModel: model});
-        return { service, uuid, serviceConfig };
+        for (const group of groups) {
+            throwIfRequestAborted(selectionSignal);
+            if (guard && remaining() <= 0) {
+                recordLunaRouting({reason:'retry_deadline'});
+                break;
+            }
+            const groupAllowed = group.providers.map(p => p.uuid || p.config?.uuid);
+            if (!groupAllowed.length) continue;
+            if (guard && guard.settings().budgetMode !== 'shadow') {
+                reservation = await guard.reserve(group.providers, group.group, { signal: selectionSignal, ttlMs: remaining() });
+                if (!reservation.allowed) {
+                    if (['retry_amplification_budget','retry_concurrency_budget','normal_queue_priority',
+                        'retry_coordination_unavailable','retry_deadline'].includes(reservation.reason)) break;
+                    continue;
+                }
+            }
+            try {
+                const service = await getApiServiceInternal(config, model, {
+                    acquireSlot: true, signal: selectionSignal, abortSignal: selectionSignal,
+                    allowedProviderUuids: groupAllowed,
+                    excludeProviderUuids: [providerUuid, ...(store.providerRpmExcludedUuids || [])],
+                    disableProviderFallback: true, noContentImmediateOnly: true,
+                    skipCredentialQueue: true, lunaRetrySelection: Boolean(guard),
+                    allowExpiredImmediateSelection: true
+                }, selected => {
+                    // Redis leases are rolled back by checkpoint. A local Codex slot
+                    // has no lease record and must be released on its original owner.
+                    const owner = !providerPoolManager.coordination && (providerPoolManager.localAcquisitionOwners?.get(selected)
+                        || providers.find(p => p.config === selected));
+                    if (owner) localAcquisition = {owner,uuid:selected.uuid};
+                });
+                const uuid = config.uuid;
+                const provider = providers.find(p => (p.uuid || p.config?.uuid) === uuid);
+                const serviceConfig = { ...(provider?.config || provider) };
+                await ensureCodexIdentityForServiceConfig(serviceConfig, providerType, uuid);
+                const selectedIdentity = String(serviceConfig.codexAccountKey || '').trim().toLowerCase();
+                const targetGroup = lunaEgressGroup(serviceConfig);
+                if (!service || config.MODEL_PROVIDER !== providerType || !groupAllowed.includes(uuid)
+                    || !selectedIdentity || selectedIdentity === sourceIdentity
+                    || group.group && targetGroup !== group.group) throw noContentError('no_different_account', false);
+                throwIfRequestAborted(selectionSignal);
+                if (guard && remaining() <= 0) throw noContentError('retry_deadline', false);
+                if (guard?.settings().budgetMode === 'shadow') {
+                    const groupProviders=retryEligible.filter(p=>lunaEgressGroup(p.config||p)===targetGroup);
+                    reservation = await guard.reserve(groupProviders.length ? groupProviders : [provider], targetGroup,
+                        { signal: selectionSignal, ttlMs: remaining(), slotHeldProviderUuid:uuid });
+                    throwIfRequestAborted(selectionSignal);
+                }
+                finalizeCodexRouteResult(config, {selectedProviderUuid: uuid, actualProviderType: providerType, serviceConfig, actualModel: model});
+                if (guard) {
+                    if (reservation?.allowed) reservation.providerUuid=uuid;
+                    store.lunaRetryIsRetry = true;
+                    recordLunaRouting({ sourceGroup, targetGroup, crossGroup: sourceGroup !== targetGroup,
+                        reason: reservation?.shadowReason ? `shadow_${reservation.shadowReason}`
+                            : `${guard.settings().egressMode === 'shadow' ? 'shadow_' : ''}${sourceGroup !== targetGroup ? 'cross_egress_retry' : 'same_egress_capacity_fallback'}` });
+                }
+                return { service, uuid, serviceConfig };
+            } catch (error) {
+                await rollbackProviderLeases(checkpoint, store);
+                if (localAcquisition) providerPoolManager._releaseLocalAccountSlot(providerType, localAcquisition.uuid, localAcquisition.owner);
+                localAcquisition = null;
+                await reservation?.release();
+                reservation = null;
+                if (!guard || selectionSignal?.aborted) throw error;
+                recordLunaRouting({reason:'retry_no_immediate_capacity'});
+            }
+        }
+        throw noContentError('no_immediate_account', false);
     } catch (error) {
         await rollbackProviderLeases(checkpoint, store);
         if (localAcquisition) providerPoolManager._releaseLocalAccountSlot(providerType, localAcquisition.uuid, localAcquisition.owner);
+        await reservation?.release();
         if (signal?.aborted) throw requestAbortedError(signal);
+        if (guard && selectionController?.signal.aborted) recordLunaRouting({reason:'retry_selection_deadline'});
+        else if (guard && store.requestAudit?.lunaRouting?.reason === 'retry_selecting') {
+            recordLunaRouting({reason: error.origin === 'local_provider_rpm' ? 'retry_local_capacity_unavailable'
+                : error.details?.reason === 'CODEX_QUOTA_EXHAUSTED' ? 'retry_quota_unavailable' : 'retry_no_eligible_account'});
+        }
         throw noContentError('no_immediate_account', false);
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }

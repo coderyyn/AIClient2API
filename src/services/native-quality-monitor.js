@@ -7,10 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import requestContext from '../utils/context.js';
 import { NativeQualityStore } from './native-quality-store.js';
 import { ManualQuality, recentManual, recoverManual } from './native-quality-manual.js';
+import { QualityBudget, qualityAbortError, qualityAwait } from './native-quality-budget.js';
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
-import { QUALITY_WINDOW_MS, QUALITY_MODEL, QUALITY_RETRIES, QUALITY_RETRYABLE, QUALITY_ACCOUNT_FAILURES, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
+import { QUALITY_WINDOW_MS, QUALITY_MODEL, QUALITY_RETRIES, QUALITY_RETRYABLE, QUALITY_ACCOUNT_FAILURES, QUALITY_CAPACITY_WAIT_MS, QUALITY_TRANSPORT_LIMITS, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
 
 let activeMonitor = null;
 export const getNativeQualityMonitor = () => activeMonitor;
@@ -71,8 +72,8 @@ export function qualityFormalTarget(env = process.env, hostname = os.hostname())
 
 export class NativeQualityMonitor {
     constructor({ store, manager, transport, discover, loadBank = loadQualityBank, score = scoreQualitySamples,
-        now = Date.now, env = process.env, fleetReady = () => false, fleetBoot } = {}) {
-        Object.assign(this, { store, manager, now, env, fleetReady, fleetBoot, loadBank, score });
+        now = Date.now, env = process.env, fleetReady = () => false, fleetBoot, clock } = {}) {
+        Object.assign(this, { store, manager, now, env, fleetReady, fleetBoot, loadBank, score, clock });
         this.transport = transport || new NativeQualityTransport({ manager });
         this.discover = discover || (() => discoverQualityIdentities(manager));
         this.token = randomUUID();
@@ -84,12 +85,15 @@ export class NativeQualityMonitor {
         this.lastError = null;
         this.timer = null;
         this.maxParallel = 4;
+        this.accountRuns = new Set();
+        this.cleanupTasks = new Set();
         this.manual = new ManualQuality(this);
     }
     start() {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
         if (!this.store.bindOwner(this.token, this.now())) throw qualityError('OWNER_BUSY');
         recoverManual(this.store, this.now());
+        this.store.set('cleanupPending', 0);
         this.store.db.prepare("UPDATE windows SET status='abandoned_unknown' WHERE status='running' AND owner<>?").run(this.token);
         // A runtime binding is regenerated for each control process. A copied
         // enabled settings file cannot enable a candidate or a new process.
@@ -114,7 +118,7 @@ export class NativeQualityMonitor {
         if (this.stopped) return { outcome: 'disabled' };
         if (!this.store.renewOwner(this.token, this.now())) { this.controller?.abort(); throw qualityError('OWNER_LOST'); }
         if (!this.enabled()) { this.controller?.abort(); return { outcome: 'disabled' }; }
-        if (this.running) return { outcome: 'overlap_rejected' };
+        if (this.running || this.cleanupTasks?.size) return { outcome: 'overlap_rejected' };
         const slot = qualityWindow(this.now());
         if (slot < this.store.get('control').effectiveFrom) return { outcome: 'next_window' };
         if (!this.fleetReady()) return { outcome: 'coordination_unavailable' };
@@ -145,10 +149,13 @@ export class NativeQualityMonitor {
                 conflicts: discovered.conflicts?.length || 0, at: this.now() };
             this.store.set('discovery', this.discoveryStatus);
             const selectedUuids = new Set(discovered.identities.flatMap(identity => identity.uuids || [identity.uuid]));
-            const skippedUuids = new Set((discovered.skipped || []).filter(row => row.reason !== 'DISABLED'
-                && typeof row.uuid === 'string' && row.uuid && !selectedUuids.has(row.uuid)).map(row => row.uuid));
+            const skippedUuids = new Map((discovered.skipped || []).filter(row => row.reason !== 'DISABLED'
+                && typeof row.uuid === 'string' && row.uuid && !selectedUuids.has(row.uuid)).map(row => [row.uuid, row.reason]));
             this.store.set('automatic-scope:' + slot, { version: 1,
-                selectedIds: [...new Set(discovered.identities.map(identity => identity.id))], eligibilitySkipped: skippedUuids.size });
+                selectedIds: [...new Set(discovered.identities.map(identity => identity.id))], eligibilitySkipped: skippedUuids.size,
+                eligibilitySkipReasons: [...skippedUuids.values()].reduce((counts, reason) => {
+                    counts[reason] = (counts[reason] || 0) + 1; return counts;
+                }, {}) });
             const ids = new Set();
             for (const identity of discovered.identities) {
                 this.store.register(identity, this.now());
@@ -163,7 +170,12 @@ export class NativeQualityMonitor {
             const next = async () => {
                 while (!controller.signal.aborted && index < discovered.identities.length) {
                     const identity = discovered.identities[index++];
-                    try { await this.runIdentity(identity, slot, bank, controller.signal); }
+                    try {
+                        await this.runIdentity(identity, slot, bank, controller.signal);
+                        // A cancelled worker still counts toward the four-account
+                        // ceiling until its physical send/late acquire is reclaimed.
+                        await Promise.allSettled([...this.cleanupTasks]);
+                    }
                     catch (error) { failed = true; controller.abort(); throw error; }
                 }
             };
@@ -185,28 +197,77 @@ export class NativeQualityMonitor {
     }
     // Never enter the business queue. Only an explicit Redis capacity denial
     // can wait, before a physical attempt. Never retry on an ambiguous result.
-    async acquireIdle(identity, candidate, limits, slot, signal) {
-        const deadline = performance.now() + 180000;
+    async acquireIdle(identity, candidate, limits, slot, signal, budget, defer) {
+        const admission = new QualityBudget({ signal, timeoutMs: Math.min(QUALITY_CAPACITY_WAIT_MS, budget.remaining()),
+            timeoutCode: 'CAPACITY_UNAVAILABLE', clock: this.clock });
         const stillValid = () => {
-            if (signal.aborted || !this.enabled() || (slot !== null && qualityWindow(this.now()) !== slot)
+            budget.remaining(); admission.remaining();
+            if (admission.signal.aborted || !this.enabled() || (slot !== null && qualityWindow(this.now()) !== slot)
                 || !this.fleetReady() || this.fleetBoot?.() !== candidate.qualityBoot) throw qualityError('CANCELLED');
-            if (performance.now() >= deadline) throw qualityError('CAPACITY_UNAVAILABLE');
         };
-        for (;;) {
+        try { for (;;) {
             stillValid();
-            const result = await this.manager.coordination.acquireNativeQuality(candidate, { reportBusy: true });
+            const acquiring = Promise.resolve().then(() => {
+                stillValid();
+                return this.manager.coordination.acquireNativeQuality(candidate, { reportBusy: true });
+            });
+            let result;
+            try { result = await admission.wait(() => acquiring); }
+            catch (error) {
+                // The Redis call may have committed before its callback arrives.
+                // Keep the account locked, and reclaim a late lease exactly once.
+                defer(acquiring.then(value => value?.leaseId ? this.releaseQualityLease(value.leaseId) : undefined));
+                throw error;
+            }
+            try { stillValid(); }
+            catch (error) {
+                if (result?.leaseId) defer(this.releaseQualityLease(result.leaseId));
+                throw error;
+            }
             if (result?.leaseId || result?.busy !== true) return result;
-            await delay(1000, undefined, { signal });
+            await admission.wait(() => delay(1000, undefined, { signal: admission.signal }));
             stillValid();
-            const current = await this.transport.verify(identity);
+            const current = await admission.wait(() => this.transport.verify(identity));
             if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
-        }
+        } } finally { admission.close(); }
     }
     async waitForRetry(number, signal) {
         await delay(1000 * 2 ** (number - 1), undefined, { signal });
     }
     async runIdentity(identity, slot, bank, signal, progress) {
         if (!NATIVE_QUALITY_ENABLED) throw qualityError('CAPABILITY_DISABLED');
+        const accountKey = identity.accountHash || identity.id;
+        if (this.accountRuns.has(accountKey)) return { kind: 'capacity', reason: 'ACCOUNT_BUSY', stage: 'not_sent', dispatched: 0, completed: 0 };
+        this.accountRuns.add(accountKey);
+        const budget = new QualityBudget({ signal, clock: this.clock });
+        const cleanup = [];
+        try { return await this.runBudgetedIdentity(identity, slot, bank, budget.signal, progress, budget, task => cleanup.push(task)); }
+        finally {
+            budget.close();
+            const unlock = () => this.accountRuns.delete(accountKey);
+            if (!cleanup.length) unlock();
+            else {
+                const pending = Promise.allSettled(cleanup).then(unlock).finally(() => {
+                    this.cleanupTasks.delete(pending);
+                    this.store.set('cleanupPending', this.cleanupTasks.size);
+                });
+                this.cleanupTasks.add(pending);
+                this.store.set('cleanupPending', this.cleanupTasks.size);
+            }
+        }
+    }
+    async releaseQualityLease(leaseId) {
+        try {
+            if (await this.manager.coordination.release(leaseId) === false) throw qualityError('LEASE_RELEASE_UNKNOWN');
+        } catch {
+            this.lastError = 'LEASE_RELEASE_UNKNOWN'; this.fatalFailure = true;
+            this.controller?.abort();
+            this.store.set('releaseUncertain', true);
+            this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: qualityWindow(this.now()) + QUALITY_WINDOW_MS });
+            throw qualityError('LEASE_RELEASE_UNKNOWN');
+        }
+    }
+    async runBudgetedIdentity(identity, slot, bank, signal, progress, budget, defer) {
         const challenges = qualityChallenges();
         // A retry stays inside the original live reservation. Crashed or
         // cancelled jobs never resume and cannot reclaim a window.
@@ -242,14 +303,17 @@ export class NativeQualityMonitor {
             let closeAfterRelease = false;
             let retry = false, stop = false;
             const guards = new Set();
+            let physical = null, physicalEnded = false;
             const attemptController = new AbortController();
-            const cancel = () => attemptController.abort();
+            const cancel = () => attemptController.abort(signal.reason);
             signal.addEventListener('abort', cancel, { once: true });
             try {
-                if (priorSends) await this.waitForRetry(priorSends, signal);
-                if (signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
+                if (priorSends) await budget.wait(() => this.waitForRetry(priorSends, signal));
+                budget.remaining();
+                if (signal.aborted) throw qualityAbortError(signal);
+                if (!this.enabled() || expired()) throw qualityError('CANCELLED');
                 if (!this.fleetReady()) throw qualityError('COORDINATION_UNAVAILABLE');
-                const { proxy, fresh } = await this.transport.verify(identity);
+                const { proxy, fresh } = await budget.wait(() => this.transport.verify(identity));
                 identity.proxyHash ??= proxyRouteHash(proxy);
                 const c = fresh?.config || identity.config;
                 const limits = qualityLimits(c);
@@ -257,14 +321,15 @@ export class NativeQualityMonitor {
                 if (!this.fleetReady() || this.fleetBoot && !qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
                 lease = await this.acquireIdle(identity, { qualityBoot, providerType: 'openai-codex-oauth', uuid: identity.uuid,
                     concurrencyLimit: c.concurrencyLimit, rpmLimit: c.rpmLimit || 0, groupConcurrencyLimit: c.nonLunaConcurrencyLimit || 0,
-                    groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal);
+                    groupRpmLimit: c.nonLunaRpmLimit || 0, cooldownGeneration: identity.generation }, limits, slot, attemptController.signal, budget, defer);
                 if (!lease?.leaseId) throw qualityError('CAPACITY_UNAVAILABLE');
                 const guard = async () => {
+                    budget.remaining();
                     if (guardFailure || attemptController.signal.aborted || signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
                     if (!this.fleetReady() || this.fleetBoot?.() !== qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
                     if (!this.store.renewOwner(this.token, this.now())) throw qualityError('OWNER_LOST');
-                    if (!await this.manager.coordination.renewNativeQuality(lease.leaseId)) throw qualityError('COORDINATION_UNAVAILABLE');
-                    const current = await this.transport.verify(identity);
+                    if (!await budget.wait(() => this.manager.coordination.renewNativeQuality(lease.leaseId))) throw qualityError('COORDINATION_UNAVAILABLE');
+                    const current = await budget.wait(() => this.transport.verify(identity));
                     if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
                     if (!this.enabled() || expired() || signal.aborted || guardFailure || attemptController.signal.aborted) throw qualityError('CANCELLED');
                     if (!this.fleetReady() || this.fleetBoot?.() !== qualityBoot) throw qualityError('COORDINATION_UNAVAILABLE');
@@ -275,13 +340,16 @@ export class NativeQualityMonitor {
                     operation.catch(error => { guardFailure ||= error; cancel(); }).finally(() => guards.delete(operation));
                 }, 1000);
                 renewTimer.unref?.();
-                const sample = await this.transport.execute(identity, challenge, attemptController.signal, guard, () => {
+                physical = Promise.resolve().then(() => this.transport.execute(identity, challenge, attemptController.signal, guard, () => {
+                    budget.remaining();
                     if (sent || signal.aborted || attemptController.signal.aborted || !this.enabled() || expired()) throw qualityError('CANCELLED');
                     this.store.assertOwner(this.token, this.now());
                     claim(challenge, 'dispatching', priorSends + 1);
                     sent = true;
                     dispatched++;
-                });
+                }, { remainingMs: () => budget.remaining(), timeoutMs: Math.min(QUALITY_TRANSPORT_LIMITS.clientTimeoutMs, budget.remaining()) }))
+                    .finally(() => { physicalEnded = true; });
+                const sample = await qualityAwait(() => physical, attemptController.signal);
                 await guard();
                 if (hasRepeatedQualityOutput([...samples.map(s => s.text), sample.text])) {
                     throw Object.assign(qualityError('DUPLICATE_OUTPUTS'), { diagnostic: sample.diagnostic });
@@ -290,7 +358,9 @@ export class NativeQualityMonitor {
                 diagnostic = { ...diagnostic, ...safeQualityDiagnostic(sample.diagnostic), stage: 'complete' };
                 claim(challenge, 'complete', priorSends + 1);
             } catch (error) {
-                const kind = signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
+                if (signal.aborted) error = qualityAbortError(signal);
+                const kind = error.code === 'ACCOUNT_DEADLINE' ? 'missing'
+                    : signal.aborted || attemptController.signal.aborted || error.code === 'CANCELLED' ? 'cancelled'
                     : ['CAPACITY_UNAVAILABLE', 'PROVIDER_RPM_LIMIT_EXCEEDED'].includes(error.code) ? 'capacity'
                         : ['INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT', 'EMPTY_OUTPUT', 'POST_TERMINAL_EVENT', 'DUPLICATE_OUTPUTS'].includes(error.code) ? 'invalid' : 'error';
                 const stage = kind === 'invalid' ? 'invalid' : sent ? 'dispatch_failed' : 'not_sent';
@@ -298,7 +368,7 @@ export class NativeQualityMonitor {
                 claim(challenge, sent && kind !== 'invalid' ? 'dispatch_failed' : kind, priorSends + Number(sent));
                 // continue runs finally first. Never retry admission failures,
                 // authentication denials, lost leases or a cancelled request.
-                retry = sent && kind !== 'cancelled' && priorSends < QUALITY_RETRIES
+                retry = sent && !signal.aborted && kind !== 'cancelled' && priorSends < QUALITY_RETRIES
                     && QUALITY_RETRYABLE.includes(error.code) && this.enabled() && !expired();
                 if (!retry) {
                     outcome = { kind, reason: error.code, stage };
@@ -308,6 +378,7 @@ export class NativeQualityMonitor {
                 }
             } finally {
                 clearInterval(renewTimer);
+                // Every guard's await is also bounded by this account's signal.
                 await Promise.allSettled([...guards]);
                 // A failed readmission is not another physical retry. Keep the
                 // preceding failed attempt's finite evidence in that case.
@@ -316,24 +387,32 @@ export class NativeQualityMonitor {
                     elapsedMs: (previous?.elapsedMs || 0) + Math.round(performance.now() - started) };
                 signal.removeEventListener('abort', cancel);
                 if (lease?.leaseId) {
-                    try {
-                        const released = await this.manager.coordination.release(lease.leaseId);
-                        if (released === false) throw qualityError('LEASE_RELEASE_UNKNOWN');
-                    }
-                    catch (error) {
-                        this.lastError = 'LEASE_RELEASE_UNKNOWN'; this.fatalFailure = true;
-                        this.controller?.abort();
-                        this.store.set('releaseUncertain', true);
-                        this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: qualityWindow(this.now()) + QUALITY_WINDOW_MS });
-                        throw qualityError('LEASE_RELEASE_UNKNOWN');
+                    const id = lease.leaseId;
+                    // A physical worker must stop before its slot is returned.
+                    // Reporting the deadline never waits on a late callback.
+                    if (physical && !physicalEnded && sent) defer(physical.catch(() => {}).then(() => this.releaseQualityLease(id)));
+                    else {
+                        physical?.catch(() => {});
+                        const release = this.releaseQualityLease(id);
+                        release.catch(() => {});
+                        try { await budget.wait(() => release); }
+                        catch (error) {
+                            if (this.fatalFailure) throw qualityError('LEASE_RELEASE_UNKNOWN');
+                            if (!signal.aborted) throw error;
+                            defer(release);
+                            if (signal.reason?.code === 'ACCOUNT_DEADLINE') {
+                                outcome = { kind: 'missing', reason: 'ACCOUNT_DEADLINE', stage: sent ? 'unknown' : 'not_sent' };
+                                stop = true; closeAfterRelease = true;
+                            }
+                        }
                     }
                 }
                 // An overlapping renewal can settle after execute/catch. Its
                 // failure must still stop this run before any following send.
                 if (closeAfterRelease || guardFailure) closePending(index);
                 if (guardFailure) {
-                    outcome = { kind: guardFailure.code === 'CANCELLED' ? 'cancelled' : 'error', reason: guardFailure.code || 'QUALITY_GUARD_DENIED', stage: 'not_sent' };
-                    if (!accountFailures.has(guardFailure.code)) terminalFailure = guardFailure;
+                    outcome = { kind: guardFailure.code === 'ACCOUNT_DEADLINE' ? 'missing' : guardFailure.code === 'CANCELLED' ? 'cancelled' : 'error', reason: guardFailure.code || 'QUALITY_GUARD_DENIED', stage: 'not_sent' };
+                    if (!accountFailures.has(guardFailure.code) && !['ACCOUNT_DEADLINE', 'CANCELLED'].includes(guardFailure.code)) terminalFailure = guardFailure;
                     // Override a previously chosen retry/success only after all
                     // guards settled and release succeeded. Keep this attempt.
                     stop = true;
@@ -342,6 +421,10 @@ export class NativeQualityMonitor {
             if (stop) break;
             if (retry) continue;
             index++;
+        }
+        if (!outcome) {
+            try { budget.remaining(); }
+            catch (error) { outcome = { kind: error.code === 'ACCOUNT_DEADLINE' ? 'missing' : 'cancelled', reason: error.code, stage: 'unknown' }; }
         }
         const tokens = samples.map(s => s.outputTokens).filter(Number.isSafeInteger);
         const result = { ...(outcome || this.score(samples, bank)), dispatched, completed: samples.length, diagnostics,
@@ -356,6 +439,7 @@ export class NativeQualityMonitor {
         this.store.set('control', { enabled: false, nonce: this.binding.nonce, effectiveFrom: qualityWindow(this.now()) + QUALITY_WINDOW_MS });
         this.controller?.abort();
         await this.running;
+        await Promise.allSettled([...this.cleanupTasks]);
         return this.status();
     }
     async stop() {
@@ -380,14 +464,27 @@ export class NativeQualityMonitor {
         const skipped = selectedIds && Number.isInteger(scope.eligibilitySkipped) && scope.eligibilitySkipped >= 0
             ? { skippedCount: scope.eligibilitySkipped + selectedResults.filter(result => skippedKinds.has(result.kind)).length
                 + (latest.status === 'running' ? 0 : selectedIds.size - selectedRows.length) } : {};
+        const skipReasons = { ...scope?.eligibilitySkipReasons };
+        for (const result of selectedResults.filter(result => skippedKinds.has(result.kind))) {
+            const reason = result.reason || result.kind;
+            skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+        }
+        const unfinished = latest?.status !== 'running' && selectedIds ? selectedIds.size - selectedRows.length : 0;
+        if (unfinished > 0) skipReasons.UNCOMPLETED = unfinished;
         const manualActive = this.store.get('manualActive');
-        return { enabled: this.enabled(), running: Boolean(this.running), quiescent: !this.running && !this.fatalFailure,
+        let historyUnavailable = false;
+        const manualJobs = recentManual(this.store, undefined, () => { historyUnavailable = true; });
+        return { enabled: this.enabled(), running: Boolean(this.running), quiescent: !this.running && !this.cleanupTasks.size && !this.fatalFailure,
+            cleanupPending: this.cleanupTasks.size,
             maxParallel: this.store.get('maxParallel', this.maxParallel),
             nextAt, latestAuto: latest ? { ...latest, ...skipped, counts: latestResults.reduce((counts, r) => {
                 counts[r.kind] = (counts[r.kind] || 0) + 1;
                 return counts;
-            }, {}) } : null,
-            manualActive, manualJobs: recentManual(this.store),
+            }, {}), selectedCount: Number.isInteger(scope?.eligibilitySkipped) ? selectedIds?.size ?? null : null,
+                validCount: selectedResults.filter(result => ['matched', 'mismatch', 'low_confidence'].includes(result.kind)
+                    && (result.completed === undefined || result.completed === 3)).length,
+                skipReasons } : null,
+            manualActive, manualJobs, ...(historyUnavailable ? {retainedManualUnavailable: true} : {}),
             releaseUncertain: this.fatalFailure === true, effectiveFrom: this.store.get('control', {}).effectiveFrom,
             formalTarget: qualityFormalTarget(this.env), error: this.lastError,
             discovery: this.store.get('discovery', { eligible: 0, unavailable: 0, conflicts: 0 }),
@@ -406,6 +503,14 @@ export class NativeQualityMonitor {
                 if (stored?.generation === item.generation && stored.segment === item.segment) confirmed[item.uuid] = stored;
             }
         } catch { /* An unreadable provider set has no confirmed current owner. */ }
+        // A failed historical lookup must not conceal a confirmed live binding.
+        if (snapshot.eligibility && this.manual) {
+            try {
+                snapshot.retainedManual = this.manual.retainedFor(snapshot.eligibility.eligible, snapshot.manualJobs || [], snapshot.retainedManualUnavailable);
+            } catch {
+                snapshot.retainedManualUnavailable = true;
+            }
+        }
         return { ...snapshot, currentBindings: confirmed };
     }
     // Only the existing durable control ingestion path calls this. No raw

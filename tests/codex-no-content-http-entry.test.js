@@ -10,6 +10,7 @@ import '../src/converters/register-converters.js';
 
 const mockHooks=[];
 let mockCoordinationManager=null;
+let mockBeforeContent=null;
 jest.mock('open',()=>({__esModule:true,default:jest.fn()}));
 jest.mock('../src/utils/logger.js',()=>({__esModule:true,default:{info:jest.fn(),warn:jest.fn(),error:jest.fn(),debug:jest.fn(),getCurrentRequestId:()=>null,runWithContext:(_id,fn)=>fn()}}));
 jest.mock('../src/auth/oauth-handlers.js',()=>({refreshCodexTokensWithRetry:jest.fn()}));
@@ -20,7 +21,7 @@ jest.mock('../src/core/config-manager.js',()=>({CONFIG:{},PROMPT_LOG_FILENAME:nu
 jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>mockCoordinationManager,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn()}));
 jest.mock('../src/utils/proxy-utils.js',()=>({configureTLSSidecar:c=>c,configureAxiosProxy:c=>c,isTLSSidecarEnabledForProvider:()=>false,getProxyConfigForProvider:()=>null}));
 jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicRoute:()=>false,isPluginStaticPath:()=>false,
- executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>({handled:false}),
+ executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>{mockBeforeContent?.();return {handled:false};},
  executeHook:async(name,args)=>{mockHooks.push([name,args]);}})}));
 
 const type='openai-codex-oauth',model='gpt-6-luna';
@@ -62,9 +63,13 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
  }
  const release=jest.fn(async id=>{events.push('release:'+id);return true;});
  const keyRelease=jest.fn(async()=>{events.push('key-release');return true;});
+ mockBeforeContent=()=>{
+  const store=requestContext.getStore();
+  if(!stores.includes(store)){stores.push(store);store.potluckKeyConcurrencyLease={release:keyRelease};store.providerQueueDeadlineAt=Date.now()+40000;entry?.(store);}
+ };
  const select=async index=>{
   const store=requestContext.getStore();
-  if(index===0){stores.push(store);store.potluckKeyConcurrencyLease={release:keyRelease};store.providerQueueDeadlineAt=Date.now()+40000;entry?.(store);}
+  if(index===0){mockBeforeContent();}
   else {expect(store.potluckKeyConcurrencyLease).toBeDefined();expect(release).toHaveBeenCalledWith('a');}
   await registerProviderLease(getProviderLeaseScope(),{release},{leaseId:index?'b':'a',providerType:type,uuid:index?'b':'a'},model);
   return {service:adapters[index],uuid:index?'b':'a',actualProviderType:type,serviceConfig:{codexAccountKey:index?'canonical-b':'canonical-a'}};
@@ -82,6 +87,132 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
 beforeEach(()=>{mockHooks.length=0;mockCoordinationManager=null;jest.clearAllMocks();});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
+
+// Keep the real cold-start path ahead of all short loopback budgets, including
+// the cases that simulate a request with just 350 ms left after admission.
+test('cold adapter preserves the complete overload pair with the default production deadline',
+ async()=>checkOverloadMirror('/v1/chat/completions',true));
+
+test.each(['tool','refusal','unknown','strict','half-frame','tools-input'])(
+ 'HTTP absolute deadline remains a server 504 after replay is forbidden: %s',async kind=>{
+  const f=await fixture({timeout:1000,retryPolicy:kind==='strict'?'strict':'legacy',
+   entry:store=>{store.requestEnteredAt=performance.now()-109650;},upstream:({res})=>{
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write(frame({type:'response.output_text.delta',delta:'synthetic'}));
+    if(kind==='tool')res.write(frame({type:'response.output_item.added',item:{type:'function_call'}}));
+    if(kind==='refusal')res.write(frame({type:'response.refusal.delta',delta:'synthetic'}));
+    if(kind==='unknown')res.write(frame({type:'future_event'}));
+    if(kind==='half-frame')res.write('data: {"type":');
+   }});
+  try{
+   const response=await post(f,'/v1/responses',source('/responses',kind==='tools-input'?{tools:[]}:{}));
+   expect(response.status).toBe(504);await response.text();
+   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+   expect(f.wires).toHaveLength(1);expect(f.release.mock.calls.map(([id])=>id)).toEqual(['a']);
+   expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+   expect(mockHooks.filter(([n])=>['onContentGenerated','onUnaryResponse'].includes(n))).toHaveLength(0);
+   expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'error',errorCode:'LUNA_DEADLINE_EXCEEDED',httpStatus:504});
+   expect(f.stores[0].requestAudit.luna).toMatchObject({deadlineExceeded:true,attemptCount:1});
+  }finally{await f.close();}
+ }
+);
+
+test('HTTP identifies an expired original Luna intent before acquiring or sending',async()=>{
+ const f=await fixture({entry:s=>{s.requestEnteredAt=performance.now()-110001;}});
+ try{
+  const response=await post(f,'/v1/responses',source('/responses',{tools:[]}));
+  expect(response.status).toBe(504);await response.text();
+  expect(f.wires).toHaveLength(0);expect(getApiServiceWithFallback).not.toHaveBeenCalled();
+  expect(f.stores[0].lunaDeadlineExpired).toBe(true);
+ }finally{await f.close();}
+});
+
+test.each(['gpt-6-sol','gpt-6-astra'])('HTTP trusted entry keeps non-Luna %s out of the Luna clock',async requested=>{
+ const f=await fixture({entry:s=>{s.requestEnteredAt=performance.now()-70000;s.edgeAdmissionLease={verified:true,waitedMs:40000};},upstream:({res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(completed()));
+ }});
+ try{
+  const response=await post(f,'/v1/responses',source('/responses',{model:requested}));
+  expect(response.status).toBe(200);await response.text();expect(f.wires).toHaveLength(1);
+  expect(f.stores[0].lunaDeadline).toBeUndefined();
+ }finally{await f.close();}
+});
+
+test('HTTP body arriving past the absolute budget is rejected with zero upstream sends',async()=>{
+ const f=await fixture({entry:s=>{s.requestEnteredAt=performance.now()-109950;}});
+ let timer;
+ try{
+  const result=await new Promise((resolve,reject)=>{
+   const req=http.request(f.url+'/v1/responses',{method:'POST',headers:{'content-type':'application/json'}},res=>{
+    res.resume();res.on('end',()=>resolve(res));
+   });req.on('error',reject);
+   req.write('{"model":"gpt-6-luna",');timer=setTimeout(()=>req.end('"input":"synthetic","stream":false}'),80);
+  });
+  expect(result.statusCode).toBe(504);expect(f.wires).toHaveLength(0);
+  expect(getApiServiceWithFallback).not.toHaveBeenCalled();
+ }finally{clearTimeout(timer);await f.close();}
+});
+
+test('HTTP queued selection receives a deadline abort and sends nothing',async()=>{
+ const f=await fixture({entry:s=>{s.requestEnteredAt=performance.now()-109850;}});
+ let received;
+ getApiServiceWithFallback.mockImplementation(async(_config,_model,options)=>{
+  received=options.abortSignal;
+  const {waitWithAbort}=await import('../src/runtime/request-abort.js');
+  await waitWithAbort(10000,received);
+ });
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));
+  expect(response.status).toBe(504);await response.text();
+  expect(received.aborted).toBe(true);expect(received.reason.code).toBe('LUNA_DEADLINE_EXCEEDED');
+  expect(f.wires).toHaveLength(0);expect(f.keyRelease).toHaveBeenCalledTimes(1);
+ }finally{await f.close();}
+});
+
+test('HTTP returns a local selection grant that arrives after its deadline exactly once',async()=>{
+ const f=await fixture({entry:s=>{s.requestEnteredAt=performance.now()-109850;}});
+ f.manager.releaseAccountSlot=jest.fn(async()=>true);
+ getApiServiceWithFallback.mockImplementation(async()=>{
+  await sleep(300);
+  return {service:f.adapters[0],uuid:'late',actualProviderType:type};
+ });
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));
+  expect(response.status).toBe(504);await response.text();
+  await until(()=>f.manager.releaseAccountSlot.mock.calls.length===1);
+  expect(f.manager.releaseAccountSlot).toHaveBeenCalledWith(type,'late');
+  expect(f.wires).toHaveLength(0);expect(f.keyRelease).toHaveBeenCalledTimes(1);
+ }finally{await f.close();}
+});
+
+test.each(['legacy','strict'])('HTTP empty ECONNRESET immediately switches only when permitted: %s',async mode=>{
+ const f=await fixture({timeout:1000,retryPolicy:mode,upstream:({res},n)=>{
+  if(n===1)return res.destroy();
+  res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(completed('recovered')));
+ }});
+ const random=jest.spyOn(Math,'random').mockImplementation(()=>{throw new Error('reset retry must never jitter');});
+ try{
+  const response=await post(f,'/v1/responses',source('/responses'));await response.text();
+  expect(response.status).toBe(mode==='strict'?500:200);
+  expect(f.wires.map(w=>w.account)).toEqual(mode==='strict'?['a']:['a','b']);
+  if(mode==='legacy'){
+   expect(getCodexNoContentAlternative.mock.calls[0][2]).toMatchObject({retryCause:'ECONNRESET',allowExpiredDeadline:true});
+   expect(f.events.indexOf('release:a')).toBeLessThan(f.events.indexOf('select-b'));
+  }else expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+ }finally{random.mockRestore();await f.close();}
+});
+
+test('HTTP completed response closes an idle upstream tail without changing structured output or metering',async()=>{
+ const f=await fixture({timeout:1000,upstream:({res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});res.write(frame(completed('{"answer":true}')));
+ }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/',{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  expect(response.status).toBe(200);expect((await response.json()).choices[0].message.content).toBe('{"answer":true}');
+  expect(f.wires).toHaveLength(1);expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(1);
+  expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({status:'success',usage:{total_tokens:15}});
+ }finally{await f.close();}
+});
 
 test.each([true, false, undefined])('HTTP Chat preserves the JSON schema strict option %p', async strict => {
  const path = '/v1/chat/completions';
@@ -230,9 +361,6 @@ test.each(['non-strict', 'stream', 'Responses'])('HTTP schema compatibility reta
  } finally {await f.close();}
 });
 
-// Exercise the cold adapter on the production default before the short
-// loopback deadline. The first require/socket setup is host dependent.
-// Keep both original 60ms paths and their exact retry/attribution checks.
 async function checkOverloadMirror(path, cold = false) {
  const f=await fixture({upstream:(wire,n)=>{
   wire.res.writeHead(200,{'content-type':'text/event-stream'});
@@ -253,8 +381,6 @@ async function checkOverloadMirror(path, cold = false) {
   expect(f.stores[0].requestAudit.attempts[0]).toMatchObject({noContentReplaySafety:'pre_output_overload',replayDisabled:false});
  } finally {await f.close();}
 }
-test('cold adapter preserves the complete overload pair with the default production deadline',
- async()=>checkOverloadMirror('/v1/chat/completions',true));
 test.each(['/v1/chat/completions','/v1/responses'])('HTTP %s full overload mirror keeps account, model and channel boundaries',
  async path=>checkOverloadMirror(path));
 

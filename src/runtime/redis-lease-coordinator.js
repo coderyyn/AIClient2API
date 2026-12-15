@@ -68,6 +68,7 @@ local best_turn = nil
 local best = nil
 local best_active = nil
 local best_priority = nil
+local best_health_rank = nil
 local best_preferred = false
 local affinity_candidate = nil
 local affinity_active = nil
@@ -116,17 +117,19 @@ for _, candidate in ipairs(candidates) do
     group_active = redis.call('ZCARD', group_key)
   end
   local group_allowed = group_limit <= 0 or group_active < group_limit
+  local diagnostic_busy = diagnostic_only and redis.call('EXISTS', KEYS[1] .. ':quality-active:' .. candidate.key) == 1
   -- The monitor never enters a weighted queue. It only takes a free slot under
   -- the normal limits below, and queued business work anywhere in this fleet
   -- (the 'queued' check above) takes priority.
   if not group_allowed then table.insert(blocked_groups, candidate) end
-  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
+  if group_allowed and not diagnostic_busy and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
     affinity_active = active
   end
-  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
+  if group_allowed and not diagnostic_busy and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
     local priority = tonumber(candidate.priority or 0)
     local preferred = candidate.preferred == true
+    local health_rank = tonumber(candidate.lunaHealthRank or 0)
     if mixed_scope ~= '' then
       local reset_at = tonumber(candidate.mixedResetAt or 0)
       local rank = 9007199254740991
@@ -137,19 +140,21 @@ for _, candidate in ipairs(candidates) do
         best_rank = rank
         best_turn = turn
       end
-    elseif best == nil
-      or (preferred and not best_preferred)
-      or (preferred == best_preferred and (active < best_active or (active == best_active and priority < best_priority))) then
+    elseif best == nil or health_rank < best_health_rank
+      or (health_rank == best_health_rank and ((preferred and not best_preferred)
+      or (preferred == best_preferred and (active < best_active or (active == best_active and priority < best_priority))))) then
       best = candidate
       best_active = active
       best_priority = priority
       best_preferred = preferred
+      best_health_rank = health_rank
     end
   end
 end
 if affinity_candidate then
   local affinity_limit = tonumber(affinity_candidate.concurrencyLimit or 0)
-  if affinity_limit <= 0 or affinity_active < affinity_limit then
+  if (affinity_limit <= 0 or affinity_active < affinity_limit)
+    and (not best_health_rank or tonumber(affinity_candidate.lunaHealthRank or 0) <= best_health_rank) then
     best = affinity_candidate
   end
 elseif affinity_key and affinity_provider_key then
@@ -180,7 +185,8 @@ if routed_provider_key ~= '' then
         redis.call('ZREMRANGEBYSCORE', group_key, '-inf', routed_now_ms)
         routed_group_active = redis.call('ZCARD', group_key)
       end
-      if routed_rpm_allowed and (routed_limit <= 0 or routed_active < routed_limit) and (routed_group_limit <= 0 or routed_group_active < routed_group_limit) then
+      if routed_rpm_allowed and (routed_limit <= 0 or routed_active < routed_limit) and (routed_group_limit <= 0 or routed_group_active < routed_group_limit)
+        and (not best_health_rank or tonumber(candidate.lunaHealthRank or 0) <= best_health_rank) then
         best = candidate
       end
       break
@@ -219,6 +225,10 @@ if best.limitGroup and best.limitGroup ~= '' then
 end
 local lease_key = KEYS[1] .. ':lease:' .. lease_id
 redis.call('HSET', lease_key, 'epoch', epoch, 'providerKey', best.key, 'workerId', worker_id, 'limitGroup', best.limitGroup or '')
+if diagnostic_only then
+  redis.call('HSET', lease_key, 'qualityOnly', '1')
+  redis.call('SET', KEYS[1] .. ':quality-active:' .. best.key, lease_id, 'PX', ttl_ms)
+end
 local owner = cjson.decode(ARGV[13] or '{}')
 redis.call('HSET', lease_key, 'requestId', owner.requestId or '', 'keyRef', owner.keyRef or '', 'model', owner.model or '', 'createdAt', owner.createdAt or ARGV[6])
 if best.probeHash and best.probeHash ~= '' then
@@ -242,8 +252,13 @@ if not provider_key then return 0 end
 local limit_group = redis.call('HGET', lease_key, 'limitGroup')
 local probe_hash = redis.call('HGET', lease_key, 'probeHash')
 local probe_owner = redis.call('HGET', lease_key, 'probeOwner')
+local quality_only = redis.call('HGET', lease_key, 'qualityOnly') == '1'
 if redis.call('DEL', lease_key) == 0 then return 0 end
 local active_key = KEYS[1] .. ':active:' .. provider_key
+if quality_only then
+  local quality_key = KEYS[1] .. ':quality-active:' .. provider_key
+  if redis.call('GET', quality_key) == ARGV[1] then redis.call('DEL', quality_key) end
+end
 redis.call('ZREM', active_key, ARGV[1])
 if limit_group and limit_group ~= '' then redis.call('ZREM', active_key .. ':' .. limit_group, ARGV[1]) end
 if probe_hash and probe_owner then
@@ -482,6 +497,11 @@ return removed
 const RENEW_SCRIPT = `
 local lease_key = KEYS[1] .. ':lease:' .. ARGV[1]
 if redis.call('EXISTS', lease_key) == 0 then return 0 end
+if redis.call('HGET', lease_key, 'qualityOnly') == '1' then
+  local quality_key = KEYS[1] .. ':quality-active:' .. redis.call('HGET', lease_key, 'providerKey')
+  if redis.call('GET', quality_key) ~= ARGV[1] then return 0 end
+  redis.call('PEXPIRE', quality_key, tonumber(ARGV[2]))
+end
 redis.call('PEXPIRE', lease_key, tonumber(ARGV[2]))
 local provider_key = redis.call('HGET', lease_key, 'providerKey')
 if provider_key then
@@ -817,6 +837,8 @@ function normalizeCandidate(candidate, priority) {
         preferred: candidate.preferred === true,
         probeRequired: candidate.probeRequired === true,
         priority,
+        ...(providerType === 'openai-codex-oauth' && Number.isInteger(candidate.lunaHealthRank)
+            ? {lunaHealthRank:Math.max(-1,Math.min(3,candidate.lunaHealthRank))} : {}),
         mixedResetAt: Number(candidate.mixedResetAt) || 0
     };
 }
@@ -1112,8 +1134,6 @@ export class RedisLeaseCoordinator {
         }
         await this._checkRedisMemoryPressure();
         const args = this._providerAcquireArgs([{ ...candidate, limitGroup: 'nonLuna',
-            concurrencyLimit: Number(candidate.concurrencyLimit) || 1,
-            groupConcurrencyLimit: Number(candidate.groupConcurrencyLimit) || 1,
             probeRequired: false }], { requestedModel: 'gpt-6-sol' });
         args[6] = observedBoot;
         args.push('native-quality-once');
@@ -1127,6 +1147,10 @@ export class RedisLeaseCoordinator {
         // No RPM debit, lease, challenge or queue entry exists at that point.
         if (!result?.leaseId) return reportBusy && result?.capacityExhausted === true ? { busy: true } : null;
         this._adoptProviderLease(result, args);
+        // Monitor guards own renewal. Never leave an abandoned diagnostic
+        // permanently occupying shared business capacity via the generic timer.
+        clearInterval(this.renewTimers.get(result.leaseId));
+        this.renewTimers.delete(result.leaseId);
         this.activeLeases.get(result.leaseId).qualityBoot = observedBoot;
         return result;
     }

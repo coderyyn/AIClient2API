@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import requestContext from './context.js';
 
 const ATTEMPTS_KEY = '_requestAuditAttempts';
+// Keep elapsed time independent of wall-clock corrections and off the wire.
+const attemptStartTimes = new WeakMap();
 
 export function beginRequestAttempt(requestBody = {}, fields = {}) {
     if (!requestBody || typeof requestBody !== 'object') return null;
@@ -15,6 +17,7 @@ export function beginRequestAttempt(requestBody = {}, fields = {}) {
         status: 'started',
         ...fields
     };
+    if (!Object.hasOwn(fields, 'startedAt')) attemptStartTimes.set(attempt, performance.now());
     if (attempt.providerType === 'openai-codex-oauth' && !Object.hasOwn(fields, 'qualityGeneration')) {
         const generation = requestContext.get('providerRuntimeBindings')?.get(`openai-codex-oauth/${attempt.providerUuid}`);
         if (generation) attempt.qualityGeneration = generation;
@@ -25,14 +28,20 @@ export function beginRequestAttempt(requestBody = {}, fields = {}) {
         auditLifecycle.attempts ||= [];
         auditLifecycle.attempts.push(attempt);
     }
+    try { requestContext.get('lunaRetryObserver')?.('begin', attempt); } catch { /* Advisory observer. */ }
     return attempt;
 }
 
 export function finishRequestAttempt(attempt, fields = {}) {
     if (!attempt) return null;
     const completedAt = new Date().toISOString();
-    const durationMs = Math.max(0, Date.parse(completedAt) - Date.parse(attempt.startedAt));
+    const started = attemptStartTimes.get(attempt);
+    // An externally supplied or restored start time has no local clock origin.
+    const durationMs = Math.max(0, started === undefined
+        ? Date.parse(completedAt) - Date.parse(attempt.startedAt)
+        : Math.round(performance.now() - started));
     Object.assign(attempt, { completedAt, durationMs, ...fields });
+    try { requestContext.get('lunaRetryObserver')?.('finish', attempt); } catch { /* Advisory observer. */ }
     return attempt;
 }
 

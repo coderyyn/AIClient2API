@@ -1,6 +1,7 @@
 import { isLunaModel } from '../../services/gpt-mixed-routing.js';
 import { compactLocalRejection } from './compact-local-rejection.js';
 import { captureStatus } from './capture-status.js';
+import { safeLuna, safeLunaRouting, safeCorrelation, safeUpstreamTerminal } from './request-diagnostics.js';
 
 function cleanSuccess(event) {
     const { status, response, usage, cost, attempts } = event;
@@ -10,6 +11,8 @@ function cleanSuccess(event) {
         || response.errorCode || event.capture?.status !== 'complete' || event.capture.missingFields?.length !== 0
         || captureStatus(event).status !== 'complete' || !Array.isArray(attempts) || attempts.length !== 1) return false;
     const [attempt] = attempts;
+    if ((safeUpstreamTerminal(attempt) !== undefined && safeUpstreamTerminal(attempt) !== 'completed')
+        || (Object.hasOwn(response, 'upstreamTerminal') && response.upstreamTerminal !== 'completed')) return false;
     if (!attempt?.attemptId || attempt.status !== 'success' || !Number.isInteger(attempt.httpStatus)
         || attempt.httpStatus < 200 || attempt.httpStatus >= 300 || attempt.errorCode || attempt.errorType
         || attempt.errorMessage || !attempt.startedAt || !Number.isInteger(attempt.sequence)) return false;
@@ -31,7 +34,7 @@ export function compactAuditRecord(event, local429, luna) {
         // Explicit safe metrics only: never retain raw upstream data or request bodies.
         const attemptFields = ['attemptId', 'sequence', 'startedAt', 'completedAt', 'durationMs',
             'providerType', 'providerUuidHash', 'plannedModel', 'outboundModel', 'upstreamResponseModel',
-            'status', 'httpStatus', 'stream', 'ttftMs', 'reasoningProgress', 'noContentReason',
+            'status', 'httpStatus', 'stream', 'upstreamTerminal', 'ttftMs', 'reasoningProgress', 'noContentReason',
             'noContentRetryResult', 'replayDisabled', 'noContentReplaySafety', 'protectionSkipped', 'protocolGuard'];
         const attempts = event.attempts.map(attempt => Object.fromEntries(attemptFields
             .filter(key => Object.hasOwn(attempt, key)).map(key => [key, attempt[key]])));
@@ -39,6 +42,11 @@ export function compactAuditRecord(event, local429, luna) {
             .filter(key => event.routing?.[key] != null).map(key => [key, event.routing[key]]));
         return { schemaVersion, detailLevel: 'luna-summary', eventId, requestId, timestamp, beijingDate,
             beijingHour, request, potluckKey, account, usage, cost, status, capture, response, attempts,
+            ...(event.correlation ? { correlation: safeCorrelation(event.correlation) } : {}),
+            ...(event.luna ? { luna: safeLuna(event.luna) } : {}),
+            ...(event.lunaRouting ? { lunaRouting: safeLunaRouting(event.lunaRouting) } : {}),
+            ...(event.timeline ? { timeline: event.timeline } : {}),
+            ...(event.runtime ? { runtime: event.runtime } : {}),
             ...(Object.keys(queue).length ? { routing: queue } : {}) };
     }
     return local429 ? compactLocalRejection(event) : event;
