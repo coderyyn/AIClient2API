@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { qualityError, QUALITY_TRANSPORT_LIMITS } from './native-quality-policy.js';
+import { qualityWireDenied } from './native-quality-wire.js';
+import { qualityError, QUALITY_TRANSPORT_LIMITS, QUALITY_ACCOUNT_FAILURES } from './native-quality-policy.js';
 
 export const qualityExecutable = fileURLToPath(new URL(
     process.platform === 'win32' ? '../../tls-sidecar/tls-sidecar.exe' : '../../tls-sidecar/tls-sidecar', import.meta.url));
@@ -44,7 +45,8 @@ export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch,
                 sent = true;
                 child.stdin.write(data);
             } catch (error) {
-                stop(error.code === 'CANCELLED' ? 'CANCELLED' : 'QUALITY_GUARD_DENIED');
+                stop([...QUALITY_ACCOUNT_FAILURES, 'CANCELLED', 'COORDINATION_UNAVAILABLE', 'OWNER_LOST'].includes(error.code)
+                    ? error.code : 'QUALITY_GUARD_DENIED');
             }
         };
         child.on('error', () => stop('QUALITY_PROCESS_UNAVAILABLE'));
@@ -69,6 +71,7 @@ export function qualityPipeOnce({ headers, body, signal, beforeSend, onDispatch,
             signal?.removeEventListener('abort', cancel);
             await startup;
             if (signal?.aborted) return reject(qualityError('CANCELLED'));
+            if (qualityWireDenied(Buffer.concat(chunks).toString('utf8'))) return reject(qualityError('TRANSPORT_REJECTED'));
             if (failure) return reject(qualityError(failure));
             if (!sent || stoppedBy) return reject(qualityError('QUALITY_PROCESS_UNAVAILABLE'));
             if (code !== 0) return reject(qualityError(({ 3: 'TRANSPORT_REJECTED', 4: 'RESPONSE_TOO_LARGE',

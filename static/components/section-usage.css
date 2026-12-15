@@ -1292,7 +1292,10 @@
     .native-quality-strip button { min-height: 42px; }
     .native-quality-bar-actions { width: 100%; margin-left: 0; }
     .native-quality-bar-actions .native-quality-primary { flex: 1; }
-    .codex-compact-group .usage-group-header { padding: 14px 12px 10px; }
+    .codex-compact-group .usage-group-header { position: relative; padding: 14px 12px 10px; }
+    /* Anchor narrow-screen menus to the full header, keeping both edges visible. */
+    .codex-compact-group .native-quality-host { position: static; }
+    .codex-compact-group .native-quality-menu { right: 12px; max-width: calc(100% - 24px); }
     .codex-compact-group .usage-group-content { padding: 4px 12px 14px; }
     .codex-compact-group .usage-group-actions { gap: 5px; }
     .codex-compact-group .btn-toggle-cards { display: none; }

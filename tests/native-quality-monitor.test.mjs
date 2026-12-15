@@ -889,3 +889,11 @@ test('refreshing a different account cannot renew stale quota evidence',async()=
         assert.equal(qualityUsageAllowed({uuid:'a'},cache,null,now),true);
     }
 });
+
+
+test('denial scan ignores nonscalar structured statuses without throwing during transport errors', () => {
+    for (const status of [{toString:null,valueOf:null}, [], {code:401}, null]) {
+        const event = wire({type:'response.failed', response:{error:{status,code:'server_error'}}});
+        assert.throws(()=>parseQualityWire(event),{code:'INVALID_TERMINAL'});
+    }
+});

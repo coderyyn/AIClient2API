@@ -79,16 +79,36 @@ func runQualityPipe(in io.Reader, out io.Writer) int {
 	if resp.StatusCode != http.StatusOK {
 		return 3
 	}
+	return forwardQualityPipeResponse(ctx, resp.Body, out)
+}
+
+// Stream bounded bytes to the parent as they arrive so a later read failure,
+// timeout or worker kill cannot erase a complete denial already received.
+func forwardQualityPipeResponse(ctx context.Context, body io.Reader, out io.Writer) int {
 	const maxResponse = 2 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if err != nil || ctx.Err() != nil {
-		return 6
+	total := 0
+	buffer := make([]byte, 32*1024)
+	for {
+		n, readErr := body.Read(buffer[:min(len(buffer), maxResponse-total+1)])
+		keep := min(n, maxResponse-total)
+		if keep > 0 {
+			written, writeErr := out.Write(buffer[:keep])
+			if writeErr != nil || written != keep {
+				return 6
+			}
+			total += keep
+		}
+		if n > keep {
+			return 4
+		}
+		if ctx.Err() != nil {
+			return 6
+		}
+		if readErr == io.EOF {
+			return 0
+		}
+		if readErr != nil {
+			return 6
+		}
 	}
-	if len(data) > maxResponse {
-		return 4
-	}
-	if n, err := out.Write(data); err != nil || n != len(data) {
-		return 6
-	}
-	return 0
 }

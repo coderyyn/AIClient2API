@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { NativeQualityMonitor } from '../src/services/native-quality-monitor.js';
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { qualityOperator } from '../src/services/native-quality-operator.js';
@@ -687,4 +688,68 @@ test('an undiscovered new window cannot inherit historical results or invent zer
     advance(W); assert.equal((await m.tick()).outcome,'failed_unknown');
     assert.deepEqual(m.status().latestAuto.counts,{});
     assert.equal(Object.hasOwn(m.status().latestAuto,'skippedCount'),false);
+});
+
+
+test('disconnect after structured denial is terminal for automatic and manual HTTP attempts', async t => {
+    for (const automatic of [false, true]) for (const code of ['invalid_grant', 'insufficient_quota', 'permission_denied', 'server_error']) {
+        const { monitor:m, ready, counts, store, rows, advance } = harness(t, 1);
+        const server = http.createServer((req, res) => {
+            req.resume(); counts.calls++;
+            res.writeHead(200, { 'X-Aiclient-Quality-Transport': 'once-v1' });
+            const data = `data: ${JSON.stringify({ type:'response.failed', response:{error:{code, message:'private-disconnect'}} })}\n\n`;
+            res.write(data.slice(0, 21), () => setImmediate(() => res.write(data.slice(21), () => setImmediate(() => res.destroy()))));
+        });
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        try {
+            rows[0].credentials.account_id = 'synthetic-account';
+            let backoffs = 0;
+            m.waitForRetry = async () => { backoffs++; };
+            const transport = new NativeQualityTransport({sidecar:{getBaseUrl:()=>`http://127.0.0.1:${server.address().port}`}});
+            transport.verify = async () => ({proxy:{url:'http://127.0.0.1:9'}, privatePipe:false}); m.transport = transport;
+            let result;
+            if (automatic) { advance(W); await m.tick(); result=store.summary(m.now()).identities[0].records[0]; }
+            else { const job=await ready(); m.manual.start(job); await m.running; result=manualRecord(store,job.taskId).accounts[0].result; }
+            const transient = code === 'server_error';
+            assert.equal(counts.calls, transient ? 4 : 1); assert.equal(backoffs, transient ? 3 : 0);
+            assert.equal(counts.released, counts.calls); assert.equal(result.dispatched, counts.calls);
+            assert.equal(result.reason, transient ? 'TRANSPORT_ERROR' : 'TRANSPORT_REJECTED');
+            assert.doesNotMatch(JSON.stringify(result), /private-disconnect/);
+        } finally { await new Promise(resolve => server.close(resolve)); }
+    }
+});
+
+test('renewal identity credential and proxy verification failures stay account-local in automatic and manual runs', async t => {
+    for (const automatic of [false, true]) for (const code of ['IDENTITY_UNPROVEN', 'CREDENTIAL_UNAVAILABLE', 'PROXY_GEO_UNVERIFIED']) {
+        const {monitor:m, ready, counts, store, rows, advance} = harness(t, 2);
+        store.set('maxParallel', 1);
+        let changed = false;
+        m.waitForRetry = async () => assert.fail('eligibility failure cannot retry');
+        m.transport.verify = async id => {
+            if (id.id === rows[0].id && changed) throw Object.assign(new Error('private-eligibility'),{code});
+            return {proxy:{url:'http://127.0.0.1:9'}};
+        };
+        m.transport.execute = async (id, _q, signal, guard, dispatch) => {
+            await guard(); dispatch(); counts.calls++;
+            if (id.id === rows[0].id) {
+                changed = true;
+                await new Promise(resolve => signal.addEventListener('abort',resolve,{once:true}));
+                throw Object.assign(new Error('synthetic abort'),{code:'CANCELLED'});
+            }
+            return {outputTokens:1};
+        };
+        let first;
+        if (automatic) {
+            advance(W); assert.equal((await m.tick()).outcome,'finished');
+            first=JSON.parse(store.db.prepare('SELECT result FROM observations WHERE identity=?').get(rows[0].id).result);
+            assert.deepEqual(store.db.prepare('SELECT status FROM claims WHERE identity=? ORDER BY challenge').all(rows[0].id).map(row=>row.status),['dispatch_failed','missing','missing']);
+        } else {
+            const job=await ready(); m.manual.start(job); await m.running;
+            const record=manualRecord(store,job.taskId); first=record.accounts.find(a=>a.uuid===rows[0].uuid).result;
+            assert.equal(record.status,'finished');
+        }
+        assert.equal(counts.calls,4); assert.equal(counts.released,4);
+        assert.equal(first.reason,code); assert.equal(first.dispatched,1); assert.equal(first.completed,0);
+        assert.equal(m.enabled(),true); assert.doesNotMatch(JSON.stringify(first),/private-eligibility/);
+    }
 });

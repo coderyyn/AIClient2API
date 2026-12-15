@@ -39,6 +39,23 @@ test('private worker checks startup, abort, output bounds and process terminatio
     install(post + "require('fs').appendFileSync(" + JSON.stringify(receipt) + ", 'sent');process.exit(0)" + end);
     await assert.rejects(run({ beforeSend: async () => { throw new Error('synthetic-private-marker'); } }), /QUALITY_GUARD_DENIED/);
     assert.equal(fs.existsSync(receipt), false);
+    for (const code of ['IDENTITY_UNPROVEN', 'CREDENTIAL_UNAVAILABLE', 'PROXY_GEO_UNVERIFIED', 'COORDINATION_UNAVAILABLE', 'OWNER_LOST']) {
+        install(post + "require('fs').appendFileSync(" + JSON.stringify(receipt) + ", 'sent');process.exit(0)" + end);
+        await assert.rejects(run({beforeSend:async()=>{throw Object.assign(new Error('private-guard'),{code});}}), {code});
+        assert.equal(fs.existsSync(receipt), false);
+    }
+    for (const code of ['invalid_grant', 'insufficient_quota', 'permission_denied', 'server_error']) {
+        for (const exit of [6, 4]) {
+            const denial = 'data: ' + JSON.stringify({type:'response.failed', response:{error:{code,message:'private-pipe-denial'}}}) + '\n\n';
+            install(post + 'process.stdout.write(' + JSON.stringify(denial) + ', () => process.exit(' + exit + '));' + end);
+            await assert.rejects(run(), {code:code === 'server_error' ? exit === 6 ? 'INCOMPLETE_WIRE' : 'RESPONSE_TOO_LARGE' : 'TRANSPORT_REJECTED'});
+        }
+    }
+    const denied = 'data: ' + JSON.stringify({type:'response.failed', response:{error:{code:'invalid_grant'}}}) + '\n\n';
+    install(post + 'process.stdout.write(' + JSON.stringify(denied.slice(0,20)) + ',()=>setImmediate(()=>process.stdout.write(' + JSON.stringify(denied.slice(20)) + ')));setInterval(()=>{},10000);' + end);
+    await assert.rejects(run({timeoutMs:200}), {code:'TRANSPORT_REJECTED'});
+    install(post + 'process.stdout.write(' + JSON.stringify('data: '+JSON.stringify({type:'response.failed',response:{error:{status:{toString:null,valueOf:null},code:'server_error'}}})+'\n\n') + ',()=>process.exit(6));' + end);
+    await assert.rejects(run(), {code:'INCOMPLETE_WIRE'});
     install(post + "process.stdout.write('x'.repeat(2097153));process.stdin.destroy()" + end);
     await assert.rejects(run(), /RESPONSE_TOO_LARGE/);
     install(post + "process.stdout.write('partial', () => process.exit(6));" + end);

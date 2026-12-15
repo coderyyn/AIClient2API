@@ -10,7 +10,7 @@ import { ManualQuality, recentManual, recoverManual } from './native-quality-man
 import { NativeQualityTransport, discoverQualityIdentities, qualityLimits } from './native-quality-transport.js';
 import { proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { compactQualityBusinessStamp } from '../runtime/native-quality-business-source.js';
-import { QUALITY_WINDOW_MS, QUALITY_MODEL, QUALITY_RETRIES, QUALITY_RETRYABLE, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
+import { QUALITY_WINDOW_MS, QUALITY_MODEL, QUALITY_RETRIES, QUALITY_RETRYABLE, QUALITY_ACCOUNT_FAILURES, qualityWindow, qualityChallenges, qualityError, qualityHash, scoreQualitySamples, loadQualityBank, safeQualityDiagnostic, hasRepeatedQualityOutput } from './native-quality-policy.js';
 
 let activeMonitor = null;
 export const getNativeQualityMonitor = () => activeMonitor;
@@ -223,8 +223,7 @@ export class NativeQualityMonitor {
         let dispatched = 0;
         let outcome = null;
         let terminalFailure = null;
-        const accountFailures = new Set(['AUTH_REQUIRED', 'QUOTA_EXHAUSTED', 'QUOTA_UNKNOWN', 'QUOTA_STALE', 'ACCOUNT_UNAVAILABLE',
-            'IDENTITY_DRIFT', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'UNHEALTHY', 'SOL_DISABLED', 'DISABLED', 'COOLDOWN', 'PROVIDER_RPM_LIMIT_EXCEEDED']);
+        const accountFailures = new Set(QUALITY_ACCOUNT_FAILURES);
         const closePending = index => {
             this.store.assertOwner(this.token, this.now());
             const pending = challenges.slice(index + 1);

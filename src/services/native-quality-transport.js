@@ -5,7 +5,7 @@ import { NATIVE_QUALITY_ENABLED } from '../runtime/application-capabilities.js';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { CodexApiService } from '../providers/openai/codex-core.js';
-import { applyStrictCodexError } from '../providers/openai/codex-retry-policy.js';
+import { qualityWireDenied } from './native-quality-wire.js';
 import { createCodexEgressPolicy } from '../providers/openai/codex-egress-policy.js';
 import { assertVerifiedCodexProxy, proxyRouteHash } from '../utils/proxy-pool-store.js';
 import { getTLSSidecar } from '../utils/tls-sidecar.js';
@@ -234,27 +234,7 @@ export function parseQualityWire(wire) {
         textEvents.push(value);
     };
     wire = typeof wire === 'string' ? wire.replace(/\r\n/g, '\n') : wire;
-    // Inspect every received parseable structured event before any format error
-    // wins. A denial remains terminal after a bad frame, a completed snapshot,
-    // or a truncated final delimiter. Never inspect free-form error messages.
-    const denied = value => {
-        if (!value || typeof value !== 'object') return false;
-        const code = typeof value.code === 'string' ? value.code.trim().toLowerCase() : '';
-        const type = typeof value.type === 'string' ? value.type.trim().toLowerCase() : '';
-        const statuses = [value.status, value.status_code, value.statusCode, value.http_status, value.httpStatus, value.code];
-        if (statuses.some(status => [401, 403, 429].includes(Number(status)))) return true;
-        if ([code, type].some(name => /^(?:authentication(?:_error)?|permission(?:_error|_denied)?|invalid_api_key|invalid_grant|token_invalidated|token_revoked|refresh_token_reused|deactivated_workspace|unauthorized|forbidden|rate_limit_exceeded|rate_limit_error|insufficient_quota|credit_balance_exhausted|quota_exceeded)$/.test(name))) return true;
-        // Reuse the native Codex categories with sanitized structured fields.
-        const category = applyStrictCodexError({ response: { data: { error: { code, type } } } });
-        return ['banned', 'verification_required', 'quota_exhausted', 'rate_limit', 'credential_invalid'].includes(category);
-    };
-    if (typeof wire === 'string') for (const frame of wire.split('\n\n')) {
-        const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-        let event;
-        try { event = JSON.parse(data); } catch { continue; }
-        if (event && typeof event === 'object' && !Array.isArray(event)
-            && [event, event.error, event.response, event.response?.error].some(denied)) throw qualityError('TRANSPORT_REJECTED');
-    }
+    if (qualityWireDenied(wire)) throw qualityError('TRANSPORT_REJECTED');
     if (typeof wire !== 'string' || !wire.endsWith('\n\n')) throw qualityError('INCOMPLETE_WIRE');
     for (const frame of wire.replace(/\r\n/g, '\n').split('\n\n')) {
         if (!frame.trim()) continue;
@@ -376,26 +356,31 @@ export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeou
     if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') throw qualityError('SIDECAR_REQUIRED');
     return new Promise((resolve, reject) => {
         let bytes = 0, chunks = [], failure = null;
+        const fail = code => {
+            const denied = qualityWireDenied(Buffer.concat(chunks).toString('utf8'));
+            reject(qualityError(signal?.aborted ? 'CANCELLED' : denied ? 'TRANSPORT_REJECTED' : code));
+        };
         const request = http.request(parsed, { method: 'POST', headers, agent: false, signal }, response => {
             if (response.statusCode !== 200 || response.headers['x-aiclient-quality-transport'] !== 'once-v1') {
                 const transient = response.statusCode === 408 || (response.statusCode >= 500 && response.statusCode < 600);
                 response.destroy(); reject(qualityError(transient ? 'TRANSPORT_ERROR' : 'TRANSPORT_REJECTED')); return;
             }
             response.on('data', chunk => {
+                const remaining = 2 * 1024 * 1024 - bytes;
+                if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
                 bytes += chunk.length;
                 if (bytes > 2 * 1024 * 1024) { failure ||= 'RESPONSE_TOO_LARGE'; request.destroy(qualityError(failure)); }
-                else chunks.push(chunk);
             });
             response.on('end', () => {
-                if (!response.complete) reject(qualityError('INCOMPLETE_WIRE'));
+                if (!response.complete) fail('INCOMPLETE_WIRE');
                 else resolve(Buffer.concat(chunks).toString('utf8'));
                 chunks = [];
             });
-            response.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : failure || 'TRANSPORT_ERROR')));
+            response.on('error', () => fail(failure || 'TRANSPORT_ERROR'));
         });
         const timer = setTimeout(() => { failure ||= 'TIMEOUT'; request.destroy(qualityError(failure)); }, timeoutMs);
         request.on('close', () => clearTimeout(timer));
-        request.on('error', () => reject(qualityError(signal?.aborted ? 'CANCELLED' : failure || 'TRANSPORT_ERROR')));
+        request.on('error', () => fail(failure || 'TRANSPORT_ERROR'));
         try {
             signal?.throwIfAborted();
             onDispatch?.();

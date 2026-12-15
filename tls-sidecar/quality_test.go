@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -370,5 +371,79 @@ func TestBusinessCannotForwardQualityHeaders(t *testing.T) {
 	handleProxy(response, request)
 	if response.Code != 200 || response.Header().Get("X-Aiclient-Quality-Transport") != "" {
 		t.Fatal("business mode altered")
+	}
+}
+
+type qualityBrokenBody struct{ data []byte }
+
+func (b *qualityBrokenBody) Read(p []byte) (int, error) {
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	if len(b.data) == 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+func TestQualityPipePreservesBoundedBytesOnReadFailure(t *testing.T) {
+	for _, code := range []string{"invalid_grant", "insufficient_quota", "permission_denied", "server_error"} {
+		wire := "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"" + code + "\"}}}\n\n"
+		var out bytes.Buffer
+		if exit := forwardQualityPipeResponse(context.Background(), &qualityBrokenBody{[]byte(wire)}, &out); exit != 6 || out.String() != wire {
+			t.Fatalf("lost partial bytes: exit=%d len=%d", exit, out.Len())
+		}
+	}
+	var out bytes.Buffer
+	if exit := forwardQualityPipeResponse(context.Background(), strings.NewReader(strings.Repeat("x", 2097153)), &out); exit != 4 || out.Len() != 2097152 {
+		t.Fatalf("bad bound: exit=%d len=%d", exit, out.Len())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out.Reset()
+	if exit := forwardQualityPipeResponse(ctx, strings.NewReader("partial"), &out); exit != 6 || out.String() != "partial" {
+		t.Fatal("cancelled response lost bytes")
+	}
+}
+
+func TestQualityPipeForwardsBeforeUpstreamFinishes(t *testing.T) {
+	upstream, sender := io.Pipe()
+	received, output := io.Pipe()
+	defer upstream.Close()
+	defer sender.Close()
+	defer received.Close()
+	defer output.Close()
+	exited := make(chan int, 1)
+	go func() { exited <- forwardQualityPipeResponse(context.Background(), upstream, output) }()
+	wire := []byte("data: {\"error\":{\"code\":\"invalid_grant\"}}\n\n")
+	go func() { _, _ = sender.Write(wire) }()
+	delivered := make(chan error, 1)
+	go func() {
+		data := make([]byte, len(wire))
+		_, err := io.ReadFull(received, data)
+		if err == nil && string(data) != string(wire) {
+			err = fmt.Errorf("changed bytes")
+		}
+		delivered <- err
+	}()
+	select {
+	case err := <-delivered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("denial buffered until upstream exit")
+	}
+	select {
+	case code := <-exited:
+		t.Fatalf("premature exit %d", code)
+	default:
+	}
+	sender.CloseWithError(io.ErrUnexpectedEOF)
+	select {
+	case code := <-exited:
+		if code != 6 {
+			t.Fatalf("wrong exit %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit")
 	}
 }
