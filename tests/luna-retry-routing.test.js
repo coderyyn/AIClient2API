@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import requestContext from '../src/utils/context.js';
+import logger from '../src/utils/logger.js';
 import { closeProviderLeaseScope } from '../src/runtime/provider-lease-scope.js';
 import { beginRequestAttempt, finishRequestAttempt } from '../src/utils/request-attempts.js';
 import { LunaRetryGuard, lunaEgressGroup, reserveLunaInternalRetry } from '../src/runtime/luna-retry-guard.js';
@@ -38,6 +39,20 @@ afterEach(()=>{
     fs.rmSync(temp,{recursive:true,force:true});
 });
 const alternative=(extra={})=>getCodexNoContentAlternative(config,model,{providerType:type,providerUuid:'a',retryCause:'timeout',allowExpiredDeadline:true,...extra});
+
+test('late telemetry and release failures emit only the two fixed warnings once after request audit', async () => {
+    const store={requestAudit:{}};
+    logger.warn.mockClear();
+    const err = new Error('synthetic-private-diagnostic');
+    await guard.track(Promise.reject(err),store);
+    await guard.track(Promise.reject(err),store);
+    guard.call.mockRejectedValueOnce(err);
+    const permit=guard.resource('release',{token:'synthetic-private-reservation'},null,store);
+    await Promise.all([permit.release(),permit.release()]);
+    expect(store).toMatchObject({lunaRetryTelemetryFailed:true,lunaRetryReleaseUncertain:true});
+    expect(logger.warn.mock.calls).toEqual([['[LunaRetry] lunaRetryTelemetryFailed'],['[LunaRetry] lunaRetryReleaseUncertain']]);
+    expect(store.providerLeaseScope.pending.size).toBe(0);
+});
 async function scoped(fn,store={requestAudit:{}}){return requestContext.run(store,async()=>{try{return await fn(store);}finally{await closeProviderLeaseScope(store);}});}
 
 test('prefers a different actual account and fixed exit while retaining the original queue deadline',async()=>{
@@ -146,6 +161,63 @@ test('attempt observation counts one normal business send and settles retry reso
         await manager.releaseAccountSlot(type,r.uuid);
     });
 });
+
+test.each(['primary','event-timeout','event-ECONNRESET','snapshot','probe','reserve'])(
+    'a temporary %s failure still warns exactly once after later routing succeeds',async phase=>{
+        config.lunaRetry.budgetMode='enforce';
+        logger.warn.mockClear();
+        const original=guard.call.getMockImplementation();
+        const failedOp=phase.startsWith('event-')?'event':phase==='primary'?'snapshot':phase;
+        let faults=0;
+        guard.call.mockImplementation(async(op,payload)=>{
+            if (op===failedOp && !faults) { faults++; throw new Error('private-test-message'); }
+            if (phase==='probe' && !faults && op==='snapshot') {
+                return {candidates:{b:{level:'half_open',free:1}}};
+            }
+            return original(op,payload);
+        });
+        await scoped(async store=>{
+            const source=p('a','exit-a'), providers=[p('b','exit-b')];
+            const opts={retryCause:phase==='event-ECONNRESET'?'ECONNRESET':'timeout'};
+            if (phase==='primary' || phase==='probe') expect(await guard.filterPrimary(providers)).toBe(providers);
+            if (phase==='snapshot') expect(await guard.retryGroups(providers,source,opts)).toEqual([]);
+            if (phase==='reserve') expect(await guard.reserve(providers)).toMatchObject({allowed:false});
+            expect(await guard.retryGroups(providers,source,opts)).toHaveLength(1);
+            expect(store.requestAudit.lunaRouting.reason).toMatch(/^retry_(timeout|reset)_eligible$/);
+            expect(faults).toBe(1);
+            expect(store.lunaRetryTelemetryFailed).toBe(true);
+            expect(logger.warn.mock.calls).toEqual([['[LunaRetry] lunaRetryTelemetryFailed']]);
+        });
+    });
+
+test.each(['granted','denied','redis-error','release-error'])(
+    'cancellation during a half-open claim keeps %s distinct from a telemetry error',async outcome=>{
+        const ctl=new AbortController();
+        const failure=new Error('synthetic-private-coordination');
+        logger.warn.mockClear();
+        guard.call.mockImplementation(async op=>{
+            if(op==='snapshot') return {candidates:{b:{level:'half_open',free:1}}};
+            if(op==='probe') {
+                ctl.abort();
+                if(outcome==='redis-error') throw failure;
+                return {allowed:outcome!=='denied'};
+            }
+            if(op==='release_probe' && outcome==='release-error') throw failure;
+            return {ok:true};
+        });
+        await scoped(async store=>{
+            const attempt=guard.filterPrimary([p('b','exit-b')],{signal:ctl.signal});
+            if(outcome==='redis-error') await expect(attempt).rejects.toBe(failure);
+            else await expect(attempt).rejects.toMatchObject({name:'AbortError',code:'REQUEST_ABORTED'});
+            await Promise.all([...store.lunaRetryPending||[]]);
+            const granted=outcome==='granted'||outcome==='release-error';
+            expect(guard.call.mock.calls.filter(([op])=>op==='release_probe')).toHaveLength(granted?1:0);
+            expect(store.lunaRetryTelemetryFailed===true).toBe(outcome==='redis-error');
+            expect(store.lunaRetryReleaseUncertain===true).toBe(outcome==='release-error');
+            expect(logger.warn.mock.calls).toEqual(outcome==='redis-error'?[['[LunaRetry] lunaRetryTelemetryFailed']]
+                :outcome==='release-error'?[['[LunaRetry] lunaRetryReleaseUncertain']]:[]);
+        });
+    });
 
 test('primary telemetry failure passes normal candidates through; enforced retry fails closed',async()=>{
     guard.call.mockRejectedValue(new Error('synthetic redis outage'));

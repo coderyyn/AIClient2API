@@ -200,6 +200,13 @@ export class NativeQualityMonitor {
     async acquireIdle(identity, candidate, limits, slot, signal, budget, defer) {
         const admission = new QualityBudget({ signal, timeoutMs: Math.min(QUALITY_CAPACITY_WAIT_MS, budget.remaining()),
             timeoutCode: 'CAPACITY_UNAVAILABLE', clock: this.clock });
+        const coordination = this.manager.coordination;
+        const waitId = randomUUID();
+        let waiting = false;
+        const withdraw = async () => {
+            try { await coordination.cancelNativeQualityWait?.(candidate, waitId); }
+            catch { this.lastError = 'COORDINATION_UNAVAILABLE'; } // no lease, intent expires by itself
+        };
         const stillValid = () => {
             budget.remaining(); admission.remaining();
             if (admission.signal.aborted || !this.enabled() || (slot !== null && qualityWindow(this.now()) !== slot)
@@ -209,27 +216,38 @@ export class NativeQualityMonitor {
             stillValid();
             const acquiring = Promise.resolve().then(() => {
                 stillValid();
-                return this.manager.coordination.acquireNativeQuality(candidate, { reportBusy: true });
+                return coordination.acquireNativeQuality(candidate, {
+                    reportBusy: true, waitId, waitMs: () => {
+                        stillValid();
+                        return Math.min(budget.remaining(), admission.remaining());
+                    }
+                });
             });
             let result;
             try { result = await admission.wait(() => acquiring); }
             catch (error) {
                 // The Redis call may have committed before its callback arrives.
                 // Keep the account locked, and reclaim a late lease exactly once.
-                defer(acquiring.then(value => value?.leaseId ? this.releaseQualityLease(value.leaseId) : undefined));
+                // A late busy result may register after an earlier cancellation.
+                // Withdraw again after it settles, fenced to this wait only.
+                defer(acquiring.then(value => value?.leaseId ? this.releaseQualityLease(value.leaseId) : withdraw(), withdraw));
                 throw error;
             }
+            waiting = result?.busy === true;
             try { stillValid(); }
             catch (error) {
                 if (result?.leaseId) defer(this.releaseQualityLease(result.leaseId));
                 throw error;
             }
             if (result?.leaseId || result?.busy !== true) return result;
-            await admission.wait(() => delay(1000, undefined, { signal: admission.signal }));
+            await admission.wait(() => delay(200, undefined, { signal: admission.signal }));
             stillValid();
             const current = await admission.wait(() => this.transport.verify(identity));
             if (qualityLimits(current.fresh?.config || identity.config) !== limits) throw qualityError('CAPACITY_DRIFT');
-        } } finally { admission.close(); }
+        } } finally {
+            admission.close();
+            if (waiting) defer(withdraw());
+        }
     }
     async waitForRetry(number, signal) {
         await delay(1000 * 2 ** (number - 1), undefined, { signal });

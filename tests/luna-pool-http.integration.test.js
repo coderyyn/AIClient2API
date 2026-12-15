@@ -343,6 +343,52 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
         await released(); expect(f.wires).toHaveLength(1); expect(await rpmUsed()).toBe(1);
     });
 
+    test('a queued Luna HTTP request waits for the diagnostic on the next slot and is sent exactly once', async () => {
+        await fixture({timeout:40000});
+        const accounts=candidate('phase1').accounts;
+        const first=accounts[0];
+        const waitId=randomUUID();
+        const target={providerType:TYPE,uuid:first.id,concurrencyLimit:first.total,
+            groupConcurrencyLimit:first.nonLuna,rpmLimit:180,groupRpmLimit:180};
+        const held=[];
+        let diagnostic, pending;
+        try {
+            for (const a of accounts) for (let i=0;i<a.luna;i++) {
+                held.push(await f.coordination.acquire([{providerType:TYPE,uuid:a.id,concurrencyLimit:a.total,
+                    limitGroup:'luna',groupConcurrencyLimit:a.luna,rpmLimit:180,groupRpmLimit:180}]));
+            }
+            pending=f.post();
+            await until(async()=>Number((await f.coordination.providerQueueSnapshot()).total)===1,'queued HTTP request');
+            expect(await f.coordination.acquireNativeQuality(target,{reportBusy:true,waitId,waitMs:5000})).toEqual({busy:true});
+            expect(await rpmUsed()).toBe(0);
+            expect(await f.coordination.release(held.shift().leaseId)).toBe(true);
+            await sleep(180);
+            expect(f.wires).toHaveLength(0);
+            expect((await f.coordination.providerQueueSnapshot()).total).toBe(1);
+            diagnostic=await f.coordination.acquireNativeQuality(target,{reportBusy:true,waitId,waitMs:4800});
+            expect(diagnostic?.uuid).toBe(first.id);
+            expect(await rpmUsed()).toBe(1);
+            expect((await f.coordination.listProviderLeases()).total).toBe(214);
+            expect(await f.coordination.release(diagnostic.leaseId)).toBe(true);
+            diagnostic=null;
+            const response=await pending;
+            expect(response.status).toBe(200);
+            expect((await response.json()).status).toBe('completed');
+        } finally {
+            await f.coordination.cancelNativeQualityWait(target,waitId);
+            if (diagnostic?.leaseId) await f.coordination.release(diagnostic.leaseId);
+            await Promise.all(held.map(lease=>f.coordination.release(lease.leaseId)));
+            await pending?.catch(()=>{});
+        }
+        await released();
+        expect(f.wires).toHaveLength(1);
+        expect(f.wires[0].uuid).toBe(first.id);
+        expect(f.releases).toHaveLength(216);
+        expect(f.keyReleases).toHaveLength(1);
+        expect(metering().totalTokens).toBe(15);
+        expect(await rpmUsed()).toBe(2);
+    });
+
     const loadTest=process.env.LUNA_POOL_HTTP_REALTIME_600==='true'?test:test.skip;
     const minutes=Number(process.env.LUNA_POOL_HTTP_MINUTES || 1);
     const windowMs=minutes*60000;

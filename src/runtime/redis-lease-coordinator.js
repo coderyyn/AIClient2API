@@ -78,8 +78,58 @@ local rpm_blocked_count = 0
 local rpm_retry = nil
 local nearest_cooldown_ttl = nil
 local blocked_groups = {}
+-- A wait is a short, owner-fenced intent, not a lease or an RPM reservation.
+-- Both direct selection and the weighted dispatch pump run this same script.
+local quality_fleet = KEYS[1] .. ':quality-fleet'
+local wait_prefix = KEYS[1] .. ':quality-wait:' .. boot_id .. ':'
+local wait_id = diagnostic_only and (ARGV[18] or '') or ''
+local wait_ms = math.min(60000, tonumber(ARGV[19]) or 0)
+local yield_slot = {}
+local function fleet_full()
+  redis.call('ZREMRANGEBYSCORE', quality_fleet, '-inf', mixed_now)
+  return redis.call('ZCARD', quality_fleet) >= 4
+end
+local function quality_priority(c, active_key, active, group_active, group_allowed, can_try)
+  if c.providerType ~= 'openai-codex-oauth' then return false end
+  local key = wait_prefix .. c.key
+  local raw = redis.call('GET', key)
+  if not diagnostic_only and not raw then return false end
+  local w = raw and cjson.decode(raw)
+  local occupied = redis.call('EXISTS', KEYS[1] .. ':quality-active:' .. c.key) == 1 or fleet_full()
+  if diagnostic_only then
+    if w and w.id ~= wait_id then return true end
+    -- Clear our old intent on every terminal outcome, including a denied debit.
+    if w then redis.call('DEL', key) end
+    if can_try and not occupied and wait_id ~= '' and wait_ms > 0
+        and (not group_allowed or (c.concurrencyLimit > 0 and active >= c.concurrencyLimit)) then
+      local deadline = math.min(w and w.deadline or math.huge, mixed_now + wait_ms)
+      if deadline > mixed_now then
+        redis.call('SET', key, cjson.encode({id=wait_id, deadline=deadline, candidate=c}),
+          'PX', math.min(2000, deadline - mixed_now))
+      end
+    end
+    return occupied
+  end
+  if occupied or w.deadline <= mixed_now then return false end
+  local q = w.candidate
+  if c.cooldownGeneration and q.cooldownGeneration and c.cooldownGeneration ~= q.cooldownGeneration then return false end
+  -- A Luna request may use the last free total slot while the diagnostic's
+  -- nonLuna group is full. Only protect a slot the diagnostic can actually use.
+  local total, group = q.concurrencyLimit, q.groupConcurrencyLimit
+  local non_luna = group_active
+  if c.limitGroup ~= 'nonLuna' then
+    non_luna = redis.call('ZCOUNT', active_key .. ':nonLuna', '(' .. ARGV[6], '+inf')
+  end
+  if (total > 0 and active >= total) or (group > 0 and non_luna >= group) then return false end
+  local last_total = total > 0 and active + 1 >= total
+  local last_group = c.limitGroup == 'nonLuna' and group > 0 and non_luna + 1 >= group
+  if not last_total and not last_group then return false end
+  if q.cooldownHash and redis.call('EXISTS', KEYS[1] .. ':model-cooldown:' .. q.cooldownHash) == 1 then return false end
+  local rpm = cjson.decode(rpm_status({q.rpmHash,tostring(q.rpmLimit),'peek','','nonLuna',tostring(q.groupRpmLimit)}))
+  return rpm.allowed
+end
 for _, candidate in ipairs(candidates) do
-  local queued = candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
+  local queued = not diagnostic_only and candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
     and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0
   local rpm_blocked = false
   if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
@@ -117,16 +167,14 @@ for _, candidate in ipairs(candidates) do
     group_active = redis.call('ZCARD', group_key)
   end
   local group_allowed = group_limit <= 0 or group_active < group_limit
-  local diagnostic_busy = diagnostic_only and redis.call('EXISTS', KEYS[1] .. ':quality-active:' .. candidate.key) == 1
-  -- The monitor never enters a weighted queue. It only takes a free slot under
-  -- the normal limits below, and queued business work anywhere in this fleet
-  -- (the 'queued' check above) takes priority.
+  yield_slot[candidate.key] = quality_priority(candidate, active_key, active, group_active, group_allowed,
+    not rpm_blocked and not cooling and not probe_busy)
   if not group_allowed then table.insert(blocked_groups, candidate) end
-  if group_allowed and not diagnostic_busy and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
+  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
     affinity_active = active
   end
-  if group_allowed and not diagnostic_busy and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
+  if group_allowed and not yield_slot[candidate.key] and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
     local priority = tonumber(candidate.priority or 0)
     local preferred = candidate.preferred == true
     local health_rank = tonumber(candidate.lunaHealthRank or 0)
@@ -153,7 +201,7 @@ for _, candidate in ipairs(candidates) do
 end
 if affinity_candidate then
   local affinity_limit = tonumber(affinity_candidate.concurrencyLimit or 0)
-  if (affinity_limit <= 0 or affinity_active < affinity_limit)
+  if not yield_slot[affinity_candidate.key] and (affinity_limit <= 0 or affinity_active < affinity_limit)
     and (not best_health_rank or tonumber(affinity_candidate.lunaHealthRank or 0) <= best_health_rank) then
     best = affinity_candidate
   end
@@ -167,7 +215,7 @@ if routed_provider_key ~= '' then
       and redis.call('EXISTS', KEYS[1] .. ':model-cooldown:' .. candidate.cooldownHash) == 1
     local routed_probe_busy = candidate.probeHash and candidate.probeHash ~= ''
       and redis.call('EXISTS', KEYS[1] .. ':model-probe:' .. candidate.probeHash) == 1
-    if candidate.key == routed_provider_key and not routed_cooling and not routed_probe_busy
+    if candidate.key == routed_provider_key and not yield_slot[candidate.key] and not routed_cooling and not routed_probe_busy
       and not (candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch' and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0) then
       local routed_active_key = KEYS[1] .. ':active:' .. candidate.key
       local routed_now_ms = tonumber(ARGV[6])
@@ -227,6 +275,8 @@ local lease_key = KEYS[1] .. ':lease:' .. lease_id
 redis.call('HSET', lease_key, 'epoch', epoch, 'providerKey', best.key, 'workerId', worker_id, 'limitGroup', best.limitGroup or '')
 if diagnostic_only then
   redis.call('HSET', lease_key, 'qualityOnly', '1')
+  redis.call('ZADD', quality_fleet, mixed_now + ttl_ms, lease_id)
+  if redis.call('PTTL', quality_fleet) < ttl_ms then redis.call('PEXPIRE', quality_fleet, ttl_ms * 2) end
   redis.call('SET', KEYS[1] .. ':quality-active:' .. best.key, lease_id, 'PX', ttl_ms)
 end
 local owner = cjson.decode(ARGV[13] or '{}')
@@ -256,6 +306,7 @@ local quality_only = redis.call('HGET', lease_key, 'qualityOnly') == '1'
 if redis.call('DEL', lease_key) == 0 then return 0 end
 local active_key = KEYS[1] .. ':active:' .. provider_key
 if quality_only then
+  redis.call('ZREM', KEYS[1] .. ':quality-fleet', ARGV[1])
   local quality_key = KEYS[1] .. ':quality-active:' .. provider_key
   if redis.call('GET', quality_key) == ARGV[1] then redis.call('DEL', quality_key) end
 end
@@ -500,6 +551,13 @@ if redis.call('EXISTS', lease_key) == 0 then return 0 end
 if redis.call('HGET', lease_key, 'qualityOnly') == '1' then
   local quality_key = KEYS[1] .. ':quality-active:' .. redis.call('HGET', lease_key, 'providerKey')
   if redis.call('GET', quality_key) ~= ARGV[1] then return 0 end
+  local ts = redis.call('TIME')
+  local now = tonumber(ts[1]) * 1000 + math.floor(tonumber(ts[2])/1000)
+  local fleet = KEYS[1] .. ':quality-fleet'
+  if tonumber(redis.call('ZSCORE', fleet, ARGV[1]) or 0) <= now then return 0 end
+  ARGV[3] = tostring(now)
+  redis.call('ZADD', fleet, now + tonumber(ARGV[2]), ARGV[1])
+  if redis.call('PTTL', fleet) < tonumber(ARGV[2]) then redis.call('PEXPIRE', fleet, tonumber(ARGV[2]) * 2) end
   redis.call('PEXPIRE', quality_key, tonumber(ARGV[2]))
 end
 redis.call('PEXPIRE', lease_key, tonumber(ARGV[2]))
@@ -1127,7 +1185,7 @@ export class RedisLeaseCoordinator {
     // Internal monitor admission: exact target, no queue, no affinity/fallback,
     // total + nonLuna capacity and RPM debit in one Lua transaction. Never refund
     // RPM, including cancellation or an unknown network outcome.
-    async acquireNativeQuality(candidate, { reportBusy = false } = {}) {
+    async acquireNativeQuality(candidate, { reportBusy = false, waitId = '', waitMs = 0 } = {}) {
         const observedBoot = candidate.qualityBoot || this.bootId;
         if (!this.ready || this.recovering || !observedBoot || candidate.providerType !== 'openai-codex-oauth') {
             throw new CoordinationUnavailableError();
@@ -1136,7 +1194,11 @@ export class RedisLeaseCoordinator {
         const args = this._providerAcquireArgs([{ ...candidate, limitGroup: 'nonLuna',
             probeRequired: false }], { requestedModel: 'gpt-6-sol' });
         args[6] = observedBoot;
-        args.push('native-quality-once');
+        // Evaluate the remaining budget after the asynchronous memory check.
+        // An aborted caller must not register a new intent or get a grant here.
+        const remaining = Math.floor(typeof waitMs === 'function' ? waitMs() : waitMs);
+        if (waitId && (!Number.isSafeInteger(remaining) || remaining <= 0)) return null;
+        args.push('native-quality-once', waitId, String(remaining));
         const raw = await this._eval('native-quality-acquire-v1', `local function rpm_status(ARGV) ${PROVIDER_RPM_SCRIPT} end\n${ACQUIRE_SCRIPT}`, args);
         const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (result?.coordinationRestarted) {
@@ -1153,6 +1215,19 @@ export class RedisLeaseCoordinator {
         this.renewTimers.delete(result.leaseId);
         this.activeLeases.get(result.leaseId).qualityBoot = observedBoot;
         return result;
+    }
+
+    async cancelNativeQualityWait(candidate, waitId) {
+        const boot = candidate.qualityBoot || this.bootId;
+        if (!boot || !waitId || candidate.providerType !== 'openai-codex-oauth') return false;
+        const removed = await this._eval('native-quality-cancel-wait-v1', `
+            local key = KEYS[1] .. ':quality-wait:' .. ARGV[1] .. ':' .. ARGV[2]
+            local raw = redis.call('GET', key)
+            if raw and cjson.decode(raw).id == ARGV[3] then return redis.call('DEL', key) end
+            return 0
+        `, [boot, `${candidate.providerType}:${candidate.uuid}`, waitId]);
+        if (Number(removed)) this.providerQueue?.wake();
+        return Number(removed) === 1;
     }
 
     async renewNativeQuality(leaseId) {

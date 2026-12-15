@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import requestContext from '../utils/context.js';
+import logger from '../utils/logger.js';
 import { getProviderLeaseScope } from './provider-lease-scope.js';
 import { throwIfRequestAborted, getRequestAbortSignal } from './request-abort.js';
 import { lunaRetrySettings } from './luna-retry-config.js';
@@ -9,6 +10,14 @@ const hash = value => createHash('sha256').update(String(value)).digest('hex').s
 export const lunaEgressGroup = config => `sha256:${hash(`proxy:${String(config?.PROXY_ID || '').trim() || 'direct'}`)}`;
 const account = config => String(config?.codexAccountKey || '').trim().toLowerCase();
 export const isLunaRetryModel = model => /^gpt-[\w.]+-luna(?:-(?:fast|ultrafast))?$/i.test(String(model || ''));
+
+// A deferred Redis callback can finish after the HTTP audit. Emit at most
+// one fixed warning per request and condition, without the Redis payload.
+function flagGuardFailure(store, flag) {
+    if (store[flag] === true) return;
+    store[flag] = true;
+    try { logger.warn('[LunaRetry] ' + flag); } catch { /* telemetry must not affect delivery */ }
+}
 
 // One atomic Redis-time operation. It owns only the new guard keys; canonical
 // admission/queue keys are read, never modified. Provider admission remains the
@@ -256,7 +265,7 @@ export class LunaRetryGuard {
             // Drain tracks this operation; Redis TTL remains the final fallback.
             if (payload.token && ['reserve','probe'].includes(op)) {
                 const cleanup = () => execute(op === 'reserve' ? 'release' : 'release_probe',
-                    {token:payload.token,group:payload.group}).catch(() => {store.lunaRetryReleaseUncertain=true;});
+                    {token:payload.token,group:payload.group}).catch(() => flagGuardFailure(store, 'lunaRetryReleaseUncertain'));
                 operation.then(cleanup, cleanup);
             }
             throw error;
@@ -274,7 +283,7 @@ export class LunaRetryGuard {
     track(promise, store = requestContext.getStore()) {
         const scope = getProviderLeaseScope(store);
         const pending = Promise.resolve(promise).catch(() => {
-            store.lunaRetryTelemetryFailed = true;
+            flagGuardFailure(store, 'lunaRetryTelemetryFailed');
         }).finally(() => { scope.pending.delete(pending); store.lunaRetryPending?.delete(pending); });
         scope.pending.add(pending);
         (store.lunaRetryPending ||= new Set()).add(pending);
@@ -327,7 +336,7 @@ export class LunaRetryGuard {
             signals.forEach(s => s.removeEventListener('abort', onAbort));
             pending = Promise.resolve(resource.beforeRelease).catch(() => {}).then(() => requestContext.run(store,
                 () => this.call(op, { token, group, sent:resource.started === true })))
-                .catch(() => { store.lunaRetryReleaseUncertain = true; });
+                .catch(() => flagGuardFailure(store, 'lunaRetryReleaseUncertain'));
             return pending;
         };
         const onAbort = () => { this.track(release(), store); };
@@ -354,7 +363,11 @@ export class LunaRetryGuard {
         }
         let snapshot;
         try { snapshot = await this.snapshot(providers); }
-        catch { recordLunaRouting({ reason: 'egress_observation_unavailable', eligibleCount: providers.length }); return providers; }
+        catch {
+            flagGuardFailure(store, 'lunaRetryTelemetryFailed');
+            recordLunaRouting({ reason: 'egress_observation_unavailable', eligibleCount: providers.length });
+            return providers;
+        }
         throwIfRequestAborted(signal);
         const healthy = providers.filter(p => snapshot[p.uuid]?.level === 'healthy' && snapshot[p.uuid]?.free > 0);
         const affected = providers.some(p => ['suspect','open','half_open'].includes(snapshot[p.uuid]?.level));
@@ -377,17 +390,27 @@ export class LunaRetryGuard {
                 && snapshot[p.uuid]?.free > 0 && !snapshot[p.uuid]?.probeBusy);
             if (candidate) {
                 const group = lunaEgressGroup(candidate.config || candidate), token = randomUUID();
+                let claim;
                 try {
-                    const claim = await this.call('probe', { group, token });
-                    if (claim.allowed) {
-                        store.lunaRetryProbe = this.resource('release_probe', { group, token }, signal, store);
-                        store.lunaRetryProbe.uuid = candidate.uuid;
-                        throwIfRequestAborted(signal);
-                        recordLunaRouting({ targetGroup: group, reason: 'egress_half_open_probe', eligibleCount: 1 });
-                        store.lunaPrimaryHealthRanks.set(candidate.uuid,-1);
-                        return providers;
-                    }
-                } catch (error) { if (signal?.aborted) throw error; }
+                    claim = await this.call('probe', { group, token });
+                } catch (error) {
+                    // The Redis operation does not consume the caller's signal.
+                    // An overlapping cancellation must not hide a real failure.
+                    flagGuardFailure(store, 'lunaRetryTelemetryFailed');
+                    if (signal?.aborted) throw error;
+                }
+                if (claim?.allowed) {
+                    // Register ownership before checking cancellation: a late
+                    // grant still needs exactly one release.
+                    store.lunaRetryProbe = this.resource('release_probe', { group, token }, signal, store);
+                    store.lunaRetryProbe.uuid = candidate.uuid;
+                }
+                throwIfRequestAborted(signal);
+                if (claim?.allowed) {
+                    recordLunaRouting({ targetGroup: group, reason: 'egress_half_open_probe', eligibleCount: 1 });
+                    store.lunaPrimaryHealthRanks.set(candidate.uuid,-1);
+                    return providers;
+                }
             }
         }
         // Never turn an advisory egress signal into a fleet-wide outage. With
@@ -416,12 +439,13 @@ export class LunaRetryGuard {
             try {
                 await this.call('event', { id: hash(`source:${store.requestId || randomUUID()}:${source.uuid}`),
                     failure: true, group: lunaEgressGroup(source.config || source), account: hash(account(source.config || source)) });
-            } catch { /* The budget below fails closed when Redis is unavailable. */ }
+            } catch { flagGuardFailure(store, 'lunaRetryTelemetryFailed'); }
         }
         const sourceGroup = lunaEgressGroup(source.config || source);
         let snapshot;
         try { snapshot = await this.snapshot(providers); }
         catch {
+            flagGuardFailure(store, 'lunaRetryTelemetryFailed');
             recordLunaRouting({ sourceGroup, eligibleCount: 0, reason: 'retry_coordination_unavailable' });
             if (s.budgetMode === 'enforce' || s.egressMode === 'enforce') return [];
             return [{ group: null, providers }];
@@ -456,7 +480,10 @@ export class LunaRetryGuard {
                 ttlMs: Math.floor(Math.min(120000, Math.max(0, ttlMs))), slotHeldProviderUuid, internalRetry,
                 shadow: settings.budgetMode === 'shadow',
                 enforceEgress: settings.egressMode === 'enforce' });
-        } catch { result = { allowed: false, reason: 'retry_coordination_unavailable', budgetRemaining: 0 }; }
+        } catch {
+            flagGuardFailure(requestContext.getStore(), 'lunaRetryTelemetryFailed');
+            result = { allowed: false, reason: 'retry_coordination_unavailable', budgetRemaining: 0 };
+        }
         recordLunaRouting({ reason: `${settings.budgetMode === 'shadow' ? 'shadow_' : ''}${result.reason}`,
             budgetRemaining: Number(result.budgetRemaining) || 0 });
         if (result.allowed !== true && !(settings.budgetMode === 'shadow' && result.reserved)) {

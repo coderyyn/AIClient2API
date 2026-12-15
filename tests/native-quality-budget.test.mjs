@@ -67,14 +67,66 @@ test('C Redis admission preserves zero as unlimited for total and group business
 test('C each admission waits at most 60s, never sends or consumes another attempt', async () => {
     const { monitor, time, identity, released } = harness();
     let sends = 0;
-    monitor.manager.coordination.acquireNativeQuality = async () => ({ busy: true });
+    let waiting;
+    const withdrawn = [];
+    monitor.manager.coordination.acquireNativeQuality = async (_c, options) => {
+        assert.equal(options.waitMs(), QUALITY_CAPACITY_WAIT_MS);
+        waiting = options.waitId;
+        return { busy: true };
+    };
+    monitor.manager.coordination.cancelNativeQualityWait = async (_c, id) => withdrawn.push(id);
     monitor.transport.execute = async () => { sends++; };
     let result;
     const run = monitor.runIdentity(identity, null, {}, new AbortController().signal, () => {}).then(value => { result = value; });
     await flush(); time.advance(59999); await flush(); assert.equal(result, undefined);
     time.advance(1); await run;
+    await Promise.all([...monitor.cleanupTasks]);
+    assert.ok(waiting);
+    assert.deepEqual(withdrawn,[waiting]);
     assert.equal(result.kind, 'capacity'); assert.equal(result.reason, 'CAPACITY_UNAVAILABLE');
     assert.equal(result.dispatched, 0); assert.equal(sends, 0); assert.deepEqual(released, []); assert.equal(time.size(), 0);
+});
+
+test('cancelled late busy registration is withdrawn only after it settles, with no send or release', async () => {
+    const { monitor, identity, released } = harness();
+    const ctl = new AbortController(), withdrawn = [];
+    let finish, owner;
+    monitor.manager.coordination.acquireNativeQuality = (_c, {waitId}) => {
+        owner = waitId;
+        return new Promise(resolve => { finish = resolve; });
+    };
+    monitor.manager.coordination.cancelNativeQualityWait = async (_c, id) => withdrawn.push(id);
+    const running = monitor.runIdentity(identity, null, {}, ctl.signal, () => {});
+    await flush();
+    ctl.abort();
+    const result = await running;
+    assert.equal(result.dispatched,0);
+    assert.ok(owner);
+    assert.deepEqual(withdrawn,[]);
+    assert.equal(monitor.accountRuns.size,1);
+    finish({busy:true});
+    await Promise.all([...monitor.cleanupTasks]);
+    assert.deepEqual(withdrawn,[owner]);
+    assert.deepEqual(released,[]);
+    assert.equal(monitor.accountRuns.size,0);
+});
+
+test('an invalidated identity withdraws its priority before another question or RPM debit', async () => {
+    const {monitor,identity,released}=harness();
+    const starts=[], withdrawals=[];
+    monitor.manager.coordination.acquireNativeQuality = async (_c, opts) => {
+        starts.push(opts.waitId);
+        identity.config.nonLunaConcurrencyLimit=1;
+        return {busy:true};
+    };
+    monitor.manager.coordination.cancelNativeQualityWait = async (_c,id) => withdrawals.push(id);
+    const result=await monitor.runIdentity(identity,null,{},new AbortController().signal,()=>{});
+    await Promise.all([...monitor.cleanupTasks]);
+    assert.equal(result.reason,'CAPACITY_DRIFT');
+    assert.equal(result.dispatched,0);
+    assert.equal(starts.length,1);
+    assert.deepEqual(withdrawals,starts);
+    assert.deepEqual(released,[]);
 });
 
 test('C late Redis grants after cancellation are reclaimed once and retain the account lock until reclaimed', async () => {
