@@ -5,6 +5,7 @@
 
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../../utils/logger.js';
+import { mixedKeyChatSchemaFormat } from '../../runtime/codex-chat-schema.js';
 import { BaseConverter } from '../BaseConverter.js';
 import { CodexConverter } from './CodexConverter.js';
 import {
@@ -1550,6 +1551,8 @@ export class OpenAIConverter extends BaseConverter {
             top_p: openaiRequest.top_p,
             parallel_tool_calls: openaiRequest.parallel_tool_calls
         };
+        const schemaFormat = mixedKeyChatSchemaFormat(openaiRequest.response_format);
+        if (schemaFormat) responsesRequest.text = {format:schemaFormat};
 
         const { systemInstruction, nonSystemMessages } = extractSystemMessages(openaiRequest.messages || []);
 

@@ -1,3 +1,4 @@
+import { hashSecret } from '../src/plugins/request-audit/audit-event.js';
 import http from 'node:http';
 import { CodexApiServiceAdapter } from '../src/providers/adapter.js';
 import { createRequestHandler } from '../src/handlers/request-handler.js';
@@ -81,6 +82,153 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
 beforeEach(()=>{mockHooks.length=0;mockCoordinationManager=null;jest.clearAllMocks();});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
+
+test.each([true, false, undefined])('HTTP Chat preserves the JSON schema strict option %p', async strict => {
+ const path = '/v1/chat/completions';
+ const schema = {type:'object', properties:{answer:{type:'string'}}, required:['answer'], additionalProperties:false};
+ const output = '{"answer":"synthetic"}';
+ const f = await fixture({timeout:1000, upstream:({res}) => {
+  res.writeHead(200, {'content-type':'text/event-stream'});
+  res.end(frame(completed(output)));
+ }});
+ try {
+  const res = await post(f, path, source(path, {
+   reasoning_effort:'none', temperature:0,
+   response_format:{type:'json_schema', json_schema:{name:'answer', schema, strict}}
+  }));
+  expect(res.status).toBe(200);
+  const body = await res.json();
+  expect(f.wires).toHaveLength(1);
+  expect(f.wires[0].body.text.format).toStrictEqual({
+   type:'json_schema', name:'answer', schema, ...(strict === undefined ? {} : {strict})
+  });
+  expect(f.wires[0].body).not.toHaveProperty('temperature');
+  expect(body.choices[0].message.content).toBe(output);
+ } finally {
+  await f.close();
+ }
+});
+
+test('HTTP strict Chat excludes reliable commentary and preserves all final text parts', async () => {
+ const path='/v1/chat/completions';
+ const terminal=completed();
+ terminal.response.output=[
+  {id:'comment',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
+  {id:'final',type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'{"answer":'},{type:'output_text',text:'"synthetic"}'}]}
+ ];
+ const f=await fixture({timeout:1000,upstream:({res})=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(terminal));}});
+ try {
+  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  expect(res.status).toBe(200);
+  const body=await res.json();
+  expect(body.choices[0].message.content).toBe('{"answer":"synthetic"}');
+  expect(body.usage).toMatchObject({prompt_tokens:10,completion_tokens:5,total_tokens:15});
+  expect(body.choices[0].finish_reason).toBe('stop');
+ } finally {await f.close();}
+});
+
+test.each([
+ ['strict off',{CODEX_CHAT_SCHEMA_STRICT_ENABLED:false},false,true],
+ ['phase off',{CODEX_CHAT_SCHEMA_PHASE_ENABLED:'false'},true,false],
+ ['both off',{CODEX_CHAT_SCHEMA_STRICT_ENABLED:'false',CODEX_CHAT_SCHEMA_PHASE_ENABLED:false},false,false],
+ ['gray match',{CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('synthetic-key')]},true,true],
+ ['gray mismatch',{CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('other')]},false,false],
+ ['gray empty',{CODEX_CHAT_SCHEMA_KEY_HASHES:[]},false,false],
+ ['gray invalid',{CODEX_CHAT_SCHEMA_KEY_HASHES:'synthetic-key'},false,false]
+])('HTTP schema rollout %s',async(_name,config,strictSent,filtered)=>{
+ const path='/v1/chat/completions',terminal=completed();
+ terminal.response.output=[
+  {id:'c',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
+  {id:'f',type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'{"answer":true}'}]}
+ ];
+ const f=await fixture({timeout:1000,upstream:({res})=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(terminal));}});
+ Object.assign(f.config,config);
+ try {
+  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}},
+   _codexChatSchema:{strictEnabled:true,phaseEnabled:true},potluckKeyData:{id:'synthetic-key'}}));
+  expect(res.status).toBe(200);
+  expect((await res.json()).choices[0].message.content).toBe((filtered?'':'synthetic preface')+'{"answer":true}');
+  expect(f.wires[0].body.text.format.strict).toBe(strictSent?true:undefined);
+ } finally {await f.close();}
+});
+
+test('HTTP strict intent survives overload account switching',async()=>{
+ const path='/v1/chat/completions',terminal=completed();
+ terminal.response.output=[
+  {id:'c',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
+  {id:'f',type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'{"answer":true}'}]}
+ ];
+ const f=await fixture({timeout:1000,upstream:({res},n)=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(n===1?overload():terminal));}});
+ f.adapters.forEach(a=>Object.assign(a.codexApiService.config,{CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:2,CODEX_OVERLOAD_RETRY_DELAY_MS:0}));
+ try {
+  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  expect(res.status).toBe(200);expect((await res.json()).choices[0].message.content).toBe('{"answer":true}');
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
+  f.wires.forEach(w=>expect(w.body.text.format.strict).toBe(true));
+ } finally {await f.close();}
+});
+
+test('HTTP concurrent plain and strict Chat use independent request intent',async()=>{
+ const path='/v1/chat/completions',terminal=completed();
+ terminal.response.output=[
+  {id:'c',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
+  {id:'f',type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'{"answer":true}'}]}
+ ];
+ const f=await fixture({timeout:1000,upstream:async({res})=>{res.writeHead(200,{'content-type':'text/event-stream'});await sleep(10);res.end(frame(terminal));}});
+ try {
+  const responses=await Promise.all([
+   post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}})),
+   post(f,path,source(path))
+  ]);
+  const [strict,plain]=await Promise.all(responses.map(r=>r.json()));
+  expect(strict.choices[0].message.content).toBe('{"answer":true}');
+  expect(plain.choices[0].message.content).toBe('synthetic preface{"answer":true}');
+  expect(f.wires).toHaveLength(2);
+ } finally {await f.close();}
+});
+
+test.each(['non-strict', 'stream', 'Responses'])('HTTP schema compatibility retains phased output for %s', async kind => {
+ const path = kind === 'Responses' ? '/v1/responses' : '/v1/chat/completions';
+ const terminal = completed();
+ terminal.response.output = [
+  {id:'c', type:'message', role:'assistant', phase:'commentary', content:[{type:'output_text', text:'synthetic preface'}]},
+  {id:'f', type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:'{"answer":true}'}]}
+ ];
+ const f = await fixture({timeout:1000, upstream:({res}) => {
+  res.writeHead(200, {'content-type':'text/event-stream'});
+  if (kind === 'stream') {
+   terminal.response.output.forEach((item, index) => {
+    res.write(frame({type:'response.output_item.added', output_index:index, item}));
+    res.write(frame({type:'response.output_text.delta', output_index:index, item_id:item.id, content_index:0, delta:item.content[0].text}));
+   });
+  }
+  res.end(frame(terminal));
+ }});
+ try {
+  const request = source(path, {
+   stream:kind === 'stream',
+   response_format:{type:'json_schema', json_schema:{name:'answer', strict:kind !== 'non-strict', schema:{type:'object'}}}
+  });
+  if (kind === 'Responses') {
+   delete request.response_format;
+   request.text = {format:{type:'json_schema', name:'answer', strict:true, schema:{type:'object'}}};
+  }
+  const res = await post(f, path, request);
+  expect(res.status).toBe(200);
+  if (kind === 'stream') {
+   const chunks = (await res.text()).split('\n')
+    .filter(line => line.startsWith('data: ') && !line.includes('[DONE]'))
+    .map(line => JSON.parse(line.slice(6)));
+   const text = chunks.map(chunk => chunk.choices?.[0]?.delta?.content || '').join('');
+   expect(text).toBe('synthetic preface{"answer":true}');
+  } else {
+   const body = await res.json();
+   if (kind === 'Responses') expect(body.output).toEqual(terminal.response.output);
+   else expect(body.choices[0].message.content).toBe('synthetic preface{"answer":true}');
+  }
+  expect(f.wires[0].body.text.format.strict).toBe(kind !== 'non-strict');
+ } finally {await f.close();}
+});
 
 // Exercise the cold adapter on the production default before the short
 // loopback deadline. The first require/socket setup is host dependent.

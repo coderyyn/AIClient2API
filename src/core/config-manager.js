@@ -9,6 +9,13 @@ import logger from '../utils/logger.js';
 export let CONFIG = {}; // Make CONFIG exportable
 export let PROMPT_LOG_FILENAME = ''; // Make PROMPT_LOG_FILENAME exportable
 
+// File-managed settings must survive a failed read and an unrelated UI save.
+export function copyCurrentChatSchemaRollout(target) {
+    for (const key of ['CODEX_CHAT_SCHEMA_STRICT_ENABLED', 'CODEX_CHAT_SCHEMA_PHASE_ENABLED', 'CODEX_CHAT_SCHEMA_KEY_HASHES']) {
+        if (Object.hasOwn(CONFIG, key)) target[key] = CONFIG[key];
+    }
+}
+
 // Compatibility only: retired routing settings in old config files are ignored.
 export function ignoreRetiredRoutingConfig(config) {
     delete config.temporaryKeyModelRoutes;
@@ -215,6 +222,11 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         IMAGE_ASPECT_MISMATCH_THRESHOLD: 0.10, // 原图与目标长宽比偏差超过此值时拒绝拉伸
         CODEX_CLOAKING_ENABLED: true, // Codex 出站客户端身份统一（UA/originator/version），默认开启；关闭后可识别的 Codex 客户端身份整组透传
         CODEX_IMAGE_HELPER_MODEL: 'gpt-6-luna', // Codex 生图辅助主模型，可由节点覆盖
+        CODEX_CHAT_SCHEMA_STRICT_ENABLED: true,
+        CODEX_CHAT_SCHEMA_PHASE_ENABLED: true,
+        // Keep an own undefined value so full reload clears a removed allowlist
+        // even when merging into the existing exported CONFIG object.
+        CODEX_CHAT_SCHEMA_KEY_HASHES: undefined,
         IMAGE_SIZE_MAX_PIXELS: 8388608, // 后处理允许的最大目标总像素（约 4K UHD）
         CODEX_POTLUCK_STICKY_PROVIDER_ENABLED: false, // API Potluck 分发 Key 是否固定到同一个 Codex 账号
         CODEX_STICKY_HOT_SHARD_ENABLED: true, // Codex sticky 热 key 是否自动拆分到多个账号
@@ -289,6 +301,9 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
     try {
         const configData = fs.readFileSync(configFilePath, 'utf8');
         const loadedConfig = JSON.parse(configData);
+        if (loadedConfig === null || typeof loadedConfig !== 'object' || Array.isArray(loadedConfig)) {
+            throw new TypeError('Expected a JSON object at the root of config.json');
+        }
         Object.assign(currentConfig, Object.fromEntries(
             Object.entries(ignoreRetiredRoutingConfig(loadedConfig)).filter(([key]) => !key.startsWith('CODEX_PREWARM_'))
         ));
@@ -300,6 +315,10 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         }
         logger.info('[Config] Loaded configuration from configs/config.json');
     } catch (error) {
+        // Only a successfully loaded config can remove an existing rollout.
+        // On first boot, malformed settings must not enable every caller.
+        if (error.code !== 'ENOENT') currentConfig.CODEX_CHAT_SCHEMA_KEY_HASHES = [];
+        copyCurrentChatSchemaRollout(currentConfig);
         if (error.code !== 'ENOENT') {
             logger.error('[Config Error] Failed to load configs/config.json:', error.message);
         } else {

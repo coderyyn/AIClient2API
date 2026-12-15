@@ -34,6 +34,7 @@ import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../p
 import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, tieredCodexBillingModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
+import { prepareCodexChatSchema } from '../runtime/codex-chat-schema.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
 import {
     applyModelFallbackResponseHeaders,
@@ -3871,6 +3872,7 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
 
     // 2. Extract model and determine if the request is for streaming.
     let { model, isStream } = _extractModelAndStreamInfo(req, originalRequestBody, fromProvider);
+    prepareCodexChatSchema(CONFIG, originalRequestBody, { isChat: endpointType === ENDPOINT_TYPE.OPENAI_CHAT, isStream });
     captureCodexClientIntent(originalRequestBody, { isStream, fromProvider,
         inboundHeaders: inboundCodexFingerprintContext.inboundCodexHeaders });
 

@@ -35,6 +35,53 @@ describe('Codex runtime config sync', () => {
         expect(second.revision).toBeGreaterThan(first.revision);
     });
 
+    test.each([false, 'false'])('serialized events preserve schema switch %p and every explicit allowlist state', disabled => {
+        for (const hashes of [[], null, ['sha256:0123456789abcdef']]) {
+            const settings = {
+                CODEX_CHAT_SCHEMA_STRICT_ENABLED:disabled,
+                CODEX_CHAT_SCHEMA_PHASE_ENABLED:disabled,
+                CODEX_CHAT_SCHEMA_KEY_HASHES:hashes
+            };
+            const event = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent(settings)));
+            const config = {CODEX_CHAT_SCHEMA_KEY_HASHES:['sha256:ffffffffffffffff']};
+            expect(applyCodexRuntimeConfigEvent(event, config).applied).toBe(true);
+            expect(config).toEqual(settings);
+        }
+    });
+
+    test('only explicit undefined own allowlist authorizes reset; absent old or partial events preserve it', () => {
+        const config = {CODEX_CHAT_SCHEMA_KEY_HASHES:[]};
+        const partial = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent({CODEX_CLOAKING_ENABLED:false})));
+        expect(partial).not.toHaveProperty('resetChatSchemaKeyHashes');
+        applyCodexRuntimeConfigEvent(partial, config);
+        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+        const inherited = Object.create({CODEX_CHAT_SCHEMA_KEY_HASHES:undefined});
+        expect(buildCodexRuntimeConfigEvent(inherited)).not.toHaveProperty('resetChatSchemaKeyHashes');
+        const reset = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent({
+            CODEX_CHAT_SCHEMA_STRICT_ENABLED:true,
+            CODEX_CHAT_SCHEMA_PHASE_ENABLED:true,
+            CODEX_CHAT_SCHEMA_KEY_HASHES:undefined
+        })));
+        expect(reset.resetChatSchemaKeyHashes).toBe(true);
+        expect(applyCodexRuntimeConfigEvent(reset, config).applied).toBe(true);
+        expect(config).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
+        expect(config.CODEX_CHAT_SCHEMA_STRICT_ENABLED).toBe(true);
+        expect(config.CODEX_CHAT_SCHEMA_PHASE_ENABLED).toBe(true);
+        expect(applyCodexRuntimeConfigEvent(partial, config).applied).toBe(false);
+    });
+
+    test('reset never overrides an explicit allowlist value and stale resets cannot widen rollout', () => {
+        const config = {};
+        const initial = buildCodexRuntimeConfigEvent({CODEX_CHAT_SCHEMA_KEY_HASHES:null});
+        applyCodexRuntimeConfigEvent(initial, config);
+        const event = {...buildCodexRuntimeConfigEvent({CODEX_CHAT_SCHEMA_KEY_HASHES:[]}), resetChatSchemaKeyHashes:true};
+        applyCodexRuntimeConfigEvent(JSON.parse(JSON.stringify(event)), config);
+        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+        const staleReset = {type:CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision:initial.revision, config:{}, resetChatSchemaKeyHashes:true};
+        expect(applyCodexRuntimeConfigEvent(staleReset, config).applied).toBe(false);
+        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+    });
+
     test('applies a newer event, updates config and invalidates only Codex adapters', () => {
         const config = { CODEX_CLOAKING_ENABLED: false };
         const instances = {

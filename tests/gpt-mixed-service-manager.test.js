@@ -206,6 +206,69 @@ test('HTTP Responses entry serves 6.2 Sol via the official adapter when all eigh
 });
 
 
+test.each([
+    ['strict', true, {}, true, true],
+    ['non-strict', false, {}, true, false],
+    ['strict switch off', true, {CODEX_CHAT_SCHEMA_STRICT_ENABLED:false}, false, true],
+    ['gray excludes caller', true, {CODEX_CHAT_SCHEMA_KEY_HASHES:[]}, false, false]
+])('HTTP Chat mixed official fallback preserves schema and phases: %s', async (_name, strict, settings, formatSent, filtered) => {
+    Object.assign(config, settings);
+    manager.providerStatus[MIXED_CODEX][0].config.isDisabled = true;
+    const output = [
+        {id:'c', type:'message', role:'assistant', phase:'commentary', content:[{type:'output_text', text:'synthetic preface'}]},
+        {id:'f', type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:'{"answer":true}'}]}
+    ];
+    const wires = [];
+    const upstream = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks).toString());
+        wires.push(body);
+        res.writeHead(200, {'content-type':'application/json'});
+        res.end(JSON.stringify({object:'response', id:'synthetic', status:'completed', model,
+            output, usage:{input_tokens:10, output_tokens:5, total_tokens:15}}));
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    Object.assign(manager.providerStatus[MIXED_KEY][0].config, {
+        OPENAI_BASE_URL:`http://127.0.0.1:${upstream.address().port}/v1`, OPENAI_API_KEY:'fixture'
+    });
+    getServiceAdapter.mockImplementationOnce(cfg => new OpenAIResponsesApiService(cfg));
+    const server = http.createServer((req, res) => requestContext.run({}, async () => {
+        try {
+            await handleAPIRequests(req.method, req.url, req, res, {...config}, null, manager, null);
+        } catch (error) {
+            res.writeHead(500);
+            res.end(error.message);
+        } finally {
+            await closeProviderLeaseScope(requestContext.getStore());
+        }
+    }));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+            method:'POST', headers:{'content-type':'application/json'},
+            body:JSON.stringify({model, stream:false, messages:[{role:'user', content:'synthetic'}],
+                response_format:{type:'json_schema', json_schema:{name:'answer', strict, schema:{type:'object'}}}})
+        });
+        expect(response.status).toBe(200);
+        const result = await response.json();
+        expect(result.choices[0].message.content).toBe((filtered ? '' : 'synthetic preface') + '{"answer":true}');
+        expect(result.usage).toMatchObject({prompt_tokens:10, completion_tokens:5, total_tokens:15});
+        expect(wires).toHaveLength(1);
+        const format = {type:'json_schema', name:'answer', strict, schema:{type:'object'}};
+        if (formatSent) expect(wires[0].text.format).toEqual(format);
+        else expect(wires[0].text).toBeUndefined();
+        expect(getServiceAdapter.mock.calls.at(-1)[0].MODEL_PROVIDER).toBe(MIXED_KEY);
+    } finally {
+        upstream.closeAllConnections();
+        server.closeAllConnections();
+        await Promise.all([
+            new Promise(resolve => upstream.close(resolve)),
+            new Promise(resolve => server.close(resolve))
+        ]);
+    }
+});
+
 test.each(['pool','fixed','restricted'])('Key concurrency is acquired before %s routing and held across channels',async routingMode=>{
     config.potluckKeyData={id:'cross-channel-'+routingMode,routingMode:'pool',concurrencyLimit:1,queueLimit:0,queueTimeoutMs:60000};
     const firstStore={};

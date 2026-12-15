@@ -1,6 +1,7 @@
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { assertGpt63Speed, isGpt63Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
+import { mapCodexChatJsonSchema, selectCodexChatSchemaFinal } from '../../runtime/codex-chat-schema.js';
 /**
  * Codex 转换器
  * 处理 OpenAI 协议与 Codex 协议之间的转换
@@ -841,11 +842,7 @@ export class CodexConverter extends BaseConverter {
         }
 
         if (responseFormat.type === 'json_schema') {
-            return {
-                type: 'json_schema',
-                name: responseFormat.json_schema?.name || 'response',
-                schema: responseFormat.json_schema?.schema || {}
-            };
+            return mapCodexChatJsonSchema(responseFormat);
         } else if (responseFormat.type === 'json_object') {
             return null;
         }
@@ -945,6 +942,8 @@ export class CodexConverter extends BaseConverter {
             contentText = [contentText, ...imageMarkdownParts].filter(Boolean).join('\n\n');
         }
 
+        const schemaFinalText = selectCodexChatSchemaFinal(root);
+        if (schemaFinalText !== null) contentText = schemaFinalText;
         if (contentText) openaiResponse.choices[0].message.content = contentText;
         if (refusalText) openaiResponse.choices[0].message.refusal = refusalText;
         if (reasoningText) openaiResponse.choices[0].message.reasoning_content = reasoningText;

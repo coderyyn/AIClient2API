@@ -6,6 +6,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { BaseConverter } from '../BaseConverter.js';
 import { CodexConverter } from './CodexConverter.js';
+import { selectMixedKeyChatSchemaFinal } from '../../runtime/codex-chat-schema.js';
 import { MODEL_PROTOCOL_PREFIX } from '../../utils/common.js';
 import {
     extractAndProcessSystemMessages as extractSystemMessages,
@@ -315,6 +316,8 @@ export class OpenAIResponsesConverter extends BaseConverter {
             role: 'assistant',
             content: contentParts.length > 0 ? contentParts.join('') : (toolCalls.length > 0 ? null : '')
         };
+        const schemaFinal = selectMixedKeyChatSchemaFinal(responsesResponse);
+        if (schemaFinal !== null) message.content = schemaFinal;
         if (toolCalls.length > 0) {
             message.tool_calls = toolCalls;
         }
