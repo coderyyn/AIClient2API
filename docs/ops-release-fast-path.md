@@ -76,6 +76,50 @@ RELEASE_BUILD_DIR=/absolute/protected/release-build \
 - `BUILD_HTTP_PROXY=` 可显式禁用代理；不要将认证代理 URL 写入命令或构建日志。
   冷构建与热构建分别记录，`stage=... elapsed=...s` 是实测耗时。
 
+### 本地验收镜像的固定依赖复制
+
+日期固定的本机验收脚本会在独立测试上下文中生成 `Dockerfile` 与 `testgo.Dockerfile`。
+上下文准备完毕后，可显式运行离线转换工具；它不执行输入、不调用 Docker、不接入正式发布：
+
+```powershell
+python -B scripts/ops/local-validation-copy-link.py `
+  --context-dir C:/isolated-validation/context `
+  --output-dir C:/isolated-validation/linked
+if ($LASTEXITCODE -ne 0) { throw '未生成验收文件，请检查输入及输出目录' }
+```
+
+两个目录必须是同一测试根下的兄弟目录，`linked` 必须尚不存在。工具只在新目录中写入
+`Dockerfile.link`、`testgo.link.Dockerfile`，stdout 返回输入、输出 SHA-256；原件保持不变。
+输出放在上下文之外，防止被 `COPY` 打包。先检查当前构建器已具备每个 `FROM` 所需的本地
+镜像、平台和预期 ID，缺失或变动时停止。`--network=none` 限制构建步骤的网络，
+不保证缺失的基础镜像不会触发远程解析。把下面的占位标签替换成本次独立的本地测试标签，
+确保 Go 验收文件中的应用父镜像就是第一步的输出，使用原上下文及新的 `-f` 参数。
+
+```powershell
+docker build --pull=false --network=none -f C:/isolated-validation/linked/Dockerfile.link -t <local-test-tag> C:/isolated-validation/context
+if ($LASTEXITCODE -ne 0) { throw 'Node 验收镜像构建失败' }
+docker build --pull=false --network=none -f C:/isolated-validation/linked/testgo.link.Dockerfile -t <local-go-test-tag> C:/isolated-validation/context
+if ($LASTEXITCODE -ne 0) { throw 'Go 验收镜像构建失败' }
+```
+
+工具只接受两阶段验收文件中已知固定源及对应的独立整行指令：
+`aiclient2api:node24-tests-a627288 AS testdeps` 的
+`COPY --from=testdeps /app/node_modules/ /app/node_modules/`，以及
+`golang:1.26-alpine3.24 AS go-tools` 的
+`COPY --from=go-tools /usr/local/go /usr/local/go`。唯一改动是在这两行增加 `--link`；
+业务父镜像、其他 COPY、RUN、离线编译、`cmp`、权限及测试指令均保持原始字节。
+未知源、额外选项、重复匹配、链接/连接点、已有输出和 Dockerfile 专属 `.dockerignore` 明确拒绝；
+生产 Dockerfile、其他形状及需要自定义 parser/heredoc 的文件不能使用，不要放宽匹配后盲目重跑。
+
+`--link` 不沿镜像中目标路径的符号链接写入，也不能依赖该路径的原内容。首次使用前核对
+目标路径为普通目录，固定源镜像 ID、平台及输入哈希，避免源标签移动或并行写入。
+由负责 Docker 的操作者执行离线 H1/H2 验证：准备齐本地镜像和模块缓存，先构建一次，
+仅改变业务父镜像再构建，核对固定依赖复制层复用，并比较合并文件、权限、链接、版本、
+原生模块加载及原有二进制 `cmp` 结果。离线缺依赖应失败；不得自动联网或跳过校验。
+回退时恢复原 `-f` 路径并复用原输入，不删除旧镜像或缓存。此工具不改变正式构建默认参数。
+
+离线工具测试：`python -B -m unittest discover -s tests -p ops_local_validation_copy_link_test.py -v`。
+
 ## 镜像传输
 
 Windows PowerShell 7：
