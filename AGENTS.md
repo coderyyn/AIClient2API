@@ -8,6 +8,12 @@
 - Explicitly excluded: system prompt override/append (`47248747`); new Gemini CLI User-Agent model additions (account risk); static free-tier whitelist and per-account model UI; full trusted-plugin/model-spec/quota refactors; optional Codex recovery/reasoning/retry changes. TOS persistence, quota parsing and dynamic catalog changes require a separate plan.
 - Treat request body limit from upstream `main` as baseline. Keep local-only features here: log stats/sanitization, image interface enhancements, provider weight, usage/cache observability, and future private customizations.
 
+## 开发与验收
+
+- 在本仓根确认当前分支、跟踪分支和实际目标，区分常规仓与出口加固工作树。不得仅凭旧记忆切分支。父目录启动也须先读取本文件。
+- 规划、风险及模型按用户级规则。同一主控已掌握上下文且拆分无收益时直接完成连续工作，独立线按需并行，同一文件或可变状态保持唯一写入者。按功能批次独立审查，生产、计费、安全与数据迁移另做独立最终验收。
+- 先取代表性失败证据，定向验证后对固定候选完整回归。自然观察、主动验证、已部署与真实业务通过分开报告。发布先读 `docs/ops-release-fast-path.md`，以下项目边界与回退要求继续生效。
+
 ## Safety
 
 - Do not persist server credentials, API keys, OAuth tokens, cookies, raw prompts, raw images, or browser auth state in docs, tests, logs, commits, or `.plans`.
