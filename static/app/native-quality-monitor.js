@@ -154,58 +154,132 @@ export function compactQualityState(identity) {
     if (latest.kind === 'missing') return { label: '缺测', tone: 'muted' };
     if (latest.kind === 'error') return { label: '失败', tone: 'bad' };
     if (!['matched', 'mismatch'].includes(latest.kind)) return { label: '待复核', tone: 'warn' };
-    return ({ normal: { label: '匹配', tone: 'good' }, anomalous: { label: '异常', tone: 'bad' }, pending: { label: '待复核', tone: 'warn' }, recovered: { label: '恢复', tone: 'good' } })[identity.history?.state] || { label: '待复核', tone: 'warn' };
+    // A single observation is not yet a pair: say what was seen instead of a vague "pending".
+    if (identity.history?.state === 'pending') return latest.kind === 'matched'
+        ? identity.history.baselineAt == null ? { label: '匹配·建基线中', tone: 'build' } : { label: '匹配', tone: 'good' }
+        : { label: '偏离', tone: 'warn' };
+    return ({ normal: { label: '匹配', tone: 'good' }, anomalous: { label: '异常', tone: 'bad' }, recovered: { label: '恢复', tone: 'good' } })[identity.history?.state] || { label: '待复核', tone: 'warn' };
+}
+const manualTone = kind => kind === 'matched' ? 'good' : kind === 'mismatch' ? 'warn' : kind === 'error' || kind === 'invalid' ? 'bad' : 'muted';
+const manualLabels = { matched: '手测·匹配', mismatch: '手测·偏离', error: '手测·失败', invalid: '手测·无效', low_confidence: '手测·待复核', missing: '手测·未完成', capacity: '手测·容量不足', cancelled: '手测·已取消', identity_conflict: '手测·身份冲突' };
+
+function retentionLine(snapshot) {
+    const matured = (snapshot.retention || []).filter(row => row.matured > 0);
+    if (matured.length) return `${matured[0].hours === 168 ? '7天' : matured[0].hours + ' 小时'} ${retentionText(matured[0])}`;
+    const baselines = (snapshot.identities || []).filter(item => item.history?.baselineAt != null).length;
+    return baselines ? `${baselines} 个号已建基线，样本未满 24 小时` : '等待连续两轮匹配建立基线';
 }
 
+// The dropdown under the Codex header's "指纹检测" button: summary first, then actions.
 export function qualityPanelHtml(snapshot = {}, locked = false) {
     const disabled = snapshot.enabled !== true || snapshot.running || snapshot.available === false || locked;
     const counts = snapshot.latestAuto?.counts || {};
     const matched = counts.matched || 0, mismatch = counts.mismatch || 0;
     const failed = (counts.error || 0) + (counts.invalid || 0);
     const skipped = Number.isSafeInteger(snapshot.latestAuto?.skippedCount) ? snapshot.latestAuto.skippedCount : (counts.missing || 0) + (counts.capacity || 0) + (counts.cancelled || 0) + (counts.identity_conflict || 0);
-    const matured = (snapshot.retention || []).filter(row => row.matured > 0);
-    return `<div class="native-quality-heading"><span class="native-quality-logo" aria-hidden="true">${fingerprint}</span><strong>指纹检测</strong>
-        <span class="native-quality-auto-state">${snapshot.available === false ? '状态未知' : snapshot.enabled ? '● 自动运行中' : '自动已暂停'}</span>
-        <small class="native-quality-schedule">每 3 小时 · 下次 ${escape(shortTime(snapshot.nextAt))}</small>
-        <div class="native-quality-actions"><button type="button" class="btn btn-sm native-quality-primary" data-quality-action="trigger"${disabled ? ' disabled' : ''}>立即检测</button><button type="button" class="btn btn-sm" data-quality-action="records">检测记录</button><button type="button" class="btn btn-sm" data-quality-action="settings" aria-label="检测设置">•••</button></div></div>
-        <div class="native-quality-summary"><div aria-label="上次自动检测"><small>上次 ${escape(shortTime(snapshot.latestAuto?.slot))}</small>${snapshot.latestAuto ? `<b class="quality-good">匹配 ${matched}</b><b class="quality-warn">偏离 ${mismatch}</b><b class="quality-bad">失败 ${failed}</b><small>跳过 ${skipped}</small>${counts.low_confidence ? `<small>待复核 ${counts.low_confidence}</small>` : ''}` : '<small>暂无自动记录</small>'}<button type="button" class="native-quality-link" data-quality-action="records">详情 ›</button></div>
-        <div><b>正常保持率</b><small>${matured.length ? `${matured[0].hours === 168 ? '7天' : matured[0].hours + 'h'} ${retentionText(matured[0])}` : '等待连续两轮匹配及成熟样本'}</small><button type="button" class="native-quality-link" data-quality-action="trend">趋势 ›</button></div></div>
-        ${snapshot.releaseUncertain ? '<p role="alert">上次检测结果未确认，已暂停新检测，请刷新查看。</p>' : ''}
-        ${snapshot.error ? '<p role="alert">检测服务暂不可用，请刷新后重试。</p>' : ''}<span class="native-quality-feedback" role="status" aria-live="polite"></span>
+    const auto = snapshot.available === false ? '状态未知' : snapshot.enabled ? `自动 · 每 3 小时 · 下次 ${shortTime(snapshot.nextAt)}` : '自动已暂停 · 每 3 小时';
+    return `<div class="native-quality-menu-head">
+        <small class="native-quality-auto-state${snapshot.enabled ? '' : ' is-paused'}">${escape(auto)}</small>
+        <span class="native-quality-last" aria-label="上次自动检测"><small>上次 ${escape(shortTime(snapshot.latestAuto?.slot))}</small>${snapshot.latestAuto ? `<b class="quality-good">匹配 ${matched}</b><b class="quality-warn">偏离 ${mismatch}</b><b class="quality-bad">失败 ${failed}</b><small>跳过 ${skipped}</small>${counts.low_confidence ? `<small>待复核 ${counts.low_confidence}</small>` : ''}` : '<small>暂无自动记录</small>'}</span>
+        <small>保持率：${escape(retentionLine(snapshot))}</small></div>
+        <button type="button" role="menuitem" class="native-quality-menu-item is-primary" data-quality-action="trigger"${disabled ? ' disabled' : ''}>选择账号检测</button>
+        <button type="button" role="menuitem" class="native-quality-menu-item" data-quality-action="records">检测记录</button>
+        <button type="button" role="menuitem" class="native-quality-menu-item" data-quality-action="trend">保持率趋势</button>
+        <button type="button" role="menuitem" class="native-quality-menu-item is-quiet" data-quality-action="pause-confirm"${snapshot.enabled === true && !locked ? '' : ' disabled'}>暂停自动检测…</button>
         <template data-quality-report>${qualityReportHtml(snapshot)}</template>`;
 }
 
-export function qualityManualPreviewHtml(preview, accounts, selectedUuid) {
-    const budget = preview.requestsPerAccount === 12 ? '每号 3 题，失败题最多重试 3 次，每号最多 12 次请求' : '每号最多 3 次请求';
-    const eligible = new Set(preview.eligible.map(row => row.uuid));
-    const skipped = new Map((preview.skipped || []).map(row => [row.uuid, row.reason]));
-    const rows = new Map(accounts.map(row => [row.uuid, row]));
-    let extra = 0;
-    for (const row of preview.eligible) if (!rows.has(row.uuid)) rows.set(row.uuid, { uuid: row.uuid, name: `未显示账号 ${String(++extra).padStart(2, '0')} · …${row.uuid.slice(-6)}` });
-    const offscreenSkipped = (preview.skipped || []).filter(row => !rows.has(row.uuid));
-    const skipCounts = new Map();
-    for (const row of offscreenSkipped) { const label = skipReasons[row.reason] || '暂不可检测'; skipCounts.set(label, (skipCounts.get(label) || 0) + 1); }
-    return `<p class="native-quality-notice">手动检测使用订阅额度，${budget}。结果单独记录，不影响自动保持率。</p><div class="native-quality-selection-tools"><button type="button" class="native-quality-link" data-quality-action="select-all">全选可用账号</button><button type="button" class="native-quality-link" data-quality-action="select-none">取消全选</button><small>可选 ${eligible.size} 个</small></div>
-        ${[...rows.values()].map(row => `<label class="native-quality-choice"><input type="checkbox" name="quality-account" value="${escape(row.uuid)}"${eligible.has(row.uuid) ? selectedUuid === row.uuid ? ' checked' : '' : ' disabled'}><b>${escape(row.name)}</b><small>${eligible.has(row.uuid) ? '可检测' : escape(skipReasons[skipped.get(row.uuid)] || '暂不可检测')}</small></label>`).join('') || '<p>暂无可检测账号</p>'}
-        ${offscreenSkipped.length ? `<details class="native-quality-subdetails"><summary>另有 ${offscreenSkipped.length} 个未显示账号已跳过</summary>${[...skipCounts].map(([label, count]) => `<p>${escape(label)}：${count} 个</p>`).join('')}</details>` : ''}
-        <footer class="native-quality-dialog-footer"><span data-quality-estimate></span><button type="button" class="btn native-quality-primary" data-quality-action="confirm" disabled>确认检测</button></footer>`;
+// Header button: a count only when the last automatic round needs attention, or live progress.
+export function qualityTriggerHtml(snapshot = {}, task = null, open = false) {
+    const counts = snapshot.latestAuto?.counts || {};
+    const mismatch = counts.mismatch || 0, failed = (counts.error || 0) + (counts.invalid || 0);
+    let badge = '', label = '指纹检测';
+    if (task?.status === 'running') {
+        const done = task.accounts.filter(row => row.result).length;
+        badge = `<span class="native-quality-count is-run">${done}/${task.accounts.length}</span>`;
+        label = `指纹检测，手测进行中 ${done}/${task.accounts.length}`;
+    } else if (snapshot.available === false || snapshot.releaseUncertain || snapshot.error) {
+        badge = '<span class="native-quality-count is-bad">!</span>';
+        label = '指纹检测，状态未知';
+    } else if (mismatch + failed > 0) {
+        badge = `<span class="native-quality-count">${mismatch + failed}</span>`;
+        label = `指纹检测，上次偏离 ${mismatch}、失败 ${failed}`;
+    }
+    return `<button type="button" class="native-quality-trigger" data-quality-action="menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${escape(label)}" title="${escape(label)}">${fingerprint}<span class="native-quality-trigger-label">指纹检测</span>${badge}<i class="fas fa-chevron-down" aria-hidden="true"></i></button>`;
+}
+
+// Selection happens on the cards themselves; this bar only summarises and confirms it.
+export function qualitySelectionBarHtml(preview, selectedCount, displayedEligible, busy = false) {
+    const perAccount = preview.requestsPerAccount ?? 3;
+    const budget = perAccount === 12 ? '每号 3 题，失败题最多重试 3 次' : '每号最多 3 次请求';
+    const offscreen = preview.eligible.length - displayedEligible;
+    return `<div class="native-quality-bar-text"><strong>选择要检测的账号</strong>
+        <small>已选 ${selectedCount} 个 · 最多 ${selectedCount * perAccount} 次请求 · ${budget}。灰色卡片暂不可测${offscreen > 0 ? `，另有 ${offscreen} 个可测账号不在本页` : ''}。手测使用订阅额度，结果单独记录，不影响自动保持率。</small></div>
+        <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="select-all"${displayedEligible ? '' : ' disabled'}>全选可测（${displayedEligible}）</button>
+        <button type="button" class="btn btn-sm" data-quality-action="cancel-select">取消</button>
+        <button type="button" class="btn btn-sm native-quality-primary" data-quality-action="start"${selectedCount && !busy ? '' : ' disabled'}>开始检测</button></div>`;
+}
+
+export function qualityTaskBarHtml(job, busy = false, cancelSent = false) {
+    const done = job.accounts.filter(row => row.result).length, total = job.accounts.length;
+    if (job.status === 'running') return `<div class="native-quality-bar-text"><strong>手动检测中</strong>
+        <span class="native-quality-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}"><span style="width:${total ? Math.round(done / total * 100) : 0}%"></span></span>
+        <small>${done} / ${total} 个完成 · 最多 ${job.maxRequests} 次请求 · 业务请求优先</small></div>
+        <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="progress">查看明细 ›</button>
+        <button type="button" class="btn btn-sm" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余'}</button></div>`;
+    const tally = new Map();
+    for (const row of job.accounts) { const label = row.result ? (kinds[row.result.kind] || '结果未知') : '未完成'; tally.set(label, (tally.get(label) || 0) + 1); }
+    return `<div class="native-quality-bar-text"><strong>本次手测${escape(taskStates[job.status] || '状态未知')}</strong>
+        <small>${[...tally].map(([label, count]) => `${escape(label)} ${count}`).join(' · ')}。结果单独记录，不计入自动保持率。</small></div>
+        <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="progress">查看明细 ›</button>
+        <button type="button" class="btn btn-sm" data-quality-action="dismiss">知道了</button></div>`;
+}
+
+function popoverHtml(state, identity, manual) {
+    const latest = identity?.history?.lastObservation || (identity ? recordsFor(identity).at(-1) : null);
+    const source = manual ? `手测 · ${when(manual.at || manual.job.startedAt)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
+    const detail = manual?.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
+        : latest ? [kinds[latest.kind], resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
+    const baseline = identity?.history?.baselineAt != null ? `正常基线已于 ${when(identity.history.baselineAt)} 建立。`
+        : '连续两轮自动匹配后建立正常基线。';
+    return `<div class="native-quality-pop" role="dialog" aria-label="指纹检测结果">
+        <div class="native-quality-pop-head"><strong class="quality-${state.tone}">${escape(state.label)}</strong><small>${escape(source)}</small>
+        <button type="button" class="native-quality-pop-close" data-quality-action="close-pop" aria-label="关闭">×</button></div>
+        <p>${escape(detail)}</p><p>${escape(baseline)}${manual ? '手测结果不改变自动保持率。' : ''}</p>
+        <div class="native-quality-pop-actions"><button type="button" class="btn btn-sm native-quality-primary" data-quality-action="single">只测这个号</button>
+        <button type="button" class="native-quality-link" data-quality-action="history">完整历史 ›</button></div></div>`;
 }
 
 export async function mountNativeQuality(container, getAuthHeaders, fetcher = fetch) {
+    const codexGroup = () => container.querySelector('.codex-compact-group');
     let controller = controllers.get(container);
-    if (controller && !container.contains(controller.section)) { controller.dispose(); controller = null; }
+    if (controller && !controller.attached()) { controller.dispose(); controller = null; }
+    // Fingerprint detection only exists for Codex accounts, so it lives in the Codex group.
+    if (!codexGroup()) return;
     if (controller) return controller.refresh();
-    const section = document.createElement('section');
-    section.className = 'native-quality-panel'; section.setAttribute('aria-label', '指纹检测');
-    const view = document.createElement('div'), dialog = document.createElement('dialog');
+    const section = document.createElement('div');
+    section.className = 'native-quality-host'; section.setAttribute('aria-label', '指纹检测');
+    const trigger = document.createElement('span'), view = document.createElement('div'), dialog = document.createElement('dialog');
+    view.className = 'native-quality-menu'; view.id = `native-quality-menu-${Math.random().toString(36).slice(2, 8)}`; view.hidden = true;
     dialog.className = 'native-quality-dialog'; dialog.setAttribute('aria-label', '检测详情');
-    section.append(view, dialog); container.prepend(section);
+    section.append(trigger, view, dialog);
+    const strip = document.createElement('div');
+    strip.className = 'native-quality-strip';
+    strip.innerHTML = '<div class="native-quality-alerts"></div><div class="native-quality-bar" data-quality-bar hidden></div><span class="native-quality-feedback" role="status" aria-live="polite"></span>';
+    const group = codexGroup();
+    const actions = group.querySelector('.usage-group-actions');
+    actions?.insertBefore(section, actions.querySelector('.btn-refresh-provider'));
+    group.querySelector('.usage-group-content')?.prepend(strip);
     let sequence = 0, busy = false, uncertain = false, snapshot = null, preview = null, task = null;
     let taskId = rememberedTask(), timer = null, mode = '', cancelSent = false;
+    let selecting = false, pop = null, menuOpen = false;
+    const selected = new Set();
     if (!taskIdPattern.test(taskId || '')) taskId = null;
-    const live = () => controllers.get(container) === controller && container.contains(section);
-    const accounts = () => [...container.querySelectorAll('.codex-usage-card')].map(card => ({ uuid: card.dataset.uuid, name: card.querySelector('.collapsed-name')?.textContent || '账号' }));
+    const live = () => controllers.get(container) === controller && container.contains(section) && container.contains(strip);
+    const cards = () => [...container.querySelectorAll('.codex-usage-card')];
+    const accounts = () => cards().map(card => ({ uuid: card.dataset.uuid, name: card.querySelector('.collapsed-name')?.textContent || '账号' }));
     const nameFor = uuid => accounts().find(row => row.uuid === uuid)?.name || '历史账号';
+    const locked = () => busy || uncertain || Boolean(taskId && !task);
     const request = async (pathname = '', payload) => {
         const response = await fetcher(`/api/native-quality${pathname}`, { method: payload === undefined ? 'GET' : 'POST', cache: 'no-store',
             headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
@@ -228,35 +302,81 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         ${job.accounts.map(row => jobRowHtml(row, nameFor(row.uuid))).join('')}
         <p>手测结果独立保存，自动检测历史及保持率不变。</p><footer class="native-quality-dialog-footer"><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>${job.status === 'running' ? `<button type="button" class="btn" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余检测'}</button>` : ''}</footer>`;
     const showProgress = () => task ? put('手动检测', progressHtml(task), 'progress') : put('手动检测', '<p role="status">任务状态未知，请刷新查看。不会重复提交检测。</p><button type="button" class="btn" data-quality-action="refresh">刷新任务</button>', 'progress');
+    const eligibleSet = () => new Set((preview?.eligible || []).map(row => row.uuid));
+    const drawBar = () => {
+        const bar = strip.querySelector('[data-quality-bar]');
+        let html = '';
+        if (selecting && preview) {
+            const eligible = eligibleSet();
+            html = qualitySelectionBarHtml(preview, selected.size, cards().filter(card => eligible.has(card.dataset.uuid)).length, busy);
+        } else if (task) html = qualityTaskBarHtml(task, busy, cancelSent);
+        else if (taskId) html = '<div class="native-quality-bar-text"><strong>任务状态未知</strong><small>请刷新查看，不会重复提交检测。</small></div><div class="native-quality-bar-actions"><button type="button" class="btn btn-sm" data-quality-action="refresh">刷新</button></div>';
+        bar.innerHTML = html; bar.hidden = !html;
+    };
+    const drawMenu = () => {
+        trigger.innerHTML = qualityTriggerHtml(snapshot || {}, task, menuOpen);
+        trigger.firstElementChild.setAttribute('aria-controls', view.id);
+        view.hidden = !menuOpen;
+    };
+    const setMenu = (open, focus = false) => {
+        if (menuOpen === open) return;
+        menuOpen = open; drawMenu();
+        if (focus) (open ? view.querySelector('button:not(:disabled)') : trigger.firstElementChild)?.focus();
+    };
     const draw = (value, message = '') => {
         if (!live()) return;
         snapshot = value;
-        view.innerHTML = qualityPanelHtml(value, busy || uncertain || Boolean(taskId && !task));
+        view.innerHTML = qualityPanelHtml(value, locked() || selecting || task?.status === 'running');
+        drawMenu();
         section.setAttribute('aria-busy', String(busy));
-        view.querySelector('.native-quality-feedback').textContent = message || (task ? `手测 · ${taskStates[task.status] || '状态未知'} · ${task.accounts.filter(row => row.result).length}/${task.accounts.length}` : '');
-        container.querySelectorAll('.native-quality-account,.native-quality-badge').forEach(element => element.remove());
-        for (const card of container.querySelectorAll('.codex-usage-card')) {
-            const latest = currentQualityIdentity(value, card.dataset.uuid);
-            const eligibleUnobserved = !latest && value.available !== false && value.eligibility?.eligible?.some(row => row.uuid === card.dataset.uuid)
-                && !value.identities.some(item => item.uuids?.includes(card.dataset.uuid));
-            const state = eligibleUnobserved ? { label: '未测', tone: 'muted' } : compactQualityState(latest);
+        strip.querySelector('.native-quality-alerts').innerHTML = (value.releaseUncertain ? '<p role="alert">上次检测结果未确认，已暂停新检测，请刷新查看。</p>' : '')
+            + (value.error ? '<p role="alert">检测服务暂不可用，请刷新后重试。</p>' : '');
+        strip.querySelector('.native-quality-feedback').textContent = message;
+        drawBar();
+        container.querySelectorAll('.native-quality-account,.native-quality-badge,.native-quality-check,.native-quality-skip,.native-quality-pop').forEach(element => element.remove());
+        const eligible = eligibleSet();
+        for (const card of cards()) {
+            const uuid = card.dataset.uuid;
+            const latest = currentQualityIdentity(value, uuid);
+            const eligibleUnobserved = !latest && value.available !== false && value.eligibility?.eligible?.some(row => row.uuid === uuid)
+                && !value.identities.some(item => item.uuids?.includes(uuid));
+            const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === uuid);
+            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
+            const taskRow = task?.accounts.find(row => row.uuid === uuid);
+            const state = taskRow ? taskRow.result ? { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind) } : { label: task.status === 'running' ? '检测中…' : '手测·未完成', tone: task.status === 'running' ? 'run' : 'muted' }
+                : eligibleUnobserved ? { label: '未测', tone: 'muted' } : compactQualityState(latest);
             const holder = document.createElement('div'); holder.className = 'native-quality-account';
-            holder.innerHTML = qualityCardHtml(latest, { uuid: card.dataset.uuid });
-            const older = value.identities.filter(item => item.uuids?.includes(card.dataset.uuid) && item !== latest);
+            holder.innerHTML = qualityCardHtml(latest, { uuid });
+            const older = value.identities.filter(item => item.uuids?.includes(uuid) && item !== latest);
             if (older.length) holder.insertAdjacentHTML('beforeend', `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(item => qualityCardHtml(item, { editable: false })).join('')}</details>`);
-            const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === card.dataset.uuid);
-            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === card.dataset.uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment);
             holder.insertAdjacentHTML('beforeend', `<p class="native-quality-manual-last">手测：${manual ? escape(kinds[manual.result?.kind] || taskStates[manual.job.status] || '未知') + ' · ' + escape(when(manual.at || manual.job.startedAt)) : '暂无记录'} <button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button></p>`);
             if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(element => { element.disabled = true; });
             card.querySelector('.usage-instance-content')?.prepend(holder);
             const badge = document.createElement('button'); badge.type = 'button'; badge.className = `native-quality-badge quality-${state.tone}`;
-            badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `自动检测：${state.label}`; badge.setAttribute('aria-label', `自动检测：${state.label}，查看详情`); badge.dataset.qualityAction = 'account';
+            badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `指纹：${state.label}`;
+            badge.setAttribute('aria-label', `指纹：${state.label}，查看结果`); badge.setAttribute('aria-expanded', String(pop === uuid)); badge.dataset.qualityAction = 'account';
             const metadata = card.querySelector('.codex-compact-metadata');
             if (metadata) metadata.insertBefore(badge, metadata.querySelector('.collapsed-subscription-until'));
             else card.querySelector('.collapsed-summary-name-row')?.append(badge);
-            card.querySelectorAll('[data-quality-action="single"]').forEach(button => { button.disabled = value.enabled !== true || value.running || value.available === false || busy || uncertain || Boolean(taskId && !task); });
+            const blocked = selecting && !eligible.has(uuid);
+            card.classList.toggle('quality-selecting', selecting);
+            card.classList.toggle('quality-blocked', blocked);
+            card.classList.toggle('quality-selected', selecting && selected.has(uuid));
+            if (selecting) {
+                const check = document.createElement('input'); check.type = 'checkbox'; check.className = 'native-quality-check';
+                check.checked = selected.has(uuid); check.disabled = blocked || busy; check.setAttribute('aria-label', `选择 ${card.querySelector('.collapsed-name')?.textContent || '账号'}`);
+                card.querySelector('.collapsed-summary-name-row')?.prepend(check);
+                if (blocked) {
+                    const reason = (preview.skipped || []).find(row => row.uuid === uuid)?.reason;
+                    card.querySelector('.codex-collapsed-timing, .collapsed-summary-usage-row')?.insertAdjacentHTML('afterend', `<p class="native-quality-skip">${escape(skipReasons[reason] || '暂不可检测')}</p>`);
+                }
+            }
+            if (pop === uuid && !selecting) {
+                badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, taskRow?.result ? { ...taskRow, job: task } : manual));
+                const single = card.querySelector('.native-quality-pop [data-quality-action="single"]');
+                if (single) single.disabled = value.enabled !== true || value.running || value.available === false || locked();
+            }
         }
-        container.querySelectorAll('[data-quality-action="batch"]').forEach(button => { button.disabled = value.enabled !== true || value.running || value.available === false || busy || uncertain || Boolean(taskId && !task); });
         if (dialog.open && mode === 'progress') showProgress();
     };
     const stopPolling = () => { clearTimeout(timer); timer = null; };
@@ -288,35 +408,46 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             if (live() && current === sequence) draw({ ...(snapshot || {}), enabled: false, running: false, available: false, identities: [], retention: [] }, taskId ? '任务状态未知，请刷新查看。不会重复提交检测。' : '检测服务暂不可用，请刷新后重试。');
         }
     };
-    const selectionCount = () => [...dialog.querySelectorAll('input[name="quality-account"]:checked:not(:disabled)')].map(input => input.value);
-    const updateEstimate = () => {
-        const count = selectionCount().length;
-        const estimate = dialog.querySelector('[data-quality-estimate]');
-        if (estimate) estimate.textContent = `已选 ${count} 个 · 最多 ${count * (preview?.requestsPerAccount ?? 3)} 次请求`;
-        const confirm = dialog.querySelector('[data-quality-action="confirm"]');
-        if (confirm) confirm.disabled = !count || busy || !preview || Date.now() >= preview.expiresAt;
+    const loadPreview = async () => {
+        const value = await request('/manual/preview', {});
+        if (!taskIdPattern.test(value?.taskId || '') || !Number.isFinite(value.expiresAt) || !Array.isArray(value.eligible) || !Array.isArray(value.skipped)
+            || ![3, 12].includes(value.requestsPerAccount ?? 3) || value.maxRequests !== value.eligible.length * (value.requestsPerAccount ?? 3)
+            || value.eligible.some(row => typeof row.uuid !== 'string' || !row.uuid) || new Set(value.eligible.map(row => row.uuid)).size !== value.eligible.length) throw new Error('QUALITY_PREVIEW_UNKNOWN');
+        return value;
     };
     const choose = async uuid => {
         if (busy || uncertain || snapshot?.enabled !== true || snapshot.running) return;
         if (task?.status === 'running' || taskId && !task) { showProgress(); return; }
-        busy = true; stopPolling(); draw(snapshot, '正在核对可检测账号…');
+        busy = true; stopPolling(); pop = null; draw(snapshot, '正在核对可检测账号…');
         try {
-            const value = await request('/manual/preview', {});
+            const value = await loadPreview();
             if (!live()) return;
-            if (!taskIdPattern.test(value?.taskId || '') || !Number.isFinite(value.expiresAt) || !Array.isArray(value.eligible) || !Array.isArray(value.skipped)
-                || ![3, 12].includes(value.requestsPerAccount ?? 3) || value.maxRequests !== value.eligible.length * (value.requestsPerAccount ?? 3)
-                || value.eligible.some(row => typeof row.uuid !== 'string' || !row.uuid) || new Set(value.eligible.map(row => row.uuid)).size !== value.eligible.length) throw new Error('QUALITY_PREVIEW_UNKNOWN');
-            preview = value; busy = false; draw(snapshot);
-            put('选择检测账号', qualityManualPreviewHtml(value, accounts(), uuid), 'preview'); updateEstimate();
+            preview = value; busy = false; selecting = true; selected.clear();
+            if (task && task.status !== 'running') { task = null; taskId = null; rememberTask(null); }
+            if (uuid && value.eligible.some(row => row.uuid === uuid)) selected.add(uuid);
+            draw(snapshot, uuid && !selected.size ? '这个号当前不可检测，原因见卡片。' : '');
+            codexGroup()?.classList.remove('collapsed');
+            strip.scrollIntoView({ block: 'nearest' });
+            container.querySelector('.native-quality-check:not(:disabled)')?.focus();
         } catch { if (live()) { busy = false; draw(snapshot, '暂时无法获取可检测账号，请刷新后重试。'); } }
     };
+    const leaveSelection = () => { selecting = false; preview = null; selected.clear(); };
     const confirm = async () => {
-        if (!live() || mode !== 'preview' || busy || uncertain || !preview) return;
-        const uuids = selectionCount(), allowed = new Set(preview.eligible.map(row => row.uuid));
-        if (!uuids.length || uuids.some(uuid => !allowed.has(uuid)) || Date.now() >= preview.expiresAt) { updateEstimate(); return; }
+        if (!live() || !selecting || busy || uncertain || !preview) return;
+        if (Date.now() >= preview.expiresAt) {
+            busy = true; draw(snapshot, '可检测范围已过期，正在重新核对…');
+            try { preview = await loadPreview(); } catch { preview = null; }
+            busy = false;
+            if (!live()) return;
+            if (!preview) { leaveSelection(); draw(snapshot, '暂时无法获取可检测账号，请刷新后重试。'); return; }
+            const allowed = eligibleSet(); for (const uuid of [...selected]) if (!allowed.has(uuid)) selected.delete(uuid);
+            draw(snapshot, '可检测范围已更新，请确认后再点一次开始检测。'); return;
+        }
+        const uuids = [...selected], allowed = eligibleSet();
+        if (!uuids.length || uuids.some(uuid => !allowed.has(uuid))) { drawBar(); return; }
         const maxRequests = uuids.length * (preview.requestsPerAccount ?? 3);
-        const id = preview.taskId; preview = null; taskId = id; task = null; cancelSent = false; rememberTask(id);
-        busy = true; uncertain = true; showProgress(); draw(snapshot, '正在创建手测任务…');
+        const id = preview.taskId; leaveSelection(); taskId = id; task = null; cancelSent = false; rememberTask(id);
+        busy = true; uncertain = true; draw(snapshot, '正在创建手测任务…');
         let rejected = false;
         // The task ID is saved before this single POST; an ambiguous result only causes GETs.
         try { await request('/trigger', { taskId: id, uuids, confirmed: true, maxRequests }); } catch (error) { rejected = error.rejected === true; }
@@ -330,7 +461,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         } catch {
             if (!live()) return;
             busy = false;
-            if (rejected) { taskId = null; rememberTask(null); uncertain = false; dialog.close(); await refresh(); draw(snapshot, '本次检测未创建，请重新核对范围后确认。'); }
+            if (rejected) { taskId = null; rememberTask(null); uncertain = false; await refresh(); draw(snapshot, '本次检测未创建，请重新选择后确认。'); }
             else { uncertain = true; draw(snapshot, '任务状态未知，请刷新查看。不会重复提交检测。'); }
         }
     };
@@ -350,36 +481,69 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
     };
     const cancel = async () => {
         if (busy || cancelSent || task?.status !== 'running' || !taskId) return;
-        cancelSent = true; busy = true; stopPolling(); showProgress();
+        cancelSent = true; busy = true; stopPolling(); drawBar();
         try { await request(`/manual/${taskId}/cancel`, {}); } catch { /* Read the durable job; do not repeat cancellation. */ }
         if (!live()) return;
         busy = false; await refresh();
     };
     const manualRecords = () => put('手测记录', (snapshot?.manualJobs || []).map(job => `<details class="native-quality-details"><summary>${escape(when(job.startedAt))} · 手测 · ${escape(taskStates[job.status] || '未知')}</summary>${progressHtml(job).replace(/<footer[\s\S]*?<\/footer>/, '')}</details>`).join('') || '<p>暂无手测记录</p>', 'manual-records');
+    const records = () => {
+        const skipped = snapshot?.discovery?.skipped || [], names = new Map(accounts().map(row => [row.uuid, row.name])), groups = new Map();
+        for (const row of skipped) { const label = names.get(row.uuid) ? `${names.get(row.uuid)} · ${skipReasons[row.reason] || '原因未提供'}` : skipReasons[row.reason] || '原因未提供'; groups.set(label, (groups.get(label) || 0) + 1); }
+        const summary = skipped.length ? `<details class="native-quality-details"><summary>最近自动检测跳过（${skipped.length}）</summary>${[...groups].map(([label, count]) => `<p>${escape(label)}${count > 1 ? `：${count} 个` : ''}</p>`).join('')}</details>` : '';
+        const links = '<p class="native-quality-record-links"><button type="button" class="native-quality-link" data-quality-action="trend">正常保持率 ›</button><button type="button" class="native-quality-link" data-quality-action="manual-records">手测记录 ›</button>'
+            + (task ? '<button type="button" class="native-quality-link" data-quality-action="progress">本次任务 ›</button>' : '') + '</p>';
+        put('检测记录', links + summary + ((snapshot?.identities || []).map(item => `<h3>${escape(nameFor(item.uuids?.[0]))} · 自动</h3>${qualityCardHtml(item, { editable: false })}`).join('') || '<p>暂无自动记录</p>'), 'records');
+    };
+    // Pausing persists on the server and the page has no resume control, so it always asks first.
+    const pauseConfirm = () => put('暂停自动检测', `<p class="native-quality-notice">暂停后不再每 3 小时自动检测，正在进行的自动检测会立即停止。暂停会一直保持，页面上没有恢复入口，需要在服务端重新启用。</p>
+        <footer class="native-quality-dialog-footer"><button type="button" class="btn" data-quality-action="close">取消</button><button type="button" class="btn native-quality-primary" data-quality-action="pause"${snapshot?.enabled === true && !busy && !uncertain ? '' : ' disabled'}>确认暂停</button></footer>`, 'pause');
+    const closePop = () => { if (pop === null) return; const uuid = pop; pop = null; draw(snapshot); container.querySelector(`.codex-usage-card[data-uuid="${CSS.escape(uuid)}"] .native-quality-badge`)?.focus(); };
     const click = event => {
         const button = event.target.closest('[data-quality-action]');
-        if (!button || !container.contains(button) || button.disabled || !live()) return;
+        const valid = button && container.contains(button) && !button.disabled && live();
+        const action = valid ? button.dataset.qualityAction : '';
+        const uuid = valid ? button.closest('.codex-usage-card')?.dataset.uuid : undefined;
+        // Closing redraws the cards, so read the clicked action first.
+        if (pop !== null && !event.target.closest('.native-quality-pop,.native-quality-badge') && action !== 'history') closePop();
+        if (menuOpen && action !== 'menu' && !view.contains(event.target)) setMenu(false);
+        if (!valid) return;
         event.stopPropagation();
-        const action = button.dataset.qualityAction;
+        if (action === 'menu') { setMenu(!menuOpen, true); return; }
+        if (view.contains(button)) setMenu(false);
         if (action === 'close') { dialog.close(); return; }
+        if (action === 'pause-confirm') { pauseConfirm(); return; }
         if (action === 'refresh') { void refresh(); return; }
-        if (['trigger', 'batch', 'single'].includes(action)) { void choose(action === 'single' ? button.closest('.codex-usage-card')?.dataset.uuid : undefined); return; }
-        if (action === 'confirm') { void confirm(); return; }
+        if (action === 'trigger') { void choose(); return; }
+        if (action === 'single') { void choose(uuid); return; }
+        if (action === 'start') { void confirm(); return; }
         if (action === 'cancel') { void cancel(); return; }
-        if (action === 'select-all' || action === 'select-none') { dialog.querySelectorAll('input[name="quality-account"]:not(:disabled)').forEach(input => { input.checked = action === 'select-all'; }); updateEstimate(); return; }
+        if (action === 'cancel-select') { leaveSelection(); draw(snapshot); return; }
+        if (action === 'select-all') { const eligible = eligibleSet(); for (const card of cards()) if (eligible.has(card.dataset.uuid)) selected.add(card.dataset.uuid); draw(snapshot); return; }
+        if (action === 'dismiss') { if (task?.status !== 'running') { task = null; taskId = null; rememberTask(null); draw(snapshot); } return; }
         if (action === 'pause') { void mutate('pause', {}); return; }
-        if (action === 'account') { const card = button.closest('.codex-usage-card'); card?.classList.remove('collapsed'); const details = card?.querySelector('.native-quality-details'); if (details) details.open = true; return; }
+        if (action === 'account') { if (selecting) return; pop = pop === uuid ? null : uuid; draw(snapshot); container.querySelector('.native-quality-pop button')?.focus(); return; }
+        if (action === 'close-pop') { closePop(); return; }
+        if (action === 'history') { const card = button.closest('.codex-usage-card'); pop = null; draw(snapshot); card?.classList.remove('collapsed'); const details = card?.querySelector('.native-quality-details'); if (details) { details.open = true; details.scrollIntoView({ block: 'nearest' }); } return; }
         if (action === 'progress') { showProgress(); return; }
         if (action === 'manual-records') { manualRecords(); return; }
-        if (action === 'records') {
-            const skipped = snapshot?.discovery?.skipped || [], names = new Map(accounts().map(row => [row.uuid, row.name])), groups = new Map();
-            for (const row of skipped) { const label = names.get(row.uuid) ? `${names.get(row.uuid)} · ${skipReasons[row.reason] || '原因未提供'}` : skipReasons[row.reason] || '原因未提供'; groups.set(label, (groups.get(label) || 0) + 1); }
-            const summary = skipped.length ? `<details class="native-quality-details"><summary>最近自动检测跳过（${skipped.length}）</summary>${[...groups].map(([label, count]) => `<p>${escape(label)}${count > 1 ? `：${count} 个` : ''}</p>`).join('')}</details>` : '';
-            put('检测记录', '<p>自动检测与手测单独记录。</p><button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button>' + (taskId ? '<button type="button" class="native-quality-link" data-quality-action="progress">查看本次任务 ›</button>' : '') + summary + ((snapshot?.identities || []).map(item => `<h3>${escape(nameFor(item.uuids?.[0]))} · 自动</h3>${qualityCardHtml(item, { editable: false })}`).join('') || '<p>暂无自动记录</p>'), 'records'); return;
-        }
-        if (action === 'trend') { put('正常保持率', qualityReportHtml(snapshot || {}), 'trend'); return; }
-        if (action === 'settings') put('检测设置', `<p class="native-quality-notice">自动检测每 3 小时一次。暂停后不再发新题。</p><button type="button" class="btn" data-quality-action="refresh">刷新状态</button><button type="button" class="btn" data-quality-action="pause"${snapshot?.enabled === true && !busy && !uncertain ? '' : ' disabled'}>暂停自动检测</button><details class="native-quality-details"><summary>统计说明</summary><p>统计估计，非模型真值。连续两轮自动匹配后建立正常基线，缺测记为未知；手测不改变自动历史。</p></details>`, 'settings');
+        if (action === 'records') { records(); return; }
+        if (action === 'trend') put('正常保持率', qualityReportHtml(snapshot || {}), 'trend');
     };
+    const change = event => {
+        const input = event.target;
+        if (!input.matches('.native-quality-check') || !selecting) return;
+        const card = input.closest('.codex-usage-card');
+        if (input.checked) selected.add(card.dataset.uuid); else selected.delete(card.dataset.uuid);
+        card.classList.toggle('quality-selected', input.checked);
+        drawBar();
+    };
+    const keydown = event => {
+        if (event.key !== 'Escape') return;
+        if (menuOpen && section.contains(event.target)) { event.preventDefault(); setMenu(false, true); }
+        else if (pop !== null && event.target.closest('.native-quality-pop')) { event.preventDefault(); closePop(); }
+    };
+    const outside = event => { if (menuOpen && !container.contains(event.target)) setMenu(false); };
     const submit = event => {
         const form = event.target;
         if (!form.matches('.native-quality-annotation') || !container.contains(form) || !live()) return;
@@ -387,8 +551,12 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (busy || uncertain) return;
         void mutate('annotation', { uuid: form.dataset.qualityUuid, generation: form.dataset.qualitySubject, segment: form.dataset.qualitySegment, label: form.elements.label.value, cohort: form.elements.cohort.value, priorFluctuation: form.elements.priorFluctuation.checked });
     };
-    controller = { section, refresh, dispose: () => { ++sequence; stopPolling(); dialog.close(); container.removeEventListener('click', click); container.removeEventListener('submit', submit); dialog.removeEventListener('change', updateEstimate); } };
+    controller = { section, refresh, attached: () => container.contains(section) && container.contains(strip), dispose: () => {
+        ++sequence; stopPolling(); dialog.close(); section.remove(); strip.remove(); document.removeEventListener('click', outside);
+        container.removeEventListener('click', click); container.removeEventListener('submit', submit); container.removeEventListener('change', change); container.removeEventListener('keydown', keydown);
+    } };
     controllers.set(container, controller);
-    container.addEventListener('click', click); container.addEventListener('submit', submit); dialog.addEventListener('change', updateEstimate);
+    container.addEventListener('click', click); container.addEventListener('submit', submit); container.addEventListener('change', change); container.addEventListener('keydown', keydown);
+    document.addEventListener('click', outside);
     return refresh();
 }

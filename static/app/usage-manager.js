@@ -1103,7 +1103,6 @@ function createProviderGroup(providerType, providerData) {
                 <span class="success-count ${successCount === successTotal ? 'all-success' : ''}">${t('usage.group.success', { count: successCount, total: successTotal })}</span>
             </div>
             <div class="usage-group-actions">
-                ${providerType === 'openai-codex-oauth' ? '<button type="button" class="btn btn-sm btn-quality-batch" data-quality-action="batch" disabled>批量检测</button>' : ''}
                 <span class="provider-last-update" title="${escapeHtml(refreshTimeText)}">${escapeHtml(refreshTimeText)}</span>
                 <button class="btn-refresh-provider" type="button"></button>
                 <button class="btn-toggle-cards" type="button" aria-label="${t('usage.group.expandAll')}" title="${t('usage.group.expandAll')}"><i class="fas fa-expand-alt" aria-hidden="true"></i></button>
@@ -1222,17 +1221,17 @@ function createInstanceUsageCard(instance, providerType) {
     `;
 
     if (providerType === 'openai-codex-oauth') {
-        const base = getBaseStatusState(instance);
-        const dateLabel = formatCodexSubscriptionUntilLabel(instance.subscription_active_until);
+        // Original card visuals; the account name gets its own row so long emails stay readable.
         const used = hasVisibleUsage && Number.isFinite(summary.usedPercent) ? Math.min(100, Math.max(0, summary.usedPercent)) : null;
         card.querySelector('.usage-card-collapsed-summary').innerHTML = `
             <div class="collapsed-summary-row collapsed-summary-name-row">
-                <button type="button" class="collapsed-name codex-manage-account" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</button>
-                ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}">${escapeHtml(summary.plan)}</span>` : ''}
+                <i class="fas fa-chevron-right usage-toggle-icon" aria-hidden="true"></i>
+                <button type="button" class="collapsed-name codex-manage-account" title="${escapeHtml(displayName)} ${t('usage.clickToManage')}">${escapeHtml(displayName)}</button>
+                ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}${instance.subscriptionExpired ? ' is-expired' : ''}">${escapeHtml(summary.plan)}</span>` : ''}
             </div>
-            <div class="codex-compact-metadata"><span class="codex-compact-status ${base.isHealthy ? 'quality-good' : 'quality-bad'}" title="${escapeHtml(base.title || base.label)}">${base.isHealthy ? '⊙ 正常' : '⊗ 不可用'}</span>${dateLabel ? `<span class="collapsed-subscription-until" title="${escapeHtml(instance.subscription_active_until)}">${escapeHtml(dateLabel)} 到期</span>` : ''}</div>
-            <div class="collapsed-summary-row collapsed-summary-usage-row"><div class="collapsed-progress-bar ${summary.status}">${used === null ? '' : `<div class="progress-fill" style="width:${used}%"></div>`}</div><span class="collapsed-percent">${used === null ? '未知' : used.toFixed(used % 1 ? 1 : 0) + '%'}</span></div>
-            <div class="codex-compact-footer"><small>${resetTime === '—' ? '重置时间未知' : escapeHtml(resetTime) + ' 重置'}</small><button type="button" class="native-quality-link" data-quality-action="single" disabled>检测 ›</button></div>`;
+            <div class="collapsed-summary-row codex-compact-metadata">${renderCollapsedStatusIcons(instance, providerType)}${renderCodexSubscriptionUntil(instance)}</div>
+            <div class="collapsed-summary-row collapsed-summary-usage-row"><div class="collapsed-progress-bar ${summary.status}">${used === null ? '' : `<div class="progress-fill" style="width:${used}%"></div>`}</div><span class="collapsed-percent">${used === null ? '未知' : used.toFixed(1) + '%'}</span></div>
+            ${codexTiming}`;
         card.querySelector('.codex-manage-account').onclick = event => {
             event.stopPropagation(); window.jumpToProviderNode(providerType, instance.uuid, event);
         };
@@ -1247,7 +1246,7 @@ function createInstanceUsageCard(instance, providerType) {
         });
     }
     cardSummary.onclick = event => {
-        if (event.target.closest('[data-quality-action],button')) return;
+        if (event.target.closest('[data-quality-action],button,input,label,.native-quality-pop')) return;
         card.classList.toggle('collapsed');
     };
     
@@ -1260,13 +1259,6 @@ function createInstanceUsageCard(instance, providerType) {
         refreshSingleInstanceUsage(providerType, instance.uuid, displayName); 
     };
     const contentArea = card.querySelector('.usage-instance-content');
-    if (depletionLabel) {
-        const forecast = document.createElement('p');
-        forecast.className = 'codex-collapsed-timing';
-        forecast.textContent = depletionLabel;
-        forecast.title = t('usage.codex.forecastHelp');
-        contentArea.appendChild(forecast);
-    }
     const refreshWarning = renderUsageRefreshWarning(instance);
     if (refreshWarning) {
         contentArea.appendChild(refreshWarning);

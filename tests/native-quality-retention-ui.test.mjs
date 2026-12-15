@@ -6,7 +6,7 @@ import path from 'node:path';
 import { QUALITY_WINDOW_MS as W, QUALITY_MODEL, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
-import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualityManualPreviewHtml } from '../static/app/native-quality-monitor.js';
+import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualitySelectionBarHtml, qualityTaskBarHtml, qualityTriggerHtml } from '../static/app/native-quality-monitor.js';
 const start = Date.UTC(2026, 10, 1), at = i => start + i * W + 500;
 const p = (i, kind = 'matched', prediction = kind === 'matched' ? QUALITY_MODEL : 'other', extra = {}) => ({ window: start + i * W, at: at(i), kind, prediction, ...extra });
 const series = text => [...text].map((c, i) => p(i, c === 's' ? 'matched' : c === 'a' ? 'mismatch' : c === 'l' ? 'low_confidence' : 'missing'));
@@ -238,32 +238,50 @@ test('compact automatic state preserves missing/error evidence and keeps manual 
     assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0, 'error') } }).label, '失败');
     assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0) } }).label, '匹配');
     assert.equal(compactQualityState({ history: { state: 'recovered', lastObservation: p(0) } }).label, '恢复');
+    assert.deepEqual(compactQualityState({ history: { state: 'pending', lastObservation: p(0) } }), { label: '匹配·建基线中', tone: 'build' });
+    assert.equal(compactQualityState({ history: { state: 'pending', baselineAt: start, lastObservation: p(0) } }).label, '匹配');
+    assert.equal(compactQualityState({ history: { state: 'pending', lastObservation: p(0, 'mismatch') } }).label, '偏离');
+    assert.equal(compactQualityState({ history: { state: 'anomalous', lastObservation: p(0, 'mismatch') } }).label, '异常');
+    assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0, 'low_confidence') } }).label, '待复核');
     const html = qualityPanelHtml({ enabled: true, running: false, latestAuto: { slot: start, counts: { matched: 2, mismatch: 1, missing: 1 } }, identities: [], manualJobs: [{ accounts: [{ result: { kind: 'matched' } }] }] });
     assert.match(html, /匹配 2/); assert.match(html, /偏离 1/); assert.match(html, /跳过 1/); assert.match(html, /失败 0/);
     assert.match(html, /每 3 小时/); assert.match(html, /data-quality-action="records"/); assert.match(html, /data-quality-action="trend"/);
     assert.doesNotMatch(html, /data-quality-action="parallel"/);
+    assert.equal((html.match(/data-quality-action="trigger"/g) || []).length, 1); assert.match(html, />选择账号检测</);
+    assert.match(html, /data-quality-action="pause-confirm">暂停自动检测…/); assert.doesNotMatch(html, /data-quality-action="pause"/);
+    assert.match(html, /等待连续两轮匹配建立基线/);
+    assert.match(qualityPanelHtml({ enabled: true, identities: [{ history: { baselineAt: start } }], retention: [] }), /1 个号已建基线，样本未满 24 小时/);
+    assert.match(qualityPanelHtml({ enabled: false }), /自动已暂停/);
 });
 
-test('manual preview lists eligible count, disabled skip reasons, explicit confirmation and request ceiling', () => {
-    const preview = { eligible: [{ uuid: 'a' }], skipped: [{ uuid: 'b', reason: 'AUTH_REQUIRED' }] };
-    const html = qualityManualPreviewHtml(preview, [{ uuid: 'a', name: '<script>' }, { uuid: 'b', name: 'B' }], 'a');
-    assert.match(html, /可选 1 个/); assert.match(html, /每号最多 3 次请求/); assert.match(html, /不影响自动保持率/);
-    const updated = qualityManualPreviewHtml({ ...preview, requestsPerAccount: 12, maxRequests: 12 }, []);
-    assert.match(updated, /每号最多 12 次请求/);
-    assert.match(updated, /失败题最多重试 3 次/);
-    assert.match(html, /value="a" checked/); assert.match(html, /value="b" disabled/); assert.match(html, /登录失效/);
-    assert.match(html, /&lt;script&gt;/); assert.doesNotMatch(html, /<script>/);
-    assert.match(html, /data-quality-action="select-all"/); assert.match(html, /data-quality-action="confirm" disabled/);
+test('header trigger counts only what needs attention and shows live manual progress', () => {
+    const quiet = qualityTriggerHtml({ latestAuto: { counts: { matched: 8, missing: 2 } } });
+    assert.match(quiet, /data-quality-action="menu"/); assert.match(quiet, /aria-expanded="false"/); assert.doesNotMatch(quiet, /native-quality-count/);
+    const attention = qualityTriggerHtml({ latestAuto: { counts: { matched: 5, mismatch: 2, error: 1 } } }, null, true);
+    assert.match(attention, /native-quality-count">3</); assert.match(attention, /上次偏离 2、失败 1/); assert.match(attention, /aria-expanded="true"/);
+    const running = qualityTriggerHtml({ latestAuto: { counts: { mismatch: 2 } } }, { status: 'running', accounts: [{ result: {} }, {}] });
+    assert.match(running, /is-run">1\/2</); assert.doesNotMatch(running, /native-quality-count">2</);
+    assert.match(qualityTriggerHtml({ available: false }), /is-bad">!</);
 });
 
-test('offscreen skips are grouped while offscreen eligible accounts retain distinct masked labels', () => {
-    const html = qualityManualPreviewHtml({ eligible: [{ uuid: 'hidden-123456' }, { uuid: 'hidden-789012' }], skipped: [
-        ...Array.from({ length: 25 }, (_, index) => ({ uuid: 'archived-' + index, reason: 'DISABLED' })), { uuid: 'no-auth', reason: 'AUTH_REQUIRED' }
-    ] }, []);
-    assert.equal((html.match(/type="checkbox"/g) || []).length, 2);
-    assert.match(html, /未显示账号 01 · …123456/); assert.match(html, /未显示账号 02 · …789012/);
-    assert.match(html, /另有 26 个未显示账号已跳过/); assert.match(html, /账号已停用：25 个/); assert.match(html, /登录失效：1 个/);
-    assert.doesNotMatch(html, /archived-0|其他账号/);
+test('selection bar states the request ceiling, offscreen accounts and an explicit start', () => {
+    const preview = { eligible: [{ uuid: 'a' }, { uuid: 'b' }, { uuid: 'c' }], skipped: [{ uuid: 'd', reason: 'AUTH_REQUIRED' }] };
+    const html = qualitySelectionBarHtml(preview, 2, 2);
+    assert.match(html, /已选 2 个 · 最多 6 次请求/); assert.match(html, /每号最多 3 次请求/); assert.match(html, /不影响自动保持率/);
+    assert.match(html, /全选可测（2）/); assert.match(html, /另有 1 个可测账号不在本页/);
+    assert.match(html, /data-quality-action="start">/); assert.match(html, /data-quality-action="cancel-select"/);
+    assert.match(qualitySelectionBarHtml(preview, 0, 2), /data-quality-action="start" disabled/);
+    assert.match(qualitySelectionBarHtml(preview, 1, 2, true), /data-quality-action="start" disabled/);
+    const retry = qualitySelectionBarHtml({ ...preview, requestsPerAccount: 12 }, 1, 3);
+    assert.match(retry, /最多 12 次请求/); assert.match(retry, /失败题最多重试 3 次/); assert.doesNotMatch(retry, /不在本页/);
+});
+
+test('task bar shows progress while running and a tally once finished', () => {
+    const running = qualityTaskBarHtml({ status: 'running', maxRequests: 6, accounts: [{ uuid: 'a', result: { kind: 'matched' } }, { uuid: 'b' }] });
+    assert.match(running, /1 \/ 2 个完成/); assert.match(running, /aria-valuenow="1"/); assert.match(running, /data-quality-action="cancel">取消剩余/);
+    assert.match(qualityTaskBarHtml({ status: 'running', maxRequests: 6, accounts: [{ uuid: 'a' }] }, false, true), /正在确认取消/);
+    const done = qualityTaskBarHtml({ status: 'finished', maxRequests: 9, accounts: [{ uuid: 'a', result: { kind: 'matched' } }, { uuid: 'b', result: { kind: 'matched' } }, { uuid: 'c', result: { kind: 'error' } }] });
+    assert.match(done, /本次手测已结束/); assert.match(done, /Sol 归因 2 · 执行错误 1/); assert.match(done, /不计入自动保持率/); assert.match(done, /data-quality-action="dismiss"/);
 });
 
 test('automatic detail translates only known stage and reason and never invents legacy failure causes', () => {
@@ -404,7 +422,7 @@ test('v3 finite original/effective/removed counts and exact rejection reasons re
     }
     // New metadata reuses the existing wrapping, minmax grid at every width.
     const css = fs.readFileSync(new URL('../static/components/section-usage.css', import.meta.url), 'utf8');
-    assert.match(css, /\.native-quality-choice, \.native-quality-job-row\s*\{[^}]*overflow-wrap: anywhere/);
+    assert.match(css, /\.native-quality-job-row\s*\{[^}]*overflow-wrap: anywhere/);
     assert.match(css, /\.native-quality-step\s*\{[^}]*grid-template-columns: 3\.15rem minmax\(0,1fr\)/);
     const source = fs.readFileSync(new URL('../static/app/native-quality-monitor.js', import.meta.url), 'utf8');
     assert.match(source, /const summary = diagnostics\.length \? \[resultReasons\[result\?\.reason\], resultCount\(result\)\]/);
