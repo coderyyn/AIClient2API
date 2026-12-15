@@ -85,7 +85,7 @@ func runQualityPipe(in io.Reader, out io.Writer) int {
 // Stream bounded bytes to the parent as they arrive so a later read failure,
 // timeout or worker kill cannot erase a complete denial already received.
 func forwardQualityPipeResponse(ctx context.Context, body io.Reader, out io.Writer) int {
-	const maxResponse = 2 * 1024 * 1024
+	const maxResponse = 16 * 1024 * 1024
 	total := 0
 	buffer := make([]byte, 32*1024)
 	for {

@@ -56,7 +56,7 @@ test('private worker checks startup, abort, output bounds and process terminatio
     await assert.rejects(run({timeoutMs:200}), {code:'TRANSPORT_REJECTED'});
     install(post + 'process.stdout.write(' + JSON.stringify('data: '+JSON.stringify({type:'response.failed',response:{error:{status:{toString:null,valueOf:null},code:'server_error'}}})+'\n\n') + ',()=>process.exit(6));' + end);
     await assert.rejects(run(), {code:'INCOMPLETE_WIRE'});
-    install(post + "process.stdout.write('x'.repeat(2097153));process.stdin.destroy()" + end);
+    install(post + "process.stdout.write('x'.repeat(16777217));process.stdin.destroy()" + end);
     await assert.rejects(run(), /RESPONSE_TOO_LARGE/);
     install(post + "process.stdout.write('partial', () => process.exit(6));" + end);
     await assert.rejects(run(), /INCOMPLETE_WIRE/);

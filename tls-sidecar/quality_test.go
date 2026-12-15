@@ -393,7 +393,7 @@ func TestQualityPipePreservesBoundedBytesOnReadFailure(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
-	if exit := forwardQualityPipeResponse(context.Background(), strings.NewReader(strings.Repeat("x", 2097153)), &out); exit != 4 || out.Len() != 2097152 {
+	if exit := forwardQualityPipeResponse(context.Background(), strings.NewReader(strings.Repeat("x", 16777217)), &out); exit != 4 || out.Len() != 16777216 {
 		t.Fatalf("bad bound: exit=%d len=%d", exit, out.Len())
 	}
 	ctx, cancel := context.WithCancel(context.Background())

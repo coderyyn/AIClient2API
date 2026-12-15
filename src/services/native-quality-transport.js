@@ -12,7 +12,7 @@ import { getTLSSidecar } from '../utils/tls-sidecar.js';
 import { getCachedCodexUsageInstance, readFreshUsageCacheSync } from '../utils/codex-plan.js';
 import { getCodexTokenQuotaStatus } from '../providers/provider-pool-manager.js';
 import { isTLSSidecarEnabledForProvider } from '../utils/proxy-utils.js';
-import { qualityHash, qualityGeneration, qualitySegment, inspectQualityNumbers, safeQualityDiagnostic, qualityError, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_TRANSPORT_LIMITS } from './native-quality-policy.js';
+import { qualityHash, qualityGeneration, qualitySegment, inspectQualityNumbers, safeQualityDiagnostic, qualityError, QUALITY_BANK_HASH, QUALITY_MODEL, QUALITY_POLICY, QUALITY_TRANSPORT_LIMITS, QUALITY_RESPONSE_BYTE_LIMIT } from './native-quality-policy.js';
 
 const TYPE = 'openai-codex-oauth';
 const TARGET = 'https://chatgpt.com/backend-api/codex/responses';
@@ -366,10 +366,10 @@ export function qualityHttpOnce(url, { headers, body, signal, onDispatch, timeou
                 response.destroy(); reject(qualityError(transient ? 'TRANSPORT_ERROR' : 'TRANSPORT_REJECTED')); return;
             }
             response.on('data', chunk => {
-                const remaining = 2 * 1024 * 1024 - bytes;
+                const remaining = QUALITY_RESPONSE_BYTE_LIMIT - bytes;
                 if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
                 bytes += chunk.length;
-                if (bytes > 2 * 1024 * 1024) { failure ||= 'RESPONSE_TOO_LARGE'; request.destroy(qualityError(failure)); }
+                if (bytes > QUALITY_RESPONSE_BYTE_LIMIT) { failure ||= 'RESPONSE_TOO_LARGE'; request.destroy(qualityError(failure)); }
             });
             response.on('end', () => {
                 if (!response.complete) fail('INCOMPLETE_WIRE');
@@ -427,7 +427,7 @@ export class NativeQualityTransport {
                 : await this.send(`${this.sidecar.getBaseUrl()}/internal/native-quality`, { ...prepared, signal, onDispatch });
             const parsed = parseQualityWire(wire);
             const inspected = inspectQualityNumbers(parsed.text, challenge.expectedCount);
-            const diagnostic = safeQualityDiagnostic({ ...inspected, transportMs: Math.round(performance.now() - started) });
+            const diagnostic = safeQualityDiagnostic({ ...inspected, responseBytes: Buffer.byteLength(wire), transportMs: Math.round(performance.now() - started) });
             if (!inspected.numbers) throw Object.assign(qualityError('INVALID_OUTPUT'), { diagnostic });
             return { ...parsed, text: inspected.normalizedText, diagnostic, challengeId: challenge.id, policy: QUALITY_POLICY, bankHash: QUALITY_BANK_HASH };
         } catch (error) {

@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { qualityWireDenied } from './native-quality-wire.js';
-import { qualityError, QUALITY_TRANSPORT_LIMITS, QUALITY_ACCOUNT_FAILURES } from './native-quality-policy.js';
+import { qualityError, QUALITY_TRANSPORT_LIMITS, QUALITY_ACCOUNT_FAILURES, QUALITY_RESPONSE_BYTE_LIMIT } from './native-quality-policy.js';
 
 export const qualityExecutable = fileURLToPath(new URL(
     process.platform === 'win32' ? '../../tls-sidecar/tls-sidecar.exe' : '../../tls-sidecar/tls-sidecar', import.meta.url));
 const READY = Buffer.from('native-quality-once-v1\n');
-const LIMIT = 2 * 1024 * 1024;
+const LIMIT = QUALITY_RESPONSE_BYTE_LIMIT;
 
 // The business TLS switch does not control this private, per-challenge pipe.
 // The child receives no process credentials, arbitrary command or proxy env.

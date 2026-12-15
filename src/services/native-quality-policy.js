@@ -20,8 +20,10 @@ export const QUALITY_ACCOUNT_FAILURES = Object.freeze([
     'PROXY_GEO_UNVERIFIED', 'VERIFIED_PROXY_REQUIRED', 'CAPACITY_DRIFT', 'UNHEALTHY',
     'SOL_DISABLED', 'DISABLED', 'COOLDOWN', 'PROVIDER_RPM_LIMIT_EXCEEDED'
 ]);
+// Wire cap per challenge (sidecar quality_pipe.go keeps the same value).
+export const QUALITY_RESPONSE_BYTE_LIMIT = 16 * 1024 * 1024;
 export const QUALITY_TRANSPORT_LIMITS = Object.freeze({ outputTokenTarget: 8192, hardOutputTokenLimit: null,
-    clientTimeoutMs: 180000, responseByteLimit: 2097152, retries: QUALITY_RETRIES });
+    clientTimeoutMs: 180000, responseByteLimit: QUALITY_RESPONSE_BYTE_LIMIT, retries: QUALITY_RETRIES });
 export const QUALITY_BANK_HASH = '1c2cb74d372f9f0f30d0dabbb7b7a838660d2f769a88d0c8489e4c662e088c21';
 export const qualityHash = value => createHash('sha256').update(String(value)).digest('hex');
 // Private monitoring identity, independent of scheduling, provider UUIDs and
@@ -174,6 +176,7 @@ export function safeQualityDiagnostic(value) {
     if (!value || typeof value !== 'object') return {};
     const safe = {};
     for (const key of ['expectedCount', 'observedCount', 'effectiveCount', 'removedCount']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 2097152) safe[key] = value[key];
+    if (Number.isSafeInteger(value.responseBytes) && value.responseBytes >= 0 && value.responseBytes <= QUALITY_RESPONSE_BYTE_LIMIT) safe.responseBytes = value.responseBytes;
     for (const key of ['elapsedMs', 'transportMs']) if (Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 86400000) safe[key] = value[key];
     if (QUALITY_NUMBER_FORMATS.includes(value.format)) safe.format = value.format;
     if (QUALITY_DIAGNOSTIC_DETAILS.includes(value.detail)) safe.detail = value.detail;

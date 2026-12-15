@@ -430,7 +430,7 @@ test('one HTTP attempt classifies transient failures without replaying a rejecti
     const server=http.createServer((req,res)=>{
         calls++;req.resume();
         res.writeHead(status,{'X-Aiclient-Quality-Transport':'once-v1'});
-        res.end(status===200 ? Buffer.alloc(2097153) : 'synthetic');
+        res.end(status===200 ? Buffer.alloc(16777217) : 'synthetic');
     });
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     try {
