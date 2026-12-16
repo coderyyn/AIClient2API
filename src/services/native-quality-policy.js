@@ -5,7 +5,8 @@ import { analyzeModelTraceOutputs, modelTraceChallenges } from '../plugins/reque
 
 export const QUALITY_MODEL = 'gpt-6-sol';
 export const QUALITY_WINDOW_MS = 3 * 60 * 60 * 1000;
-export const QUALITY_POLICY = 'native-sol-v3-count10-filter1-exact-guards-complete';
+export const QUALITY_POLICY = 'native-sol-v4-top1-gt60-single';
+const MIN_CONFIDENCE = 0.60;
 // The monitor retries one failed question at a time. Each transport still sends once.
 export const QUALITY_RETRIES = 3;
 export const QUALITY_MAX_REQUESTS = 3 * (1 + QUALITY_RETRIES);
@@ -196,16 +197,24 @@ export function scoreQualitySamples(samples, bank) {
         || !inspected[i].numbers)) return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
     if (hasRepeatedQualityOutput(inspected.map(sample => sample.normalizedText))) return { kind: 'invalid', reason: 'DUPLICATE_OUTPUTS' };
     const result = analyzeModelTraceOutputs(inspected.map((sample, i) => ({ text: sample.normalizedText, expectedCount: challenges[i].expectedCount })), bank);
-    const probability = result.closedSetProbability;
-    const margin = probability - (result.results?.[1]?.probability || 0);
-    if (!result.valid || result.usedOutputs !== 3 || !Number.isFinite(probability) || probability < 0.95 || margin < 0.90) {
-        return { kind: 'low_confidence', reason: 'INSUFFICIENT_CONFIDENCE', probability: probability || 0, margin: margin || 0 };
+    if (!result.valid || result.usedOutputs !== 3) return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
+    return classifyQualityRanking(result.results);
+}
+
+export function classifyQualityRanking(results) {
+    const top3 = results?.slice(0, 3).map(({ model, probability }) => ({ model, probability }));
+    if (!top3?.length || top3.some(({ model, probability }, i) => !model || !Number.isFinite(probability)
+        || probability < 0 || probability > 1 || (i && probability > top3[i - 1].probability))) {
+        return { kind: 'invalid', reason: 'INVALID_SAMPLE' };
     }
-    return { kind: result.prediction === QUALITY_MODEL ? 'matched' : 'mismatch', prediction: result.prediction, probability, margin };
+    const { model: prediction, probability } = top3[0];
+    const evidence = { prediction, probability, margin: probability - (top3[1]?.probability ?? 0), top3 };
+    if (probability <= MIN_CONFIDENCE) return { kind: 'low_confidence', reason: 'INSUFFICIENT_CONFIDENCE', ...evidence };
+    return { kind: prediction === QUALITY_MODEL ? 'matched' : 'mismatch', ...evidence };
 }
 
 // One observation per UTC slot. Conflicting duplicates and delayed terminals
-// cannot manufacture a valid adjacent pair. No future sample is used as of now.
+// cannot manufacture a valid conclusion. No future sample is used as of now.
 export function qualityObservations(records = [], now = Infinity) {
     const slots = new Map();
     for (const record of records) {
@@ -216,8 +225,10 @@ export function qualityObservations(records = [], now = Infinity) {
         if (['matched', 'mismatch'].includes(current.kind) && (!current.prediction
             || current.kind === 'matched' && current.prediction !== QUALITY_MODEL
             || current.kind === 'mismatch' && current.prediction === QUALITY_MODEL
-            || current.probability != null && (!Number.isFinite(current.probability) || current.probability < .95)
-            || current.margin != null && (!Number.isFinite(current.margin) || current.margin < .90))) current.kind = 'invalid';
+            || (current.policy === QUALITY_POLICY
+                ? !Number.isFinite(current.probability) || current.probability <= MIN_CONFIDENCE || current.probability > 1
+                : current.probability != null && (!Number.isFinite(current.probability) || current.probability < .95)
+                    || current.margin != null && (!Number.isFinite(current.margin) || current.margin < .90)))) current.kind = 'invalid';
         const previous = slots.get(current.window);
         if (previous && JSON.stringify(previous) !== JSON.stringify(current)) {
             slots.set(current.window, { window: current.window, at: Math.max(previous.at, current.at), kind: 'invalid' });
@@ -236,7 +247,9 @@ export function qualityHistory(records, annotation = {}, now = Infinity) {
     for (const record of observations) {
         const adjacent = previous && record.window === previous.window + QUALITY_WINDOW_MS && record.at > previous.at;
         const comparable = ['matched', 'mismatch'].includes(record.kind);
-        const same = adjacent && comparable && record.kind === previous.kind && record.prediction === previous.prediction;
+        // Historical segments retain their two-window confirmation and recovery rules.
+        const single = record.policy === QUALITY_POLICY;
+        const same = adjacent && record.policy === previous.policy && comparable && record.kind === previous.kind && record.prediction === previous.prediction;
         if (previous && !adjacent || !comparable) {
             lastGap = { from: previous?.at ?? record.window, to: record.at, kind: comparable ? 'missing' : record.kind };
             if (baselineAt !== null) interrupted = true;
@@ -246,18 +259,18 @@ export function qualityHistory(records, annotation = {}, now = Infinity) {
         if (comparable) lastAttribution = { at: record.at, prediction: record.prediction, kind: record.kind };
         if (record.kind === 'mismatch') {
             firstAnomalyAt ??= record.at;
-            if (streak === 2) {
+            if (single ? !openEpisode : streak === 2) {
                 const recurrence = recoveryCount > 0 && !openEpisode;
                 if (recurrence) recurrences += 1;
                 openEpisode = { candidateAt: runStart.at, confirmedAt: record.at, prediction: record.prediction, recoveredAt: null, recurrence };
                 episodes.push(openEpisode);
                 confirmedAt ??= record.at;
-                firstPairedAnomalyAt ??= runStart.at;
+                if (!single) firstPairedAnomalyAt ??= runStart.at;
                 if (runStart.at === firstAnomalyAt) firstCandidateConfirmedAt = record.at;
             }
-            state = streak >= 2 ? 'anomalous' : 'pending';
+            state = single || streak >= 2 ? 'anomalous' : 'pending';
         } else if (record.kind === 'matched') {
-            if (streak >= 2) {
+            if (single || streak >= 2) {
                 if (baselineAt === null && annotation.cohort !== 'excluded') {
                     baselineAt = record.at;
                     baselineStartAt = runStart.at;
@@ -280,7 +293,7 @@ export function qualityHistory(records, annotation = {}, now = Infinity) {
         interrupted ||= baselineAt !== null;
         state = 'unknown';
     }
-    const continuousNormalFrom = !stale && previous?.kind === 'matched' && streak >= 2 ? runStart.at : null;
+    const continuousNormalFrom = !stale && previous?.kind === 'matched' && (previous.policy === QUALITY_POLICY || streak >= 2) ? runStart.at : null;
     const firstAfterBaseline = baselineAt === null ? null
         : observations.find(row => row.at > baselineAt && row.kind === 'mismatch')?.at ?? null;
     return { state, baselineAt, baselineStartAt, firstAfterBaseline, firstAnomalyAt, firstCandidateConfirmedAt, firstPairedAnomalyAt, confirmedAt,
@@ -301,7 +314,7 @@ export function qualityRetention(identities, now) {
             const cutoff = history.baselineAt + hours * 3600000;
             const records = qualityObservations(identity.records, cutoff);
             const asOf = qualityHistory(records, annotation, cutoff);
-            // The pair itself must be known by the horizon. Recovery never erases it.
+            // Confirmation must be known by the horizon. Recovery never erases it.
             if (asOf.episodes.some(e => e.candidateAt >= history.baselineAt && e.confirmedAt <= cutoff)) {
                 row.anomalous += 1;
                 continue;

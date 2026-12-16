@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QUALITY_WINDOW_MS as W, QUALITY_MODEL, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
+import { QUALITY_WINDOW_MS as W, QUALITY_POLICY, QUALITY_MODEL, classifyQualityRanking, qualitySegment, qualityHistory, qualityRetention } from '../src/services/native-quality-policy.js';
 import { NativeQualityStore } from '../src/services/native-quality-store.js';
 import { createCodexEgressPolicy } from '../src/providers/openai/codex-egress-policy.js';
 import { qualityCardHtml, qualityPanelHtml, selectQualityIdentity, compactQualityState, qualitySelectionBarHtml, qualityTaskBarHtml, qualityTriggerHtml, latestManualRow, qualityBadgeState, qualityViewSignature } from '../static/app/native-quality-monitor.js';
@@ -16,6 +16,61 @@ const temporary = fs.mkdtempSync(path.join(process.env.NATIVE_QUALITY_TEST_TEMP 
 const stores = [];
 const store = () => { const db = new NativeQualityStore(fs.mkdtempSync(path.join(temporary, 'store-'))); stores.push(db); return db; };
 test.after(() => { for (const db of stores) if (db.db.open) db.close(); });
+
+test('legacy single mismatches remain unconfirmed in history and manual summaries', () => {
+    const result = p(0, 'mismatch', 'other', { policy: 'native-sol-v3-count10-filter1-exact-guards-complete', probability: .99, margin: .98 });
+    const row = identity([result]);
+    assert.equal(row.history.state, 'pending');
+    const html = qualityCardHtml(row);
+    assert.match(html, /待复核/);
+    assert.ok(html.split('偏离').length >= 3);
+    assert.doesNotMatch(html, /降智/);
+    assert.match(qualityTaskBarHtml({ status: 'finished', accounts: [{ result }] }), /偏离 1/);
+});
+
+test('v4 strict confidence threshold and top three survive SQLite and render on the card', () => {
+    const db = store();
+    db.register({ id: 'rank', uuid: 'u', generation: 'g', segment: 's', accountHash: 'a' }, at(0));
+    for (const [i, model, probability, kind] of [[0, QUALITY_MODEL, .6, 'low_confidence'], [1, 'other', .59, 'low_confidence'],
+        [2, QUALITY_MODEL, .600001, 'matched'], [3, 'other', .61, 'mismatch']]) {
+        const ranking = [{ model, probability }, { model: 'second', probability: .25 }, { model: 'third', probability: .1 },
+            { model: 'fourth', probability: .65 - probability }];
+        const result = classifyQualityRanking(ranking);
+        assert.equal(result.kind, kind);
+        result.top3[1].raw = 'never-store';
+        db.observation('rank', start + i * W, at(i), result);
+        const row = db.summary(at(i)).identities[0];
+        assert.equal(row.history.lastObservation.kind, kind);
+        assert.deepEqual(row.lastValidConclusion.top3, ranking.slice(0, 3));
+        const html = qualityCardHtml(row);
+        assert.match(html, /second 25.00%.*third 10.00%/);
+        assert.doesNotMatch(html, /never-store|fourth/);
+        if (i === 2) assert.match(html, /&gt;60% \/ 35.0%/);
+        if (i === 3) assert.match(html, /降智/);
+        assert.equal(compactQualityState(row).label, ['待复核', '待复核', '匹配', '降智'][i]);
+    }
+    for (const invalid of [[], [{model: 'other', probability: NaN}], [{model: '', probability: 1}]]) {
+        assert.equal(classifyQualityRanking(invalid).kind, 'invalid');
+    }
+    assert.equal(db.safeResult({kind:'matched', prediction:QUALITY_MODEL, probability:.8, top3:[
+        {model:QUALITY_MODEL, probability:.8}, {model:'<bad>', probability:.2}]}).top3, undefined);
+});
+
+test('v4 decides a single round, keeps one open episode across gaps and recovers immediately', () => {
+    const v4 = (i, kind, prediction, probability = .600001) => p(i, kind, prediction, { policy: QUALITY_POLICY, probability, margin: .21 });
+    const rows = [v4(0, 'matched', QUALITY_MODEL), v4(1, 'mismatch', 'other'), v4(2, 'low_confidence', 'other', .6),
+        v4(3, 'mismatch', 'gpt-6-luna'), v4(4, 'matched', QUALITY_MODEL), v4(5, 'mismatch', 'other')];
+    assert.equal(qualityHistory(rows.slice(0, 1)).baselineAt, at(0));
+    assert.equal(qualityHistory(rows.slice(0, 2)).confirmedAt, at(1));
+    assert.equal(qualityHistory(rows.slice(0, 3)).state, 'unknown');
+    assert.equal(qualityHistory(rows.slice(0, 4)).episodes.length, 1);
+    assert.equal(qualityHistory(rows.slice(0, 5)).state, 'recovered');
+    assert.equal(qualityHistory(rows).recurrences, 1);
+    assert.equal(rate(rows).anomalous, 1);
+    assert.equal(qualityHistory([rows[1]]).state, 'anomalous');
+    assert.equal(qualityHistory([rows[0], rows[0], rows[1], v4(1, 'matched', QUALITY_MODEL)]).confirmedAt, null);
+    assert.equal(qualityHistory([{ ...rows[1], at: at(2) }]).confirmedAt, null);
+});
 
 test('segment ignores unrelated revision, usage and availability, tracks actual request conditions', () => {
     const config = { uuid: 'local', identity: 'fixed', identityVersion: '0.175.0', session: 'off', retryPolicy: 'strict', isHealthy: true };
@@ -161,19 +216,19 @@ test('cannot import claims in history or annotations as observed confirmation', 
 test('business exposure includes earliest event, never starts at the later normal baseline', () => {
     const db = store(), item = { id: 'local', accountHash: 'synthetic', generation: 'one', segment: 'segment', uuid: 'local' };
     db.register(item, at(0));
-    db.observation(item.id, start + W, at(1), { kind: 'matched', prediction: QUALITY_MODEL });
-    db.observation(item.id, start + 2 * W, at(2), { kind: 'matched', prediction: QUALITY_MODEL });
-    db.observation(item.id, start + 3 * W, at(3), { kind: 'mismatch', prediction: 'other' });
+    db.observation(item.id, start + W, at(1), { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 });
+    db.observation(item.id, start + 2 * W, at(2), { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 });
+    db.observation(item.id, start + 3 * W, at(3), { kind: 'mismatch', prediction: 'other', probability: .61 });
     const event = (i, n) => ({ id: `event-${i}`, identity: item.id, at: at(i), input: n, output: n, cached: 0 });
     db.recordBusiness([event(-1, 3), event(1, 5), event(4, 9)], { id: 'envelope', at: at(5) });
     let row = db.summary(at(5)).identities[0];
     assert.equal(row.exposure.from, at(-1)); assert.equal(row.exposure.requests, 2); assert.equal(row.exposure.input, 8);
     assert.equal(row.exposure.cutoff, at(3)); assert.equal(row.exposure.coverage, 'unknown');
-    db.observation(item.id, start + 4 * W, at(4), { kind: 'mismatch', prediction: 'other' });
+    db.observation(item.id, start + 4 * W, at(4), { kind: 'mismatch', prediction: 'other', probability: .61 });
     row = db.summary(at(5)).identities[0]; assert.equal(row.exposure.cutoff, at(3));
     db.annotate('local', { cohort: 'watch', label: '合成标签', priorFluctuation: true });
     row = db.summary(at(5)).identities[0]; assert.equal(row.history.annotation.label, '合成标签');
-    assert.equal(row.history.firstCandidateConfirmedAt, at(4));
+    assert.equal(row.history.firstCandidateConfirmedAt, at(3));
 });
 
 function fleet(db, ids = ['one'], time = start + 100, extra = {}) {
@@ -241,15 +296,15 @@ test('compact automatic state preserves missing/error evidence and keeps manual 
     assert.deepEqual(compactQualityState({ history: { state: 'pending', lastObservation: p(0) } }), { label: '匹配·建基线中', tone: 'build' });
     assert.equal(compactQualityState({ history: { state: 'pending', baselineAt: start, lastObservation: p(0) } }).label, '匹配');
     assert.equal(compactQualityState({ history: { state: 'pending', lastObservation: p(0, 'mismatch') } }).label, '偏离');
-    assert.equal(compactQualityState({ history: { state: 'anomalous', lastObservation: p(0, 'mismatch') } }).label, '异常');
+    assert.equal(compactQualityState({ history: { state: 'anomalous', lastObservation: p(0, 'mismatch') } }).label, '降智');
     assert.equal(compactQualityState({ history: { state: 'normal', lastObservation: p(0, 'low_confidence') } }).label, '待复核');
     const html = qualityPanelHtml({ enabled: true, running: false, latestAuto: { slot: start, counts: { matched: 2, mismatch: 1, missing: 1 } }, identities: [], manualJobs: [{ accounts: [{ result: { kind: 'matched' } }] }] });
-    assert.match(html, /匹配 2/); assert.match(html, /偏离 1/); assert.match(html, /跳过 1/); assert.match(html, /失败 0/);
+    assert.match(html, /匹配 2/); assert.match(html, /降智 1/); assert.match(html, /跳过 1/); assert.match(html, /失败 0/);
     assert.match(html, /每 3 小时/); assert.match(html, /data-quality-action="records"/); assert.match(html, /data-quality-action="trend"/);
     assert.doesNotMatch(html, /data-quality-action="parallel"/);
     assert.equal((html.match(/data-quality-action="trigger"/g) || []).length, 1); assert.match(html, />选择账号检测</);
     assert.match(html, /data-quality-action="pause-confirm">暂停自动检测…/); assert.doesNotMatch(html, /data-quality-action="pause"/);
-    assert.match(html, /等待连续两轮匹配建立基线/);
+    assert.match(html, /等待首次自动匹配建立基线/);
     assert.match(qualityPanelHtml({ enabled: true, identities: [{ history: { baselineAt: start } }], retention: [] }), /1 个号已建基线，样本未满 24 小时/);
     assert.match(qualityPanelHtml({ enabled: false }), /自动已暂停/);
 });
@@ -258,7 +313,7 @@ test('header trigger counts only what needs attention and shows live manual prog
     const quiet = qualityTriggerHtml({ latestAuto: { counts: { matched: 8, missing: 2 } } });
     assert.match(quiet, /data-quality-action="menu"/); assert.match(quiet, /aria-expanded="false"/); assert.doesNotMatch(quiet, /native-quality-count/);
     const attention = qualityTriggerHtml({ latestAuto: { counts: { matched: 5, mismatch: 2, error: 1 } } }, null, true);
-    assert.match(attention, /native-quality-count">3</); assert.match(attention, /上次偏离 2、失败 1/); assert.match(attention, /aria-expanded="true"/);
+    assert.match(attention, /native-quality-count">3</); assert.match(attention, /上次降智 2、失败 1/); assert.match(attention, /aria-expanded="true"/);
     const running = qualityTriggerHtml({ latestAuto: { counts: { mismatch: 2 } } }, { status: 'running', accounts: [{ result: {} }, {}] });
     assert.match(running, /is-run">1\/2</); assert.doesNotMatch(running, /native-quality-count">2</);
     assert.match(qualityTriggerHtml({ available: false }), /is-bad">!</);
@@ -428,11 +483,11 @@ test('v3 finite original/effective/removed counts and exact rejection reasons re
     assert.match(css, /\.native-quality-job-row\s*\{[^}]*overflow-wrap: anywhere/);
     assert.match(css, /\.native-quality-step\s*\{[^}]*grid-template-columns: 3\.15rem minmax\(0,1fr\)/);
     const source = fs.readFileSync(new URL('../static/app/native-quality-monitor.js', import.meta.url), 'utf8');
-    assert.match(source, /const summary = diagnostics\.length \? \[resultReasons\[result\?\.reason\], resultCount\(result\)\]/);
+    assert.match(source, /const summary = diagnostics\.length \? \[rankingInfo\(result\), resultReasons\[result\?\.reason\], resultCount\(result\)\]/);
     assert.match(source, /value\.split\(' · '\)\.map\(item => `<i class="native-quality-metric">\$\{escape\(item\)\}<\/i>`\)/);
 });
 
-for (const historicalPolicy of ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete']) test(`v3 preserves ${historicalPolicy} baseline and gaps without rewriting observations`, () => {
+for (const historicalPolicy of ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete', 'native-sol-v3-count10-filter1-exact-guards-complete']) test(`v4 preserves ${historicalPolicy} baseline and gaps without rewriting observations`, () => {
     const db = store();
     const old = { id: 'policy-old', uuid: 'u', generation: 'g', segment: 'old', accountHash: 'a' };
     const current = { ...old, id: 'policy-new', segment: 'new' };
@@ -442,12 +497,12 @@ for (const historicalPolicy of ['native-sol-v1-count5-complete', 'native-sol-v2-
     }
     const before = db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id);
     db.register(current, at(12));
-    db.observation(current.id, start + 12 * W, at(12), { kind: 'matched', prediction: QUALITY_MODEL });
+    db.observation(current.id, start + 12 * W, at(12), { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 });
     const snapshot = db.summary(at(13));
     assert.deepEqual(db.db.prepare('SELECT result FROM observations WHERE identity=? ORDER BY slot').all(old.id), before);
     assert.equal(snapshot.retentionScope, 'all_historical_segments');
     assert.equal(snapshot.identities.find(i => i.id === old.id).history.baselineAt, at(1));
-    assert.equal(snapshot.identities.find(i => i.id === current.id).history.baselineAt, null);
+    assert.equal(snapshot.identities.find(i => i.id === current.id).history.baselineAt, at(12));
     assert.deepEqual(snapshot.identities.find(i => i.id === old.id).policies, [historicalPolicy]);
     assert.equal(currentQualityIdentity(snapshot, 'u').id, current.id);
     // Simulate pre-fix gap records already stamped by the new service version.
@@ -482,9 +537,9 @@ test('excluded subject retains cohort across both UUID and policy change, later 
     db.register({...account,id:'beta',generation:'subject-2',segment:'other',accountHash:'beta'},at(1));
     db.register({...account,id:'alpha2',uuid:'v',segment:'new'},at(1));
     for(let i=1;i<13;i++){
-        db.observation('beta',start+i*W,at(i),{kind:'mismatch',prediction:'other'});
-        db.observation('alpha2',start+i*W,at(i)+10,{kind:'matched',prediction:QUALITY_MODEL});
-        db.observation('alpha',start+i*W,at(i)+50,{kind:'matched',prediction:QUALITY_MODEL});
+        db.observation('beta',start+i*W,at(i),{kind:'mismatch',prediction:'other',probability:.7});
+        db.observation('alpha2',start+i*W,at(i)+10,{kind:'matched',prediction:QUALITY_MODEL,probability:.7});
+        db.observation('alpha',start+i*W,at(i)+50,{kind:'matched',prediction:QUALITY_MODEL,probability:.7});
     }
     const snapshot=db.summary(at(13));
     assert.equal(snapshot.retention[0].matured,0);
@@ -501,14 +556,18 @@ test('first historical exposure remains fixed while the later normal cohort accu
     const db=store(),item={id:'a',uuid:'u',generation:'subject',segment:'s',accountHash:'a'};
     db.register(item,at(0)-1);
     for(let i=0;i<7;i++){
-        db.observation('a',start+i*W,at(i),[1,5,6].includes(i)?{kind:'mismatch',prediction:'other'}:{kind:'matched',prediction:QUALITY_MODEL});
+        const result = i === 0 ? { kind: 'low_confidence', prediction: QUALITY_MODEL, probability: .6 }
+            : [1,5,6].includes(i) ? { kind: 'mismatch', prediction: 'other', probability: .61 }
+            : { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 };
+        db.observation('a', start+i*W, at(i), result);
         db.recordBusiness([{id:'b'+i,identity:'a',at:at(i)+1,input:2,output:1,cached:1}],{id:'m'+i,at:at(i)+2});
     }
     for (const i of [2,4,6,10]) {
         const row=db.summary(at(i)).identities[0];
         assert.equal(row.exposure.requests,1);
         assert.equal(row.exposure.cutoff,at(1));
-        if(i>5) {assert.equal(row.afterBaselineExposure.requests,2);assert.equal(row.afterBaselineExposure.cutoff,at(5));}
+        assert.equal(row.history.baselineAt, at(2));
+        if(i>5) {assert.equal(row.afterBaselineExposure.requests,3);assert.equal(row.afterBaselineExposure.cutoff,at(5));}
     }
 });
 test('live binding check never substitutes a previous account or another policy for the card',async()=>{
@@ -565,12 +624,12 @@ test('a manual result stays visible after another task, and only a newer observa
 
     const manual = latestManualRow(snapshot, 'w8', subject);
     assert.deepEqual({ ...qualityBadgeState({ latest: undefined, eligibleUnobserved: false, manual }) }, { label: '手测·匹配', tone: 'good', source: 'manual', at: 2000 });
-    const auto = (kind, atMs) => ({ records: [p(0, kind, undefined, { at: atMs })], history: { lastObservation: { at: atMs, kind }, state: kind === 'matched' ? 'normal' : 'pending' } });
+    const auto = (kind, atMs) => ({ records: [p(0, kind, undefined, { at: atMs })], history: { lastObservation: { at: atMs, kind }, state: kind === 'matched' ? 'normal' : kind === 'mismatch' ? 'anomalous' : 'unknown' } });
     assert.equal(qualityBadgeState({ latest: auto('error', 1500), manual }).label, '手测·匹配');
     const newerAuto = qualityBadgeState({ latest: auto('error', 3000), manual });
     assert.equal(newerAuto.label, '手测·匹配'); assert.equal(newerAuto.source, 'manual');
     const newerConclusion = qualityBadgeState({ latest: auto('mismatch', 3000), manual });
-    assert.equal(newerConclusion.label, '偏离'); assert.equal(newerConclusion.source, 'auto');
+    assert.equal(newerConclusion.label, '降智'); assert.equal(newerConclusion.source, 'auto');
     assert.equal(qualityBadgeState({ latest: undefined, eligibleUnobserved: true }).label, '未测');
 });
 

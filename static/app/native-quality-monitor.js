@@ -2,8 +2,8 @@ const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': 
 const when = value => Number.isFinite(value) ? new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '暂无证据';
 const utcSlot = value => new Date(value).toISOString().slice(5, 16).replace('T', ' ');
 const duration = value => Number.isFinite(value) ? value < 3600000 ? `${Math.floor(value / 60000)} 分钟` : `${(value / 3600000).toFixed(1)} 小时` : '未知';
-const states = { normal: '归因正常', anomalous: '持续异常', pending: '待复核', recovered: '已恢复（曾异常）', unknown: '未知' };
-const kinds = { matched: 'Sol 归因', mismatch: '其他模型归因', low_confidence: '置信不足', invalid: '无效样本', capacity: '容量不足', error: '执行错误', missing: '缺测', cancelled: '已取消', identity_conflict: '身份冲突' };
+const states = { normal: '归因正常', anomalous: '降智', pending: '待复核', recovered: '已恢复（曾异常）', unknown: '未知' };
+const kinds = { matched: 'Sol 归因', mismatch: '降智', low_confidence: '待复核', invalid: '无效样本', capacity: '容量不足', error: '执行错误', missing: '缺测', cancelled: '已取消', identity_conflict: '身份冲突' };
 const controllers = new WeakMap();
 const retentionText = row => {
     if (!row.matured || row.retention == null) return '暂无成熟样本';
@@ -28,25 +28,28 @@ export function currentQualityIdentity(snapshot, uuid) {
     return matches.length === 1 ? matches[0] : undefined;
 }
 
+const legacyMismatch = result => result?.kind === 'mismatch' && /^native-sol-v[123]-/.test(result.policy);
+const resultLabel = result => legacyMismatch(result) ? '偏离' : kinds[result?.kind];
+
 export function qualityCardHtml(identity, { editable = true, uuid } = {}) {
     if (!identity) return '<p>质量指纹：未知 · 当前代际尚无观测</p>';
     const history = identity.history || {}, exposure = identity.exposure || {}, after = identity.afterBaselineExposure, records = recordsFor(identity);
     const annotation = history.annotation || {}, latest = history.lastObservation || records.at(-1);
     const attribution = history.lastAttribution || [...records].reverse().find(r => ['matched', 'mismatch'].includes(r.kind));
     const number = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
-    return `<details class="native-quality-details"><summary>质量指纹：${escape(states[history.state] || '未知')}${annotation.label ? ` · ${escape(annotation.label)}` : ''}</summary>
+    return `<details class="native-quality-details"><summary>质量指纹：${escape(latest?.kind === 'low_confidence' ? '待复核' : states[history.state] || '未知')}${annotation.label ? ` · ${escape(annotation.label)}` : ''}</summary>
         <p class="native-quality-continuous">有证据的连续正常时长 <strong>${escape(duration(history.continuousNormalMs))}</strong></p>
-        <dl><dt>上次观测</dt><dd>${escape(when(latest?.at))} · ${escape(kinds[latest?.kind] || '未知')}</dd>
+        <dl><dt>上次观测</dt><dd>${escape(when(latest?.at))} · ${escape(resultLabel(latest) || '未知')}</dd>
         <dt>检测阶段 / 原因</dt><dd>${escape(resultInfo(latest) || '记录未提供阶段或原因')}</dd>
-        <dt>最近归因</dt><dd>${escape(attribution?.prediction || '未知')} · ${escape(when(attribution?.at))}</dd>
+        <dt>最近明确归因</dt><dd>${escape(attribution?.prediction || '未知')} · ${escape(when(attribution?.at))}</dd>
         <dt>最近缺口</dt><dd>${history.lastGap ? `${escape(when(history.lastGap.from))} 至 ${escape(when(history.lastGap.to))} · ${escape(kinds[history.lastGap.kind] || '缺测')}` : latest ? '已观测范围内未见缺口' : '未知 · 尚无观测'}</dd>
         <dt>恢复 / 复发</dt><dd>${number(history.recoveryCount)} / ${number(history.recurrences)} 次</dd></dl>
         <details class="native-quality-subdetails"><summary>基线与异常历程</summary><dl>
         <dt>正常基线建立</dt><dd>${escape(when(history.baselineAt))}</dd>
         <dt>首个异常候选</dt><dd>${escape(when(history.firstAnomalyAt))} · ${history.firstCandidateConfirmedAt == null ? '对应确认：未确认' : `对应确认：${escape(when(history.firstCandidateConfirmedAt))}`}</dd>
-        <dt>首次成对异常</dt><dd>${escape(when(history.firstPairedAnomalyAt))} · 确认 ${escape(when(history.confirmedAt))}</dd>
+        <dt>首次确认异常</dt><dd>${escape(when(history.confirmedAt))}</dd>
         <dt>最近恢复</dt><dd>${escape(when(history.recoveredAt))}</dd></dl>
-        <ul>${(history.episodes || []).slice(-4).reverse().map(e => `<li>${escape(when(e.candidateAt))} 候选 → ${escape(when(e.confirmedAt))} 确认（${escape(e.prediction)}）${e.recoveredAt == null ? '' : ` → ${escape(when(e.recoveredAt))} 恢复`}</li>`).join('') || '<li>暂无成对异常证据</li>'}</ul>
+        <ul>${(history.episodes || []).slice(-4).reverse().map(e => `<li>${escape(when(e.candidateAt))} 候选 → ${escape(when(e.confirmedAt))} 确认（${escape(e.prediction)}）${e.recoveredAt == null ? '' : ` → ${escape(when(e.recoveredAt))} 恢复`}</li>`).join('') || '<li>暂无已确认的异常记录</li>'}</ul>
         <p>恢复不冲销历史保持失败；缺测后的正常不证明缺口内正常。</p></details>
         <details class="native-quality-subdetails"><summary>首个异常前业务观测 · 覆盖${exposure.coverage === 'known' ? '完整' : '未知'}</summary>
         <p>已收到 ${number(exposure.requests)} 次成功请求；输入 ${number(exposure.input)} / 输出 ${number(exposure.output)} / 缓存 ${number(exposure.cached)} token。</p>
@@ -57,7 +60,7 @@ export function qualityCardHtml(identity, { editable = true, uuid } = {}) {
             + '、缓存 ' + number(after.cached) + ' token。</p></details>' : ''}
         <details class="native-quality-subdetails"><summary>近期质量观测（UTC 窗口）</summary>
         <div class="native-quality-records" role="region" aria-label="近期质量观测" tabindex="0"><table><thead><tr><th>UTC 窗口</th><th>结果 / 归因模型</th><th>权重 / 分差</th></tr></thead><tbody>
-        ${records.slice(-8).reverse().map(r => `<tr><td>${escape(utcSlot(r.window))}</td><td>${escape(kinds[r.kind] || '未知')}<br>${escape(r.prediction || '—')}${resultInfo(r) ? `<br><small>${escape(resultInfo(r))}</small>` : ''}</td><td>${Number.isFinite(r.probability) && Number.isFinite(r.margin) ? `${(r.probability * 100).toFixed(1)}% / ${(r.margin * 100).toFixed(1)}%` : '—'}</td></tr>`).join('') || '<tr><td colspan="3">暂无观测</td></tr>'}</tbody></table></div>
+        ${records.slice(-8).reverse().map(r => `<tr><td>${escape(utcSlot(r.window))}</td><td>${escape(resultLabel(r) || '未知')}<br>${escape(r.prediction || '—')}${resultInfo(r) ? `<br><small>${escape(resultInfo(r))}</small>` : ''}</td><td>${Number.isFinite(r.probability) && Number.isFinite(r.margin) ? `${escape(confidenceText(r.probability))} / ${(r.margin * 100).toFixed(1)}%` : '—'}</td></tr>`).join('') || '<tr><td colspan="3">暂无观测</td></tr>'}</tbody></table></div>
         <p>代际 ${escape(identity.generation)} · 分段 ${escape((identity.segment || '').slice(0, 12))} · 策略 ${escape(identity.policies?.join(' / ') || '历史未标明')}</p></details>
         ${editable ? `<form class="native-quality-annotation" data-quality-subject="${escape(identity.generation)}" data-quality-segment="${escape(identity.segment)}" data-quality-uuid="${escape(uuid || identity.uuids?.[0])}"><label>私有标签 <input name="label" maxlength="32" value="${escape(annotation.label || '')}"></label>
         <label>队列 <select name="cohort">${[['unassigned','未分组'],['normal-control','正常对照'],['excluded','排除正常基线'],['watch','单列观察']].map(([v,l]) => `<option value="${v}"${annotation.cohort === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -76,7 +79,7 @@ function qualityReportHtml(snapshot) {
         <details class="native-quality-details"><summary>按策略分段与队列查看</summary><div class="native-quality-records" tabindex="0"><table><thead><tr><th>分段 / 队列</th><th>时限</th><th>保持 / 异常 / 未知</th></tr></thead><tbody>
         ${[...(snapshot.segments || []).map(s => ({ key: `${s.segment.slice(0, 12)} · ${s.policies?.join(' / ') || '历史未标明'}`, retention: s.retention })), ...(snapshot.cohorts || []).map(s => ({ key: ({ 'prior-fluctuation': '曾波动', watch: '单列观察', excluded: '排除对照', 'normal-control': '正常对照', unassigned: '未分组' }[s.cohort] || s.cohort), retention: s.retention }))]
             .flatMap(s => s.retention.map(r => `<tr><td>${escape(s.key)}</td><td>${r.hours === 168 ? '7天' : r.hours + '小时'}</td><td>${r.retained} / ${r.anomalous} / ${r.unknown}</td></tr>`)).join('') || '<tr><td colspan="3">暂无分段观测</td></tr>'}</tbody></table></div></details>
-        <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时自动检测。每号 3 题，每道失败题最多重试 3 次，已成功的题不重发。连续两轮相同归因才建立基线、确认异常或恢复。缺测、无效、低置信度打断连续性。</p>
+        <details class="native-quality-details"><summary>监测与统计口径</summary><p>每 3 小时自动检测。每号 3 题，每道失败题最多重试 3 次，已成功的题不重发。第一名置信度超过 60% 时，Sol 判为匹配，其他模型判为降智。60% 及以下待复核。自动检测单轮即可建立基线、确认降智或恢复。缺测、无效、低置信度打断连续性。</p>
         <p>保持按基线建立时点起算，只使用截止时点前已完成的样本；缺口保守未知。范围下界为保持数 / 分母，上界再计未知；覆盖率 =（保持 + 已确认异常）/ 分母。账号代际、可比策略、模型和校验库变化分段；Test-1/2 不进入正常对照。</p><p>归因权重不是身份真实性概率。无法确认当前账号及策略时显示未知，旧记录只在历史中展示。明细时间按本地时区显示，观测表窗口为 UTC。业务覆盖${snapshot.businessCoverage?.known ? '完整' : '未知'}；诊断不计业务量。每号总截止 300 秒，含验证、等槽与重试；每次传输最多 90 秒和 16 MiB，发题前每次最多等槽 60 秒，并受账号剩余时间限制；旧记录沿用当时策略。</p></details>
         ${snapshot.error ? '<p role="alert">监测执行异常，请查看脱敏状态。</p>' : ''}`;
 }
@@ -86,7 +89,7 @@ const fingerprint = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a
 const taskIdPattern = /^[a-f0-9-]{36}$/;
 const taskStates = { running: '检测中', finished: '已结束', cancelled: '已取消', failed_unknown: '结果未知', abandoned_unknown: '结果未知' };
 const skipReasons = { DISABLED: '账号已停用', AUTH_REQUIRED: '登录失效', QUOTA_EXHAUSTED: '额度已用完', COOLDOWN: '冷却中', UNHEALTHY: '账号暂不可用', ACCOUNT_UNAVAILABLE: '账号暂不可用', SOL_DISABLED: '检测模型不可用', INVALID_TARGET: '接口不符合检测条件', QUOTA_UNKNOWN: '额度未知', QUOTA_STALE: '额度数据已过期', IDENTITY_DRIFT: '账号身份已变化', IDENTITY_CONFLICT: '账号身份冲突' };
-const resultReasons = { ...skipReasons, SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', ACCOUNT_BUSY: '该账号检测尚未结束', ACCOUNT_DEADLINE: '账号总检测时间已到', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', DUPLICATE_OUTPUTS: '跨题数列完全相同', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
+const resultReasons = { ...skipReasons, INSUFFICIENT_CONFIDENCE: '置信度未超过 60%', INVALID_SAMPLE: '无有效预测', SIDECAR_REQUIRED: '安全连接不可用', QUALITY_PROCESS_UNAVAILABLE: '检测进程不可用', QUALITY_GUARD_DENIED: '检测条件未满足', VERIFIED_PROXY_REQUIRED: '出口尚未验证', PROXY_GEO_UNVERIFIED: '出口位置未确认', PROXY_DRIFT: '出口已变化', CAPACITY_DRIFT: '可用容量已变化', CAPACITY_UNAVAILABLE: '可用容量不足', ACCOUNT_BUSY: '该账号检测尚未结束', ACCOUNT_DEADLINE: '账号总检测时间已到', CANCELLED: '检测已取消', INVALID_REQUEST: '检测请求无效', TIMEOUT: '检测超时', TRANSPORT_REJECTED: '检测请求被拒绝', TRANSPORT_ERROR: '网络连接失败', RESPONSE_TOO_LARGE: '响应超出大小限制', INCOMPLETE_WIRE: '响应不完整', INVALID_WIRE: '响应格式无效', INVALID_TERMINAL: '缺少有效结束结果', INVALID_OUTPUT: '检测输出无效', EMPTY_OUTPUT: '检测输出为空', POST_TERMINAL_EVENT: '响应结束状态异常', DUPLICATE_OUTPUTS: '跨题数列完全相同', COORDINATION_UNAVAILABLE: '检测协调服务不可用', PROVIDER_RPM_LIMIT_EXCEEDED: '账号请求频率已达上限' };
 const resultStages = { not_sent: '未发送', dispatch_failed: '发送失败', invalid: '结果无效', complete: '已完成', unknown: '阶段未知' };
 const diagnosticDetails = { NUMBER_EMPTY: '数列为空', NUMBER_FORMAT: '数列格式不符', NUMBER_RANGE: '整数超出 1–355', NUMBER_RANGE_LIMIT: '越界整数超过 1% 上限', NUMBER_RANGE_ADJACENT: '越界整数相邻', NUMBER_COUNT: '原始或有效数量偏差超过 10%', NUMBER_CONSTANT: '长数列全部相同', NUMBER_PERIODIC: '长数列完全重复短周期', OUTPUT_ENCODING: '输出含无效编码', WIRE_DELTA_MISMATCH: '流片段与终态文本不一致', WIRE_OUTPUT_SHAPE: '响应输出结构不符' };
 const numberFormats = { plain: '纯数列', array: '扁平数组', fence: '数字代码围栏', fence_array: '围栏内数组' };
@@ -113,17 +116,27 @@ function resultCount(result) {
     return Number.isInteger(result?.dispatched) && Number.isInteger(result?.completed)
         ? `已发送 ${result.dispatched} 次 · 完成 ${result.completed}/3 题` : '';
 }
+function confidenceText(probability) {
+    const percent = (probability * 100).toFixed(2);
+    if (percent === '60.00' && probability !== .6) return probability > .6 ? '>60%' : '<60%';
+    return percent + '%';
+}
+function rankingInfo(result) {
+    if (!result?.top3?.length) return '';
+    return '预测排名 ' + result.top3.map(({ model, probability }, i) =>
+        `${i + 1}. ${model} ${confidenceText(probability)}`).join(' · ');
+}
 function resultInfo(result) {
     if (!result) return '';
     const details = diagnosticRows(result).map(questionInfo).map(v => [v.label, v.status, v.count, v.times].filter(Boolean).join(' · '));
-    return [resultStages[result.stage], resultReasons[result.reason], resultCount(result), ...details].filter(Boolean).join(' · ');
+    return [rankingInfo(result), resultStages[result.stage], resultReasons[result.reason], resultCount(result), ...details].filter(Boolean).join(' · ');
 }
 function jobRowHtml(row, name) {
     const result = row.result;
-    const state = result ? row.status === 'skipped' ? '跳过' : kinds[result.kind] || '结果未知'
+    const state = result ? row.status === 'skipped' ? '跳过' : resultLabel(result) || '结果未知'
         : row.status === 'running' ? '检测中' : '排队中';
     const diagnostics = diagnosticRows(result);
-    const summary = diagnostics.length ? [resultReasons[result?.reason], resultCount(result)].filter(Boolean).join(' · ') : resultInfo(result);
+    const summary = diagnostics.length ? [rankingInfo(result), resultReasons[result?.reason], resultCount(result)].filter(Boolean).join(' · ') : resultInfo(result);
     // Keep names separate from per-question metadata on small screens.
     return `<div class="native-quality-job-row">
         <b>${escape(name)}</b><span>${escape(state)}</span>
@@ -152,7 +165,7 @@ export function compactQualityState(identity) {
     const latest = identity.history?.lastObservation || recordsFor(identity).at(-1);
     if (!latest) return { label: '未测', tone: 'muted' };
     if (latest.kind === 'missing') return { label: '缺测', tone: 'muted' };
-    if (['capacity', 'cancelled', 'identity_conflict'].includes(latest.kind)) return { label: kinds[latest.kind], tone: 'muted' };
+    if (['capacity', 'cancelled', 'identity_conflict'].includes(latest.kind)) return { label: resultLabel(latest), tone: 'muted' };
     if (['QUOTA_STALE', 'AUTH_REQUIRED', 'CREDENTIAL_UNAVAILABLE', 'IDENTITY_DRIFT', 'ACCOUNT_DEADLINE'].includes(latest.reason)) return { label: '未完成', tone: 'muted' };
     if (latest.kind === 'error') return { label: '失败', tone: 'bad' };
     if (latest.kind === 'invalid') return { label: '无效', tone: 'warn' };
@@ -161,16 +174,17 @@ export function compactQualityState(identity) {
     if (identity.history?.state === 'pending') return latest.kind === 'matched'
         ? identity.history.baselineAt == null ? { label: '匹配·建基线中', tone: 'build' } : { label: '匹配', tone: 'good' }
         : { label: '偏离', tone: 'warn' };
-    return ({ normal: { label: '匹配', tone: 'good' }, anomalous: { label: '异常', tone: 'bad' }, recovered: { label: '恢复', tone: 'good' } })[identity.history?.state] || { label: '待复核', tone: 'warn' };
+    return ({ normal: { label: '匹配', tone: 'good' }, anomalous: { label: '降智', tone: 'bad' }, recovered: { label: '恢复', tone: 'good' } })[identity.history?.state] || { label: '待复核', tone: 'warn' };
 }
-const manualTone = kind => kind === 'matched' ? 'good' : kind === 'mismatch' ? 'warn' : kind === 'error' || kind === 'invalid' ? 'bad' : 'muted';
-const manualLabels = { matched: '手测·匹配', mismatch: '手测·偏离', error: '手测·失败', invalid: '手测·无效', low_confidence: '手测·待复核', missing: '手测·未完成', capacity: '手测·容量不足', cancelled: '手测·已取消', identity_conflict: '手测·身份冲突' };
+const manualLabel = result => legacyMismatch(result) ? '手测·偏离' : manualLabels[result.kind];
+const manualTone = kind => kind === 'matched' ? 'good' : kind === 'low_confidence' ? 'warn' : kind === 'mismatch' || kind === 'error' || kind === 'invalid' ? 'bad' : 'muted';
+const manualLabels = { matched: '手测·匹配', mismatch: '手测·降智', error: '手测·失败', invalid: '手测·无效', low_confidence: '手测·待复核', missing: '手测·未完成', capacity: '手测·容量不足', cancelled: '手测·已取消', identity_conflict: '手测·身份冲突' };
 
 function retentionLine(snapshot) {
     const matured = (snapshot.retention || []).filter(row => row.matured > 0);
     if (matured.length) return `${matured[0].hours === 168 ? '7天' : matured[0].hours + ' 小时'} ${retentionText(matured[0])}`;
     const baselines = (snapshot.identities || []).filter(item => item.history?.baselineAt != null).length;
-    return baselines ? `${baselines} 个号已建基线，样本未满 24 小时` : '等待连续两轮匹配建立基线';
+    return baselines ? `${baselines} 个号已建基线，样本未满 24 小时` : '等待首次自动匹配建立基线';
 }
 
 // The dropdown under the Codex header's "指纹检测" button: summary first, then actions.
@@ -183,7 +197,7 @@ export function qualityPanelHtml(snapshot = {}, locked = false) {
     const auto = snapshot.available === false ? '状态未知' : snapshot.enabled ? `自动 · 每 3 小时 · 下次 ${shortTime(snapshot.nextAt)}` : '自动已暂停 · 每 3 小时';
     return `<div class="native-quality-menu-head">
         <small class="native-quality-auto-state${snapshot.enabled ? '' : ' is-paused'}">${escape(auto)}</small>
-        <span class="native-quality-last" aria-label="上次自动检测"><small>上次 ${escape(shortTime(snapshot.latestAuto?.slot))}</small>${snapshot.latestAuto ? `<b class="quality-good">匹配 ${matched}</b><b class="quality-warn">偏离 ${mismatch}</b><b class="quality-bad">失败 ${failed}</b><small>跳过 ${skipped}</small>${counts.low_confidence ? `<small>待复核 ${counts.low_confidence}</small>` : ''}` : '<small>暂无自动记录</small>'}</span>
+        <span class="native-quality-last" aria-label="上次自动检测"><small>上次 ${escape(shortTime(snapshot.latestAuto?.slot))}</small>${snapshot.latestAuto ? `<b class="quality-good">匹配 ${matched}</b><b class="quality-bad">降智 ${mismatch}</b><b class="quality-bad">失败 ${failed}</b><small>跳过 ${skipped}</small>${counts.low_confidence ? `<small>待复核 ${counts.low_confidence}</small>` : ''}` : '<small>暂无自动记录</small>'}</span>
         <small>保持率：${escape(retentionLine(snapshot))}</small></div>
         <button type="button" role="menuitem" class="native-quality-menu-item is-primary" data-quality-action="trigger"${disabled ? ' disabled' : ''}>选择账号检测</button>
         <button type="button" role="menuitem" class="native-quality-menu-item" data-quality-action="records">检测记录</button>
@@ -206,7 +220,7 @@ export function qualityTriggerHtml(snapshot = {}, task = null, open = false) {
         label = '指纹检测，状态未知';
     } else if (mismatch + failed > 0) {
         badge = `<span class="native-quality-count">${mismatch + failed}</span>`;
-        label = `指纹检测，上次偏离 ${mismatch}、失败 ${failed}`;
+        label = `指纹检测，上次降智 ${mismatch}、失败 ${failed}`;
     }
     return `<button type="button" class="native-quality-trigger" data-quality-action="menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${escape(label)}" title="${escape(label)}">${fingerprint}<span class="native-quality-trigger-label">指纹检测</span>${badge}<i class="fas fa-chevron-down" aria-hidden="true"></i></button>`;
 }
@@ -232,7 +246,7 @@ export function qualityTaskBarHtml(job, busy = false, cancelSent = false) {
         <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="progress">查看明细 ›</button>
         <button type="button" class="btn btn-sm" data-quality-action="cancel"${busy || cancelSent ? ' disabled' : ''}>${cancelSent ? '正在确认取消' : '取消剩余'}</button></div>`;
     const tally = new Map();
-    for (const row of job.accounts) { const label = row.result ? (kinds[row.result.kind] || '结果未知') : '未完成'; tally.set(label, (tally.get(label) || 0) + 1); }
+    for (const row of job.accounts) { const label = row.result ? (resultLabel(row.result) || '结果未知') : '未完成'; tally.set(label, (tally.get(label) || 0) + 1); }
     return `<div class="native-quality-bar-text"><strong>本次手测${escape(taskStates[job.status] || '状态未知')}</strong>
         <small>${[...tally].map(([label, count]) => `${escape(label)} ${count}`).join(' · ')}。结果单独记录，不计入自动保持率。</small></div>
         <div class="native-quality-bar-actions"><button type="button" class="native-quality-link" data-quality-action="progress">查看明细 ›</button>
@@ -285,15 +299,15 @@ export function qualityBadgeState({ latest, eligibleUnobserved = false, task = n
     }
     const conclusion = automaticConclusion(latest);
     const hasValid = conclusion || validConclusion(manual?.result);
-    if (taskRow?.result && (validConclusion(taskRow.result) || !hasValid)) return { label: manualLabels[taskRow.result.kind] || '手测·结果未知', tone: manualTone(taskRow.result.kind), source: 'manual', at: taskRow.at };
-    if (manual && (validConclusion(manual.result) || !conclusion) && (!conclusion || manual.at >= conclusion.at)) return { label: manualLabels[manual.result.kind] || '手测·结果未知', tone: manualTone(manual.result.kind), source: 'manual', at: manual.at };
+    if (taskRow?.result && (validConclusion(taskRow.result) || !hasValid)) return { label: manualLabel(taskRow.result) || '手测·结果未知', tone: manualTone(taskRow.result.kind), source: 'manual', at: taskRow.at };
+    if (manual && (validConclusion(manual.result) || !conclusion) && (!conclusion || manual.at >= conclusion.at)) return { label: manualLabel(manual.result) || '手测·结果未知', tone: manualTone(manual.result.kind), source: 'manual', at: manual.at };
     if (eligibleUnobserved) return { label: '未测', tone: 'muted' };
     if (conclusion) {
         if (identityLatestKind(latest) === conclusion.kind && observationAt(latest) === conclusion.at && latest.history?.state !== 'unknown') {
             return { ...compactQualityState(latest), source: 'auto', at: conclusion.at };
         }
         const state = conclusion.kind === 'matched' ? { label: '匹配', tone: 'good' }
-            : conclusion.kind === 'mismatch' ? { label: '偏离', tone: 'warn' } : { label: '待复核', tone: 'warn' };
+            : conclusion.kind === 'mismatch' ? { label: resultLabel(conclusion), tone: legacyMismatch(conclusion) ? 'warn' : 'bad' } : { label: '待复核', tone: 'warn' };
         // Gaps remain explicit in history and the popover. They cannot replace
         // the most recent completed conclusion on the existing badge.
         return { ...state, source: 'auto', at: conclusion.at };
@@ -311,13 +325,13 @@ function popoverHtml(state, identity, manual, other = '') {
     const conclusion = automaticConclusion(identity);
     const source = state.source === 'manual' ? `手测 · ${when(state.at)}`
         : state.source === 'auto' ? `自动 · ${when(state.at)}` : latest ? `自动 · ${when(latest.at)}` : '尚无检测记录';
-    const detail = manual ? manual.result ? resultInfo(manual.result) || kinds[manual.result.kind] || '结果未知'
+    const detail = manual ? manual.result ? resultInfo(manual.result) || resultLabel(manual.result) || '结果未知'
         : manual.job.status === 'running' ? manual.status === 'running' ? '检测中' : '排队中' : '手测未完成'
-        : conclusion && state.at === conclusion.at ? [kinds[conclusion.kind], resultInfo(conclusion),
-            latest && latest.at !== conclusion.at ? `最近自动尝试 ${when(latest.at)}：${kinds[latest.kind] || '未知'} · ${resultInfo(latest)}` : ''].filter(Boolean).join(' · ')
-            : latest ? [kinds[latest.kind], resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
+        : conclusion && state.at === conclusion.at ? [resultLabel(conclusion), resultInfo(conclusion),
+            latest && latest.at !== conclusion.at ? `最近自动尝试 ${when(latest.at)}：${resultLabel(latest) || '未知'} · ${resultInfo(latest)}` : ''].filter(Boolean).join(' · ')
+            : latest ? [resultLabel(latest), resultInfo(latest)].filter(Boolean).join(' · ') : '还没有检测结果。';
     const baseline = identity?.history?.baselineAt != null ? `正常基线已于 ${when(identity.history.baselineAt)} 建立。`
-        : '连续两轮自动匹配后建立正常基线。';
+        : '首次自动匹配后建立正常基线。';
     return `<div class="native-quality-pop" role="dialog" aria-label="指纹检测结果">
         <div class="native-quality-pop-head"><strong class="quality-${state.tone}">${escape(state.label)}</strong><small>${escape(source)}</small>
         <button type="button" class="native-quality-pop-close" data-quality-action="close-pop" aria-label="关闭">×</button></div>
@@ -427,7 +441,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             holder.innerHTML = qualityCardHtml(latest, { uuid });
             const older = value.identities.filter(item => item.uuids?.includes(uuid) && item !== latest);
             if (older.length) holder.insertAdjacentHTML('beforeend', `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(item => qualityCardHtml(item, { editable: false })).join('')}</details>`);
-            holder.insertAdjacentHTML('beforeend', `<p class="native-quality-manual-last">手测：${manual ? escape(kinds[manual.result?.kind] || taskStates[manual.job.status] || '未知') + ' · ' + escape(when(manual.at || manual.job.startedAt)) : '暂无记录'} <button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button></p>`);
+            holder.insertAdjacentHTML('beforeend', `<p class="native-quality-manual-last">手测：${manual ? escape(resultLabel(manual.result) || taskStates[manual.job.status] || '未知') + ' · ' + escape(when(manual.at || manual.job.startedAt)) : '暂无记录'} <button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button></p>`);
             if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(element => { element.disabled = true; });
             card.querySelector('.usage-instance-content')?.prepend(holder);
             const badge = document.createElement('button'); badge.type = 'button'; badge.className = `native-quality-badge quality-${state.tone}`;
@@ -453,7 +467,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 const shown = state.source === 'manual' ? taskRow?.at === state.at && validConclusion(taskRow.result)
                     ? { ...taskRow, job: task } : lastManual : null;
                 const other = shown ? Number.isFinite(autoAt) ? `最近自动：${compactQualityState(latest).label} · ${when(autoAt)}` : ''
-                    : lastManual ? `最近手测：${manualLabels[lastManual.result.kind] || '结果未知'} · ${when(lastManual.at)}` : '';
+                    : lastManual ? `最近手测：${manualLabel(lastManual.result) || '结果未知'} · ${when(lastManual.at)}` : '';
                 badge.insertAdjacentHTML('afterend', popoverHtml(state, latest, shown, other));
                 const single = card.querySelector('.native-quality-pop [data-quality-action="single"]');
                 if (single) single.disabled = value.enabled !== true || value.running || value.available === false || locked();

@@ -223,12 +223,15 @@ test('C4 pinned built-in bank and three uniform samples mandatory', async () => 
     const samples = [294, 311, 329].map((n, i) => ({ challengeId: `modeltrace-${i + 1}`, text: text(n), wireComplete: true, model: QUALITY_MODEL, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY }));
     const result = scoreQualitySamples(samples, bank);
     assert.ok(['matched', 'mismatch', 'low_confidence'].includes(result.kind));
+    assert.equal(result.top3.length, 3);
+    assert.equal(result.top3[0].model, result.prediction);
+    assert.ok(result.top3.every((r, i) => !i || r.probability <= result.top3[i - 1].probability));
     for (const change of [{ wireComplete: false }, { model: null }, { policy: 'other' }, { bankHash: 'other' }, { text: '1 2' }]) {
         assert.equal(scoreQualitySamples([{ ...samples[0], ...change }, ...samples.slice(1)], bank).kind, 'invalid');
     }
     assert.equal(scoreQualitySamples([samples[0], samples[0], samples[2]], bank).kind, 'missing');
 });
-test('C4 real scorer enforces probability/margin and distinguishes synthetic Sol/other/unknown', () => {
+test('C4 real scorer uses only the leading probability and distinguishes synthetic Sol/other/unknown', () => {
     const syntheticBank = beta => ({ models: [{ id: QUALITY_MODEL }, { id: 'synthetic-other' }],
         robust: { hellinger: { feature_mean: Array(355).fill(0), feature_scale: Array(355).fill(1), centroids: [Array(355).fill(1), Array(355).fill(-1)] } },
         calibration: { '3': { beta } } });
@@ -236,7 +239,16 @@ test('C4 real scorer enforces probability/margin and distinguishes synthetic Sol
     assert.equal(scoreQualitySamples(samples, syntheticBank(100)).kind, 'matched');
     const other = syntheticBank(100); other.models.reverse();
     assert.equal(scoreQualitySamples(samples, other).kind, 'mismatch');
-    assert.equal(scoreQualitySamples(samples, syntheticBank(.01)).kind, 'low_confidence');
+    const low = scoreQualitySamples(samples, syntheticBank(.01));
+    assert.equal(low.kind, 'low_confidence');
+    assert.equal(low.prediction, QUALITY_MODEL);
+    assert.equal(low.top3[0].probability, low.probability);
+    const close = syntheticBank(.3);
+    const sol = scoreQualitySamples(samples, close);
+    assert.ok(sol.probability > .6 && sol.margin < .90);
+    assert.equal(sol.kind, 'matched');
+    close.models.reverse();
+    assert.equal(scoreQualitySamples(samples, close).kind, 'mismatch');
 });
 test('C4 contradictory wire model, tool/refusal item and altered final text are invalid', () => {
     for (const prefix of [
@@ -631,9 +643,9 @@ test('C5 restart skips the abandoned window and retains ambiguous reservations a
 });
 test('C6 generation-bound business deltas idempotent and cutoff freezes at first mismatch', () => {
     const db = store(), item = identity(); db.register(item, slot);
-    db.observation(item.id, slot, slot + 1000, { kind: 'matched', prediction: QUALITY_MODEL });
-    db.observation(item.id, slot + W, slot + W + 1000, { kind: 'matched', prediction: QUALITY_MODEL });
-    db.observation(item.id, slot + 2 * W, slot + 2 * W + 1000, { kind: 'mismatch', prediction: 'other' });
+    db.observation(item.id, slot, slot + 1000, { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 });
+    db.observation(item.id, slot + W, slot + W + 1000, { kind: 'matched', prediction: QUALITY_MODEL, probability: .61 });
+    db.observation(item.id, slot + 2 * W, slot + 2 * W + 1000, { kind: 'mismatch', prediction: 'other', probability: .61 });
     const monitor = new NativeQualityMonitor({ store: db });
     const attempt = { attemptId: 'synthetic-event', providerType: 'openai-codex-oauth', providerUuid: item.uuid, qualityGeneration: item.generation,
         qualitySegment: item.segment, outboundModel: QUALITY_MODEL, status: 'success', completedAt: new Date(slot + W + 2000).toISOString(), qualityUsage: { input: 100, output: 20, cached: 50 } };

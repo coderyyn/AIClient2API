@@ -5,7 +5,8 @@ import { qualityHash, qualityHistory, qualityRetention, qualityWindow, QUALITY_W
 
 const encode = value => JSON.stringify(value);
 const decode = value => JSON.parse(value);
-const knownPolicies = ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete', QUALITY_POLICY];
+const validModel = id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(id);
+const knownPolicies = ['native-sol-v1-count5-complete', 'native-sol-v2-count10-normalized-complete', 'native-sol-v3-count10-filter1-exact-guards-complete', QUALITY_POLICY];
 // runWindow also appends generic gaps to retired identities. These contain no
 // execution evidence and describe coverage, not the policy used for a sample.
 const isPolicyPlaceholder = result => ['missing', 'error', 'cancelled'].includes(result.kind)
@@ -139,7 +140,7 @@ export class NativeQualityStore {
         // Whitelist at the durable boundary: no response text, credentials, errors or addresses.
         const safe = { kind: result.kind, bankHash: QUALITY_BANK_HASH, policy: QUALITY_POLICY, model: QUALITY_MODEL };
         // Retain only known stages, never a raw upstream message or arbitrary error code.
-        if (['SIDECAR_REQUIRED', 'QUALITY_PROCESS_UNAVAILABLE', 'QUALITY_GUARD_DENIED', 'VERIFIED_PROXY_REQUIRED',
+        if (['INSUFFICIENT_CONFIDENCE', 'INVALID_SAMPLE', 'SIDECAR_REQUIRED', 'QUALITY_PROCESS_UNAVAILABLE', 'QUALITY_GUARD_DENIED', 'VERIFIED_PROXY_REQUIRED',
             'PROXY_GEO_UNVERIFIED', 'PROXY_DRIFT', 'CAPACITY_DRIFT', 'CAPACITY_UNAVAILABLE', 'ACCOUNT_BUSY', 'ACCOUNT_DEADLINE', 'CANCELLED',
             'INVALID_REQUEST', 'TIMEOUT', 'TRANSPORT_REJECTED', 'TRANSPORT_ERROR',
             'RESPONSE_TOO_LARGE', 'INCOMPLETE_WIRE', 'INVALID_WIRE', 'INVALID_TERMINAL', 'INVALID_OUTPUT',
@@ -150,7 +151,15 @@ export class NativeQualityStore {
         for (const [key, limit] of [['dispatched', QUALITY_MAX_REQUESTS], ['completed', 3]]) {
             if (Number.isInteger(result[key]) && result[key] >= 0 && result[key] <= limit) safe[key] = result[key];
         }
-        if (typeof result.prediction === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(result.prediction)) safe.prediction = result.prediction;
+        if (validModel(result.prediction)) safe.prediction = result.prediction;
+        if (Array.isArray(result.top3)) {
+            const ranking = result.top3.slice(0, 3);
+            if (ranking.length && ranking[0]?.model === safe.prediction && ranking[0]?.probability === result.probability
+                && ranking.every((r, i) => validModel(r?.model) && Number.isFinite(r.probability)
+                    && r.probability >= 0 && r.probability <= (i ? ranking[i - 1].probability : 1))) {
+                safe.top3 = ranking.map(({ model, probability }) => ({ model, probability }));
+            }
+        }
         for (const key of ['probability', 'margin']) if (Number.isFinite(result[key])) safe[key] = result[key];
         for (const key of ['observedOutputTokens', 'maxObservedOutputTokens']) if (Number.isSafeInteger(result[key]) && result[key] >= 0) safe[key] = result[key];
         if (Array.isArray(result.diagnostics)) {

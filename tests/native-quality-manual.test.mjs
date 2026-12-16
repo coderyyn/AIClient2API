@@ -320,6 +320,8 @@ for (const scenario of ['valid-filtered', 'constant', 'periodic', 'duplicate']) 
         if (scenario === 'valid-filtered') {
             assert.equal(result.completed, 3); assert.equal(result.dispatched, 3);
             assert.ok(['matched', 'mismatch', 'low_confidence'].includes(result.kind));
+            assert.equal(result.top3.length, 3);
+            assert.deepEqual(result.top3[0], { model: result.prediction, probability: result.probability });
             result.diagnostics.forEach((row, index) => {
                 assert.equal(row.observedCount, [294, 311, 329][index] + 2);
                 assert.equal(row.effectiveCount, [294, 311, 329][index]); assert.equal(row.removedCount, 2);
