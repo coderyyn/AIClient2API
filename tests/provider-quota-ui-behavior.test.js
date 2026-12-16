@@ -9,6 +9,23 @@ function loadFunction(path, name, bindings = {}) {
 }
 
 const escapeHtml = loadFunction('static/app/utils.js', 'escapeHtml');
+
+test.each(['openai-codex-oauth', 'grok-cli-oauth', 'gemini-antigravity'])(
+    'health checks update the display without reloading file-synchronized OAuth pools (%s)', async type => {
+        const post = jest.fn().mockResolvedValue({ success: true, healthy: true, successCount: 1, failCount: 0 });
+        const refreshProviderConfig = jest.fn();
+        const bindings = { window: { apiClient: { post } }, t: key => key, showToast: jest.fn(),
+            confirm: () => true, refreshProviderConfig };
+        const detail = { closest: () => ({ getAttribute: () => type }), classList: { contains: () => false } };
+        const event = { stopPropagation: jest.fn(), currentTarget: {}, target: { closest: () => detail } };
+        await loadFunction('static/app/modal.js', 'performSingleHealthCheck', bindings)('fixture', event);
+        await loadFunction('static/app/modal.js', 'performHealthCheck', bindings)(type);
+        const calls = post.mock.calls.map(([route]) => route);
+        expect(calls.filter(route => route.endsWith('/health-check'))).toHaveLength(2);
+        expect(calls.filter(route => route === '/reload-config')).toHaveLength(type === 'gemini-antigravity' ? 2 : 0);
+        expect(refreshProviderConfig).toHaveBeenCalledTimes(2);
+    }
+);
 const render = loadFunction('static/app/modal.js', 'renderProviderQuotaChips', {
     escapeHtml, t: (_key, { day }) => `reset ${day}`
 });

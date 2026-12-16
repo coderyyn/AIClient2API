@@ -62,9 +62,10 @@ function withTimeout(promise, ms = 30000) {
 /**
  * 带有重试机制的重命名操作
  */
-async function retryRename(src, dest, retries = 5, delay = 100) {
+async function retryRename(src, dest, retries = 5, delay = 100, beforeRename) {
     for (let i = 0; i < retries; i++) {
         try {
+            if (beforeRename) await beforeRename();
             await pfs.rename(src, dest);
             return;
         } catch (err) {
@@ -155,7 +156,7 @@ export async function atomicWriteFile(filePath, data, options = 'utf-8') {
         await handle.sync();
         await handle.close();
         handle = null;
-        await retryRename(tempPath, filePath);
+        await retryRename(tempPath, filePath, 5, 100, options?.beforeRename);
     } catch (error) {
         logger.error(`[FileLock] Atomic write (async) failed for ${filePath}:`, error.message);
         if (handle) {

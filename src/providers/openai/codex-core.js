@@ -9,6 +9,10 @@ import { validateMixedSend } from '../../services/gpt-mixed-routing.js';
 import { assertVerifiedCodexProxy, CODEX_PROXY_SNAPSHOT } from '../../utils/proxy-pool-store.js';
 import { rewriteProxyTimeContext } from './codex-proxy-time-context.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
+import {
+    assertInitialCredential, backgroundRefreshCause, credentialUnavailable, observeCredential,
+    observingCredential, recordObservedToken, refreshLeadMinutes, syncCredentialFile
+} from '../oauth-credential-sync.js';
 import axios from 'axios';
 import { qualityBusinessUsage, qualityGeneration, qualitySegment } from '../../services/native-quality-policy.js';
 import { providerRpmState, createProviderRpmError } from '../../runtime/provider-rpm.js';
@@ -635,21 +639,16 @@ export class CodexApiService {
     /**
      * 初始化服务（加载凭据）
      */
-    async initialize() {
+    async initialize(binding) {
         if (this.isInitialized) return;
-        logger.info('[Codex] Initializing Codex API Service...');
-        // 注意：V2 读写分离架构下，初始化不再执行同步认证/刷新逻辑
-        // 仅执行基础的凭证加载
-        await this.loadCredentials();
-
-        this.isInitialized = true;
-        logger.info(`[Codex] Initialization complete. Account: ${this.email || 'unknown'}`);
+        this.initializing ??= this.loadCredentials(binding).finally(() => { this.initializing = null; });
+        return this.initializing;
     }
 
     /**
      * 加载凭证信息（不执行刷新）
      */
-    async loadCredentials() {
+    async loadCredentials(binding) {
         const email = this.config.CODEX_EMAIL || 'default';
 
         try {
@@ -683,34 +682,43 @@ export class CodexApiService {
             }
 
             // 记录凭据路径，确保 refresh 时写回同一文件。
+            assertInitialCredential(this, creds, binding);
             this.credsPath = credsPath;
 
-            this.idToken = creds.id_token || this.idToken;
-            this.accessToken = creds.access_token;
-            this.refreshToken = creds.refresh_token;
-            this.accountId = creds.account_id;
-            this.email = creds.email;
-            this.last_refresh = creds.last_refresh || this.last_refresh;
-            this.expiresAt = new Date(creds.expired); // 注意：字段名是 expired
-            const subscriptionWindow = extractPersistedCodexSubscriptionWindow(creds);
-            this.subscription_active_start = subscriptionWindow.subscription_active_start;
-            this.subscription_active_until = subscriptionWindow.subscription_active_until;
+            this.applyCredentials(creds);
 
             // 检查 token 是否需要刷新（异步触发，不阻塞加载）
-            if (this.isExpiryDateNear()) {
+            if (this.isExpiryDateNear() && !observingCredential(this)) {
                 this.triggerBackgroundRefresh();
             }
 
             this.isInitialized = true;
             logger.info(`[Codex] Initialized with account: ${this.email}`);
         } catch (error) {
-            logger.warn(`[Codex Auth] Failed to load credentials: ${error.message}`);
+            this.isInitialized = false;
+            throw credentialUnavailable();
         }
     }
 
-    /**
-     * 初始化认证并执行必要刷新
-     */
+    credentialExpiry(creds) {
+        return new Date(creds.expired);
+    }
+
+    applyCredentials(creds) {
+        this.idToken = creds.id_token || this.idToken;
+        this.accessToken = creds.access_token;
+        this.refreshToken = creds.refresh_token;
+        this.accountId = creds.account_id;
+        this.email = creds.email;
+        this.last_refresh = creds.last_refresh || this.last_refresh;
+        this.expiresAt = this.credentialExpiry(creds);
+        const window = extractPersistedCodexSubscriptionWindow(creds);
+        this.subscription_active_start = window.subscription_active_start;
+        this.subscription_active_until = window.subscription_active_until;
+        this.credentialStamp = null;
+    }
+
+    /** 初始化认证并执行必要刷新 */
     async initializeAuth(forceRefresh = false) {
         // 检查 token 是否需要刷新
         const needsRefresh = forceRefresh;
@@ -740,7 +748,7 @@ export class CodexApiService {
     /**
      * 后台异步刷新 token（不阻塞当前请求）
      */
-    triggerBackgroundRefresh() {
+    triggerBackgroundRefresh(reason = 'expiry', sentToken = this.accessToken) {
         if (!this.refreshToken) {
             this.logAccessTokenOnlyRefreshSkipped();
             return;
@@ -748,10 +756,8 @@ export class CodexApiService {
 
         const poolManager = getProviderPoolManager();
         if (poolManager && this.uuid) {
-            logger.info(`[Codex] Token is near expiry, marking credential ${this.uuid} for background refresh`);
-            poolManager.markProviderNeedRefresh(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, {
-                uuid: this.uuid
-            });
+            poolManager.markProviderNeedRefresh(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                { uuid: this.uuid }, backgroundRefreshCause(this, reason, sentToken));
         }
     }
 
@@ -780,6 +786,7 @@ export class CodexApiService {
         if (!this.isInitialized) {
             await withLunaDeadline(() => this.initialize());
         }
+        if (!observingCredential(this)) await withLunaDeadline(() => syncCredentialFile(this));
 
         if (isImage26(model)) return this.generateNativeImage(model, requestBody, imageEdit);
         let selectedModel = model;
@@ -793,7 +800,7 @@ export class CodexApiService {
         }
 
         // 检查 token 是否即将过期，如果是则触发后台异步刷新
-        if (this.isExpiryDateNear()) {
+        if (!observingCredential(this) && this.isExpiryDateNear()) {
             this.triggerBackgroundRefresh();
         }
 
@@ -1063,11 +1070,10 @@ export class CodexApiService {
 
                     if (error.codexRetryPolicy === 'strict' && (error.skipRetry || !error.shouldSwitchCredential)) { error.skipRetry = true; throw error; }
                     if (error.response?.status === 401) {
-                        logger.info('[Codex] Received 401. Triggering background refresh...');
                         await normalizeProviderErrorMessage(error, { status: 401, context: 'non-stream' });
 
                         // 触发后台异步刷新
-                        this.triggerBackgroundRefresh();
+                        if (!observingCredential(this)) this.triggerBackgroundRefresh('auth', headers.authorization?.slice(7));
                         error.credentialMarkedUnhealthy = true;
 
                         // Mark error for credential switch without recording error count
@@ -1098,6 +1104,7 @@ export class CodexApiService {
         if (!this.isInitialized) {
             await this.initialize();
         }
+        await syncCredentialFile(this);
 
         if (isImage26(model)) {
             yield* this.generateNativeImageStream(model, requestBody);
@@ -1322,7 +1329,7 @@ export class CodexApiService {
                         await normalizeProviderErrorMessage(error, { status: 401, context: 'stream' });
 
                         // 触发后台异步刷新
-                        this.triggerBackgroundRefresh();
+                        this.triggerBackgroundRefresh('auth', headers.authorization?.slice(7));
                         error.credentialMarkedUnhealthy = true;
 
                         // Mark error for credential switch without recording error count
@@ -1393,6 +1400,7 @@ export class CodexApiService {
     }
 
     buildHeaders(cacheId, stream = true, fingerprintState = null, model = '', serviceTier = '', responsesRequest = true) {
+        recordObservedToken(this);
         const inboundHeaders = fingerprintState?.inboundHeaders || {};
         const getInboundHeader = (name) => Object.entries(inboundHeaders)
             .find(([key, value]) => key.toLowerCase() === name.toLowerCase() && value !== undefined && value !== null && String(value).trim())?.[1];
@@ -1905,7 +1913,7 @@ export class CodexApiService {
     /**
      * 刷新访问令牌
      */
-    async refreshAccessToken() {
+    async refreshAccessToken(beforeRename) {
         if (!this.refreshToken) {
             this.logAccessTokenOnlyRefreshSkipped();
             throw new Error('Cannot refresh Codex access-token-only credential without refresh_token.');
@@ -1914,35 +1922,35 @@ export class CodexApiService {
         try {
             const newTokens = await refreshCodexTokensWithRetry(this.refreshToken, this.config);
 
-            this.idToken = newTokens.id_token || this.idToken;
-            this.accessToken = newTokens.access_token;
-            this.refreshToken = newTokens.refresh_token;
-            this.accountId = newTokens.account_id;
-            this.email = newTokens.email;
-            this.last_refresh = new Date().toISOString();
             const subscriptionWindow = mergeCodexSubscriptionWindow(
                 {
-                    subscription_active_start: this.subscription_active_start,
-                    subscription_active_until: this.subscription_active_until
+                    subscription_active_start: this.subscription_active_start || null,
+                    subscription_active_until: this.subscription_active_until || null
                 },
                 newTokens
             );
-            this.subscription_active_start = subscriptionWindow.subscription_active_start;
-            this.subscription_active_until = subscriptionWindow.subscription_active_until;
-
             // 关键修复：refreshCodexTokensWithRetry 返回字段名是 `expired`（ISO string），不是 `expire`
             const expiredValue = newTokens.expired || newTokens.expire || newTokens.expires_at || newTokens.expiresAt;
-            const parsedExpiry = expiredValue ? new Date(expiredValue) : null;
+            let parsedExpiry = expiredValue ? new Date(expiredValue) : null;
             if (!parsedExpiry || Number.isNaN(parsedExpiry.getTime())) {
                 // 如果上游没返回可解析的过期时间，保守处理：按 1h 有效期估算（避免 expiresAt 变成 NaN 导致永不刷新）
-                this.expiresAt = new Date(Date.now() + 3600 * 1000);
+                parsedExpiry = new Date(Date.now() + 3600 * 1000);
                 logger.warn('[Codex] Token refresh did not include a valid expiry time; falling back to 1h from now');
-            } else {
-                this.expiresAt = parsedExpiry;
             }
 
-            // 保存更新的凭据
-            await this.saveCredentials();
+            // Publish to the in-memory adapter only after the guarded rename succeeds.
+            await this.saveCredentials({
+                id_token: newTokens.id_token || this.idToken || '',
+                access_token: newTokens.access_token,
+                refresh_token: newTokens.refresh_token,
+                account_id: newTokens.account_id || this.accountId,
+                last_refresh: new Date().toISOString(),
+                email: newTokens.email || this.email,
+                type: 'codex',
+                expired: parsedExpiry.toISOString(),
+                subscription_active_start: subscriptionWindow.subscription_active_start || null,
+                subscription_active_until: subscriptionWindow.subscription_active_until || null
+            }, beforeRename);
 
             // 刷新成功，重置 PoolManager 中的刷新状态并标记为健康
             const poolManager = getProviderPoolManager();
@@ -1967,7 +1975,7 @@ export class CodexApiService {
             logger.warn('[Codex] expiresAt is invalid (NaN). Treating as near expiry to force refresh');
             return true;
         }
-        const nearMinutes = 20;
+        const nearMinutes = refreshLeadMinutes(this, 20);
         const {message, isNearExpiry} = formatExpiryLog('Codex', expiry, nearMinutes);
         logger.info(message);
         return isNearExpiry;
@@ -1997,38 +2005,13 @@ export class CodexApiService {
     /**
      * 保存凭据
      */
-    async saveCredentials() {
+    async saveCredentials(document, beforeRename) {
         const credsPath = this.getCredentialsPath();
-        const credsDir = path.dirname(credsPath);
-
-        if (!this.expiresAt || Number.isNaN(this.expiresAt.getTime())) {
-            throw new Error('Invalid expiresAt when saving Codex credentials');
-        }
-
-        await fs.mkdir(credsDir, {recursive: true});
-        await atomicWriteFile(
-            credsPath,
-            JSON.stringify(
-                {
-                    id_token: this.idToken || '',
-                    access_token: this.accessToken,
-                    refresh_token: this.refreshToken,
-                    account_id: this.accountId,
-                    last_refresh: this.last_refresh || new Date().toISOString(),
-                    email: this.email,
-                    type: 'codex',
-                    expired: this.expiresAt.toISOString(),
-                    subscription_active_start: this.subscription_active_start || null,
-                    subscription_active_until: this.subscription_active_until || null
-                },
-                null,
-                2
-            ),
-            { encoding: 'utf8', mode: 0o600 }
-        );
-
-        // 更新缓存路径（例如首次无 credsPath 兜底生成了新文件）
+        const data = JSON.stringify(document, null, 2);
+        await fs.mkdir(path.dirname(credsPath), { recursive: true });
+        await atomicWriteFile(credsPath, data, { encoding: 'utf8', mode: 0o600, beforeRename: () => beforeRename?.(document) });
         this.credsPath = credsPath;
+        this.applyCredentials(document);
     }
 
     /**
@@ -2503,6 +2486,7 @@ export class CodexApiService {
     }
 
     buildUsageHeaders(policy = createCodexEgressPolicy(this.config, CONFIG)) {
+        recordObservedToken(this);
         if (policy.identity === 'fixed') {
             const identity = this.resolveClientIdentity('', () => undefined, policy);
             return { authorization: `Bearer ${this.accessToken}`, 'chatgpt-account-id': this.accountId,
@@ -2556,10 +2540,12 @@ export class CodexApiService {
      * @returns {Promise<Object>} 原始响应数据
      */
     async getUsageLimits() {
-        if (!this.isInitialized) {
-            await this.initialize();
-        }
+        return observeCredential(this, getProviderPoolManager(), () => this.fetchUsageLimits(), {
+            providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API
+        });
+    }
 
+    async fetchUsageLimits() {
         try {
             const url = 'https://chatgpt.com/backend-api/wham/usage';
             const profileUrl = 'https://chatgpt.com/backend-api/wham/profiles/me';
@@ -2601,8 +2587,7 @@ export class CodexApiService {
             };
         } catch (error) {
             if (error.response?.status === 401) {
-                logger.info('[Codex] Received 401 during getUsageLimits. Triggering background refresh...');
-                this.triggerBackgroundRefresh();
+                logger.info('[Codex] Received 401 during getUsageLimits. Checking current credential.');
                 error.credentialMarkedUnhealthy = true;
                 error.shouldSwitchCredential = true;
                 error.skipErrorCount = true;
@@ -2618,22 +2603,17 @@ export class CodexApiService {
      * @returns {Promise<Object>} 重置结果
      */
     async consumeRateLimitResetCredit(redeemRequestId = null) {
-        if (!this.isInitialized) {
-            await this.initialize();
-        }
-
         const requestId = redeemRequestId || crypto.randomUUID();
-
         try {
             const url = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
-            const headers = this.buildUsageHeaders();
-            return await this.postCodexUsageJson(url, headers, {
-                redeem_request_id: requestId
+            return await observeCredential(this, getProviderPoolManager(), () => this.postCodexUsageJson(
+                url, this.buildUsageHeaders(), { redeem_request_id: requestId }
+            ), {
+                providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
+                allowRetry: false
             });
         } catch (error) {
             if (error.response?.status === 401) {
-                logger.info('[Codex] Received 401 during consumeRateLimitResetCredit. Triggering background refresh...');
-                this.triggerBackgroundRefresh();
                 error.credentialMarkedUnhealthy = true;
                 error.shouldSwitchCredential = true;
                 error.skipErrorCount = true;

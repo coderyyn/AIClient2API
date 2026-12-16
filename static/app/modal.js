@@ -2735,8 +2735,8 @@ async function performHealthCheck(providerType) {
             
             showToast(t('common.info'), message, failCount > 0 ? 'warning' : 'success');
             
-            // 只有当有节点从不健康恢复为健康时，才需要重新加载配置以刷新适配器实例
-            if (successCount > 0) {
+            // Codex / Grok CLI 按文件更新凭据，健康状态由号池同步。重载全部配置会打断进行中的检测。
+            if (successCount > 0 && !['openai-codex-oauth', 'grok-cli-oauth'].includes(providerType)) {
                 console.log(`[UI] ${successCount} node(s) recovered, reloading configuration...`);
                 await window.apiClient.post('/reload-config');
             }
@@ -2851,8 +2851,7 @@ async function performSingleHealthCheck(uuid, event) {
             response.healthy ? 'success' : 'warning'
         );
 
-        // 只有当健康状态确实发生变化时才重新加载配置
-        if (isCurrentlyHealthy !== response.healthy) {
+        if (isCurrentlyHealthy !== response.healthy && !['openai-codex-oauth', 'grok-cli-oauth'].includes(providerType)) {
             console.log(`[UI] Provider ${uuid} health status changed (from ${isCurrentlyHealthy} to ${response.healthy}), reloading configuration...`);
             await window.apiClient.post('/reload-config');
         }

@@ -3,6 +3,7 @@ import { getOpenAIKeyUsage } from '../services/openai-key-usage.js';
 import { CONFIG } from '../core/config-manager.js';
 import logger from '../utils/logger.js';
 import { serviceInstances, getServiceAdapter } from '../providers/adapter.js';
+import requestContext from '../utils/context.js';
 import { usageService } from '../services/usage-service.js';
 import { readUsageCache, readUsageDisplayCache, writeUsageCache, writeUsageCacheUnlocked, readProviderUsageCache, updateProviderUsageCache } from './usage-cache.js';
 import { PROVIDER_MAPPINGS } from '../utils/provider-utils.js';
@@ -831,7 +832,8 @@ async function getProviderTypeUsage(providerType, currentConfig, providerPoolMan
         if (adapter && !instanceResult.error && !instanceResult.skipped) {
             try {
                 const usage = await withUsageAccountTimeout(
-                    usageService.getFormattedUsage(providerType, provider.uuid),
+                    requestContext.run({ ...requestContext.getStore(), usageAccountDeadline: Date.now() + accountTimeoutMs },
+                        () => usageService.getFormattedUsage(providerType, provider.uuid)),
                     accountTimeoutMs,
                     providerType,
                     provider.uuid

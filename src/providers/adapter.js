@@ -10,6 +10,7 @@ import { CodexApiService } from './openai/codex-core.js';
 import { ForwardApiService } from './forward/forward-core.js';
 import { GrokApiService } from './grok/grok-core.js';
 import { GrokCliApiService } from './grok/grok-cli-core.js';
+import { refreshSharedCredential } from './oauth-credential-sync.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
 import logger from '../utils/logger.js';
 
@@ -552,6 +553,7 @@ export class IFlowApiServiceAdapter extends ApiServiceAdapter {
 export class CodexApiServiceAdapter extends ApiServiceAdapter {
     constructor(config) {
         super();
+        this.config = config;
         this.codexApiService = new CodexApiService(config);
     }
 
@@ -575,25 +577,12 @@ export class CodexApiServiceAdapter extends ApiServiceAdapter {
         return this.codexApiService.listModels();
     }
 
-    async refreshToken() {
-        if (!this.codexApiService.isInitialized) {
-            await this.codexApiService.initialize();
-        }
-        if (this.isExpiryDateNear()) {
-            logger.info(`[Codex] Expiry date is near, refreshing token...`);
-            await this.codexApiService.initializeAuth(true);
-            return true;
-        }
-        return false;
+    async refreshToken(options) {
+        return refreshSharedCredential(this.codexApiService, options);
     }
 
-    async forceRefreshToken() {
-        if (!this.codexApiService.isInitialized) {
-            await this.codexApiService.initialize();
-        }
-        logger.info(`[Codex] Force refreshing token...`);
-        await this.codexApiService.initializeAuth(true);
-        return true;
+    async forceRefreshToken(options) {
+        return refreshSharedCredential(this.codexApiService, { ...options, force: true });
     }
 
     isExpiryDateNear() {
@@ -605,10 +594,6 @@ export class CodexApiServiceAdapter extends ApiServiceAdapter {
      * @returns {Promise<Object>} 用量限制信息
      */
     async getUsageLimits() {
-        if (!this.codexApiService.isInitialized) {
-            logger.warn("codexApiService not initialized, attempting to re-initialize...");
-            await this.codexApiService.initialize();
-        }
         return this.codexApiService.getUsageLimits();
     }
 }
@@ -701,6 +686,7 @@ export class GrokApiServiceAdapter extends ApiServiceAdapter {
 export class GrokCliApiServiceAdapter extends ApiServiceAdapter {
     constructor(config) {
         super();
+        this.config = config;
         this.grokCliApiService = new GrokCliApiService(config);
     }
 
@@ -725,12 +711,12 @@ export class GrokCliApiServiceAdapter extends ApiServiceAdapter {
         return this.grokCliApiService.listModels();
     }
 
-    async refreshToken() {
-        return this.grokCliApiService.refreshToken();
+    async refreshToken(options) {
+        return this.grokCliApiService.refreshToken(options);
     }
 
-    async forceRefreshToken() {
-        return this.grokCliApiService.forceRefreshToken();
+    async forceRefreshToken(options) {
+        return this.grokCliApiService.forceRefreshToken(options);
     }
 
     isExpiryDateNear() {
@@ -738,9 +724,6 @@ export class GrokCliApiServiceAdapter extends ApiServiceAdapter {
     }
 
     async getUsageLimits() {
-        if (!this.grokCliApiService.isInitialized) {
-            await this.grokCliApiService.initialize();
-        }
         return this.grokCliApiService.getUsageLimits();
     }
 }

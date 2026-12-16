@@ -1,5 +1,9 @@
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
+import {
+    assertInitialCredential, backgroundRefreshCause, credentialUnavailable, observeCredential,
+    observingCredential, recordObservedToken, refreshLeadMinutes, refreshSharedCredential, syncCredentialFile
+} from '../oauth-credential-sync.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
 import crypto from 'crypto';
@@ -1214,15 +1218,13 @@ export class GrokCliApiService {
         );
     }
 
-    async initialize() {
+    async initialize(binding) {
         if (this.isInitialized) return;
-        logger.info('[Grok CLI] Initializing Grok CLI API Service...');
-        await this.loadCredentials();
-        this.isInitialized = true;
-        logger.info(`[Grok CLI] Initialization complete. Account: ${this.email || this.subject || 'unknown'}`);
+        this.initializing ??= this.loadCredentials(binding).finally(() => { this.initializing = null; });
+        return this.initializing;
     }
 
-    async loadCredentials() {
+    async loadCredentials(binding) {
         const email = this.config.GROK_CLI_EMAIL || this.config.XAI_EMAIL || 'default';
 
         try {
@@ -1253,29 +1255,42 @@ export class GrokCliApiService {
                 creds = JSON.parse(await fs.readFile(credsPath, 'utf8'));
             }
 
+            assertInitialCredential(this, creds, binding);
             this.credsPath = credsPath;
-            this.idToken = creds.id_token || this.idToken;
-            this.accessToken = creds.access_token;
-            this.refreshTokenValue = creds.refresh_token;
-            this.tokenType = creds.token_type || this.tokenType || 'Bearer';
-            this.email = creds.email;
-            this.subject = creds.sub || creds.subject;
-            this.userId = creds.user_id || creds.userId || this.userId;
-            this.teamId = creds.team_id || creds.teamId || this.teamId;
-            this.last_refresh = creds.last_refresh || this.last_refresh;
-            this.tokenEndpoint = creds.token_endpoint || this.tokenEndpoint || XAI_DEFAULT_TOKEN_ENDPOINT;
-            this.baseUrl = normalizeBaseUrl(this.config.GROK_CLI_BASE_URL || creds.base_url || this.baseUrl);
-            this.expiresAt = parseExpiry(creds.expired ?? creds.expires_at ?? creds.expiresAt);
+            this.applyCredentials(creds);
 
-            if (this.isExpiryDateNear()) {
+            if (this.isExpiryDateNear() && !observingCredential(this)) {
                 this.triggerBackgroundRefresh();
             }
 
             this.isInitialized = true;
             logger.info(`[Grok CLI] Initialized with account: ${this.email || this.subject || 'unknown'}`);
         } catch (error) {
-            logger.warn(`[Grok CLI Auth] Failed to load credentials: ${error.message}`);
+            this.isInitialized = false;
+            throw credentialUnavailable();
         }
+    }
+
+    credentialExpiry(creds) {
+        return parseExpiry(creds.expired ?? creds.expires_at ?? creds.expiresAt);
+    }
+
+    applyCredentials(creds) {
+        this.idToken = creds.id_token || this.idToken;
+        this.accessToken = creds.access_token;
+        this.refreshTokenValue = creds.refresh_token;
+        this.tokenType = creds.token_type || this.tokenType || 'Bearer';
+        this.email = creds.email;
+        this.subject = creds.sub || creds.subject;
+        this.userId = creds.user_id || creds.userId || this.userId;
+        this.teamId = creds.team_id || creds.teamId || this.teamId;
+        this.last_refresh = creds.last_refresh || this.last_refresh;
+        this.tokenEndpoint = creds.token_endpoint || this.tokenEndpoint || XAI_DEFAULT_TOKEN_ENDPOINT;
+        this.baseUrl = normalizeBaseUrl(this.config.GROK_CLI_BASE_URL || creds.base_url || this.baseUrl);
+        this.expiresAt = this.credentialExpiry(creds);
+        this.credentialStamp = null;
+        this.subscriptionsCache = null;
+        this.subscriptionsSyncedAt = 0;
     }
 
     async initializeAuth(forceRefresh = false) {
@@ -1299,7 +1314,7 @@ export class GrokCliApiService {
         }
     }
 
-    triggerBackgroundRefresh() {
+    triggerBackgroundRefresh(reason = 'expiry', sentToken = this.accessToken) {
         if (!this.refreshTokenValue) {
             this.logAccessTokenOnlyRefreshSkipped();
             return;
@@ -1307,10 +1322,8 @@ export class GrokCliApiService {
 
         const poolManager = getProviderPoolManager();
         if (poolManager && this.uuid) {
-            logger.info(`[Grok CLI] Token is near expiry, marking credential ${this.uuid} for background refresh`);
-            poolManager.markProviderNeedRefresh(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_CLI, {
-                uuid: this.uuid
-            });
+            poolManager.markProviderNeedRefresh(this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_CLI,
+                { uuid: this.uuid }, backgroundRefreshCause(this, reason, sentToken));
         }
     }
 
@@ -1324,11 +1337,12 @@ export class GrokCliApiService {
         if (!this.isInitialized) {
             await this.initialize();
         }
+        if (!observingCredential(this)) await syncCredentialFile(this);
 
         const selectedModel = this.resolveModel(model);
         this.applyInternalRequestMetadata(requestBody);
 
-        if (this.isExpiryDateNear()) {
+        if (!observingCredential(this) && this.isExpiryDateNear()) {
             this.triggerBackgroundRefresh();
         }
 
@@ -1365,6 +1379,7 @@ export class GrokCliApiService {
         if (!this.isInitialized) {
             await this.initialize();
         }
+        await syncCredentialFile(this);
 
         const selectedModel = this.resolveModel(model);
         this.applyInternalRequestMetadata(requestBody);
@@ -1476,6 +1491,7 @@ export class GrokCliApiService {
         if (!this.isInitialized) {
             await this.initialize();
         }
+        await syncCredentialFile(this);
 
         const selectedModel = this.resolveModel(model);
         this.applyInternalRequestMetadata(requestBody);
@@ -1518,6 +1534,7 @@ export class GrokCliApiService {
         if (!this.isInitialized) {
             await this.initialize();
         }
+        await syncCredentialFile(this);
 
         const cleanRequestId = String(requestId || '').trim();
         if (!cleanRequestId) {
@@ -1899,6 +1916,7 @@ export class GrokCliApiService {
     }
 
     buildHeaders(stream = true, sessionId = '') {
+        recordObservedToken(this);
         const headers = {
             'content-type': 'application/json',
             'authorization': `${this.tokenType || 'Bearer'} ${this.accessToken}`,
@@ -1918,6 +1936,7 @@ export class GrokCliApiService {
     }
 
     buildJsonHeaders() {
+        recordObservedToken(this);
         return {
             'content-type': 'application/json',
             'authorization': `${this.tokenType || 'Bearer'} ${this.accessToken}`,
@@ -2306,7 +2325,10 @@ export class GrokCliApiService {
 
         if (status === 401 || status === 403) {
             logger.info(`[Grok CLI] Received ${status} during ${mode}. Triggering background refresh...`);
-            this.triggerBackgroundRefresh();
+            if (status !== 401 || !observingCredential(this)) {
+                const sent = error.config?.headers?.authorization?.split(' ')[1];
+                this.triggerBackgroundRefresh('auth', sent);
+            }
             error.credentialMarkedUnhealthy = true;
             error.shouldSwitchCredential = true;
             error.skipErrorCount = true;
@@ -2321,7 +2343,7 @@ export class GrokCliApiService {
         throw error;
     }
 
-    async refreshAccessToken() {
+    async refreshAccessToken(beforeRename) {
         if (!this.refreshTokenValue) {
             this.logAccessTokenOnlyRefreshSkipped();
             throw new Error('Cannot refresh Grok CLI access-token-only credential without refresh_token.');
@@ -2335,24 +2357,28 @@ export class GrokCliApiService {
                 base_url: this.baseUrl,
                 token_endpoint: this.tokenEndpoint,
                 redirect_uri: XAI_REDIRECT_URI
-            });
+            }, 1); // Never replay an ambiguous refresh-token exchange.
 
-            this.idToken = newTokens.id_token || this.idToken;
-            this.accessToken = newTokens.access_token;
-            this.refreshTokenValue = newTokens.refresh_token || this.refreshTokenValue;
-            this.tokenType = newTokens.token_type || this.tokenType || 'Bearer';
-            this.email = newTokens.email || this.email;
-            this.subject = newTokens.sub || this.subject;
-            this.userId = newTokens.user_id || newTokens.userId || this.userId;
-            this.teamId = newTokens.team_id || newTokens.teamId || this.teamId;
-            this.last_refresh = new Date().toISOString();
-            this.tokenEndpoint = newTokens.token_endpoint || this.tokenEndpoint;
-            this.baseUrl = normalizeBaseUrl(newTokens.base_url || this.baseUrl);
-
-            const parsedExpiry = parseExpiry(newTokens.expired || newTokens.expires_at || newTokens.expiresAt);
-            this.expiresAt = parsedExpiry || new Date(Date.now() + (newTokens.expires_in || 3600) * 1000);
-
-            await this.saveCredentials();
+            const expires = parseExpiry(newTokens.expired || newTokens.expires_at || newTokens.expiresAt)
+                || new Date(Date.now() + (newTokens.expires_in || 3600) * 1000);
+            await this.saveCredentials({
+                id_token: newTokens.id_token || this.idToken || '',
+                access_token: newTokens.access_token,
+                refresh_token: newTokens.refresh_token || this.refreshTokenValue,
+                token_type: newTokens.token_type || this.tokenType || 'Bearer',
+                expires_in: Math.max(0, Math.floor((expires.getTime() - Date.now()) / 1000)),
+                last_refresh: new Date().toISOString(),
+                email: newTokens.email || this.email,
+                sub: newTokens.sub || this.subject,
+                user_id: newTokens.user_id || newTokens.userId || this.userId,
+                team_id: newTokens.team_id || newTokens.teamId || this.teamId,
+                type: 'xai',
+                auth_kind: 'oauth',
+                expired: expires.toISOString(),
+                base_url: normalizeBaseUrl(newTokens.base_url || this.baseUrl),
+                redirect_uri: XAI_REDIRECT_URI,
+                token_endpoint: newTokens.token_endpoint || this.tokenEndpoint
+            }, beforeRename);
 
             const poolManager = getProviderPoolManager();
             if (poolManager && this.uuid) {
@@ -2360,6 +2386,7 @@ export class GrokCliApiService {
             }
             logger.info('[Grok CLI] Token refreshed successfully');
         } catch (error) {
+            if (['STALE_REFRESH_FENCE', 'OAUTH_CREDENTIAL_UNAVAILABLE'].includes(error.code)) throw error;
             logger.error('[Grok CLI] Failed to refresh token:', error.message);
             throw new Error('Failed to refresh Grok CLI token. Please re-authenticate.');
         }
@@ -2372,7 +2399,7 @@ export class GrokCliApiService {
             logger.warn('[Grok CLI] expiresAt is invalid (NaN). Treating as near expiry to force refresh');
             return true;
         }
-        const nearMinutes = this.config.CRON_NEAR_MINUTES || 5;
+        const nearMinutes = refreshLeadMinutes(this, this.config.CRON_NEAR_MINUTES || 5);
         const { message, isNearExpiry } = formatExpiryLog('Grok CLI', expiry, nearMinutes);
         logger.info(message);
         return isNearExpiry;
@@ -2391,43 +2418,13 @@ export class GrokCliApiService {
         return path.join(process.cwd(), 'configs', 'grok-cli', `${Date.now()}_xai-${safeEmail}_oauth_creds.json`);
     }
 
-    async saveCredentials() {
+    async saveCredentials(document, beforeRename) {
         const credsPath = this.getCredentialsPath();
-        const credsDir = path.dirname(credsPath);
-
-        if (!this.expiresAt || Number.isNaN(this.expiresAt.getTime())) {
-            throw new Error('Invalid expiresAt when saving Grok CLI credentials');
-        }
-
-        await fs.mkdir(credsDir, { recursive: true });
-        await atomicWriteFile(
-            credsPath,
-            JSON.stringify(
-                {
-                    id_token: this.idToken || '',
-                    access_token: this.accessToken,
-                    refresh_token: this.refreshTokenValue,
-                    token_type: this.tokenType || 'Bearer',
-                    expires_in: Math.max(0, Math.floor((this.expiresAt.getTime() - Date.now()) / 1000)),
-                    last_refresh: this.last_refresh || new Date().toISOString(),
-                    email: this.email,
-                    sub: this.subject,
-                    user_id: this.userId,
-                    team_id: this.teamId,
-                    type: 'xai',
-                    auth_kind: 'oauth',
-                    expired: this.expiresAt.toISOString(),
-                    base_url: this.baseUrl,
-                    redirect_uri: XAI_REDIRECT_URI,
-                    token_endpoint: this.tokenEndpoint
-                },
-                null,
-                2
-            ),
-            { encoding: 'utf8', mode: 0o600 }
-        );
-
+        const data = JSON.stringify(document, null, 2);
+        await fs.mkdir(path.dirname(credsPath), { recursive: true });
+        await atomicWriteFile(credsPath, data, { encoding: 'utf8', mode: 0o600, beforeRename: () => beforeRename?.(document) });
         this.credsPath = credsPath;
+        this.applyCredentials(document);
     }
 
     async fileExists(filePath) {
@@ -2580,30 +2577,21 @@ export class GrokCliApiService {
         };
     }
 
-    async refreshToken() {
-        if (!this.isInitialized) {
-            await this.initialize();
-        }
-        if (this.isExpiryDateNear()) {
-            await this.refreshAccessToken();
-            return true;
-        }
-        return false;
+    async refreshToken(options) {
+        return refreshSharedCredential(this, options);
     }
 
-    async forceRefreshToken() {
-        if (!this.isInitialized) {
-            await this.initialize();
-        }
-        await this.refreshAccessToken();
-        return true;
+    async forceRefreshToken(options) {
+        return refreshSharedCredential(this, { ...options, force: true });
     }
 
     async getUsageLimits() {
-        if (!this.isInitialized) {
-            await this.initialize();
-        }
+        return observeCredential(this, getProviderPoolManager(), () => this.fetchUsageLimits(), {
+            providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.GROK_CLI
+        });
+    }
 
+    async fetchUsageLimits() {
         await this.initializeAuth(false);
 
         try {

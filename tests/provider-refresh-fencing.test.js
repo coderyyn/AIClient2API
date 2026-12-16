@@ -315,7 +315,7 @@ describe('provider refresh fencing', () => {
             byId[uuid].lastHealthStateTime = new Date(Date.now() - 11 * 60 * 1000).toISOString();
         }
         manager.refreshingUuids.add('queued');
-        manager.refreshRetryTimers.set('fence-waiting', {});
+        manager._scheduleRefreshRetryAfterFence('test', manager._findProvider('test', 'fence-waiting'));
         const refreshSpy = jest.fn(async () => true);
         manager.refreshNode = refreshSpy;
 
@@ -330,6 +330,7 @@ describe('provider refresh fencing', () => {
         expect(result).toEqual({ requeued: 1, skippedQueued: 1, skippedFenceRetry: 1 });
         expect(byId.stuck).toMatchObject({ isHealthy: true, needsRefresh: true, refreshCount: 0 });
         refreshSpy.mockRestore();
+        return manager.shutdownRefreshQueue();
     });
 
     test('scheduled health checks sweep stuck refresh flags even for unselected provider types', async () => {

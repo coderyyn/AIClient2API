@@ -35,6 +35,7 @@ import {
 } from '../utils/codex-plan.js';
 import { getCodexQuotaApplicability, normalizeCodexRateLimitWindows } from '../utils/codex-rate-limit.js';
 import requestContext, { accumulateRoutingWait } from '../utils/context.js';
+import { adoptedPeerCredential, mergeAuthRefreshes, observeCredential } from './oauth-credential-sync.js';
 import { getProviderLeaseScope, registerProviderLease, releaseProviderLease } from '../runtime/provider-lease-scope.js';
 import { acquireWithProviderQueue } from '../runtime/provider-concurrency-queue.js';
 import { SmoothWeightedRoundRobin } from './smooth-weighted-round-robin.js';
@@ -72,6 +73,7 @@ const ANTIGRAVITY_ELASTIC_DEFAULTS = Object.freeze({
     recoveryJitterMaxMs: 250
 });
 const STUCK_NEEDS_REFRESH_SWEEP_MS = 10 * 60 * 1000;
+const refreshKey = (type, uuid) => `${type}/${uuid}`;
 
 function isCodexQuotaExhaustionMessage(value) {
     const message = String(value || '').toLowerCase();
@@ -690,6 +692,7 @@ export class ProviderPoolManager {
         
         this.warmupTarget = options.globalConfig?.WARMUP_TARGET || 0; // 默认预热0个节点
         this.refreshingUuids = new Set(); // 正在刷新的节点 UUID 集合
+        this.deferredAuthRefreshes = new Map();
         this.healthCheckPromises = new Map(); // 同一凭据只允许一个上游健康检测
         
         this.refreshQueues = {}; // 按 providerType 分组的队列
@@ -1040,7 +1043,7 @@ export class ProviderPoolManager {
                 } else if (providerType.startsWith('openai-codex')) {
                     configPath = config.CODEX_OAUTH_CREDS_FILE_PATH;
                 } else if (providerType.startsWith('grok-cli')) {
-                    configPath = config.GROK_CLI_OAUTH_CREDS_FILE_PATH;
+                    configPath = config.GROK_CLI_OAUTH_CREDS_FILE_PATH || config.XAI_OAUTH_CREDS_FILE_PATH;
                 }
                 
                 // logger.info(`Checking node ${this._getDisplayName(config)} (${providerType}) expiry date... configPath: ${configPath}`);
@@ -1051,7 +1054,7 @@ export class ProviderPoolManager {
                     try {
                         const fileContent = fs.readFileSync(configPath, 'utf-8');
                         const credData = JSON.parse(fileContent);
-                        const rawExpiryTime = credData.expiry_date ?? credData.expiry ?? credData.expires_at ?? credData.expiresAt;
+                        const rawExpiryTime = credData.expiry_date ?? credData.expiry ?? credData.expires_at ?? credData.expiresAt ?? credData.expired;
                         let expiryTime = null;
                         if (typeof rawExpiryTime === 'number') {
                             expiryTime = rawExpiryTime;
@@ -1181,7 +1184,7 @@ export class ProviderPoolManager {
         
         // 更新或添加节点（保留 force: true 状态）
         bufferQueue.set(uuid, {
-            providerStatus,
+            providerStatus: { ...providerStatus, refreshGeneration: providerStatus.refreshGeneration ?? runtimeBinding(providerStatus.config) },
             force: existing ? (existing.force || force) : force
         });
         
@@ -1248,7 +1251,15 @@ export class ProviderPoolManager {
             return;
         }
         const uuid = providerStatus.uuid;
-        
+        // The buffer and the concurrency queue may both outlive a reauthorization.
+        // Freeze the generation before reserving a slot; check it again on dispatch.
+        const generation = providerStatus.refreshGeneration ?? runtimeBinding(providerStatus.config);
+        if (generation || this.protectedRuntime) {
+            const live = this._findProvider(providerType, uuid)?.config;
+            if (!generation || generation !== runtimeBinding(live) || live.isArchived || live.isDisabled) return;
+            providerStatus = { ...providerStatus, refreshGeneration: generation };
+        }
+
         // 再次检查是否已经在刷新中（防止并发问题）
         if (this.refreshingUuids.has(uuid)) {
             this._log('debug', `Node ${this._getDisplayName(providerStatus.config)} is already in refresh queue (immediate check).`);
@@ -1270,12 +1281,15 @@ export class ProviderPoolManager {
         const queue = this.refreshQueues[providerType];
 
         const runTask = async () => {
+            let outcome;
             try {
-                await this._refreshNodeToken(providerType, providerStatus, force);
+                outcome = await this._refreshNodeToken(providerType, providerStatus, force);
             } catch (err) {
                 this._log('error', `Failed to process refresh for node ${this._getDisplayName(providerStatus.config)}: ${err.message}`);
             } finally {
                 this.refreshingUuids.delete(uuid);
+                const pending = this.deferredAuthRefreshes.get(uuid);
+                this.deferredAuthRefreshes.delete(uuid);
 
                 // 再次获取当前队列引用
                 const currentQueue = this.refreshQueues[providerType];
@@ -1307,6 +1321,16 @@ export class ProviderPoolManager {
                     if (!this.refreshShutdownRequested && this.globalRefreshWaiters.length > 0) {
                         const nextProviderStart = this.globalRefreshWaiters.shift();
                         nextProviderStart();
+                    }
+                }
+                if (pending && !this.refreshShutdownRequested) {
+                    for (const request of pending.values()) {
+                        const sameOwner = request.type === providerType && runtimeBinding(request.captured) === generation;
+                        // A skipped operation did not consume a token. Only a real
+                        // exchange for this owner can settle its deferred demand.
+                        if (!sameOwner || outcome === false) {
+                            this.markProviderNeedRefresh(request.type, request.captured, request.cause);
+                        }
                     }
                 }
             }
@@ -1410,10 +1434,11 @@ export class ProviderPoolManager {
 
         this.refreshShutdownRequested = true;
 
-        for (const timer of this.refreshRetryTimers.values()) {
+        for (const { timer } of this.refreshRetryTimers.values()) {
             clearTimeout(timer);
         }
         this.refreshRetryTimers.clear();
+        this.deferredAuthRefreshes.clear();
 
         for (const timer of Object.values(this.refreshBufferTimers)) {
             clearTimeout(timer);
@@ -1458,15 +1483,43 @@ export class ProviderPoolManager {
         const current = this._findProvider(providerType, providerStatus.uuid);
         if (!current || current.config.isArchived || current.config.isDisabled
             || !this.isSelectableRuntime(providerType, providerStatus.uuid)
+            || (providerStatus.refreshGeneration && providerStatus.refreshGeneration !== runtimeBinding(current.config))
             || runtimeBinding(providerStatus.config) !== runtimeBinding(current.config)) return false;
         const config = current.config;
         const refreshGeneration = runtimeBinding(config);
+        const retryKey = refreshKey(providerType, config.uuid);
+        const waiting = this.refreshRetryTimers.get(retryKey);
+        const awaitingAuth = waiting?.type === providerType && waiting.generation === refreshGeneration
+            && waiting.target.refreshCause?.reason === 'auth';
+        // An expiry scan (including a previously buffered heartbeat) is weaker
+        // evidence than a rejected credential. It cannot resolve that rejection.
+        if (awaitingAuth && !force) return false;
         const stillCurrent = () => this.isSelectableRuntime(providerType, config.uuid)
             && refreshGeneration === runtimeBinding(this._findProvider(providerType, config.uuid)?.config);
         let refreshFence = null;
         let refreshFenceTimer = null;
+        let pendingExchange = null;
+        const validate = async () => {
+            if ((refreshFence !== null && !await this.coordination.validateRefreshFence(providerType, config.uuid, refreshFence))
+                || !stillCurrent() || config.isDisabled || config.isArchived) {
+                throw Object.assign(new Error('Stale OAuth refresh'), { code: 'STALE_REFRESH_FENCE', skipErrorCount: true });
+            }
+        };
 
+        const getAdapter = () => {
+            const tempConfig = { ...this.globalConfig, ...config, MODEL_PROVIDER: providerType };
+            delete tempConfig.providerPools;
+            return this.serviceAdapterFactory(tempConfig);
+        };
         if (this.coordination?.acquireRefreshFence) {
+            if (providerStatus.refreshCause && await adoptedPeerCredential(getAdapter(), providerStatus.refreshCause, refreshGeneration, config)) {
+                if (stillCurrent() && config.needsRefresh) {
+                    config.needsRefresh = false;
+                    this._debouncedSave(providerType);
+                }
+                return false;
+            }
+            if (!stillCurrent()) return false;
             refreshFence = await this.coordination.acquireRefreshFence(
                 providerType,
                 config.uuid,
@@ -1474,8 +1527,12 @@ export class ProviderPoolManager {
             );
             if (refreshFence === null) {
                 if (!stillCurrent()) return false;
-                this._log('warn', `Token refresh already owned by another worker for ${this._getDisplayName(config)}; retrying after fence TTL`);
-                config.lastRefreshAttemptTime = Date.now();
+                this._log('info', `Token refresh already owned by another worker for ${this._getDisplayName(config)}; scheduling recheck`);
+                // Waiting for a peer isn't a failed OAuth exchange. The pending
+                // retry already bounds contention; preserve real cooldowns.
+                if (!isCodexProviderType(providerType) && !providerType.startsWith(MODEL_PROVIDER.GROK_CLI)) {
+                    config.lastRefreshAttemptTime = Date.now();
+                }
                 this._scheduleRefreshRetryAfterFence(providerType, providerStatus);
                 return false;
             }
@@ -1490,6 +1547,12 @@ export class ProviderPoolManager {
         
         try {
             if (!stillCurrent() || this._findProvider(providerType, config.uuid)?.config.isArchived) return false;
+            // Only after obtaining the fence may an explicit force refresh take
+            // over the pending job. A failed acquisition leaves its timer alive.
+            if (awaitingAuth && !providerStatus.refreshCause && this.refreshRetryTimers.get(retryKey) === waiting) {
+                clearTimeout(waiting.timer);
+                this.refreshRetryTimers.delete(retryKey);
+            }
             const currentRefreshCount = config.refreshCount || 0;
             if (currentRefreshCount >= 5 && !force) {
                 this.markProviderUnhealthyImmediately(providerType, config, 'Maximum refresh count (5) reached');
@@ -1499,29 +1562,28 @@ export class ProviderPoolManager {
             config.refreshCount = currentRefreshCount + 1;
 
             // 使用适配器进行刷新
-            const tempConfig = {
-                ...this.globalConfig,
-                ...config,
-                MODEL_PROVIDER: providerType
-            };
-            delete tempConfig.providerPools;
-            const serviceAdapter = this.serviceAdapterFactory(tempConfig);
+            const serviceAdapter = getAdapter();
             
             // 调用适配器的 refreshToken 方法（内部封装了具体的刷新逻辑）
             if (typeof serviceAdapter.refreshToken === 'function') {
                 const startTime = Date.now();
+                const options = { cause: providerStatus.refreshCause, validate, binding: config,
+                    generation: this.protectedRuntime ? refreshGeneration : null };
                 let refreshOperation;
                 if (force) {
                     if (typeof serviceAdapter.forceRefreshToken === 'function') {
-                        refreshOperation = serviceAdapter.forceRefreshToken();
+                        refreshOperation = serviceAdapter.forceRefreshToken(options);
                     } else {
                         this._log('warn', `forceRefreshToken not implemented for ${providerType}, falling back to refreshToken`);
                         refreshOperation = serviceAdapter.refreshToken();
                     }
                 } else {
-                    refreshOperation = serviceAdapter.refreshToken();
+                    refreshOperation = serviceAdapter.refreshToken(options);
                 }
                 const trackedRefreshOperation = this._trackRefreshOperation(refreshOperation);
+                pendingExchange = trackedRefreshOperation;
+                const settled = () => { pendingExchange = null; };
+                trackedRefreshOperation.then(settled, settled);
                 const refreshResult = await this._awaitRefreshWithTimeout(trackedRefreshOperation, providerType, this._getDisplayName(config));
 
                 if (refreshFence !== null && !await this.coordination.validateRefreshFence(providerType, config.uuid, refreshFence)) {
@@ -1555,7 +1617,11 @@ export class ProviderPoolManager {
                 // 刷新流程结束（无论是否真正刷新），重置状态
                 config.needsRefresh = false;
                 config.refreshCount = 0;
-                config.errorCount = 0; // 成功/无操作也重置错误计数
+                if (refreshResult === false && (serviceAdapter.codexApiService || serviceAdapter.grokCliApiService)) {
+                    this._debouncedSave(providerType);
+                    return false;
+                }
+                config.errorCount = 0;
                 config.lastHealthStateTime = new Date().toISOString();
                 if (isAntigravityProviderType(providerType)) {
                     invalidateServiceAdapter(providerType, config.uuid);
@@ -1611,12 +1677,19 @@ export class ProviderPoolManager {
             }
             throw error;
         } finally {
-            if (refreshFenceTimer) clearInterval(refreshFenceTimer);
-            if (refreshFence !== null) {
-                await this.coordination.releaseRefreshFence(providerType, config.uuid, refreshFence).catch(error => {
-                    this._log('warn', `Failed to release refresh fence for ${providerType}/${config.uuid}: ${error.message}`);
-                });
-            }
+            const release = async () => {
+                if (refreshFenceTimer) clearInterval(refreshFenceTimer);
+                if (refreshFence !== null) {
+                    await this.coordination.releaseRefreshFence(providerType, config.uuid, refreshFence).catch(error => {
+                        this._log('warn', `Failed to release refresh fence for ${providerType}/${config.uuid}: ${error.message}`);
+                    });
+                }
+            };
+            // The queue timeout only bounds the caller. Keep renewing the fence
+            // until the actual exchange and its guarded persistence have settled.
+            if (pendingExchange && refreshFence !== null) {
+                this._trackRefreshOperation(pendingExchange.then(release, release));
+            } else await release();
         }
     }
 
@@ -2319,17 +2392,39 @@ export class ProviderPoolManager {
     _scheduleRefreshRetryAfterFence(providerType, providerStatus) {
         const uuid = providerStatus?.uuid;
         if (!uuid || this.refreshShutdownRequested) return;
-        if (this.refreshRetryTimers.has(uuid)) return;
+        const retryKey = refreshKey(providerType, uuid);
+        const previous = this.refreshRetryTimers.get(retryKey);
+        if (previous) {
+            if (previous.generation === runtimeBinding(providerStatus.config)) return;
+            clearTimeout(previous.timer);
+        }
 
-        const delay = this.refreshTaskTimeoutMs + 30000;
-        const timer = setTimeout(() => {
-            this.refreshRetryTimers.delete(uuid);
+        // Recheck the file once shortly after contention. If the owner is
+        // still busy, fall back to the existing fence TTL instead of polling.
+        const early = providerStatus.refreshCause && !providerStatus.rechecked;
+        const delay = early ? 3000 : this.refreshTaskTimeoutMs + 30000;
+        const waiting = { type: providerType, generation: runtimeBinding(providerStatus.config), target: providerStatus };
+        waiting.timer = setTimeout(() => {
+            if (this.refreshRetryTimers.get(retryKey) !== waiting) return;
+            this.refreshRetryTimers.delete(retryKey);
             if (this.refreshShutdownRequested) return;
-            if (providerStatus.config?.needsRefresh !== true) return;
-            this._enqueueRefresh(providerType, providerStatus, true);
+            const target = waiting.target;
+            if (waiting.generation !== runtimeBinding(target.config)) return;
+            // A replicated needsRefresh flag is only a scheduling hint. It
+            // cannot prove that a specific rejected access token was replaced.
+            if (target.refreshCause?.reason === 'auth') {
+                const captured = { uuid, _runtimeState: { generation: waiting.generation } };
+                const live = this._findProviderForUpdate(providerType, captured);
+                if (!live || live.config.isDisabled || !this.isSelectableRuntime(providerType, uuid)) return;
+                if (this.refreshingUuids.has(uuid)) {
+                    this.markProviderNeedRefresh(providerType, captured, target.refreshCause);
+                    return;
+                }
+            } else if (target.config?.needsRefresh !== true) return;
+            this._enqueueRefresh(providerType, early ? { ...target, rechecked: true } : target, true);
         }, delay);
-        timer.unref?.();
-        this.refreshRetryTimers.set(uuid, timer);
+        waiting.timer.unref?.();
+        this.refreshRetryTimers.set(retryKey, waiting);
     }
 
     sweepStuckNeedsRefresh(now = Date.now()) {
@@ -2358,7 +2453,7 @@ export class ProviderPoolManager {
                     result.skippedQueued++;
                     continue;
                 }
-                if (this.refreshRetryTimers.has(config.uuid)) {
+                if (this.refreshRetryTimers.has(refreshKey(providerType, config.uuid))) {
                     result.skippedFenceRetry++;
                     continue;
                 }
@@ -5531,7 +5626,7 @@ export class ProviderPoolManager {
      * @param {string} providerType - 提供商类型
      * @param {object} providerConfig - 提供商配置（包含 uuid）
      */
-    markProviderNeedRefresh(providerType, providerConfig) {
+    markProviderNeedRefresh(providerType, providerConfig, cause = null) {
 
         if (!providerConfig?.uuid) {
             this._log('error', 'Invalid providerConfig in markProviderNeedRefresh');
@@ -5540,12 +5635,44 @@ export class ProviderPoolManager {
 
         const provider = this._findProviderForUpdate(providerType, providerConfig);
         if (provider) {
-            // 防并发机制 A: 如果已经在刷新中，忽略请求
+            if (this.refreshShutdownRequested || provider.config.isDisabled || !this.isSelectableRuntime(providerType, provider.uuid)) return;
+            // Coalesce authentication failures without dropping one behind a no-op heartbeat.
             if (this.refreshingUuids.has(provider.uuid)) {
+                if (cause?.reason === 'auth') {
+                    // The transition gate reserves the entire UUID, but a task
+                    // may settle authentication failures only for its own owner.
+                    const requests = this.deferredAuthRefreshes.get(provider.uuid) || new Map();
+                    const pending = requests.get(providerType);
+                    const generation = runtimeBinding(provider.config);
+                    const same = pending && runtimeBinding(pending.captured) === generation;
+                    requests.set(providerType, { type: providerType,
+                        cause: same ? mergeAuthRefreshes(pending.cause, cause) : cause,
+                        captured: { uuid: provider.uuid, _runtimeState: { generation } } });
+                    this.deferredAuthRefreshes.set(provider.uuid, requests);
+                }
                 this._log('info', `Provider ${this._getDisplayName(providerConfig)} is already in refresh queue, ignoring duplicate refresh request.`);
                 return;
             }
 
+            const retryKey = refreshKey(providerType, provider.uuid);
+            const waiting = this.refreshRetryTimers.get(retryKey);
+            if (waiting?.type === providerType && waiting.generation === runtimeBinding(provider.config) && cause) {
+                // An expiry-only heartbeat may be waiting with needsRefresh=false.
+                // Upgrade it once. Later failures join the same deadline.
+                if (cause.reason === 'auth') {
+                    provider.config.needsRefresh = true;
+                    if (waiting.target.refreshCause) {
+                        waiting.target.refreshCause = mergeAuthRefreshes(waiting.target.refreshCause, cause);
+                    } else {
+                        clearTimeout(waiting.timer);
+                        this.refreshRetryTimers.delete(retryKey);
+                        this._scheduleRefreshRetryAfterFence(providerType, { ...provider, refreshCause: cause,
+                            refreshGeneration: waiting.generation });
+                    }
+                    this._debouncedSave(providerType);
+                }
+                return;
+            }
             // 防并发机制 B: 如果 30 秒内刚刷新过，忽略请求（防止滞后的 401 错误导致重复刷新）
             const now = Date.now();
             const lastRefreshActivityTime = Math.max(
@@ -5557,12 +5684,17 @@ export class ProviderPoolManager {
                 return;
             }
 
+            if (waiting) {
+                clearTimeout(waiting.timer);
+                this.refreshRetryTimers.delete(retryKey);
+            }
             provider.config.needsRefresh = true;
             provider.config.lastHealthStateTime = new Date().toISOString();
             this._log('info', `Marked provider ${this._getDisplayName(providerConfig)} as needsRefresh. Enqueuing...`);
             
             // 推入异步刷新队列
-            this._enqueueRefresh(providerType, provider, true);
+            const target = cause ? { ...provider, refreshCause: cause, refreshGeneration: runtimeBinding(provider.config) } : provider;
+            this._enqueueRefresh(providerType, target, true);
             
             this._debouncedSave(providerType);
         } else {
@@ -5574,6 +5706,10 @@ export class ProviderPoolManager {
                 }
             }
             const knownTypes = Object.keys(this.providerStatus || {}).join(', ') || 'none';
+            if (matchedType === providerType) {
+                this._log('warn', `Refresh skipped for ${providerType}/${this._getDisplayName(providerConfig)}: inactive or missing/stale runtime binding.`);
+                return;
+            }
             const typeHint = matchedType ? ` Found same uuid under provider type ${matchedType}.` : '';
             this._log('warn', `Provider ${this._getDisplayName(providerConfig)} not found in providerStatus for type ${providerType}; refresh not enqueued.${typeHint} Known provider types: ${knownTypes}`);
         }
@@ -6916,7 +7052,8 @@ export class ProviderPoolManager {
         if (isOpenAIQuotaRecoveryPending(providerType, current)) {
             return { success: false, skipped: true, errorCode: 'OPENAI_QUOTA_RECOVERY_WAIT' };
         }
-        const healthCheckKey = providerConfig?.uuid ? `${providerType}:${providerConfig.uuid}` : null;
+        const healthCheckKey = providerConfig?.uuid
+            ? `${providerType}:${providerConfig.uuid}:${runtimeBinding(providerConfig) || ''}` : null;
         if (healthCheckKey && this.healthCheckPromises.has(healthCheckKey)) {
             this._log('debug', `[HealthCheck] Reusing in-flight check for ${healthCheckKey}`);
             return this.healthCheckPromises.get(healthCheckKey).then(result => ({ ...result, reused: true }));
@@ -7011,8 +7148,10 @@ export class ProviderPoolManager {
                     }, remainingMs);
                     timeoutId.unref?.();
                 });
+                const oauth = serviceAdapter.codexApiService || serviceAdapter.grokCliApiService;
+                const send = () => serviceAdapter.generateContent(modelName, structuredClone(healthCheckRequest));
                 await Promise.race([
-                    serviceAdapter.generateContent(modelName, healthCheckRequest),
+                    oauth ? observeCredential(oauth, this, send, { providerType, providerConfig, deadline }) : send(),
                     timeoutPromise
                 ]);
                 clearTimeout(timeoutId);
@@ -7021,6 +7160,10 @@ export class ProviderPoolManager {
                 return { success: true, modelName, errorMessage: null };
             } catch (error) {
                 if (timeoutId) clearTimeout(timeoutId);
+                if (error?.staleCredential || error?.code === 'OAUTH_CREDENTIAL_UNAVAILABLE') {
+                    return { success: false, skipped: true, modelName, errorCode: 'OAUTH_CREDENTIAL_UNAVAILABLE',
+                        errorMessage: 'Credential changed or unavailable during health check' };
+                }
                 if (error?.origin === 'local_provider_rpm') return {
                     success: false, skipped: true, modelName, errorCode: error.code,
                     errorMessage: error.message, retryAfterMs: error.retryAfterMs
