@@ -118,6 +118,10 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
                     usage: { promptTokens: 1000, completionTokens: 0, totalTokens: 1000 }, response: { httpStatus: 200, completed: true } });
                 expect(audit.request.billingModel).toBe(`${model}-fast`);
                 expect(audit.cost.usd).toBeCloseTo(0.016, 10);
+                const long = buildRequestAuditEvent({ model: requested, processedRequestBody: body,
+                    usage: { promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 } });
+                expect(long.request.toProvider).toBe('openaiResponses-custom');
+                expect(long.cost.usd).toBeCloseTo(1.816, 10);
 
                 responseTier = 'default';
                 const downgraded = { model: requested, service_tier: 'priority', input: 'synthetic' };
@@ -143,6 +147,10 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
             } else await service.generateContent(model, body);
             expect(captured.at(-1).body.service_tier).toBe('priority');
             expect(getRequestAttempts(body).at(-1).serviceTier).toBe('default');
+            const audit = buildRequestAuditEvent({ model, processedRequestBody: body,
+                usage: { promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 } });
+            expect(audit.request.toProvider).toBe('openai-codex-oauth');
+            expect(audit.cost.usd).toBeCloseTo(0.464, 10);
         }
     } finally {
         service.stopCacheCleanup();

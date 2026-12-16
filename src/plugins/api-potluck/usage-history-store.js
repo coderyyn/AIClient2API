@@ -197,19 +197,25 @@ function getUsageEventStatements() {
         `),
         recordMetrics: db.prepare(`
             UPDATE potluck_usage_write_metrics
-            SET event_day_writes = event_day_writes + 1,
+            SET event_day_writes = event_day_writes + ?,
                 event_model_writes = event_model_writes + ?
             WHERE singleton = 1
         `)
     };
     statements.applyOne = (ref, change, eventId) => {
         statements.upsertDay.run(ref, change.usageDate, JSON.stringify(change.day));
+        let daysWritten = 1;
+        for (const [date, day] of Object.entries(change.repricedDays || {})) {
+            if (date === change.usageDate) continue;
+            statements.upsertDay.run(ref, date, JSON.stringify(day));
+            daysWritten++;
+        }
         if (change.modelName) {
             statements.upsertModel.run(ref, change.modelName, JSON.stringify(change.modelUsage || {}));
         }
         statements.trimHistory.run(ref, ref, Math.max(1, Number(change.retentionDays || 35)));
         statements.recordEvent.run(eventId, ref);
-        statements.recordMetrics.run(change.modelName ? 1 : 0);
+        statements.recordMetrics.run(daysWritten, change.modelName ? 1 : 0);
     };
     statements.apply = db.transaction(statements.applyOne);
     usageEventStatements = statements;

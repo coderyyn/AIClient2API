@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DashboardReader, readRecord } from './dashboard-reader.js';
+import { withChannelCost } from './channel-cost.js';
 import { aggregateMinute, aggregateWindow, categories, matches, projectRequest } from './dashboard-metrics.js';
 
 const MINUTE = 60_000;
@@ -228,7 +229,7 @@ export class DashboardIndex {
                 'parameters','providerRpmRejections','providerPolicyRejections','contextBreakdown'];
             const request = Object.fromEntries(allowed.filter(k => Object.hasOwn(event,k)).map(k => [k,event[k]]));
             request.potluckKey = { hash:match.keyHash === 'unknown' ? null : match.keyHash, name:event.potluckKey?.name };
-            return {request};
+            return { request: withChannelCost(request) };
         }
         throw expired();
     }

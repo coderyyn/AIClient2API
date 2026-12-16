@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'fs';
 import { getRequestBody } from '../../utils/common.js';
 import { atomicWriteFile, withFileLock } from '../../utils/file-lock.js';
 import { captureStatus } from './capture-status.js';
+import { withChannelCost } from './channel-cost.js';
 import { handleCaptureSessionRoute } from './capture-api.js';
 import { setOfficialKeyRequestStore } from '../../services/codex-official-key-scan.js';
 export { getOfficialKeyTodaySummary } from '../../services/codex-official-key-scan.js';
@@ -148,7 +149,8 @@ export function buildAuditSummary(events = []) {
         }
     };
 
-    for (const event of completeEvents) {
+    for (const originalEvent of completeEvents) {
+        const event = withChannelCost(originalEvent);
         const usage = event.usage || {};
         const outcome = event.status?.outcome || 'unknown';
         result.outcomeCounts[outcome] = (result.outcomeCounts[outcome] || 0) + 1;
@@ -454,7 +456,7 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
             sendJson(res, 200, {
                 success: true,
                 data: {
-                    requests: result.requests.map(event => ({ ...event, diagnosis: diagnostics[event.requestId] || null })),
+                    requests: result.requests.map(event => ({ ...withChannelCost(event), diagnosis: diagnostics[event.requestId] || null })),
                     nextCursor: result.nextCursor,
                     captureFailures,
                     pagination: { supported: true }
@@ -480,7 +482,7 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
                     }))
                 },
                 requests: completeEvents.map(event => ({
-                    ...event,
+                    ...withChannelCost(event),
                     diagnosis: diagnostics[event.requestId] || null
                 }))
             }
@@ -499,7 +501,7 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
             return true;
         }
         const diagnostics = await materialized.readDiagnostics({ requestIds: [requestId] });
-        sendJson(res, 200, { success: true, data: { request: { ...request, diagnosis: diagnostics[requestId] || null } } });
+        sendJson(res, 200, { success: true, data: { request: { ...withChannelCost(request), diagnosis: diagnostics[requestId] || null } } });
         return true;
     }
 

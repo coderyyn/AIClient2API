@@ -32,6 +32,7 @@
             align-items: center;
             justify-content: space-between;
         }
+        .navbar-actions { display: flex; align-items: center; gap: 12px; }
         .navbar-brand {
             display: flex;
             align-items: center;
@@ -1421,7 +1422,17 @@
         }
 
         @media (max-width: 768px) {
-            .navbar-inner { padding: 0 16px; }
+            .navbar-inner {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto auto;
+                gap: 8px 12px;
+                height: auto;
+                padding: 8px 16px;
+            }
+            .navbar-actions { display: contents; }
+            .usage-range-control { grid-column: 1 / -1; grid-row: 2; min-width: 0; }
+            .usage-range-toggle { width: 100%; overflow-x: auto; }
+            .range-option { flex: 1; min-width: max-content; padding: 0 6px; }
             .main-container { padding: 20px 16px; }
             .stats-grid { grid-template-columns: 1fr; }
             .usage-insights-grid { grid-template-columns: 1fr; }
@@ -1461,22 +1472,13 @@
                     flex-direction: column;
                     align-items: stretch;
                 }
-            .usage-range-toggle {
-                width: 100%;
-                overflow-x: auto;
-            }
-            .usage-range-control { width: 100%; }
-            .custom-range-panel { position: fixed; left: 16px; right: 16px; top: 72px; width: auto; }
+            .custom-range-panel { width: 100%; }
             .custom-range-fields { align-items: stretch; }
             .custom-range-actions { width: 100%; margin-left: 0; }
             .custom-range-actions .btn { flex: 1; }
                 .cost-model-toggle {
                     width: 100%;
                     overflow-x: auto;
-                }
-                .range-option {
-                    flex: 1;
-                    min-width: 64px;
                 }
             .toolbar .search-wrapper {
                 display: flex;
@@ -1503,7 +1505,6 @@
             .toolbar-filters { flex-direction: column; }
             .toolbar-filters .search-wrapper { width: 100%; }
             .navbar-brand .badge { display: none; }
-            .navbar-actions { gap: 8px; }
             #createKeyBtn .btn-text { display: none; }
             .theme-toggle { width: 36px; height: 36px; font-size: 1rem; }
         }
@@ -1596,7 +1597,7 @@
                 <span>API 大锅饭</span>
                 <span class="badge">管理端</span>
             </div>
-            <div class="navbar-actions" style="display: flex; align-items: center; gap: 12px;">
+            <div class="navbar-actions">
                 <div class="usage-range-control">
                     <div class="usage-range-toggle" id="usageRangeToggle" aria-label="用量时间范围">
                         <button class="range-option" data-range="total" onclick="setUsageRange('total')" aria-pressed="false">累计</button>
@@ -1758,8 +1759,8 @@
                         </div>
                     </div>
                     <div class="cost-model-toggle" id="keyCostModelToggle" aria-label="Key 金额口径">
-                        <select id="conversionModelSelect" class="cost-model-select" aria-label="Key 金额口径">
-                            <option value="actual">真实</option>
+                        <select id="conversionModelSelect" class="cost-model-select" aria-label="Key 金额口径" title="按实际渠道折算。Codex 订阅免长上下文加价，官方 Key 按模型规则加价。保留 Fast 倍率。历史明细不足时标注含估算。">
+                            <option value="actual">等价美元</option>
                         </select>
                     </div>
                     <div class="toolbar-group toolbar-bulk-actions btn-limit-wrapper">
@@ -2190,7 +2191,13 @@
         }
         function formatDisplayCost(cost) {
             if (!cost) return '';
-            return `<span class="cost-inline">${formatUsd(getDisplayCostUsd(cost))}</span>`;
+            const isEquivalent = currentConversionModel === ACTUAL_VALUE_MODE;
+            const hasEstimate = Number(cost.estimatedPriceTokens || 0) > 0 || Number(cost.estimatedUsd || 0) > 0;
+            const label = isEquivalent ? '等价美元（按最终上游渠道估值，不代表实际账单或月限额）' : '模型换算美元（不代表等价美元或月限额）';
+            const amount = getDisplayCostUsd(cost);
+            const missing = isEquivalent && Number(cost.missingPriceTokens || 0) > 0;
+            const note = missing ? '（部分未计价）' : isEquivalent && hasEstimate ? '（含估算）' : '';
+            return `<span class="cost-inline" title="${label}">${missing && !amount ? '费用不可完整估算' : formatUsd(amount) + note}</span>`;
         }
         function getCostQuery(conversionModel = currentConversionModel) {
             if (conversionModel === currentConversionModel) {
@@ -2204,7 +2211,7 @@
             if (!select || !Array.isArray(pricing?.conversionModels)) return;
             const models = pricing.conversionModels.map(item => item.model).filter(Boolean);
             const options = [
-                '<option value="actual">真实</option>',
+                '<option value="actual">等价美元</option>',
                 ...models.map(model => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`)
             ];
             select.innerHTML = options.join('');
@@ -2629,7 +2636,7 @@
             if (entries.length === 0) return '';
             return `<div class="key-daily-usage">${entries.map(([date, day]) => {
                 const summary = day.summary || {};
-                return `<span class="daily-chip">${formatShortDate(date)}<b>${formatTokenCompact(summary.totalTokens || 0)}</b>${summary.cost ? `<small>${formatUsd(getDisplayCostUsd(summary.cost))}</small>` : ''}</span>`;
+                return `<span class="daily-chip">${formatShortDate(date)}<b>${formatTokenCompact(summary.totalTokens || 0)}</b>${summary.cost ? `<small>${formatDisplayCost(summary.cost)}</small>` : ''}</span>`;
             }).join('')}</div>`;
         }
 
@@ -3308,9 +3315,9 @@
 
         function rollupProviderCostFromAccounts(provider) {
             if (!provider?.accounts?.length) return provider;
-            const cost = { actualUsd: 0, convertedUsd: 0, missingPriceTokens: 0 };
+            const cost = { usd: 0, actualUsd: 0, estimatedUsd: 0, convertedUsd: 0, missingPriceTokens: 0, estimatedPriceTokens: 0 };
             provider.accounts.forEach(account => addCostBucket(cost, account.summary?.cost));
-            if (cost.actualUsd > 0 || cost.convertedUsd > 0 || cost.missingPriceTokens > 0) {
+            if (getActualCostUsd(cost) > 0 || cost.convertedUsd > 0 || cost.missingPriceTokens > 0 || cost.estimatedPriceTokens > 0) {
                 provider.summary.cost = cost;
             }
             return provider;
@@ -3509,7 +3516,7 @@
                 const otherCount = other.count;
                 const otherTokens = other.tokens;
                 const otherPercent = Math.round((otherCount / total) * 100);
-                const otherCostHtml = other.cost.actualUsd > 0 || other.cost.convertedUsd > 0 || other.cost.missingPriceTokens > 0
+                const otherCostHtml = getActualCostUsd(other.cost) > 0 || other.cost.convertedUsd > 0 || other.cost.missingPriceTokens > 0 || other.cost.estimatedPriceTokens > 0
                     ? ` · ${formatDisplayCost(other.cost)}`
                     : '';
                 container.innerHTML += `
@@ -3850,7 +3857,7 @@
                         <div class="key-stat">
                             <div class="label">${rangeLabel} Token</div>
                             <div class="value">${formatTokenCompact(rangeMetrics.totalTokens || 0)}</div>
-                            <div class="value muted">${formatRequestCount(rangeMetrics.requestCount || 0)} 次 · 缓存 ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatUsd(getDisplayCostUsd(rangeMetrics.cost))}` : ''}</div>
+                            <div class="value muted">${formatRequestCount(rangeMetrics.requestCount || 0)} 次 · 缓存 ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatDisplayCost(rangeMetrics.cost)}` : ''}</div>
                         </div>
                         <div class="key-stat">
                             <div class="label">实时速率 · 10 秒</div>
@@ -3861,7 +3868,7 @@
                         <div class="key-stat">
                             <div class="label">累计</div>
                             <div class="value">${formatTokenCompact(key.totalTokens || 0)}<small>Tokens</small></div>
-                            <div class="value muted">${formatRequestCount(key.totalUsage || 0)} 次 · 缓存 ${formatPercentRatio(key.totalCacheHitRatio)}${key.cost ? ` · ${formatUsd(getDisplayCostUsd(key.cost))}` : ''}</div>
+                            <div class="value muted">${formatRequestCount(key.totalUsage || 0)} 次 · 缓存 ${formatPercentRatio(key.totalCacheHitRatio)}${key.cost ? ` · ${formatDisplayCost(key.cost)}` : ''}</div>
                         </div>
                         <div class="key-stat">
                             <div class="label">最后调用</div>
@@ -4147,7 +4154,7 @@
                 return `
                     <div class="detail-list-item">
                         <span class="name">${formatShortDate(date)}</span>
-                        <span class="count">${formatNumber(usageCount(summary))} 次 / ${formatTokenCompact(usageTokens(summary))}${summary.cost ? ` · ${formatUsd(getDisplayCostUsd(summary.cost))}` : ''}</span>
+                        <span class="count">${formatNumber(usageCount(summary))} 次 / ${formatTokenCompact(usageTokens(summary))}${summary.cost ? ` · ${formatDisplayCost(summary.cost)}` : ''}</span>
                     </div>
                 `;
             }).join('')}</div>`;
@@ -4261,7 +4268,7 @@
                     <div class="detail-metric">
                         <div class="label">${rangeLabel}Token</div>
                         <div class="value">${formatTokenCompact(rangeMetrics.totalTokens || 0)}</div>
-                        <div class="subvalue">缓存 ${formatTokenCompact(rangeMetrics.cachedTokens || 0)} · ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatUsd(getDisplayCostUsd(rangeMetrics.cost))}` : ''}</div>
+                        <div class="subvalue">缓存 ${formatTokenCompact(rangeMetrics.cachedTokens || 0)} · ${formatPercentRatio(rangeMetrics.cacheHitRatio)}${rangeMetrics.cost ? ` · ${formatDisplayCost(rangeMetrics.cost)}` : ''}</div>
                     </div>
                     <div class="detail-metric">
                         <div class="label">${rangeLabel}平均速率</div>

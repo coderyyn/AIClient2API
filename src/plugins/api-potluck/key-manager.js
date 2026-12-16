@@ -34,10 +34,12 @@ import { ProjectionMutationQueue } from '../../runtime/projection-mutation-queue
 import { loadRequestRateSnapshot } from './usage-history-store.js';
 import { getBeijingDateString } from '../../utils/common.js';
 import { hashSecret, sanitizeProviderName } from '../request-audit/audit-event.js';
+import { addContext, classifyContext, combineContext } from './context-pricing.cjs';
 import {
     DEFAULT_CONVERSION_MODEL,
     buildCost,
     estimateActualCostFromModels,
+    getChannelPricing,
     getConversionModels,
     normalizeConversionModel
 } from './cost-estimator.js';
@@ -799,6 +801,7 @@ function addUsage(target, usage = {}) {
     target.reasoningTokens += toNumber(usage.reasoningTokens);
     target.totalTokens += toNumber(usage.totalTokens);
     target.cachedTokens += toNumber(usage.cachedTokens);
+    addContext(target, usage);
     
     // 聚合峰值：使用累加还是最大值取决于上下文。
     // 在汇总多个 Key 的历史数据时，累加可能更能代表系统总峰值（假设可能同时发生）
@@ -1428,6 +1431,7 @@ function getIndexedAccountLastUsedAt(account, lastUsedIndex) {
 
 function resetUsageBucketTokens(bucket) {
     if (!bucket || typeof bucket !== 'object') return;
+    delete bucket.contextPricing;
     bucket.promptTokens = 0;
     bucket.completionTokens = 0;
     bucket.reasoningTokens = 0;
@@ -1560,44 +1564,36 @@ function collectModelsFromUsageHistory(usageHistory = {}) {
     return models;
 }
 
+function displayCost(usage, models, conversionModel, provider = 'unknown') {
+    return buildCost(usage, models, conversionModel, { provider });
+}
+
+function addPeriodCosts(period, conversionModel) {
+    period.summary.cost = displayCost(period.summary, period.models || {}, conversionModel);
+    for (const [provider, usage] of Object.entries(period.providers || {})) {
+        usage.cost = displayCost(usage, period.providerModels?.[provider] || {}, conversionModel, provider);
+    }
+    for (const [model, usage] of Object.entries(period.models || {})) {
+        usage.cost = displayCost(usage, { [model]: usage }, conversionModel);
+    }
+    for (const [provider, models] of Object.entries(period.providerModels || {})) {
+        for (const [model, usage] of Object.entries(models || {})) {
+            usage.cost = displayCost(usage, { [model]: usage }, conversionModel, provider);
+        }
+    }
+    for (const account of Object.values(period.accounts || {})) {
+        account.summary.cost = displayCost(account.summary, account.models || {}, conversionModel, account.provider);
+        for (const [model, usage] of Object.entries(account.models || {})) {
+            usage.cost = displayCost(usage, { [model]: usage }, conversionModel, account.provider);
+        }
+    }
+}
+
 function addCostToUsageHistory(usageHistory = {}, conversionModel = DEFAULT_CONVERSION_MODEL) {
     for (const day of Object.values(usageHistory || {})) {
         if (!day?.summary) continue;
-        day.summary.cost = buildCost(day.summary, day.models || {}, conversionModel);
-        for (const [provider, usage] of Object.entries(day.providers || {})) {
-            usage.cost = buildCost(usage, day.providerModels?.[provider] || {}, conversionModel);
-        }
-        for (const [model, usage] of Object.entries(day.models || {})) {
-            usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-        }
-        for (const models of Object.values(day.providerModels || {})) {
-            for (const [model, usage] of Object.entries(models || {})) {
-                usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-            }
-        }
-        for (const account of Object.values(day.accounts || {})) {
-            account.summary.cost = buildCost(account.summary, account.models || {}, conversionModel);
-            for (const [model, usage] of Object.entries(account.models || {})) {
-                usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-            }
-        }
-        for (const hour of Object.values(day.hours || {})) {
-            hour.summary.cost = buildCost(hour.summary, hour.models || {}, conversionModel);
-            for (const [model, usage] of Object.entries(hour.models || {})) {
-                usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-            }
-            for (const models of Object.values(hour.providerModels || {})) {
-                for (const [model, usage] of Object.entries(models || {})) {
-                    usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-                }
-            }
-            for (const account of Object.values(hour.accounts || {})) {
-                account.summary.cost = buildCost(account.summary, account.models || {}, conversionModel);
-                for (const [model, usage] of Object.entries(account.models || {})) {
-                    usage.cost = buildCost(usage, { [model]: usage }, conversionModel);
-                }
-            }
-        }
+        addPeriodCosts(day, conversionModel);
+        for (const hour of Object.values(day.hours || {})) addPeriodCosts(hour, conversionModel);
     }
     return usageHistory;
 }
@@ -1607,11 +1603,8 @@ function cloneUsageHistorySummaryOnly(usageHistory = {}, conversionModel = DEFAU
     for (const [date, day] of Object.entries(usageHistory || {})) {
         const summary = cloneUsageBucket(day?.summary || {});
         addCacheHitRatio(summary);
-        if (!options.compactCosts) {
-            summary.cost = buildCost(summary, day?.models || {}, conversionModel);
-        } else {
-            summary.cost = cloneCompactCostBucket(buildCost(summary, day?.models || {}, conversionModel));
-        }
+        const cost = displayCost(summary, day?.models || {}, conversionModel);
+        summary.cost = options.compactCosts ? cloneCompactCostBucket(cost) : cost;
         compact[date] = { summary };
     }
     return compact;
@@ -1621,6 +1614,7 @@ function cloneUsageMapForCompactHistory(usageMap = {}, costByName = {}) {
     const compact = {};
     for (const [name, usage] of Object.entries(usageMap || {})) {
         compact[name] = cloneUsageBucket(usage);
+        delete compact[name].contextPricing;
         addCacheHitRatio(compact[name]);
         if (costByName[name]) compact[name].cost = cloneCompactCostBucket(costByName[name]);
         else delete compact[name].cost;
@@ -1685,7 +1679,8 @@ function enrichKeyUsage(keyData, options = {}) {
                 totalTokens: keyData.totalTokens
             },
             keyData.totalModels || collectModelsFromUsageHistory(usageHistory),
-            conversionModel
+            conversionModel,
+            options.compactUserHistory ? {} : { provider: 'unknown' }
         ),
         pricing: {
             conversionModels: getConversionModels()
@@ -2579,8 +2574,98 @@ function hasBillableUsage(usage = {}) {
         || toNumber(usage.totalTokens) > 0;
 }
 
+// A later receipt may change the final provider even when its token counters
+// have not advanced. Retain only the locations and token counts already
+// classified for this request, never a key or account name.
+function pricingUpdate(model, provider, snapshot, next, previous, context, date, terminal = false) {
+    const price = getChannelPricing(model);
+    if (!price || (previous && previous.pricingModel !== model)) return { watermark: next };
+    const rank = (context.pricingProvider ? 2 : 0) + Number(terminal);
+    // Compare the incoming snapshot before the token maxima hide regressions.
+    // For equal authority only a non-regressing, non-older receipt can change
+    // the price. A late receipt may still contribute previously unseen tokens.
+    const evidenceTime = Object.hasOwn(context, 'pricingTimestamp') ? context.pricingTimestamp : context.timestamp;
+    const at = evidenceTime == null ? NaN : new Date(evidenceTime).getTime();
+    const comparable = Number.isFinite(at) && Number.isFinite(previous?.pricingAt);
+    const fields = ['promptTokens', 'cachedTokens', 'completionTokens', 'reasoningTokens', 'totalTokens'];
+    const regressed = previous && fields.some(field => snapshot[field] < previous[field]);
+    const advanced = previous && fields.some(field => snapshot[field] > previous[field]);
+    // A first same-token correction is valid. Without a newer timestamp or
+    // further progress, replay of the original cannot undo that correction.
+    const tied = !advanced && (!comparable || at === previous.pricingAt);
+    const stale = regressed || (comparable && at < previous.pricingAt) || (tied && previous?.pricingCorrected);
+    const retain = previous && (previous.pricingRank > rank || (previous.pricingRank === rank && stale));
+    const channel = retain ? previous.pricingProvider : context.pricingProvider || provider;
+    const current = classifyContext(next, price, channel);
+    if (!current) return { watermark: next };
+    const prior = classifyContext(previous, price, previous?.pricingProvider);
+    let delta = combineContext(current, prior, -1);
+    const isLong = current.longPrompt > 0;
+    const change = prior ? Number(isLong) - Number(prior.longPrompt > 0) : 0;
+    // A later receipt can report more cache hits than new input. Assign
+    // the excess discount to earlier uncached input, without moving raw
+    // usage or allowing a negative charge in the new hour.
+    const locations = (previous?.pricingLocations || []).map(item => ({ ...item }));
+    const corrections = [];
+    for (const part of locations) {
+        const transfer = Math.max(0, Math.min(part.prompt - part.cached, delta.cached - delta.prompt));
+        if (!transfer && !change) continue;
+        const adjustment = {
+            cached: transfer, cacheShift: transfer,
+            longPrompt: change * part.prompt,
+            longCached: change * part.cached + (isLong ? transfer : 0),
+            longOutput: change * part.output
+        };
+        corrections.push({ ...part, adjustment });
+        delta = combineContext(delta, adjustment, -1);
+        part.cached += transfer;
+    }
+    const watermark = { ...next, pricingProvider: channel, pricingModel: model,
+        pricingCorrected: Boolean(previous && (channel !== previous.pricingProvider || ((retain || tied) && previous.pricingCorrected))),
+        pricingAt: retain ? previous.pricingAt : (Number.isFinite(at) ? at : previous?.pricingAt),
+        pricingRank: retain ? previous.pricingRank : rank, pricingLocations: locations };
+    if (delta.prompt || delta.cached || delta.output) {
+        const hour = getBeijingHourString(context.timestamp);
+        const account = hashSecret(getAccountUsageKey(provider, context.providerUuid, context.accountIdentity, context.accountEmail, context.providerName));
+        let part = locations.find(item => item.date === date && item.hour === hour && item.provider === provider && item.account === account);
+        if (!part) {
+            part = { date, hour, provider, account, prompt: 0, cached: 0, output: 0 };
+            locations.push(part);
+        }
+        part.prompt += delta.prompt;
+        part.cached += delta.cached;
+        part.output += delta.output;
+    }
+    return { watermark, delta, corrections };
+}
+
+function repricePostedUsage(key, model, pricing) {
+    const changedDays = {};
+    for (const part of pricing.corrections || []) {
+        const day = key.usageHistory?.[part.date];
+        if (!day) continue;
+        const adjust = bucket => {
+            const known = bucket?.contextPricing;
+            if (!known || known.prompt < part.prompt || known.cached < part.cached || known.output < part.output) return;
+            bucket.contextPricing = combineContext(known, part.adjustment);
+        };
+        adjust(key.totalModels?.[model]);
+        for (const period of [day, day.hours?.[part.hour]]) {
+            if (!period) continue;
+            adjust(period.models?.[model]);
+            adjust(period.providerModels?.[part.provider]?.[model]);
+            if (part.account) {
+                const account = Object.keys(period.accounts || {}).find(name => hashSecret(name) === part.account);
+                if (account) adjust(period.accounts[account].models?.[model]);
+            }
+        }
+        changedDays[part.date] = day;
+    }
+    return changedDays;
+}
+
 /** Apply normalized usage only to a caller-owned isolated key draft. */
-export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates, today }) {
+export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates, today, pricing }) {
     const updatePeaks = (target) => {
         target.maxQps = Math.max(target.maxQps || 0, rates.qps);
         target.maxRpm = Math.max(target.maxRpm || 0, rates.rpm);
@@ -2593,6 +2678,8 @@ export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, c
         ...usageToApply,
         lastUsedAt: usage.lastUsedAt || recordedAt
     };
+    const contextPricing = pricing ? pricing.delta : classifyContext(usageToApply, getChannelPricing(mName), context.pricingProvider || pName);
+    const modelRecord = contextPricing ? { ...usageRecord, contextPricing } : usageRecord;
     if (!keyData.usageHistory) keyData.usageHistory = {};
     if (!keyData.usageHistory[today]) {
         keyData.usageHistory[today] = normalizeUsageHistoryDay();
@@ -2607,14 +2694,14 @@ export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, c
     updatePeaks(dayHistory.providers[pName]);
     
     if (!dayHistory.models[mName]) dayHistory.models[mName] = createUsageBucket();
-    addUsage(dayHistory.models[mName], usageRecord);
+    addUsage(dayHistory.models[mName], modelRecord);
     updatePeaks(dayHistory.models[mName]);
-    addProviderModelUsage(dayHistory.providerModels, pName, mName, usageRecord);
+    addProviderModelUsage(dayHistory.providerModels, pName, mName, modelRecord);
     updatePeaks(dayHistory.providerModels[pName][mName]);
 
     if (!keyData.totalModels) keyData.totalModels = {};
     if (!keyData.totalModels[mName]) keyData.totalModels[mName] = createUsageBucket();
-    addUsage(keyData.totalModels[mName], usageRecord);
+    addUsage(keyData.totalModels[mName], modelRecord);
     updatePeaks(keyData.totalModels[mName]);
 
     const providerUuid = context.providerUuid || usageRecord.providerUuid || null;
@@ -2627,7 +2714,7 @@ export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, c
         addUsage(accountUsage.summary, usageRecord);
         updatePeaks(accountUsage.summary);
         if (!accountUsage.models[mName]) accountUsage.models[mName] = createUsageBucket();
-        addUsage(accountUsage.models[mName], usageRecord);
+        addUsage(accountUsage.models[mName], modelRecord);
         updatePeaks(accountUsage.models[mName]);
     }
 
@@ -2639,9 +2726,9 @@ export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, c
     addUsage(hourUsage.providers[pName], usageRecord);
     updatePeaks(hourUsage.providers[pName]);
     if (!hourUsage.models[mName]) hourUsage.models[mName] = createUsageBucket();
-    addUsage(hourUsage.models[mName], usageRecord);
+    addUsage(hourUsage.models[mName], modelRecord);
     updatePeaks(hourUsage.models[mName]);
-    addProviderModelUsage(hourUsage.providerModels, pName, mName, usageRecord);
+    addProviderModelUsage(hourUsage.providerModels, pName, mName, modelRecord);
     updatePeaks(hourUsage.providerModels[pName][mName]);
     const hourAccountUsage = ensureAccountUsage(hourUsage.accounts, pName, providerUuid, providerName, accountIdentity, accountEmail);
     if (hourAccountUsage) {
@@ -2649,7 +2736,7 @@ export function reducePotluckUsage(keyData, pName, mName, usageToApply, usage, c
         addUsage(hourAccountUsage.summary, usageRecord);
         updatePeaks(hourAccountUsage.summary);
         if (!hourAccountUsage.models[mName]) hourAccountUsage.models[mName] = createUsageBucket();
-        addUsage(hourAccountUsage.models[mName], usageRecord);
+        addUsage(hourAccountUsage.models[mName], modelRecord);
         updatePeaks(hourAccountUsage.models[mName]);
     }
 
@@ -2713,17 +2800,26 @@ export function buildPotluckProjectionDraft(entries) {
             const normalized = normalizeRecordedUsage(entry.usage);
             const next = previous ? maxRecordedUsage(previous, normalized) : normalized;
             const delta = previous ? subtractRecordedUsage(next, previous, { includeRequestCount: false }) : next;
-            draft.watermarks.set(watermarkKey, { apiKey: entry.apiKey, requestId: entry.requestId, usage: next, timestamp: entry.timestamp });
+            const billingDate = new Date(Date.parse(entry.timestamp) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const context = { ...entry.context, timestamp: entry.timestamp };
+            const pricing = pricingUpdate(entry.mName, entry.pName, normalized, next, previous, context, billingDate, !entry.content);
+            draft.watermarks.set(watermarkKey, { apiKey: entry.apiKey, requestId: entry.requestId,
+                usage: pricing.watermark, timestamp: entry.timestamp });
+            const repriced = repricePostedUsage(key, entry.mName, pricing);
             if (hasBillableUsage(delta)) {
                 draft.rates.record(`key:${entry.apiKey}`, delta.totalTokens);
                 // Historical events keep their billing day and never add today's quota.
-                const billingDate = new Date(Date.parse(entry.timestamp) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
                 const currentDaily = Object.fromEntries(Object.entries(key).filter(([field]) => field.startsWith('today')));
-                reducePotluckUsage(key, entry.pName, entry.mName, delta, entry.usage,
-                    { ...entry.context, timestamp: entry.timestamp }, { rates: draft.rates.getGlobalStats(), today: billingDate });
+                reducePotluckUsage(key, entry.pName, entry.mName, delta, entry.usage, context,
+                    { rates: draft.rates.getGlobalStats(), today: billingDate, pricing });
                 if (billingDate !== getTodayDateString()) Object.assign(key, currentDaily);
-                change.day = key.usageHistory[billingDate];
                 change.usageDate = billingDate;
+            } else {
+                change.usageDate = Object.keys(repriced)[0];
+            }
+            if (change.usageDate) {
+                change.day = key.usageHistory[change.usageDate];
+                change.repricedDays = repriced;
                 change.modelUsage = key.totalModels[entry.mName];
             }
         }
@@ -2751,7 +2847,7 @@ export function applyPotluckProjectionSql(draft) {
         if (entry.reservationId) savePotluckQuotaReceipt(entry.reservationId, entry.eventId, entry.quotaStatus, entry.timestamp);
         if (entry.day) {
             persistUsageHistoryEvent(entry.apiKey, {
-                usageDate: entry.usageDate, day: entry.day, modelName: entry.mName,
+                usageDate: entry.usageDate, day: entry.day, repricedDays: entry.repricedDays, modelName: entry.mName,
                 modelUsage: entry.modelUsage, retentionDays: USAGE_HISTORY_RETENTION_DAYS
             }, entry.eventId);
         } else recordPotluckProjectionMarker(entry.apiKey, entry.eventId);
@@ -2876,6 +2972,7 @@ export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown
     const dailyCountReset = previousResetDate !== keyData.lastResetDate;
 
     let usageToApply = usage;
+    let pricing;
     let shouldRecordRate = true;
     let usageRecordingStatus = 'recorded';
     if (requestId) {
@@ -2883,19 +2980,28 @@ export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown
         const recordKey = `${apiKey}:${requestId}`;
         const nextUsage = normalizeRecordedUsage(usage);
         const previous = recordedRequests.get(recordKey)?.usage;
+        const next = previous ? maxRecordedUsage(previous, nextUsage) : nextUsage;
         if (previous) {
-            const maxUsage = maxRecordedUsage(previous, nextUsage);
-            usageToApply = subtractRecordedUsage(maxUsage, previous, { includeRequestCount: false });
-            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: maxUsage });
+            usageToApply = subtractRecordedUsage(next, previous, { includeRequestCount: false });
             shouldRecordRate = hasBillableUsage(usageToApply);
             usageRecordingStatus = shouldRecordRate ? 'updated-by-delta' : 'deduplicated';
         } else {
             usageToApply = nextUsage;
-            recordedRequests.set(recordKey, { timestamp: Date.now(), usage: nextUsage });
         }
+        pricing = pricingUpdate(mName, pName, nextUsage, next, previous, context, today);
+        recordedRequests.set(recordKey, { timestamp: Date.now(), usage: pricing.watermark });
     }
 
-    if (!hasBillableUsage(usageToApply)) {
+    if (runtimeEventId && pricing?.corrections?.length) {
+        for (const { date } of pricing.corrections) {
+            if (date !== today && keyData.usageHistory[date] && keyData.usageHistory[date] === storedKeyData.usageHistory[date]) {
+                keyData.usageHistory[date] = structuredClone(keyData.usageHistory[date]);
+            }
+        }
+    }
+    const repricedDays = pricing?.corrections?.length ? repricePostedUsage(keyData, mName, pricing) : {};
+    const hasDelta = hasBillableUsage(usageToApply);
+    if (!hasDelta && !Object.keys(repricedDays).length) {
         if (dailyCountReset) markDirty();
         return {
             ...keyData,
@@ -2910,13 +3016,16 @@ export async function incrementUsage(apiKey, pName = 'unknown', mName = 'unknown
         rateManager.record(`key:${apiKey}`, usageToApply.totalTokens);
     }
 
-    reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates: rateManager.getGlobalStats(), today });
+    if (hasDelta) {
+        reducePotluckUsage(keyData, pName, mName, usageToApply, usage, context, { rates: rateManager.getGlobalStats(), today, pricing });
+    }
     if (runtimeEventId) {
+        const usageDate = hasDelta ? today : Object.keys(repricedDays)[0];
         const persistedEvent = persistUsageHistoryEvent(
             apiKey,
             {
-                usageDate: today,
-                day: keyData.usageHistory[today],
+                usageDate, repricedDays,
+                day: keyData.usageHistory[usageDate],
                 modelName: mName,
                 modelUsage: keyData.totalModels?.[mName] || {},
                 retentionDays: USAGE_HISTORY_RETENTION_DAYS
@@ -3058,8 +3167,8 @@ export async function getStats(options = {}) {
                     addUsage(weeklyModels[model], usage);
                 }
             }
-            const weeklyCost = buildCost(weeklySummary, weeklyModels, conversionModel);
-            const totalCost = buildCost({
+            const weeklyCost = displayCost(weeklySummary, weeklyModels, conversionModel);
+            const totalCost = displayCost({
                 promptTokens: key.totalPromptTokens,
                 cachedTokens: key.totalCachedTokens,
                 completionTokens: key.totalCompletionTokens,
@@ -3159,7 +3268,7 @@ export async function getStats(options = {}) {
         maxQps: globalRates.maxQps,
         maxTps: globalRates.maxTps,
         maxRpm: globalRates.maxRpm,
-        cost: buildCost(aggregateUsage, compactHistory ? {} : aggregateModels, conversionModel),
+        cost: displayCost(aggregateUsage, compactHistory ? {} : aggregateModels, conversionModel),
         pricing: {
             conversionModels: getConversionModels()
         },

@@ -345,7 +345,16 @@ export function buildRequestAuditEvent(context = {}) {
     // selectedAccount 由调用方按 accountCandidate.uuid 解析；uuid 不一致时不采用，避免串号。
     const resolvedAccount = context.selectedAccount?.providerUuid === accountCandidate.uuid ? context.selectedAccount : {};
     const attempts = normalizeAttempts(context);
-    const lastAttempt = attempts.at(-1) || null;
+    // The stored attempts are capped; billing must still follow the final success.
+    const sourceAttempts = Array.isArray(context.requestAttempts) ? context.requestAttempts : getRequestAttempts(context.processedRequestBody);
+    const successIndex = sourceAttempts.findLastIndex(attempt => attempt?.status === 'success');
+    const billingIndex = successIndex >= 0 ? successIndex : sourceAttempts.length - 1;
+    const lastAttempt = attempts[billingIndex] || (billingIndex < 0 ? null
+        : normalizeAttempts({ requestAttempts: [sourceAttempts[billingIndex]] })[0]);
+    // Some adapters report only the failed first send in the attempt trace.
+    // The usage hook then owns the provider of the successful fallback.
+    const actualProvider = (successIndex >= 0 && lastAttempt?.providerType)
+        || context.toProvider || context.provider || lastAttempt?.providerType || null;
     const codexContext = context.processedRequestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY] || {};
     const upstreamResponseModel = context.codexEvidence?.upstreamResponseModel
         || codexContext.upstreamResponseModel
@@ -354,11 +363,12 @@ export function buildRequestAuditEvent(context = {}) {
     const plannedModel = context._modelRouting?.actualModel
         || requestedModel;
     const outboundModel = lastAttempt?.outboundModel || actualModel;
-    const mixedPricingModel = context._modelRouting?.gptMixed?.selectedProviderType === 'openaiResponses-custom'
+    const mixedPricingModel = actualProvider === 'openaiResponses-custom'
+        && context._modelRouting?.gptMixed?.selectedProviderType === 'openaiResponses-custom'
         ? context.usagePricingModel : null;
-    const billingModel = mixedPricingModel || tieredCodexBillingModel(outboundModel, lastAttempt?.serviceTier)
-        || (lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel);
-    const estimatedCost = estimateUsageCost(usage, billingModel, { trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });
+    const billingModel = tieredCodexBillingModel(outboundModel, lastAttempt?.serviceTier)
+        || mixedPricingModel || (lastAttempt?.modelOverrideApplied ? upstreamResponseModel || outboundModel : actualModel);
+    const estimatedCost = estimateUsageCost(usage, billingModel, { provider: actualProvider ?? undefined, trackDiagnostics: false, at: lastAttempt?.startedAt || timestamp });
     const hasExtendedRouting = [
         'spilloverCause', 'groupWaitMs', 'groupRetryCount', 'fallbackAttemptCount',
         'availabilityReason', 'candidateGroupId', 'candidateProviderCount', 'unavailableProviderCount'
@@ -383,7 +393,7 @@ export function buildRequestAuditEvent(context = {}) {
             path: sanitizePath(context.path || context.requestPath),
             normalizedPath: sanitizePath(context.normalizedPath),
             fromProvider: context.fromProvider || null,
-            toProvider: context.toProvider || context.provider || null,
+            toProvider: actualProvider,
             model: actualModel,
             requestedModel,
             actualModel,

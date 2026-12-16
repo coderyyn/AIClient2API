@@ -44,8 +44,20 @@ Daily ledger rows are keyed by date, provider/account, API key, and model.
 - If old history has model/provider summary but no account detail, emit `source=api-potluck-keys-summary` with `accountKey=<provider>:unknown`.
 - If account detail is partial, emit account rows plus `source=api-potluck-keys-summary-delta` rows for the positive model-level difference only. This preserves totals without double-counting account rows.
 - Normalize historical model aliases before pricing and before computing summary deltas.
-- Store `pricingVersion` on every row. The current version is `official-2026-07-09`.
-- Pricing and model aliases live in the shared single source `src/plugins/api-potluck/pricing.json`, loaded by both `cost-estimator.js` and the ledger script. When running the ledger script standalone from the config volume (e.g. `/app/configs/tools/`), copy `pricing.json` next to the script or set `USAGE_LEDGER_PRICING_FILE`; inside the app container it falls back to `/app/src/plugins/api-potluck/pricing.json` automatically.
+- Each row records `pricingVersion` from `src/plugins/api-potluck/pricing.json`, the shared source of prices and model aliases.
+- The in-repo script and the config-volume CLI inside the app image share `src/plugins/api-potluck/context-pricing.cjs`. For a standalone copy outside the app, put this helper and `pricing.json` next to the script. `USAGE_LEDGER_PRICING_FILE` can override the data file only.
+
+### Channel-aware admin estimates
+
+For GPT-6.3 Astra the Codex subscription channel uses the standard context rate for any input length. API channels use the long rate for the entire request when input including cache hits exceeds 272,000 tokens. Both use the effective speed tier. These amounts describe API-equivalent usage. User-facing statistics and monthly admission keep their existing model-only pricing.
+
+The optional `usage.contextPricing` stores additive request and token counts. It tracks how much usage is classified and the input, cache hits and output of API requests above the threshold. Late cumulative snapshots contribute the change in classification. No request content or credentials are needed. Known amounts go to `actualUsd`, the unresolved portion goes to `estimatedUsd` at standard rates, and `usd` is their sum.
+
+For equally authoritative receipts, a regressing counter or an older producer timestamp cannot reverse a channel correction. Late cache hits beyond the current input delta apply to earlier input of the same request. The signed `cacheShift` adjustment cancels across the affected periods and leaves the raw usage counters intact.
+
+Legacy buckets written before `contextPricing` existed are not reconstructed. A single-request row is classified from its provider. Aggregated rows without request lengths are valued at the standard rate for the unclassified part and reported as estimates. The reporting path leaves customer counters unchanged.
+
+Reading older subscription rows recalculates the equivalent amount even when the model price table is unchanged. For API rows, retain matching per-request audit sums, use available classifications, or mark unresolved aggregates as estimates. Historical reads leave the files unchanged. Use the existing `recompute-audit` command below to prepare candidate ledgers from retained request detail before considering any historical replacement.
 
 Key fields:
 

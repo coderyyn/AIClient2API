@@ -190,6 +190,7 @@ function overlayDisplayUsageOnStats(stats, snapshots = {}) {
     const week = snapshots['7d']?.summary || {};
     const total = snapshots.total?.summary || {};
     const result = { ...stats };
+    if (total.cost) result.cost = total.cost;
     result.todayTotalUsage = Number(today.requestCount || 0);
     result.todayPromptTokens = Number(today.promptTokens || 0);
     result.todayCompletionTokens = Number(today.completionTokens || 0);

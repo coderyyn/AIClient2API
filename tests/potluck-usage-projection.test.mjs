@@ -32,8 +32,8 @@ async function scenario(name, dir) {
         } : null;
         const baselineHash = usageProjectionDigest(baseline || { synthetic: true });
         let manifest = null;
-        if (name === 'quota-history' || name === 'existing-baseline') {
-            const cutoff = Date.now() - (name === 'quota-history' ? 3 * 24 * 60 * 60 * 1000 : 0);
+        if (['quota-history', 'channel-cache-rollover', 'existing-baseline'].includes(name)) {
+            const cutoff = Date.now() - (name === 'existing-baseline' ? 0 : 3 * 24 * 60 * 60 * 1000);
             manifest = {
                 producerEpoch: process.env.USAGE_PROJECTION_PRODUCER_EPOCH, previousEpoch: 'synthetic-old',
                 cutoff: new Date(cutoff).toISOString(), baselineHash,
@@ -53,7 +53,14 @@ async function scenario(name, dir) {
     const coordination = createRuntimeCoordination();
     const { initApiService, getProviderPoolManager } = await import('../src/services/service-manager.js');
     const lateManager = ['late-manager', 'missing-manager'].includes(name);
-    const initializeManager = () => initApiService({ providerPools: {}, MODEL_PROVIDER: 'openai-codex-oauth' }, false, { coordination, persistenceEnabled: false });
+    const initializeManager = async () => {
+        const { admitProviderFile } = await import('../src/runtime/provider-runtime-admission.js');
+        const file = path.join(dir, 'configs', 'test-pools.json');
+        if (!existsSync(file)) writeFileSync(file, '{}');
+        const { pools, proof } = await admitProviderFile({ file, role: 'control' });
+        return initApiService({ providerPools: pools, MODEL_PROVIDER: 'openai-codex-oauth' }, false,
+            { coordination, persistenceEnabled: false, runtimeAdmission: proof });
+    };
     if (!lateManager) await initializeManager();
     const { default: plugin } = await import('../src/plugins/api-potluck/index.js');
     const keys = await import('../src/plugins/api-potluck/key-manager.js');
@@ -131,6 +138,88 @@ async function scenario(name, dir) {
                 }
                 report = { scenario: name, fatalCalls: fatals, pending: (await store.snapshot()).pending, tokens: await tokens(), quota: await quota() };
             } finally { await projector.close({ drain: false }); await store.close(); }
+        } else if (name === 'channel-cache-rollover') {
+            const { readSqliteRowsForDates } = await import('../src/plugins/api-potluck/ledger-range-stats.js');
+            const midnight = Date.parse(day + 'T00:00:00+08:00');
+            const prior = new Date(midnight - 1000).toISOString().slice(0, 10);
+            const { reservationId } = await reserve('rollover');
+            const post = async (id, offset, prompt, cached, output) => {
+                const row = makeEvent(id, 'rollover', prompt + output, reservationId, offset < 0 ? 'onContentGenerated' : 'onRequestCompleted');
+                row.createdAt = new Date(midnight + offset).toISOString();
+                Object.assign(row.args[0], { toProvider: 'openaiResponses-custom', model: 'gpt-6.3-astra',
+                    providerUuid: 'api', _runtimeUsage: { prompt_tokens: prompt, completion_tokens: output,
+                        total_tokens: prompt + output, cached_tokens: cached } });
+                assert.equal((await project([row])).failed.length, 0);
+            };
+            await post('early', -1000, 260000, 100000, 100);
+            await post('late', 1000, 300000, 260000, 1000);
+            await post('duplicate', 2000, 300000, 260000, 1000);
+            const rows = readSqliteRowsForDates(process.env.USAGE_EVENT_DB_PATH, [prior, day], {});
+            assert.equal(rows.length, 2);
+            const before = rows.find(r => r.date === prior), after = rows.find(r => r.date === day);
+            assert.equal(before.usage.cachedTokens, 100000);
+            assert.equal(after.usage.cachedTokens, 160000);
+            assert.ok(Math.abs(before.cost.actualUsd - 0.822) < 1e-10);
+            assert.ok(Math.abs(after.cost.actualUsd - 0.086) < 1e-10);
+            assert.ok(Math.abs((await keys.getKey(id)).cost.usd - 0.908) < 1e-10);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            report = { rows: rows.length };
+        } else if (name === 'channel-correction') {
+            const { readSqliteRowsForDates } = await import('../src/plugins/api-potluck/ledger-range-stats.js');
+            const usd = () => readSqliteRowsForDates(process.env.USAGE_EVENT_DB_PATH, [day], {})
+                .reduce((sum, row) => sum + row.cost.actualUsd, 0);
+            const { reservationId } = await reserve('late');
+            const postedAt = Date.now();
+            const post = async (id, provider, output, terminal, second = 0) => {
+                const row = makeEvent(id, 'late', 300000 + output, reservationId, terminal ? 'onRequestCompleted' : 'onContentGenerated');
+                row.createdAt = new Date(postedAt + second * 1000).toISOString();
+                Object.assign(row.args[0], { toProvider: provider, model: 'gpt-6.3-astra', providerUuid: provider,
+                    accountEmail: 'late@example.invalid', _runtimeUsage: { prompt_tokens: 300000,
+                        completion_tokens: output, total_tokens: 300000 + output, cached_tokens: 260000 } });
+                assert.equal((await project([row])).failed.length, 0);
+            };
+            await post('first', 'openai-codex-oauth', 1000, false);
+            assert.ok(Math.abs(usd() - 0.464) < 1e-10);
+            await post('terminal', 'openaiResponses-custom', 1000, true);
+            assert.ok(Math.abs(usd() - 0.908) < 1e-10);
+            await post('reordered', 'openai-codex-oauth', 1000, false);
+            assert.ok(Math.abs(usd() - 0.908) < 1e-10);
+            await post('more', 'openaiResponses-custom', 1100, true, 2);
+            assert.ok(Math.abs(usd() - 0.914) < 1e-10);
+            await post('smaller-terminal', 'openai-codex-oauth', 1000, true, 3);
+            assert.ok(Math.abs(usd() - 0.914) < 1e-10);
+            await post('older-terminal', 'openai-codex-oauth', 1100, true, 1);
+            assert.ok(Math.abs(usd() - 0.914) < 1e-10);
+            assert.equal((await keys.getKey(id)).totalUsage, 1);
+            assert.deepEqual(await quota(), { admitted: 1, reserved: 0 });
+            report = { usd: usd() };
+        } else if (name === 'channel-pricing') {
+            const { readSqliteRowsForDates, createLedgerRangeAggregator } = await import('../src/plugins/api-potluck/ledger-range-stats.js');
+            const model = 'gpt-6.3-astra-fast';
+            const sample = async (request, provider, inputs) => {
+                const { reservationId } = await reserve(request);
+                for (const [index, input] of inputs.entries()) {
+                    const row = makeEvent(request + index, request, input + 1000, reservationId, index ? 'onRequestCompleted' : 'onContentGenerated');
+                    Object.assign(row.args[0], { toProvider: provider, model: 'gpt-6.3-astra', usagePricingModel: model,
+                        providerUuid: provider, accountEmail: 'same@example.invalid',
+                        _runtimeUsage: { prompt_tokens: input, completion_tokens: 1000, total_tokens: input + 1000, cached_tokens: 260000 } });
+                    assert.equal((await project([row, row])).failed.length, 0);
+                }
+            };
+            await sample('synthetic-sub', 'openai-codex-oauth', [300000]);
+            await sample('synthetic-key', 'openaiResponses-custom', [260000, 300000, 280000]);
+            await sample('synthetic-short', 'openaiResponses-custom', [260000]);
+            const rows = readSqliteRowsForDates(process.env.USAGE_EVENT_DB_PATH, [day], {});
+            const aggregator = createLedgerRangeAggregator();
+            rows.forEach(row => aggregator.addRow(row));
+            const result = aggregator.result();
+            assert.equal(result.summary.requestCount, 3);
+            assert.equal(result.summary.cost.estimatedPriceTokens, 0);
+            assert.ok(Math.abs(result.models[model].cost.actualUsd - 3.032) < 1e-10);
+            assert.ok(Math.abs((await keys.getKey(id)).cost.usd - 3.032) < 1e-10);
+            assert.ok(Math.abs(keys.getKeyMonthlyUsd(id) - 2.144) < 1e-10);
+            assert.deepEqual(await quota(), { admitted: 3, reserved: 0 });
+            report = { requestCount: result.summary.requestCount, usd: result.summary.cost.usd };
         } else if (name === 'existing-baseline') {
             assert.equal(await tokens(), 100);
             const reservation = await reserve('synthetic-first-new-epoch');
@@ -410,7 +499,7 @@ if (process.argv[2] === '--scenario') {
         await third;
         assert.equal(thirdRan, true);
     });
-    for (const name of ['late-manager', 'missing-manager', 'existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
+    for (const name of ['late-manager', 'missing-manager', 'channel-pricing', 'channel-correction', 'channel-cache-rollover', 'existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
         test(`real Potluck + SQLite + Redis: ${name}`, { skip: !available }, t => {
             const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
             t.after(() => rmSync(dir, { recursive: true }));

@@ -10,7 +10,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import Database from 'better-sqlite3';
 
-import { buildAveragePricingProfile, DEFAULT_CONVERSION_MODEL, PRICING_VERSION, estimateUsageCost, usesPerRequestPricing, normalizeConversionModel } from './cost-estimator.js';
+import { buildAveragePricingProfile, DEFAULT_CONVERSION_MODEL, PRICING_VERSION, estimateUsageCost, getChannelPricing, usesPerRequestPricing, normalizeConversionModel } from './cost-estimator.js';
+import { addContext, contextParts, isCodexSubscription } from './context-pricing.cjs';
 import { buildDailyRowsFromSqliteRows } from '../../../scripts/usage-ledger/daily-usage-ledger.mjs';
 
 const LEDGER_READ_CONCURRENCY = 4;
@@ -56,7 +57,7 @@ function createBucket() {
     };
 }
 
-function addRowToBucket(bucket, row, currentCost = estimateUsageCost(row.usage || {}, row.model || 'unknown')) {
+function addRowToBucket(bucket, row, currentCost) {
     const usage = row.usage || {};
     bucket.requestCount += toNumber(usage.requestCount);
     bucket.promptTokens += toNumber(usage.promptTokens);
@@ -103,6 +104,8 @@ function finalizeBucket(bucket, conversionModel) {
 }
 
 function addUsage(target, usage = {}) {
+    target.requestCount = toNumber(target.requestCount) + toNumber(usage.requestCount ?? 1);
+    addContext(target, usage);
     for (const field of ['promptTokens', 'cachedTokens', 'completionTokens', 'reasoningTokens', 'totalTokens']) {
         target[field] = toNumber(target[field]) + toNumber(usage[field]);
     }
@@ -113,7 +116,9 @@ function addPricingSample(groups, key, row) {
     const models = groups.get(key);
     const model = row.model || 'unknown';
     if (!models[model]) models[model] = {};
-    addUsage(models[model], row.usage);
+    const usage = row.usage || {};
+    const known = contextParts(usage, getChannelPricing(model), row.provider)?.known;
+    addUsage(models[model], known ? { ...usage, contextPricing: known } : usage);
 }
 
 function buildPricingProfiles(rows) {
@@ -125,8 +130,8 @@ function buildPricingProfiles(rows) {
         addPricingSample(providerSamples, `${date}\u0000${provider}`, row);
         addPricingSample(globalSamples, date, row);
     }
-    const providerProfiles = new Map([...providerSamples].map(([key, models]) => [key, buildAveragePricingProfile(models)]));
-    const globalProfiles = new Map([...globalSamples].map(([key, models]) => [key, buildAveragePricingProfile(models)]));
+    const providerProfiles = new Map([...providerSamples].map(([key, models]) => [key, buildAveragePricingProfile(models, { provider: key.split('\u0000')[1] })]));
+    const globalProfiles = new Map([...globalSamples].map(([key, models]) => [key, buildAveragePricingProfile(models, { provider: 'unknown' })]));
     return { providerProfiles, globalProfiles };
 }
 
@@ -198,9 +203,15 @@ export function createLedgerRangeAggregator({
                 const globalProfile = globalProfiles.get(date);
                 const averageProfile = providerProfile || globalProfile;
                 const averageScope = providerProfile ? 'provider-day' : 'global-day';
+                // Old OAuth rows may carry API surcharges even under the same price
+                // table. Keep exact historical API audit sums when lengths are gone.
+                const channelModel = getChannelPricing(row.model);
+                const keepAuditSum = row.source === 'request-audit' && !isCodexSubscription(providerName)
+                    && providerName !== 'unknown' && !row.usage?.contextPricing && row.usage?.requestCount > 1;
                 const currentCost = usesPerRequestPricing(row.model) && row.pricingVersion === PRICING_VERSION && row.cost
+                    && (!channelModel || keepAuditSum)
                     ? row.cost
-                    : estimateUsageCost(row.usage || {}, row.model || 'unknown', { averageProfile, averageScope, at: date });
+                    : estimateUsageCost(row.usage || {}, row.model || 'unknown', { averageProfile, averageScope, at: date, provider: providerName });
 
                 addRowToBucket(summary, row, currentCost);
 
@@ -374,6 +385,9 @@ export async function readLedgerRangeStats({
         .map(result => result.date);
     const useKeyPreaggregate = includeKeySummaries
         && targetKeyId === null
+        // An old SQLite day can lack the per-request data present in the
+        // permanent ledger. Use the same rows for totals and key breakdowns.
+        && !fileResults.some(result => result.date !== todayKey && result.rows.some(row => getChannelPricing(row.model)))
         && Array.isArray(keySummaryRows)
         && keySummaryRows.length > 0
         && ledgerDatesWithRows.every(date => preaggregateDates.has(date));

@@ -446,7 +446,7 @@ describe('API Potluck admin range and key detail UI source', () => {
         expect(source).toContain('function getActualCostUsd(cost)');
         expect(source).toContain('function getDisplayCostUsd(cost)');
         expect(source).toContain('function formatDisplayCost(cost)');
-        expect(source).toContain('<option value="actual">真实</option>');
+        expect(source).toContain('<option value="actual">等价美元</option>');
         expect(source).toContain('...models.map(model => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`)');
         expect(source).not.toContain('换算 ${escapeHtml(model)}');
         expect(source).toContain('function setConversionLoading(loading)');

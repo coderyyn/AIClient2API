@@ -6,6 +6,8 @@ import logger from '../../utils/logger.js';
 import { RateManager } from '../../utils/rate-tracker.js';
 import { ProjectionMutationQueue } from '../../runtime/projection-mutation-queue.js';
 import { getBeijingDateString } from '../../utils/common.js';
+import { getChannelPricing } from '../api-potluck/cost-estimator.js';
+import { addContext, classifyContext } from '../api-potluck/context-pricing.cjs';
 import { normalizeCodexRateLimitWindows } from '../../utils/codex-rate-limit.js';
 import {
     extractUsage as extractNormalizedUsage,
@@ -149,6 +151,7 @@ function normalizeUsageBlock(block) {
     const empty = createEmptyUsage();
     if (!block || typeof block !== 'object') return empty;
     return {
+        ...(block.contextPricing ? { contextPricing: block.contextPricing } : {}),
         requestCount: toNumber(block.requestCount),
         promptTokens: toNumber(block.promptTokens),
         completionTokens: toNumber(block.completionTokens),
@@ -812,8 +815,20 @@ function applyUsage(target, usage, timestamp, requestCount = 1) {
     target.lastUsedAt = timestamp;
 }
 
+// The usage page falls back to these daily account buckets when potluck
+// history is absent. A metered retry has tokens even if already counted.
+function applyAccountModelUsage(target, usage, timestamp, requestCount = 1, provider, model) {
+    applyUsage(target, usage, timestamp, requestCount);
+    const contextPricing = classifyContext(usage, getChannelPricing(model), provider);
+    if (contextPricing) {
+        contextPricing.requests = requestCount;
+        addContext(target, { contextPricing });
+    }
+}
+
 function resetUsageBlockTokens(block) {
     if (!block || typeof block !== 'object') return;
+    delete block.contextPricing;
     block.promptTokens = 0;
     block.completionTokens = 0;
     block.reasoningTokens = 0;
@@ -1069,7 +1084,7 @@ export function reduceModelUsageProjection(state, rates, entry) {
         applyUsage(account.summary, usage, timestamp, counts.account);
         applyUsage(accountModel, usage, timestamp, counts.accountModel);
         applyUsage(dayAccount.summary, usage, timestamp, counts.account);
-        applyUsage(dayAccountModel, usage, timestamp, counts.accountModel);
+        applyAccountModelUsage(dayAccountModel, usage, timestamp, counts.accountModel, provider, model);
         touched.push(account.summary, accountModel, dayAccount.summary, dayAccountModel);
     }
     rates.record(`provider:${provider}`, usage.totalTokens);
@@ -1270,7 +1285,8 @@ export async function finalizeRequest({ requestId, model, provider, providerUuid
     const dailyAccountStore = ensureDailyAccountStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedAccountIdentity, normalizedAccountEmail);
     if (dailyAccountStore) {
         applyUsage(dailyAccountStore.summary, usage, timestamp, requestCounts.account);
-        applyUsage(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail), usage, timestamp, requestCounts.accountModel);
+        applyAccountModelUsage(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail),
+            usage, timestamp, requestCounts.accountModel, normalizedProvider, normalizedModel);
         updatePeaks(dailyAccountStore.summary);
         updatePeaks(ensureDailyAccountModelStore(dateKey, normalizedProvider, normalizedProviderUuid, normalizedProviderName, normalizedModel, normalizedAccountIdentity, normalizedAccountEmail));
     }

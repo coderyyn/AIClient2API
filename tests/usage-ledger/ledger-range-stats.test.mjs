@@ -312,6 +312,24 @@ test('readLedgerRangeStats uses supplied SQLite key rows without rescanning ledg
   }
 });
 
+test('historical channel costs and key summaries retain the same per-request audit evidence', async t => {
+  const dailyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'channel-range-'));
+  t.after(() => fs.rmSync(dailyDir, { recursive: true }));
+  const date = '2026-12-13';
+  const model = 'gpt-6.3-astra';
+  const detail = row({ date, model, promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 });
+  const key = row({ date, model, provider: 'openaiResponses-custom', promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 });
+  fs.writeFileSync(path.join(dailyDir, 'usage-' + date + '.jsonl'), [detail, key].map(item => JSON.stringify(item)).join('\n'));
+  const result = await readLedgerRangeStats({
+    ledgerDailyDir: dailyDir, dates: [date], now: new Date('2026-12-16T03:00Z'),
+    keyHashToId: new Map([[detail.keyHash, 'current']]), includeKeySummaries: true,
+    keySummaryRows: [detail]
+  });
+  assert.ok(Math.abs(result.summary.cost.usd - 1.372) < 1e-10);
+  assert.equal(result.summary.cost.usd, result.keySummaries.current.summary.cost.usd);
+  assert.equal(result.summary.cost.usd, result.keySummaries.current.daily[date].cost.usd);
+});
+
 test('readLedgerRangeStats scans ledger rows for a target key instead of trusting incomplete SQLite preaggregates', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-range-'));
   try {

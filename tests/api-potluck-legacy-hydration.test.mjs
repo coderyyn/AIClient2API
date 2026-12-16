@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 
-test('hydrates legacy SQLite history with provider-model buckets before recording new usage', async () => {
+test('hydrates legacy SQLite history with provider-model buckets before recording new usage', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-08-21T02:05:00.000Z') });
   const originalCwd = process.cwd();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'potluck-legacy-shape-'));
   fs.mkdirSync(path.join(tempDir, 'configs', 'usage-events'), { recursive: true });

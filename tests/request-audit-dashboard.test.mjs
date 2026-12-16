@@ -26,6 +26,20 @@ async function setup(t, config = {}) {
     return { dir, store, index, file: store.getFilePath(iso(end)) };
 }
 
+test('dashboard detail applies the same read-only correction as audit detail after a channel retry', async t => {
+    const { store, index } = await setup(t);
+    await store.appendBatch([event('long-retry', {
+        request: { path: '/v1/responses', model: 'gpt-6.3-astra', billingModel: 'gpt-6.3-astra-fast', toProvider: 'openaiResponses-custom' },
+        attempts: [{ status: 'error', providerType: 'openaiResponses-custom' }, { status: 'success', providerType: 'openai-codex-oauth' }],
+        usage: { promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 },
+        cost: { usd: 1.816, actualUsd: 1.816 }
+    })]);
+    const { version } = await index.overview({ minutes: 20 }, end);
+    const [row] = index.requests({ version }).requests;
+    const { request } = await index.detail({ version, id: row.id });
+    assert.ok(Math.abs(request.cost.usd - 0.928) < 1e-10);
+});
+
 test('all model families and unaffiliated local rejections share a filtered minute snapshot', async t => {
     const { store, index } = await setup(t);
     await store.appendBatch([

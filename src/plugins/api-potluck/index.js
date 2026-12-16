@@ -10,6 +10,7 @@
 
 import { hashSecret } from '../request-audit/audit-event.js';
 import { getExactTextRoutingPrice } from './cost-estimator.js';
+import { getRequestAttempts } from '../../utils/request-attempts.js';
 import {
     createKey,
     listKeys,
@@ -169,6 +170,14 @@ function getTrackedRequestIds(hookContext = {}) {
     ].filter(Boolean))];
 }
 
+// The terminal attempt can be newer than the original hook's provider.
+// Keep the reporting evidence separate from customer counters and routing.
+function pricingProvider(context) {
+    const attempts = Array.isArray(context.requestAttempts)
+        ? context.requestAttempts : getRequestAttempts(context.processedRequestBody);
+    return attempts.findLast(attempt => attempt?.status === 'success')?.providerType;
+}
+
 // Both local and projected usage must agree with the effective upstream
 // service tier. Only a server-selected official catalog route may extend
 // the legacy pricing aliases beyond Codex and Astra.
@@ -252,7 +261,7 @@ function createUsageProjection() {
                         timestamp: item.createdAt, usage: getPendingUsageForHookContext(context),
                         pName: context.toProvider || 'unknown',
                         mName: usageBillingModel(context) || 'unknown',
-                        context, trackedRequestIds: getTrackedRequestIds(context)
+                        context: { ...context, pricingProvider: pricingProvider(context) }, trackedRequestIds: getTrackedRequestIds(context)
                     });
                 }
                 return { entries, release };
@@ -578,6 +587,8 @@ const apiPotluckPlugin = {
                         usage,
                         trackedRequestIds[0] || null,
                         {
+                            pricingProvider: pricingProvider(hookContext),
+                            pricingTimestamp: hookContext.timestamp,
                             providerUuid: hookContext.providerUuid,
                             providerName: hookContext.providerName,
                             accountEmail: hookContext.accountEmail,

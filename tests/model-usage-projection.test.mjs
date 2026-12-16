@@ -61,7 +61,21 @@ async function scenario(name, dir) {
             potluckPlugin = (await import('../src/plugins/api-potluck/index.js')).default;
             await potluckPlugin.init({}); potluckPlugin._enabled = true; manager.plugins.set(potluckPlugin.name, potluckPlugin);
         }
-        if (name === 'availability') {
+        if (name === 'channel-pricing') {
+            const { estimateUsageCost } = await import('../src/plugins/api-potluck/cost-estimator.js');
+            const model = 'gpt-6.3-astra';
+            for (const [id, total] of [['long', 300000], ['short', 1000]]) {
+                const item = event('synthetic-' + id, [attempt(id, total, { model })]);
+                item.args[0].requestId = item.args[0]._monitorRequestId = id;
+                assert.equal((await project([item])).failed.length, 0);
+            }
+            const day = Object.values((await current()).daily)[0];
+            const account = Object.values(day.accounts)[0];
+            const amount = estimateUsageCost(account.models[model], model, { provider: account.provider });
+            assert.ok(Math.abs(amount.actualUsd - 4.808) < 1e-10);
+            assert.equal(amount.estimatedPriceTokens, 0);
+            report = { usd: amount.usd };
+        } else if (name === 'availability') {
             const missing = new PluginManager(); missing.loadConfig = async () => {};
             await assert.rejects(missing.initAll({}), error => error.code === 'USAGE_PROJECTION_PLUGIN_REQUIRED');
             assert.equal(missing.initialized, false);
@@ -337,7 +351,7 @@ else {
         const line = result.stdout.split('\n').find(value => value.startsWith('RESULT '));
         return line ? JSON.parse(line.slice(7)) : null;
     }
-    for (const name of ['startup-failure', 'availability', 'legacy-hooks', 'attempts-and-hooks', 'partial-sql-and-pending', 'partial-sql-existing', 'reset-fault', 'timer-after-publish', 'json-order', 'ledger-ack']) test(`real modelstats + SQLite: ${name}`, t => {
+    for (const name of ['startup-failure', 'channel-pricing', 'availability', 'legacy-hooks', 'attempts-and-hooks', 'partial-sql-and-pending', 'partial-sql-existing', 'reset-fault', 'timer-after-publish', 'json-order', 'ledger-ack']) test(`real modelstats + SQLite: ${name}`, t => {
         const dir = mkdtempSync(path.join(tmpdir(), 'model-projection-')); t.after(() => rmSync(dir, { recursive: true })); assert.ok(run(name, dir));
     });
     test('real modelstats process crash after commit restores attempt marker and request counts', t => {

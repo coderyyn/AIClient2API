@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { contextCost, usesChannelPricing } from './context-pricing.cjs';
 
 export const DEFAULT_CONVERSION_MODEL = 'gemini-2.5-flash';
 
@@ -16,6 +17,17 @@ const LONG_CONTEXT_PRICING = PRICING.longContext || {};
 
 const MODEL_PRICE_ALIASES = PRICING.modelPriceAliases;
 const MODEL_PRICE_MULTIPLIERS = PRICING.modelPriceMultipliers || {};
+
+// Bounded by the reviewed table, not by arbitrary client model names.
+const CHANNEL_PRICES = new Map();
+for (const name of [...Object.keys(PRICE_PER_MILLION), ...Object.keys(MODEL_PRICE_ALIASES), ...Object.keys(MODEL_PRICE_MULTIPLIERS)]) {
+    const price = PRICE_PER_MILLION[resolvePricedModel(name).pricedModel];
+    if (usesChannelPricing(price)) CHANNEL_PRICES.set(name, price);
+}
+
+export function getChannelPricing(model) {
+    return CHANNEL_PRICES.get(normalizeModelName(model));
+}
 
 const GEMINI_CONVERSION_MODELS = [
     'gemini-2.5-flash-lite',
@@ -160,7 +172,7 @@ export function getModelPricing(model, at = new Date()) {
     return resolvePrice(resolvePricedModel(model).pricedModel, at);
 }
 
-export function buildAveragePricingProfile(models = {}) {
+export function buildAveragePricingProfile(models = {}, { provider } = {}) {
     const totals = {
         billableInputTokens: 0,
         cachedTokens: 0,
@@ -182,11 +194,12 @@ export function buildAveragePricingProfile(models = {}) {
         if (parts.totalTokens <= 0) continue;
         const multiplier = resolvedModel.multiplier;
         const longContextRates = getLongContextRates(parts, pricing, usage.requestCount);
-        const inputUsd = parts.billableInputTokens * pricing.input * multiplier * longContextRates.inputMultiplier / 1_000_000;
-        const cachedInputUsd = parts.cachedTokens * pricing.cachedInput * multiplier * longContextRates.cachedInputMultiplier / 1_000_000;
-        const outputUsd = parts.outputTokens * pricing.output * multiplier * longContextRates.outputMultiplier / 1_000_000;
-        totals.billableInputTokens += parts.billableInputTokens;
-        totals.cachedTokens += parts.cachedTokens;
+        const channel = provider !== undefined ? contextCost(usage, pricing, provider, multiplier) : null;
+        const inputUsd = channel?.inputUsd ?? parts.billableInputTokens * pricing.input * multiplier * longContextRates.inputMultiplier / 1_000_000;
+        const cachedInputUsd = channel?.cachedInputUsd ?? parts.cachedTokens * pricing.cachedInput * multiplier * longContextRates.cachedInputMultiplier / 1_000_000;
+        const outputUsd = channel?.outputUsd ?? parts.outputTokens * pricing.output * multiplier * longContextRates.outputMultiplier / 1_000_000;
+        totals.billableInputTokens += channel?.billableInput ?? parts.billableInputTokens;
+        totals.cachedTokens += channel?.cached ?? parts.cachedTokens;
         totals.outputTokens += parts.outputTokens;
         totals.totalTokens += parts.totalTokens;
         totals.inputUsd += inputUsd;
@@ -278,6 +291,17 @@ export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, 
         };
     }
 
+    const channel = options.provider !== undefined ? contextCost(usage, pricing, options.provider, resolvedModel.multiplier) : null;
+    if (channel) {
+        const { usd, actualUsd, estimatedUsd, estimatedPriceTokens } = channel;
+        return {
+            usd, actualUsd, estimatedUsd, estimatedPriceTokens, missingPriceTokens: channel.missingPriceTokens,
+            model: resolvedModel.displayModel, pricingVersion: PRICING_VERSION,
+            pricingSource: resolvedModel.multiplierSource || pricing.source,
+            ...(estimatedPriceTokens ? { estimationMethod: 'standard-rate-without-request-lengths' } : {}),
+            priceMultiplier: resolvedModel.multiplier
+        };
+    }
     const aggregateOnly = pricing.longContextFrom && usage.requestCount > 1 && parts.promptTokens >= pricing.longContextFrom;
     const longContextRates = getLongContextRates(parts, pricing, usage.requestCount);
     const unknownImageTokens = pricing.imageOutput && !parts.imageOutputTokens
@@ -310,17 +334,18 @@ export function estimateUsageCost(usage = {}, model = DEFAULT_CONVERSION_MODEL, 
     };
 }
 
-export function estimateActualCostFromModels(models = {}) {
+export function estimateActualCostFromModels(models = {}, { provider } = {}) {
     let usd = 0;
     let actualUsd = 0;
     let estimatedUsd = 0;
     let estimatedPriceTokens = 0;
     let missingPriceTokens = 0;
     const byModel = {};
-    const averageProfile = buildAveragePricingProfile(models);
+    const averageProfile = buildAveragePricingProfile(models, { provider });
 
     for (const [model, usage] of Object.entries(models || {})) {
         const estimate = estimateUsageCost(usage, model, {
+            provider,
             averageProfile,
             averageScope: 'global-day'
         });
@@ -344,9 +369,9 @@ export function estimateActualCostFromModels(models = {}) {
     };
 }
 
-export function buildCost(usage = {}, models = {}, conversionModel = DEFAULT_CONVERSION_MODEL) {
+export function buildCost(usage = {}, models = {}, conversionModel = DEFAULT_CONVERSION_MODEL, options = {}) {
     const normalizedConversionModel = normalizeConversionModel(conversionModel);
-    const actual = estimateActualCostFromModels(models);
+    const actual = estimateActualCostFromModels(models, options);
     const converted = estimateUsageCost(usage, normalizedConversionModel);
 
     return {

@@ -2,6 +2,8 @@ import { queryFinalOfficialKeyEvents } from './official-key-query.js';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { captureStatus } from './capture-status.js';
+import { channelCost, withChannelCost } from './channel-cost.js';
+import { getChannelPricing } from '../api-potluck/cost-estimator.js';
 import { exceptionReceipt, LunaRetention } from './luna-retention.js';
 import { setImmediate as yieldWriter } from 'node:timers/promises';
 
@@ -58,6 +60,10 @@ export class GptRequestStore {
             if (value == null || (typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return null;
             const number = Number(value);
             return Number.isFinite(number) && number >= 0 ? number : null;
+        });
+        this.db.function('audit_channel_cost', { deterministic: true }, (provider, model, usage, cost, at, reportedProvider) => {
+            const corrected = channelCost(provider, model, usage ? JSON.parse(usage) : null, cost ? JSON.parse(cost) : null, at, reportedProvider);
+            return corrected ? JSON.stringify(corrected) : null;
         });
         this.db.exec(`
             CREATE TABLE IF NOT EXISTS gpt_requests (
@@ -215,14 +221,14 @@ export class GptRequestStore {
         const sql = `SELECT payload_json FROM gpt_requests${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY timestamp DESC, request_id DESC LIMIT @limit`;
         const rows = this.db.prepare(sql).all({ ...params, limit: limit + 1 });
         const hasMore = rows.length > limit;
-        const requests = rows.slice(0, limit).map(row => JSON.parse(row.payload_json));
+        const requests = rows.slice(0, limit).map(row => withChannelCost(JSON.parse(row.payload_json)));
         return { requests, nextCursor: hasMore && requests.length ? encodeCursor(requests.at(-1)) : null };
     }
 
     queryAll(filters = {}) {
         const { clauses, params } = this.buildFilter(filters, { includeCursor: false });
         const sql = `SELECT payload_json FROM gpt_requests${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY timestamp ASC, request_id ASC`;
-        return this.db.prepare(sql).all(params).map(row => JSON.parse(row.payload_json));
+        return this.db.prepare(sql).all(params).map(row => withChannelCost(JSON.parse(row.payload_json)));
     }
 
     queryFinalOfficialKeyEvents(window) {
@@ -231,6 +237,7 @@ export class GptRequestStore {
 
     querySummary(filters = {}) {
         const { clauses, params } = this.buildFilter(filters, { includeCursor: false });
+        params.contextThreshold = getChannelPricing('gpt-6.3-astra').longContextFrom;
         const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
         const number = expression => `CASE WHEN typeof(${expression}) = 'text' THEN audit_number(${expression}) ELSE COALESCE(${expression},0) END`;
         const usageFields = ['promptTokens', 'cachedTokens', 'completionTokens', 'reasoningTokens', 'totalTokens'];
@@ -241,7 +248,19 @@ export class GptRequestStore {
         const usageJson = `json_object('requestCount',requestCount,${usageFields.map(key => `'${key}',${key}`).join(',')})`;
         // Materialize only scalar projections. Full payloads never cross the SQLite/JS boundary.
         const cte = `WITH raw AS MATERIALIZED (
-            SELECT jsonb_extract(payload_json,'$.usage') usage, jsonb_extract(payload_json,'$.cost') cost,
+            SELECT jsonb_extract(payload_json,'$.usage') usage,
+                COALESCE(CASE WHEN json_extract(payload_json,'$.usage.promptTokens') > @contextThreshold
+                    AND json_extract(payload_json,'$.request.billingModel') IN ('gpt-6.3-astra','gpt-6.3-astra-fast')
+                    AND json_type(payload_json,'$.usage') = 'object' AND json_type(payload_json,'$.cost') = 'object'
+                    THEN audit_channel_cost(COALESCE((
+                        SELECT NULLIF(json_extract(a.value,'$.providerType'),'')
+                        FROM json_each(payload_json,'$.attempts') a
+                        WHERE a.type = 'object' AND json_extract(a.value,'$.status') = 'success'
+                        ORDER BY a.key DESC LIMIT 1
+                    ),provider), json_extract(payload_json,'$.request.billingModel'),
+                        json_extract(payload_json,'$.usage'), json_extract(payload_json,'$.cost'),
+                        COALESCE(json_extract(payload_json,'$.attempts[#-1].startedAt'),timestamp),provider) END,
+                    jsonb_extract(payload_json,'$.cost')) cost,
                 COALESCE(NULLIF(json_extract(payload_json,'$.request.model'),''),'unknown') AS model,
                 COALESCE(NULLIF(json_extract(payload_json,'$.account.accountEmail'),''),NULLIF(json_extract(payload_json,'$.account.providerNameDisplay'),''),
                     NULLIF(json_extract(payload_json,'$.account.providerUuidHash'),''),NULLIF(json_extract(payload_json,'$.account.providerUuid'),''),'unknown') AS account,
@@ -250,10 +269,10 @@ export class GptRequestStore {
                 CASE WHEN json_type(payload_json,'$.response.durationMs') IN ('integer','real')
                     THEN CASE WHEN json_extract(payload_json,'$.response.durationMs') >= 0 THEN json_extract(payload_json,'$.response.durationMs') END
                     WHEN json_type(payload_json,'$.response.durationMs') = 'text' THEN audit_duration(json_extract(payload_json,'$.response.durationMs')) END AS duration,
-                json_type(payload_json,'$.cost') IN ('object','array') AS hasCost,
-                json_extract(payload_json,'$.cost.pricingSource') = 'missing' AS missingPrice
+                json_type(payload_json,'$.cost') IN ('object','array') AS hasCost
             FROM gpt_requests${where}),
-            projected AS MATERIALIZED (SELECT ${columns.join(',')}, model, account, outcome, sections, duration, hasCost, missingPrice FROM raw),
+            projected AS MATERIALIZED (SELECT ${columns.join(',')}, model, account, outcome, sections, duration, hasCost,
+                json_extract(cost,'$.pricingSource') = 'missing' AS missingPrice FROM raw),
             ranked AS MATERIALIZED (SELECT duration, ROW_NUMBER() OVER (ORDER BY duration) rank FROM projected WHERE duration IS NOT NULL),
             timing AS (SELECT COUNT(*) count, AVG(duration) average, MAX(duration) max FROM ranked)`;
         const rows = this.db.prepare(`${cte}
@@ -320,7 +339,7 @@ export class GptRequestStore {
         if (request.detailLevel !== 'luna-exception-summary') {
             request.attempts = this.statements.attempts.all(requestId).map(item => JSON.parse(item.payload_json));
         }
-        return request;
+        return withChannelCost(request);
     }
 
     removeEvent(eventId) {

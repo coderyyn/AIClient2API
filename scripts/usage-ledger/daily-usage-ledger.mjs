@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
 
@@ -13,6 +14,15 @@ import Database from 'better-sqlite3';
 // config volume (e.g. /app/configs/tools/): env override, file next to this
 // script, repo-relative path, then the in-container repo path.
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+// The config-volume CLI also runs outside the checkout. Resolve code only
+// from deployment locations, never from the pricing data override.
+const contextModule = [
+  path.join(SCRIPT_DIR, '..', '..', 'src', 'plugins', 'api-potluck', 'context-pricing.cjs'),
+  '/app/src/plugins/api-potluck/context-pricing.cjs',
+  path.join(SCRIPT_DIR, 'context-pricing.cjs'),
+].find(candidate => fs.existsSync(candidate));
+if (!contextModule) throw new Error('Copy context-pricing.cjs alongside the standalone ledger script.');
+const { addContext, combineContext, classifyContext, contextCost, finalAuditProvider } = createRequire(import.meta.url)(contextModule);
 
 function resolvePricingFile() {
   const candidates = [
@@ -97,6 +107,7 @@ function inDateRange(date, { from, to } = {}) {
 
 function normalizeUsage(usage = {}) {
   return {
+    ...(usage.contextPricing ? { contextPricing: usage.contextPricing } : {}),
     requestCount: usage.requestCount !== undefined ? toNumber(usage.requestCount) : 1,
     promptTokens: toNumber(usage.promptTokens ?? usage.prompt_tokens ?? usage.input_tokens),
     cachedTokens: toNumber(
@@ -133,6 +144,7 @@ function emptyUsage() {
 
 function addUsage(target, usage) {
   const normalized = normalizeUsage(usage);
+  addContext(target, normalized);
   target.requestCount += normalized.requestCount;
   target.promptTokens += normalized.promptTokens;
   target.cachedTokens += normalized.cachedTokens;
@@ -146,6 +158,7 @@ function subtractUsage(total, covered) {
   const normalizedTotal = normalizeUsage(total);
   const normalizedCovered = normalizeUsage(covered);
   return {
+    ...(normalizedTotal.contextPricing ? { contextPricing: combineContext(normalizedTotal.contextPricing, normalizedCovered.contextPricing, -1) } : {}),
     requestCount: Math.max(0, normalizedTotal.requestCount - normalizedCovered.requestCount),
     promptTokens: Math.max(0, normalizedTotal.promptTokens - normalizedCovered.promptTokens),
     cachedTokens: Math.max(0, normalizedTotal.cachedTokens - normalizedCovered.cachedTokens),
@@ -252,11 +265,12 @@ function buildAveragePricingProfile(models = {}) {
     if (normalized.totalTokens <= 0) continue;
     const cachedTokens = Math.min(normalized.promptTokens, normalized.cachedTokens);
     const billableInputTokens = Math.max(0, normalized.promptTokens - cachedTokens);
-    const inputUsd = billableInputTokens * pricing.input * resolvedModel.multiplier / 1_000_000;
-    const cachedInputUsd = cachedTokens * pricing.cachedInput * resolvedModel.multiplier / 1_000_000;
-    const outputUsd = normalized.completionTokens * pricing.output * resolvedModel.multiplier / 1_000_000;
-    totals.billableInputTokens += billableInputTokens;
-    totals.cachedTokens += cachedTokens;
+    const channel = contextCost(normalized, pricing, 'unknown', resolvedModel.multiplier);
+    const inputUsd = channel?.inputUsd ?? billableInputTokens * pricing.input * resolvedModel.multiplier / 1_000_000;
+    const cachedInputUsd = channel?.cachedInputUsd ?? cachedTokens * pricing.cachedInput * resolvedModel.multiplier / 1_000_000;
+    const outputUsd = channel?.outputUsd ?? normalized.completionTokens * pricing.output * resolvedModel.multiplier / 1_000_000;
+    totals.billableInputTokens += channel?.billableInput ?? billableInputTokens;
+    totals.cachedTokens += channel?.cached ?? cachedTokens;
     totals.outputTokens += normalized.completionTokens;
     totals.totalTokens += normalized.totalTokens;
     totals.inputUsd += inputUsd;
@@ -324,13 +338,16 @@ export function buildUniqueEmailProviderMap(store = {}) {
 }
 
 export function resolveAuditProvider(event = {}, providerByEmail = new Map()) {
-  const provider = event.request?.toProvider || event.request?.fromProvider || 'unknown';
+  const final = finalAuditProvider(event);
+  // An incoming protocol or a shared email cannot prove which channel was used.
+  if (channelPrice(auditModel(event))) return final || 'unknown';
+  const provider = final || event.request?.fromProvider || 'unknown';
   if (provider !== 'unknown') return provider;
   const email = normalizeEmail(event.account?.accountEmail);
   return (email && providerByEmail.get(email)) || 'unknown';
 }
 
-function estimateUsageCost(usage, model, { averageProfile = null, averageScope = null, date = null } = {}) {
+function estimateUsageCost(usage, model, { averageProfile = null, averageScope = null, date = null, provider } = {}) {
   const resolvedModel = resolvePricedModel(model, date);
   const pricing = resolvePrice(resolvedModel.pricedModel, date);
   if (!pricing) {
@@ -375,6 +392,12 @@ function estimateUsageCost(usage, model, { averageProfile = null, averageScope =
   }
 
   const normalized = normalizeUsage(usage);
+  const channel = contextCost(normalized, pricing, provider, resolvedModel.multiplier);
+  if (channel) {
+    const { usd, actualUsd, estimatedUsd, estimatedPriceTokens } = channel;
+    return { usd, actualUsd, estimatedUsd, estimatedPriceTokens, missingPriceTokens: channel.missingPriceTokens,
+      pricingModel: resolvedModel.displayModel, pricingSource: pricing.source };
+  }
   const cachedTokens = Math.min(normalized.promptTokens, normalized.cachedTokens);
   const billableInputTokens = Math.max(0, normalized.promptTokens - cachedTokens);
   const aggregateOnly = pricing.longContextFrom && normalized.requestCount > 1 && normalized.promptTokens >= pricing.longContextFrom;
@@ -451,7 +474,12 @@ function baseRow({
   pricedAt = date,
 }) {
   const normalizedUsage = normalizeUsage(usage);
-  const cost = estimateUsageCost(normalizedUsage, model, { date: pricedAt });
+  const price = PRICE_PER_MILLION[resolvePricedModel(model).pricedModel];
+  if (!normalizedUsage.contextPricing) {
+    const classified = classifyContext(normalizedUsage, price, account.provider);
+    if (classified) normalizedUsage.contextPricing = classified;
+  }
+  const cost = estimateUsageCost(normalizedUsage, model, { date: pricedAt, provider: account.provider });
   return {
     schemaVersion: 1,
     ledgerType: hour === null ? 'daily-key-account-model' : 'hourly-key-account-model',
@@ -715,15 +743,24 @@ export function buildHourlyRowsFromSqlite(databasePath, store = {}, range = {}) 
   return mergeRows(rows);
 }
 
-function auditEventToRows(event, options = {}) {
-  const date = event.beijingDate || String(event.timestamp || '').slice(0, 10);
-  const hour = event.beijingHour || '00';
-  const provider = resolveAuditProvider(event, options.providerByEmail);
+function channelPrice(model) {
+  const price = PRICE_PER_MILLION[resolvePricedModel(model).pricedModel];
+  return price?.provider === 'openai' && price.longContextFrom > 0 ? price : null;
+}
+
+function auditModel(event) {
   const actualModel = event.request?.actualModel || event.request?.model || 'unknown';
   const billingModel = event.request?.billingModel;
   // A credential can remap a 6.3 request to a different model family.
   const useBillingModel = billingModel && (/^gpt-6\.3-astra(?:-fast)?$/.test(actualModel)
     || /^gpt-6\.(?:2-(?:astra|sol)|3-astra)(?:-|$)/.test(billingModel));
+  return useBillingModel ? billingModel : actualModel;
+}
+
+function auditEventToRows(event, options = {}) {
+  const date = event.beijingDate || String(event.timestamp || '').slice(0, 10);
+  const hour = event.beijingHour || '00';
+  const provider = resolveAuditProvider(event, options.providerByEmail);
   const accountRecord = {
     provider,
     providerUuid: event.account?.providerUuidHash || event.account?.providerUuid || event.account?.accountEmail || null,
@@ -732,7 +769,7 @@ function auditEventToRows(event, options = {}) {
     providerName: event.account?.providerNameDisplay || null,
     providerUuids: [event.account?.providerUuidHash || event.account?.providerUuid].filter(Boolean),
     models: {
-      [useBillingModel ? billingModel : actualModel]: {
+      [auditModel(event)]: {
         ...normalizeUsage(event.usage || {}),
         requestCount: 1,
       },
@@ -1056,7 +1093,7 @@ function compactRepairEvent(event = {}) {
     requestId: event.requestId || null,
     request: {
       fromProvider: event.request?.fromProvider || null,
-      toProvider: event.request?.toProvider || null,
+      toProvider: finalAuditProvider(event) || null,
       model: event.request?.model || null,
       actualModel: event.request?.actualModel || event.request?.model || 'unknown',
       billingModel: event.request?.billingModel || null,
@@ -1264,6 +1301,7 @@ function createRepairUsageBucket() {
 
 function addRepairUsage(target, usage, timestamp = null) {
   const normalized = normalizeUsage(usage);
+  addContext(target, normalized);
   target.requestCount += normalized.requestCount;
   target.promptTokens += normalized.promptTokens;
   target.cachedTokens += normalized.cachedTokens;
@@ -1286,9 +1324,9 @@ function currentUsageSummary(value = {}) {
 }
 
 function makeRepairAccount(event) {
-  const provider = event.request?.toProvider || event.request?.fromProvider || 'unknown';
+  const provider = resolveAuditProvider(event);
   const email = normalizeEmail(event.account?.accountEmail);
-  if ((provider === 'openai-codex-oauth' || provider === 'openaiResponses-custom') && email) {
+  if (provider === 'openai-codex-oauth' && email) {
     return {
       key: `openai-codex-oauth:${email}`,
       provider: 'openai-codex-oauth',
@@ -1350,20 +1388,22 @@ function ensureRepairDay(days, date) {
 function addRepairEventToDay(day, event) {
   const usage = event.usage || {};
   const timestamp = event.timestamp;
-  const provider = event.request?.toProvider || event.request?.fromProvider || 'unknown';
-  const model = normalizeModelName(event.request?.actualModel || event.request?.model || 'unknown');
+  const provider = resolveAuditProvider(event);
+  const model = normalizeModelName(auditModel(event));
+  const contextPricing = classifyContext(usage, PRICE_PER_MILLION[resolvePricedModel(model).pricedModel], provider);
+  const modelUsage = contextPricing ? { ...usage, contextPricing } : usage;
   addRepairUsage(day.summary, usage, timestamp);
   if (!day.providers[provider]) day.providers[provider] = createRepairUsageBucket();
   addRepairUsage(day.providers[provider], usage, timestamp);
   if (!day.models[model]) day.models[model] = createRepairUsageBucket();
-  addRepairUsage(day.models[model], usage, timestamp);
+  addRepairUsage(day.models[model], modelUsage, timestamp);
 
   const account = makeRepairAccount(event);
   const accountBucket = ensureRepairAccount(day.accounts, account);
   if (accountBucket) {
     addRepairUsage(accountBucket.summary, usage, timestamp);
     if (!accountBucket.models[model]) accountBucket.models[model] = createRepairUsageBucket();
-    addRepairUsage(accountBucket.models[model], usage, timestamp);
+    addRepairUsage(accountBucket.models[model], modelUsage, timestamp);
   }
 
   const hour = event.beijingHour || '00';
@@ -1375,12 +1415,12 @@ function addRepairEventToDay(day, event) {
   if (!hourBucket.providers[provider]) hourBucket.providers[provider] = createRepairUsageBucket();
   addRepairUsage(hourBucket.providers[provider], usage, timestamp);
   if (!hourBucket.models[model]) hourBucket.models[model] = createRepairUsageBucket();
-  addRepairUsage(hourBucket.models[model], usage, timestamp);
+  addRepairUsage(hourBucket.models[model], modelUsage, timestamp);
   const hourAccount = ensureRepairAccount(hourBucket.accounts, account);
   if (hourAccount) {
     addRepairUsage(hourAccount.summary, usage, timestamp);
     if (!hourAccount.models[model]) hourAccount.models[model] = createRepairUsageBucket();
-    addRepairUsage(hourAccount.models[model], usage, timestamp);
+    addRepairUsage(hourAccount.models[model], modelUsage, timestamp);
   }
 }
 
@@ -1451,17 +1491,18 @@ function createRepairCandidateAccumulator(potluckStore) {
     const date = event.beijingDate;
     const modelDay = ensureRepairDay(modelDays, date);
     addRepairEventToDay(modelDay, event);
-    const provider = event.request?.toProvider || event.request?.fromProvider || 'unknown';
+    const provider = resolvedProvider;
     if (!modelProviderDays[date]) modelProviderDays[date] = {};
     if (!modelProviderDays[date][provider]) {
       modelProviderDays[date][provider] = { summary: createRepairUsageBucket(), models: {} };
     }
     addRepairUsage(modelProviderDays[date][provider].summary, event.usage, event.timestamp);
-    const providerModel = normalizeModelName(event.request?.actualModel || event.request?.model || 'unknown');
+    const providerModel = normalizeModelName(auditModel(event));
     if (!modelProviderDays[date][provider].models[providerModel]) {
       modelProviderDays[date][provider].models[providerModel] = createRepairUsageBucket();
     }
-    addRepairUsage(modelProviderDays[date][provider].models[providerModel], event.usage, event.timestamp);
+    const contextPricing = classifyContext(event.usage, PRICE_PER_MILLION[resolvePricedModel(providerModel).pricedModel], provider);
+    addRepairUsage(modelProviderDays[date][provider].models[providerModel], { ...event.usage, contextPricing }, event.timestamp);
     const account = makeRepairAccount(event);
     if (account) {
       if (!modelAccountEvents[account.key]) modelAccountEvents[account.key] = [];
@@ -1914,6 +1955,12 @@ function adjustUsageMap(targetMap = {}, nextMap = {}, previousMap = {}) {
   for (const key of new Set([...Object.keys(nextMap || {}), ...Object.keys(previousMap || {})])) {
     if (!targetMap[key]) targetMap[key] = createRepairUsageBucket();
     applyUsageDelta(targetMap[key], usageDelta(nextMap?.[key], previousMap?.[key]));
+    const previous = previousMap?.[key]?.contextPricing;
+    const next = nextMap?.[key]?.contextPricing;
+    if (previous || next) {
+      const remaining = combineContext(targetMap[key].contextPricing, previous, -1);
+      targetMap[key].contextPricing = combineContext(remaining, next);
+    }
     targetMap[key] = preserveRepairPeaks(targetMap[key], previousMap?.[key]);
   }
   return targetMap;

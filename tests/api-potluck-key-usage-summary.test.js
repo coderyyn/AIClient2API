@@ -38,6 +38,186 @@ afterEach(async () => {
 });
 
 describe('api potluck key usage summary', () => {
+    test('conflicting retained cache totals do not add a second copy of lifetime models', async () => {
+        jest.setSystemTime(new Date('2026-12-16T02:00:00Z'));
+        const api = 'openaiResponses-custom', sub = 'openai-codex-oauth', model = 'gpt-6.3-astra';
+        const fast = model + '-fast';
+        const long = { requestCount: 1, promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 };
+        const short = { requestCount: 1, promptTokens: 1000, completionTokens: 1000, totalTokens: 2000 };
+        const summary = { requestCount: 2, totalTokens: 303000, cachedTokens: 261000 };
+        const day = { summary, providers: { [api]: long, [sub]: { requestCount: 1, totalTokens: 2000 } },
+            models: { [fast]: { requestCount: 1, totalTokens: 301000 }, [model]: short } };
+        const id = 'maki_synthetic_conflicting_history';
+        fs.writeFileSync(path.join(tempDir, 'configs/api-potluck-keys.json'), JSON.stringify({ keys: {
+            [id]: { id, enabled: true, totalUsage: 2, totalTokens: summary.totalTokens,
+                totalModels: { [fast]: long, [model]: short }, usageHistory: { '2026-12-16': day } }
+        } }));
+        const { getKey, getStats } = await loadKeyManager();
+        const key = await getKey(id);
+        const stats = await getStats({ includeKeySummaries: true });
+        for (const cost of [key.cost, key.usageHistory['2026-12-16'].summary.cost, stats.cost, stats.keySummaries[0].cost]) {
+            expect(cost.actualUsd).toBe(0);
+            expect(cost.missingPriceTokens + cost.estimatedPriceTokens).toBe(303000);
+        }
+        const user = await getKey(id, { compactUserHistory: true, compactCosts: true });
+        expect(user.totalTokens).toBe(303000);
+        expect(user.cost.usd).toBeCloseTo(1.864, 10);
+    });
+
+    test.each([['openai-codex-oauth', 'openaiResponses-custom', 0.908, 0.914],
+        ['openaiResponses-custom', 'openai-codex-oauth', 0.464, 0.468]])(
+        'corrects an already posted %s snapshot on final %s even without a token delta', async (first, final, same, later) => {
+            const { getKey, createKey, incrementUsage, getKeyMonthlyUsd } = await loadKeyManager();
+            const key = await createKey('Synthetic reclassification', 100);
+            const record = (provider, completionTokens) => incrementUsage(key.id, provider, 'gpt-6.3-astra',
+                { promptTokens: 300000, cachedTokens: 260000, completionTokens }, 'late-channel',
+                { providerUuid: provider, accountEmail: 'test@example.invalid' });
+            await record(first, 1000);
+            await record(final, 1000);
+            expect((await getKey(key.id)).cost.actualUsd).toBeCloseTo(same, 10);
+            await record(first, 1000); // duplicate original, no newer timestamp or token evidence
+            expect((await getKey(key.id)).cost.actualUsd).toBeCloseTo(same, 10);
+            await record(final, 1100);
+            await record(final, 1100);
+            const result = await getKey(key.id);
+            expect(result.totalUsage).toBe(1);
+            expect(result.cost.actualUsd).toBeCloseTo(later, 10);
+            expect(getKeyMonthlyUsd(key.id)).toBeCloseTo(0.914, 10);
+            const day = Object.values(result.usageHistory)[0];
+            expect(Object.values(day.accounts).reduce((n, account) => n + account.summary.cost.usd, 0)).toBeCloseTo(later, 10);
+        });
+
+    test.each([['openai-codex-oauth', 'openaiResponses-custom', 0.914, 0.468],
+        ['openaiResponses-custom', 'openai-codex-oauth', 0.468, 0.914]])(
+        'stale same-rank %s receipts cannot undo the more complete %s selection', async (first, final, expected, corrected) => {
+            const { getKey, createKey, incrementUsage, getKeyMonthlyUsd } = await loadKeyManager();
+            const key = await createKey('Synthetic reordered', 100);
+            const post = (provider, output, second) => incrementUsage(key.id, provider, 'gpt-6.3-astra',
+                { promptTokens: 300000, cachedTokens: 260000, completionTokens: output }, 'same-rank',
+                { providerUuid: provider, accountEmail: 'test@example.invalid', timestamp: new Date(Date.now() + second * 1000).toISOString() });
+            await post(first, 1000, 0);
+            await post(final, 1100, 2);
+            await post(first, 1000, 3); // a later replay of a smaller cumulative snapshot
+            expect((await getKey(key.id)).cost.usd).toBeCloseTo(expected, 10);
+            await post(first, 1100, 1); // same counters but older producer time
+            expect((await getKey(key.id)).cost.usd).toBeCloseTo(expected, 10);
+            await post(first, 1100, 4); // legitimate later channel correction
+            const result = await getKey(key.id);
+            expect(result.cost.usd).toBeCloseTo(corrected, 10);
+            expect(result.totalUsage).toBe(1);
+            expect(result.totalTokens).toBe(301100);
+            expect(getKeyMonthlyUsd(key.id)).toBeCloseTo(0.914, 10);
+        });
+
+    test.each([['openai-codex-oauth', 0.464], ['openaiResponses-custom', 0.908]])(
+        'cache hits reported in a later hour apply to the original %s inputs without changing raw counters', async (provider, amount) => {
+            jest.setSystemTime(new Date('2026-12-16T03:00:02Z'));
+            const { getKey, createKey, incrementUsage, getKeyMonthlyUsd } = await loadKeyManager();
+            const key = await createKey('Synthetic cache correction', 100);
+            const post = (timestamp, promptTokens, cachedTokens, completionTokens) => incrementUsage(key.id,
+                provider, 'gpt-6.3-astra', { promptTokens, cachedTokens, completionTokens }, 'cross-hour',
+                { providerUuid: provider, accountEmail: 'day@example.invalid', timestamp });
+            await post('2026-12-16T02:59:59Z', 260000, 100000, 100);
+            await post('2026-12-16T03:00:01Z', 300000, 260000, 1000);
+            await post('2026-12-16T03:00:02Z', 300000, 260000, 1000);
+            const result = await getKey(key.id);
+            const day = result.usageHistory['2026-12-16'];
+            expect(day.summary.cost.usd).toBeCloseTo(amount, 10);
+            expect(day.hours['10'].summary.cachedTokens).toBe(100000);
+            expect(day.hours['11'].summary.cachedTokens).toBe(160000);
+            expect(day.hours['10'].summary.cost.actualUsd + day.hours['11'].summary.cost.actualUsd).toBeCloseTo(amount, 10);
+            expect(getKeyMonthlyUsd(key.id)).toBeCloseTo(0.908, 10);
+        });
+
+    test('prices the actual channel before merging Keys, models and accounts while keeping user and budget pricing', async () => {
+        const now = new Date('2026-12-16T02:00:00Z');
+        jest.setSystemTime(now);
+        const { createKey, incrementUsage, getKey, getStats, getKeyMonthlyUsd, getAccountUsageSummary } = await loadKeyManager();
+        const key = await createKey('Synthetic', 100);
+        const model = 'gpt-6.3-astra';
+        const sub = 'openai-codex-oauth';
+        const api = 'openaiResponses-custom';
+        const record = (provider, id, promptTokens, cachedTokens, completionTokens) => incrementUsage(
+            key.id, provider, model, { promptTokens, cachedTokens, completionTokens }, id,
+            { providerUuid: provider, accountEmail: 'mixed@example.invalid', timestamp: now.toISOString() });
+        await record(sub, 'sub-1', 300000, 260000, 1000);
+        expect((await getKey(key.id)).cost.usd).toBeCloseTo(0.464, 10);
+        expect(getKeyMonthlyUsd(key.id)).toBeCloseTo(0.908, 10);
+        const user = await getKey(key.id, { compactUserHistory: true, compactCosts: true });
+        expect(user.cost.usd).toBeCloseTo(0.908, 10);
+        expect(user.usageHistory['2026-12-16'].summary.cost.usd).toBeCloseTo(0.908, 10);
+        expect(JSON.stringify(user.usageHistory)).not.toContain('contextPricing');
+
+        // Same request crosses the threshold, then receives a late cache/output update and a stale duplicate.
+        await record(api, 'api-1', 260000, 240000, 10);
+        await record(api, 'api-1', 300000, 240000, 10);
+        await record(api, 'api-1', 300000, 260000, 1000);
+        await record(api, 'api-1', 260000, 240000, 10);
+        await record(api, 'api-2', 1000, 0, 0);
+        const stats = await getStats({ includeKeySummaries: true, includeAccountTimeline: true });
+        const day = stats.usageHistory['2026-12-16'];
+        expect(day.summary.requestCount).toBe(3);
+        for (const cost of [stats.cost, stats.keySummaries[0].cost, stats.keySummaries[0].weeklyCost, day.summary.cost, day.models[model].cost]) {
+            expect(cost.actualUsd).toBeCloseTo(1.38, 10);
+            expect(cost.estimatedPriceTokens).toBe(0);
+        }
+        expect(day.providers[sub].cost.actualUsd).toBeCloseTo(0.464, 10);
+        expect(day.providers[api].cost.actualUsd).toBeCloseTo(0.916, 10);
+        const summary = await getAccountUsageSummary(now, { includeTimeline: true });
+        expect(summary.accounts.reduce((sum, item) => sum + item.timeline['2026-12-16'].hours['10'].cost.usd, 0)).toBeCloseTo(1.38, 10);
+        expect(getKeyMonthlyUsd(key.id)).toBeCloseTo(0.936, 10);
+    });
+
+    test.each([['openai-codex-oauth', 'openaiResponses-custom', 0.908], ['openaiResponses-custom', 'openai-codex-oauth', 0.464]])(
+        'late successful %s → %s selection decides the admin price', async (initial, final, usd) => {
+            const { default: plugin } = await loadPotluckPlugin();
+            const key = await plugin.exports.createKey('Synthetic fallback', 100);
+            const requestId = 'fallback';
+            await plugin.hooks.onUnaryResponse({ requestId, nativeResponse: {
+                usage: { input_tokens: 300000, input_tokens_details: { cached_tokens: 260000 }, output_tokens: 1000 }
+            } });
+            await plugin.hooks.onContentGenerated({
+                requestId, potluckApiKey: key.id, toProvider: initial, model: 'gpt-6.3-astra',
+                requestAttempts: [{ providerType: initial, status: 'error' }, { providerType: final, status: 'success' }]
+            });
+            expect((await plugin.exports.getKey(key.id)).cost.usd).toBeCloseTo(usd, 10);
+        });
+
+    test('admin overview, range and user routes read the same persisted tokens with isolated cost rules', async () => {
+        jest.setSystemTime(new Date('2026-12-16T02:00:00Z'));
+        const { createKey, incrementUsage, flushPendingChanges } = await loadKeyManager();
+        const { handlePotluckApiRoutes, handlePotluckUserApiRoutes } = await import('../src/plugins/api-potluck/api-routes.js');
+        const key = await createKey('Synthetic overview', 100, { monthlyUsdLimit: 10 });
+        fs.writeFileSync(path.join(tempDir, 'configs', 'token-store.json'), JSON.stringify({
+            tokens: { synthetic: { expiryTime: Date.now() + 60_000 } }
+        }));
+        const read = async (url, user = false) => {
+            const req = { url, headers: { host: 'localhost', authorization: 'Bearer ' + (user ? key.id : 'synthetic') } };
+            const res = { writeHead(status) { this.status = status; }, end(body) { this.payload = JSON.parse(body); } };
+            await (user ? handlePotluckUserApiRoutes : handlePotluckApiRoutes)('GET', url.split('?')[0], req, res);
+            expect(res.status).toBe(200);
+            return res.payload.data;
+        };
+        for (const provider of ['openai-codex-oauth', 'openaiResponses-custom']) {
+            await incrementUsage(key.id, provider, 'gpt-6.3-astra-fast',
+                { promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000 }, provider,
+                { providerUuid: provider, accountEmail: 'same@example.invalid' });
+        }
+        await flushPendingChanges();
+        const overview = await read('/api/potluck/overview');
+        const range = await read('/api/potluck/range-stats?range=today&includeKeys=1');
+        const user = await read('/api/potluckuser/usage', true);
+        for (const cost of [overview.stats.cost, overview.keys[0].cost, range.summary.cost, Object.values(range.keySummaries)[0].summary.cost]) {
+            expect(cost.actualUsd).toBeCloseTo(2.744, 10);
+            expect(cost.estimatedPriceTokens).toBe(0);
+        }
+        expect(user.cost.usd).toBeCloseTo(1.856, 10);
+        expect(user.usage.cost.usd).toBeCloseTo(1.856, 10);
+        expect(user.monthly.usedUsd).toBe(1.86);
+        expect(user.usage.totalTokens).toBe(range.summary.totalTokens);
+        expect(JSON.stringify(user)).not.toContain('contextPricing');
+    });
+
     test('dropdown options expose only safe metadata without usage enrichment', async () => {
         const { createKey, listKeyOptions } = await loadKeyManager();
         const key = await createKey('Dropdown Synthetic',100);
