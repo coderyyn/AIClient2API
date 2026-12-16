@@ -36,6 +36,32 @@ export function chooseCodexDepletionLabel(forecast, t, now = Date.now(), timeZon
     if (forecast.status !== 'before-reset' || formatCodexDateTime(forecast.exhaustAt, timeZone) === '—') return '';
     return t('usage.codex.exhaustAt', { time: formatCodexDateTime(forecast.exhaustAt, timeZone) });
 }
+const HOUR_MS = 3600000;
+export const CODEX_TIGHT_MS = 24 * HOUR_MS;
+// Pace follows CC Switch: used% minus elapsed% of the window, within 2 points is on pace.
+// A fresh forecast that runs out within 24 hours, before the reset, overrides it.
+export function codexQuotaPace({ usedPercent, resetAt, durationSeconds, observedAt, forecast, stale = false, now = Date.now() } = {}) {
+    if (!Number.isFinite(usedPercent)) return { level: 'unknown' };
+    const resetMs = Date.parse(resetAt || ''), windowMs = Number(durationSeconds) * 1000;
+    if (stale || !(resetMs > now)) return { level: 'unknown' };
+    if (usedPercent >= 100) return { level: 'exhausted' };
+    const exhaustMs = Date.parse(forecast?.exhaustAt || '');
+    if (forecast?.status === 'before-reset' && Date.parse(forecast.validUntil || '') > now && exhaustMs > now && exhaustMs - now <= CODEX_TIGHT_MS) return { level: 'tight' };
+    // Elapsed time stops at the observation, so an old reading never improves by itself; without one there is no pace.
+    const observedMs = Date.parse(observedAt || '');
+    const remainingMs = resetMs - Math.min(now, observedMs);
+    if (!(windowMs > 0) || !Number.isFinite(observedMs) || remainingMs >= windowMs) return { level: 'unknown' };
+    const elapsed = Math.round((windowMs - remainingMs) / windowMs * 100);
+    const delta = Math.round(usedPercent) - elapsed;
+    return { level: Math.abs(delta) <= 2 ? 'normal' : delta > 0 ? 'fast' : 'relaxed', elapsed, delta };
+}
+export function formatCodexCountdown(resetAt, t, now = Date.now()) {
+    const left = Date.parse(resetAt || '') - now;
+    if (!(left > 0)) return '';
+    const hours = Math.floor(left / HOUR_MS), days = Math.floor(hours / 24);
+    if (days) return t(hours % 24 ? 'usage.codex.daysHours' : 'usage.codex.days', { days, hours: hours % 24 });
+    return hours ? t('usage.codex.hours', { hours }) : t('usage.codex.minutes', { minutes: Math.max(1, Math.floor(left / 60000)) });
+}
 export function formatOfficialKeySummary(summary, t) {
     return t('usage.codex.officialKey', { count: summary?.available && Number.isSafeInteger(summary.requestCount) ? summary.requestCount : '—',
         amount: summary?.available && typeof summary.estimatedUsd === 'number' && Number.isFinite(summary.estimatedUsd) ? summary.estimatedUsd.toFixed(2) : '—' });

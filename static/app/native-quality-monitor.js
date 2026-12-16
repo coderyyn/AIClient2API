@@ -424,7 +424,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             + (value.retainedManualUnavailable ? '<p role="alert">部分手测历史暂时无法读取。</p>' : '');
         strip.querySelector('.native-quality-feedback').textContent = message;
         drawBar();
-        container.querySelectorAll('.native-quality-account,.native-quality-badge,.native-quality-check,.native-quality-skip,.native-quality-pop').forEach(element => element.remove());
+        container.querySelectorAll('.native-quality-badge,.native-quality-check,.native-quality-skip,.native-quality-pop').forEach(element => element.remove());
         const eligible = eligibleSet();
         for (const card of cards()) {
             const uuid = card.dataset.uuid;
@@ -434,16 +434,8 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             const currentSubject = latest || value.eligibility?.eligible?.find(row => row.uuid === uuid);
             const taskRow = currentQualityTaskRow(task, uuid, currentSubject);
             const lastManual = latestManualRow(value, uuid, currentSubject);
-            const manual = (value.manualJobs || []).flatMap(job => job.accounts.map(row => ({ ...row, job }))).find(row => row.uuid === uuid && row.generation === currentSubject?.generation && row.segment === currentSubject?.segment) || lastManual;
             const state = qualityBadgeState({ latest, eligibleUnobserved, task, taskRow, manual: lastManual });
             const autoAt = observationAt(latest);
-            const holder = document.createElement('div'); holder.className = 'native-quality-account';
-            holder.innerHTML = qualityCardHtml(latest, { uuid });
-            const older = value.identities.filter(item => item.uuids?.includes(uuid) && item !== latest);
-            if (older.length) holder.insertAdjacentHTML('beforeend', `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(item => qualityCardHtml(item, { editable: false })).join('')}</details>`);
-            holder.insertAdjacentHTML('beforeend', `<p class="native-quality-manual-last">手测：${manual ? escape(resultLabel(manual.result) || taskStates[manual.job.status] || '未知') + ' · ' + escape(when(manual.at || manual.job.startedAt)) : '暂无记录'} <button type="button" class="native-quality-link" data-quality-action="manual-records">查看手测记录 ›</button></p>`);
-            if (busy || uncertain || value.available === false) holder.querySelectorAll('button,input,select').forEach(element => { element.disabled = true; });
-            card.querySelector('.usage-instance-content')?.prepend(holder);
             const badge = document.createElement('button'); badge.type = 'button'; badge.className = `native-quality-badge quality-${state.tone}`;
             badge.innerHTML = `${fingerprint}<span>${escape(state.label)}</span>`; badge.title = `指纹：${state.label}${state.at ? ` · ${when(state.at)}` : ''}`;
             badge.setAttribute('aria-label', `指纹：${state.label}，查看结果`); badge.setAttribute('aria-expanded', String(pop === uuid)); badge.dataset.qualityAction = 'account';
@@ -460,7 +452,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
                 card.querySelector('.collapsed-summary-name-row')?.prepend(check);
                 if (blocked) {
                     const reason = (preview.skipped || []).find(row => row.uuid === uuid)?.reason;
-                    card.querySelector('.codex-collapsed-timing, .collapsed-summary-usage-row')?.insertAdjacentHTML('afterend', `<p class="native-quality-skip">${escape(skipReasons[reason] || '暂不可检测')}</p>`);
+                    card.querySelector('.codex-quota-foot, .collapsed-summary-usage-row:last-child')?.insertAdjacentHTML('afterend', `<p class="native-quality-skip">${escape(skipReasons[reason] || '暂不可检测')}</p>`);
                 }
             }
             if (pop === uuid && !selecting) {
@@ -474,6 +466,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             }
         }
         if (dialog.open && mode === 'progress') showProgress();
+        if (dialog.open && mode === 'history') lockAnnotation();
     };
     const stopPolling = () => { clearTimeout(timer); timer = null; };
     const readTask = async id => {
@@ -600,6 +593,14 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
             + (task ? '<button type="button" class="native-quality-link" data-quality-action="progress">本次任务 ›</button>' : '') + '</p>';
         put('检测记录', links + summary + ((snapshot?.identities || []).map(item => `<h3>${escape(nameFor(item.uuids?.[0]))} · 自动</h3>${qualityCardHtml(item, { editable: false })}`).join('') || '<p>暂无自动记录</p>'), 'records');
     };
+    const lockAnnotation = () => dialog.querySelectorAll('.native-quality-annotation :is(button,input,select)').forEach(element => { element.disabled = busy || uncertain || snapshot?.available === false; });
+    const accountHistory = uuid => {
+        const latest = currentQualityIdentity(snapshot, uuid), older = (snapshot?.identities || []).filter(item => item.uuids?.includes(uuid) && item !== latest);
+        put(`${nameFor(uuid)} · 指纹历史`, `${qualityCardHtml(latest, { uuid })}${older.length ? `<details class="native-quality-subdetails"><summary>历史分段（${older.length}）</summary>${older.map(item => qualityCardHtml(item, { editable: false })).join('')}</details>` : ''}
+            <p class="native-quality-record-links"><button type="button" class="native-quality-link" data-quality-action="manual-records">手测记录 ›</button></p>`, 'history');
+        const details = dialog.querySelector('.native-quality-details'); if (details) details.open = true;
+        lockAnnotation();
+    };
     // Pausing persists on the server and the page has no resume control, so it always asks first.
     const pauseConfirm = () => put('暂停自动检测', `<p class="native-quality-notice">暂停后不再每 3 小时自动检测，正在进行的自动检测会立即停止。暂停会一直保持，页面上没有恢复入口，需要在服务端重新启用。</p>
         <footer class="native-quality-dialog-footer"><button type="button" class="btn" data-quality-action="close">取消</button><button type="button" class="btn native-quality-primary" data-quality-action="pause"${snapshot?.enabled === true && !busy && !uncertain ? '' : ' disabled'}>确认暂停</button></footer>`, 'pause');
@@ -629,7 +630,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (action === 'pause') { void mutate('pause', {}); return; }
         if (action === 'account') { if (selecting) return; pop = pop === uuid ? null : uuid; draw(snapshot); container.querySelector('.native-quality-pop button')?.focus(); return; }
         if (action === 'close-pop') { closePop(); return; }
-        if (action === 'history') { const card = button.closest('.codex-usage-card'); pop = null; draw(snapshot); card?.classList.remove('collapsed'); const details = card?.querySelector('.native-quality-details'); if (details) { details.open = true; details.scrollIntoView({ block: 'nearest' }); } return; }
+        if (action === 'history') { const card = button.closest('.codex-usage-card'); pop = null; draw(snapshot); accountHistory(card.dataset.uuid); return; }
         if (action === 'progress') { showProgress(); return; }
         if (action === 'manual-records') { manualRecords(); return; }
         if (action === 'records') { records(); return; }
@@ -654,6 +655,7 @@ export async function mountNativeQuality(container, getAuthHeaders, fetcher = fe
         if (!form.matches('.native-quality-annotation') || !container.contains(form) || !live()) return;
         event.preventDefault();
         if (busy || uncertain) return;
+        dialog.close();
         void mutate('annotation', { uuid: form.dataset.qualityUuid, generation: form.dataset.qualitySubject, segment: form.dataset.qualitySegment, label: form.elements.label.value, cohort: form.elements.cohort.value, priorFluctuation: form.elements.priorFluctuation.checked });
     };
     controller = { section, refresh, attached: () => container.contains(section) && container.contains(strip), dispose: () => {

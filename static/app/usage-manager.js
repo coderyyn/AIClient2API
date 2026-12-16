@@ -1,8 +1,8 @@
-import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary } from './codex-egress-ui.js';
+import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary, codexQuotaPace, formatCodexCountdown } from './codex-egress-ui.js';
 import { mountNativeQuality } from './native-quality-monitor.js';
 // 用量管理模块
 
-import { showToast, escapeHtml, getBaseProviderConfigs } from './utils.js';
+import { showToast, escapeHtml, getBaseProviderConfigs, copyToClipboard } from './utils.js';
 import { getAuthHeaders } from './auth.js';
 import { t, getCurrentLanguage } from './i18n.js';
 
@@ -1137,7 +1137,9 @@ function createProviderGroup(providerType, providerData) {
     };
     
     const grid = group.querySelector('.usage-cards-grid');
-    instances.forEach(inst => grid.appendChild(createInstanceUsageCard(inst, providerType)));
+    // A failed provider refresh keeps the last good instances, so they must not show live forecasts.
+    const providerStale = providerType === 'openai-codex-oauth' && providerData.stale === true;
+    instances.forEach(inst => grid.appendChild(createInstanceUsageCard(providerStale ? { ...inst, providerStale } : inst, providerType)));
 
     return group;
 }
@@ -1170,11 +1172,6 @@ function createInstanceUsageCard(instance, providerType) {
     const resetAvailableCount = getCodexResetAvailableCount(rateLimitResetCredits);
 
     const resetTime = formatCodexDateTime(summary.resetAt);
-    const depletionLabel = providerType === 'openai-codex-oauth' ? chooseCodexDepletionLabel(instance.codexDepletion, t) : '';
-    const codexTiming = providerType === 'openai-codex-oauth' ? `<div class="codex-collapsed-timing">
-        ${resetTime !== '—' ? `<span>${escapeHtml(t('usage.codex.reset', { time: resetTime }))}</span>` : ''}
-        ${depletionLabel ? `<span title="${escapeHtml(t('usage.codex.forecastHelp'))}">${escapeHtml(depletionLabel)}</span>` : ''}
-    </div>` : '';
     // 使用后端返回的 planClass，如果缺失则兜底
     const planClass = summary.planClass || 'plan-default';
 
@@ -1196,7 +1193,6 @@ function createInstanceUsageCard(instance, providerType) {
                         : `${formatNumber(summary.totalUsed || 0)} / ${formatNumber(summary.totalLimit || 0)}`
                     }
                 </span>
-                ${codexTiming}
             </div>
             ` : (instance.error ? `<div class="collapsed-summary-row collapsed-summary-usage-row"><span class="collapsed-error">${t('common.error')}</span></div>` : '')}
         </div>
@@ -1222,18 +1218,25 @@ function createInstanceUsageCard(instance, providerType) {
 
     if (providerType === 'openai-codex-oauth') {
         // Original card visuals; the account name gets its own row so long emails stay readable.
-        const used = hasVisibleUsage && Number.isFinite(summary.usedPercent) ? Math.min(100, Math.max(0, summary.usedPercent)) : null;
+        // Without any quota window the formatter still reports 0% used, which is not a full quota.
+        const used = summary.windowKind && Number.isFinite(summary.usedPercent) ? Math.min(100, Math.max(0, summary.usedPercent)) : null;
         card.querySelector('.usage-card-collapsed-summary').innerHTML = `
             <div class="collapsed-summary-row collapsed-summary-name-row">
                 <i class="fas fa-chevron-right usage-toggle-icon" aria-hidden="true"></i>
                 <button type="button" class="collapsed-name codex-manage-account" title="${escapeHtml(displayName)} ${t('usage.clickToManage')}">${escapeHtml(displayName)}</button>
+                <button type="button" class="codex-copy-account" title="${escapeHtml(t('usage.codex.copyAccount'))}" aria-label="${escapeHtml(`${t('usage.codex.copyAccount')} ${displayName}`)}"><i class="far fa-copy" aria-hidden="true"></i></button>
                 ${summary.plan ? `<span class="collapsed-plan-badge ${planClass}${instance.subscriptionExpired ? ' is-expired' : ''}">${escapeHtml(summary.plan)}</span>` : ''}
             </div>
             <div class="collapsed-summary-row codex-compact-metadata">${renderCollapsedStatusIcons(instance, providerType)}${renderCodexSubscriptionUntil(instance)}</div>
-            <div class="collapsed-summary-row collapsed-summary-usage-row"><div class="collapsed-progress-bar ${summary.status}">${used === null ? '' : `<div class="progress-fill" style="width:${used}%"></div>`}</div><span class="collapsed-percent">${used === null ? '未知' : used.toFixed(1) + '%'}</span></div>
-            ${codexTiming}`;
+            <div class="collapsed-summary-row collapsed-summary-usage-row"><div class="collapsed-progress-bar ${summary.status}">${used === null ? '' : `<div class="progress-fill" style="width:${100 - used}%"></div>`}</div><span class="collapsed-percent">${used === null ? '未知' : `${escapeHtml(t('usage.codex.remaining'))} <b>${Math.round(100 - used)}%</b>`}</span></div>
+            ${used === null ? '' : renderCodexQuotaFoot(instance, summary)}`;
         card.querySelector('.codex-manage-account').onclick = event => {
             event.stopPropagation(); window.jumpToProviderNode(providerType, instance.uuid, event);
+        };
+        card.querySelector('.codex-copy-account').onclick = async event => {
+            event.stopPropagation();
+            const copied = await copyToClipboard(displayName);
+            showToast(t(copied ? 'common.success' : 'common.error'), t(copied ? 'usage.codex.copied' : 'usage.codex.copyFailed'), copied ? 'success' : 'error');
         };
     }
     const cardSummary = card.querySelector('.usage-card-collapsed-summary');
@@ -1289,10 +1292,22 @@ function createInstanceUsageCard(instance, providerType) {
             link.textContent = '请求明细';
             contentArea.appendChild(link);
         }
+    } else if (instance.usage && providerType === 'openai-codex-oauth') {
+        contentArea.appendChild(renderCodexUsageDetails(instance, accountUsageSummary));
     } else if (instance.usage) {
         contentArea.appendChild(renderUsageDetails(instance.usage, accountUsageSummary, instance));
     } else if (instance.error) {
         contentArea.innerHTML = `<div class="usage-error-message"><i class="fas fa-exclamation-triangle"></i> <span>${escapeHtml(instance.error)}</span></div>`;
+    }
+
+    if (providerType === 'openai-codex-oauth') {
+        // Name, plan and health already show above, so only the header's actions move into the details.
+        const tools = document.createElement('div');
+        tools.className = 'codex-card-tools';
+        tools.append(...card.querySelectorAll('.btn-download-config, .btn-refresh-usage'));
+        card.querySelector('.usage-instance-header').remove();
+        const recentRow = contentArea.querySelector('.account-usage-recent-request-row');
+        if (recentRow) recentRow.append(tools); else contentArea.prepend(tools);
     }
 
     card.querySelectorAll('.btn-reset-codex-usage-inline').forEach(resetButton => {
@@ -1303,6 +1318,40 @@ function createInstanceUsageCard(instance, providerType) {
     });
 
     return card;
+}
+
+function isCodexUsageStale(instance) {
+    return Boolean(instance.staleUsage || instance.providerStale || instance.subscriptionExpired);
+}
+
+function renderCodexQuotaFoot(instance, summary) {
+    const pace = codexQuotaPace({ usedPercent: summary.usedPercent, resetAt: summary.resetAt, durationSeconds: summary.durationSeconds,
+        observedAt: instance.usageObservedAt, forecast: instance.codexDepletion, stale: isCodexUsageStale(instance) });
+    const help = t(`usage.codex.paceHelp.${pace.delta === undefined ? pace.level : 'delta'}`, { elapsed: pace.elapsed, used: Math.round(summary.usedPercent) });
+    const countdown = formatCodexCountdown(summary.resetAt, t);
+    // A nearly used-up 5-hour window blocks the account even while the weekly quota looks fine.
+    const short = isCodexUsageStale(instance) ? null : instance.usage.items?.find(item => item.scope === 'general' && item.windowKind === 'short'
+        && item.percent >= 90 && Date.parse(item.resetAt || '') > Date.now());
+    const shortLabel = short ? t('usage.codex.shortLow', { hours: Math.round(short.durationSeconds / 3600), left: Math.max(0, Math.round(100 - short.percent)) }) : '';
+    return `<div class="codex-quota-foot"><span class="codex-pace is-${pace.level}" title="${escapeHtml(help)}">${escapeHtml(t(`usage.codex.pace.${pace.level}`))}</span>${short
+        ? `<span class="codex-pace is-tight" title="${escapeHtml(t('usage.codex.reset', { time: formatCodexDateTime(short.resetAt) }))}">${escapeHtml(shortLabel)}</span>` : ''}${countdown
+        ? `<span class="codex-countdown" title="${escapeHtml(t('usage.codex.reset', { time: formatCodexDateTime(summary.resetAt) }))}"><i class="far fa-clock" aria-hidden="true"></i>${escapeHtml(countdown)}</span>` : ''}</div>`;
+}
+
+// The card above already shows the weekly quota, so the details keep only what it lacks.
+function renderCodexUsageDetails(instance, accountSummary) {
+    const summary = instance.usage.summary || {};
+    const otherWindows = (instance.usage.items || []).filter(item => item.category !== 'telemetry' && item.id !== 'rate_limit_reset_credits'
+        && !(item.scope === 'general' && item.windowKind === summary.windowKind && item.resetAt === summary.resetAt));
+    const details = renderUsageDetails({ summary: { ...summary, usedPercent: null, tokenUsageAvailable: undefined }, items: otherWindows }, accountSummary, instance);
+    const resetTime = formatCodexDateTime(summary.resetAt);
+    const depletionLabel = chooseCodexDepletionLabel(instance.codexDepletion, t);
+    const exhaustLabel = !isCodexUsageStale(instance) && instance.codexDepletion?.status === 'before-reset' && Date.parse(instance.codexDepletion.exhaustAt || '') > Date.now() ? depletionLabel : '';
+    if (resetTime !== '—' || exhaustLabel) details.insertAdjacentHTML('afterbegin', `<div class="codex-detail-times">
+        ${resetTime !== '—' ? `<span>${escapeHtml(t('usage.codex.reset', { time: resetTime }))}</span>` : ''}
+        ${exhaustLabel ? `<span title="${escapeHtml(t('usage.codex.forecastHelp'))}">${escapeHtml(exhaustLabel)}</span>` : ''}
+    </div>`);
+    return details;
 }
 
 function parseTelemetryUpdatedAt(value) {
@@ -1428,9 +1477,11 @@ function renderUsageDetails(usage, accountSummary = null, instance = {}) {
         const resetCreditsTooltip = stale
             ? `上次成功数据 · ${staleAt}`
             : formatCodexResetCreditsTooltip(credits);
-        const buttonTitle = canReset
-            ? `Use Codex rate-limit reset (${availableCount} available)`
-            : 'No Codex rate-limit resets available';
+        const buttonTitle = t(canReset ? 'usage.codex.manualResetUse' : 'usage.codex.manualResetNone');
+        const expiries = (credits?.credits || []).filter(credit => !credit?.status || credit.status === 'available').map(credit => credit?.expiresAt).filter(value => Date.parse(value || '') > Date.now())
+            .sort((a, b) => Date.parse(a) - Date.parse(b));
+        const countText = t('usage.codex.manualResetCount', { count: availableCount })
+            + (availableCount > 0 && expiries.length ? ` · ${t('usage.codex.manualResetExpiry', { time: formatCodexDateTime(expiries[0]).slice(0, 5) })}` : '');
         const resetInfo = document.createElement('div');
         resetInfo.className = `usage-section usage-reset-credits${stale ? ' is-stale' : ''}`;
         resetInfo.innerHTML = `
@@ -1438,13 +1489,13 @@ function renderUsageDetails(usage, accountSummary = null, instance = {}) {
                 <div class="codex-reset-meta">
                     <span class="codex-reset-icon"><i class="fas fa-rotate-left"></i>${stale ? '<i class="fas fa-circle-exclamation codex-reset-stale-icon" aria-label="上次成功数据"></i>' : ''}</span>
                     <div class="codex-reset-copy">
-                        <span class="codex-reset-label">Rate-limit resets</span>
-                        <span class="codex-reset-count" title="${escapeHtml(resetCreditsTooltip)}">${availableCount} available</span>
+                        <span class="codex-reset-label">${escapeHtml(t('usage.codex.manualReset'))}</span>
+                        <span class="codex-reset-count" title="${escapeHtml(resetCreditsTooltip)}">${escapeHtml(countText)}</span>
                     </div>
                 </div>
                 <button type="button" class="btn-reset-codex-usage-inline" title="${buttonTitle}" aria-label="${buttonTitle}" ${canReset ? '' : 'disabled'}>
                     <i class="fas fa-rotate-left"></i>
-                    <span>${canReset ? 'Use reset' : 'Unavailable'}</span>
+                    <span>${escapeHtml(buttonTitle)}</span>
                 </button>
             </div>
         `;

@@ -1,5 +1,5 @@
 import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary, parseCodexPolicyValue,
-    renderCodexPolicyFields } from '../static/app/codex-egress-ui.js';
+    renderCodexPolicyFields, codexQuotaPace, formatCodexCountdown } from '../static/app/codex-egress-ui.js';
 import { startCodexRuntimePolling } from '../static/app/codex-runtime-poll.js';
 import { CODEX_EGRESS_TRANSLATIONS } from '../static/app/codex-egress-i18n.js';
 const t = (key, values = {}) => `${key}:${Object.values(values).join('|')}`;
@@ -13,6 +13,40 @@ test('selects forecast labels only while fresh', () => {
     expect(chooseCodexDepletionLabel(forecast, t, Date.parse('2026-12-10T06:00:00Z'), 'UTC')).toContain('12/10 07:00');
     expect(chooseCodexDepletionLabel(forecast, t, Date.parse('2026-12-10T09:00:00Z'))).toBe('');
     expect(chooseCodexDepletionLabel({ ...forecast, status: 'until-reset' }, t, 0)).toContain('untilReset');
+});
+describe('codex quota pace', () => {
+    const now = Date.parse('2026-12-10T00:00:00Z'), at = hours => new Date(now + hours * 3600000).toISOString();
+    // Half of a seven-day window has elapsed.
+    const base = { usedPercent: 50, resetAt: at(84), durationSeconds: 604800, observedAt: at(0), now };
+    const forecast = (hours, extra = {}) => ({ status: 'before-reset', exhaustAt: at(hours), validUntil: at(1), ...extra });
+    const level = input => codexQuotaPace({ ...base, ...input }).level;
+    test.each([[47, 'relaxed'], [48, 'normal'], [52, 'normal'], [53, 'fast'], [99, 'fast'], [100, 'exhausted'], [0, 'relaxed']])('%s%% used at half time is %s', (usedPercent, expected) => {
+        expect(level({ usedPercent })).toBe(expected);
+    });
+    test('only a fresh forecast within 24 hours is tight', () => {
+        expect(level({ forecast: forecast(24) })).toBe('tight');
+        expect(level({ forecast: forecast(24.1) })).toBe('normal');
+        expect(level({ forecast: forecast(-0.5) })).toBe('normal');
+        expect(level({ forecast: forecast(5, { validUntil: at(-1) }) })).toBe('normal');
+        expect(level({ forecast: forecast(5, { status: 'until-reset' }) })).toBe('normal');
+        expect(level({ forecast: forecast(5), durationSeconds: undefined })).toBe('tight');
+    });
+    test('an old reading does not drift toward relaxed as time passes', () => {
+        expect(level({ resetAt: at(60), observedAt: at(-24) })).toBe('normal');
+        expect(level({ resetAt: at(60), observedAt: undefined })).toBe('unknown');
+    });
+    test.each([[{ usedPercent: null }], [{ usedPercent: undefined }], [{ stale: true }], [{ resetAt: at(0) }], [{ resetAt: null }], [{ durationSeconds: null }], [{ resetAt: at(168) }], [{ usedPercent: 100, resetAt: at(-1) }]])('cannot judge %j', input => {
+        expect(level(input)).toBe('unknown');
+    });
+    test('countdown drops empty units and ends at reset', () => {
+        const text = hours => formatCodexCountdown(at(hours), t, now);
+        expect(text(141.9)).toBe('usage.codex.daysHours:5|21');
+        expect(text(48.5)).toBe('usage.codex.days:2|0');
+        expect(text(5.5)).toBe('usage.codex.hours:5');
+        expect(text(0.5)).toBe('usage.codex.minutes:30');
+        expect(text(0)).toBe('');
+        expect(formatCodexCountdown(null, t, now)).toBe('');
+    });
 });
 test('unknown official Key data stays unknown and genuine zero remains zero', () => {
     expect(formatOfficialKeySummary(null, t)).toContain('—');
