@@ -1347,9 +1347,10 @@ function renderCodexUsageDetails(instance, accountSummary) {
     const resetTime = formatCodexDateTime(summary.resetAt);
     const depletionLabel = chooseCodexDepletionLabel(instance.codexDepletion, t);
     const exhaustLabel = !isCodexUsageStale(instance) && instance.codexDepletion?.status === 'before-reset' && Date.parse(instance.codexDepletion.exhaustAt || '') > Date.now() ? depletionLabel : '';
+    const emphasize = (label, time) => escapeHtml(label).replace(time, `<b>${time}</b>`);
     if (resetTime !== '—' || exhaustLabel) details.insertAdjacentHTML('afterbegin', `<div class="codex-detail-times">
-        ${resetTime !== '—' ? `<span>${escapeHtml(t('usage.codex.reset', { time: resetTime }))}</span>` : ''}
-        ${exhaustLabel ? `<span title="${escapeHtml(t('usage.codex.forecastHelp'))}">${escapeHtml(exhaustLabel)}</span>` : ''}
+        ${resetTime !== '—' ? `<span>${emphasize(t('usage.codex.reset', { time: resetTime }), resetTime)}</span>` : ''}
+        ${exhaustLabel ? `<span class="is-exhaust" title="${escapeHtml(t('usage.codex.forecastHelp'))}">${emphasize(exhaustLabel, formatCodexDateTime(instance.codexDepletion.exhaustAt))}</span>` : ''}
     </div>`);
     return details;
 }

@@ -1199,6 +1199,8 @@
 .codex-countdown { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
 .codex-countdown i { font-size: .7rem; color: var(--text-tertiary); }
 .codex-detail-times { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; font-size: .75rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.codex-detail-times b { font-weight: 600; color: var(--text-primary); }
+.codex-detail-times .is-exhaust b { color: var(--warning-text); }
 .codex-card-tools { display: flex; justify-content: flex-end; gap: 4px; }
 .codex-usage-card .account-usage-recent-request-row { align-items: center; justify-content: space-between; gap: 6px; }
 .codex-usage-card .account-usage-estimated-weekly-row { flex-direction: row; }
