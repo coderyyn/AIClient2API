@@ -1856,6 +1856,8 @@
     let currentAuditView = '';
     // The old standalone dashboard (#dashboard) now lives inside the audit view; map its URL onto shared filters.
     const legacyDashboardUrl = location.hash === '#dashboard';
+    // Old bookmarks may filter the "unknown" Key; only the dashboard can query it, so it is kept apart from the audit-list Key filter.
+    let dashUnknownKey = legacyDashboardUrl && new URLSearchParams(location.search).get('keyHash') === 'unknown';
     let legacySearch = legacyDashboardUrl ? '' : location.search;
     function showView(view, trigger = null) {
       view = view === 'capture' ? 'capture' : 'audit';
@@ -2005,7 +2007,7 @@
         syncFilterUrl(params);
         // Key / model / window are shared with the all-model trend section (supports 20 / 60 / 360 minute presets only).
         const trendMinutes = preset?.dataset.rangeMinutes;
-        window.__dashSyncArgs = { minutes: ['20', '60', '360'].includes(trendMinutes) ? trendMinutes : null, keyHash: params.get('keyHash') || '', model: params.get('model') || '' };
+        window.__dashSyncArgs = { minutes: ['20', '60', '360'].includes(trendMinutes) ? trendMinutes : null, keyHash: params.get('keyHash') || (dashUnknownKey ? 'unknown' : ''), model: params.get('model') || '' };
         window.auditDashboard?.sync(window.__dashSyncArgs);
         pageIndex = 0;
         pageCursors = [null];
@@ -2081,6 +2083,7 @@
       });
     });
     document.getElementById('keySelect').addEventListener('change', event => {
+      dashUnknownKey = false;
       if (event.target.value) {
         document.getElementById('keyInput').value = '';
         setStatus('已选择 key。完整 key 不会显示在输入框中，查询时使用该 key 的 hash。');
@@ -2093,6 +2096,7 @@
     });
     for (const id of ['keySelect', 'outcome', 'modelMismatch', 'queueOutcome']) document.getElementById(id).addEventListener('change', loadAudit);
     document.getElementById('keySearch').addEventListener('change', event => {
+      dashUnknownKey = false;
       const value = event.target.value;
       const key = potluckKeys.find(key => key.keyRef === value || key.name === value);
       if (!value || key) { document.getElementById('keySelect').value = key?.keyRef || ''; document.getElementById('keyInput').value = ''; event.target.setCustomValidity(''); } else event.target.setCustomValidity('请从搜索结果中选择一个 Key');
@@ -2107,7 +2111,7 @@
       if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
       if (action.hasAttribute('data-reset')) return resetFilters();
       if (action.hasAttribute('data-expand')) { document.querySelector('[data-range-minutes="1440"]').click(); return; }
-      if (action.dataset.filter === 'keyInput') { document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); }
+      if (action.dataset.filter === 'keyInput') { dashUnknownKey = false; document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); }
       document.getElementById(action.dataset.filter).value = action.dataset.value;
       if (action.closest('#detailDrawer')) setDrawer(document.getElementById('detailDrawer'), false);
       loadAudit();
@@ -2115,6 +2119,7 @@
     document.querySelector('.request-card').addEventListener('click', handleAuditAction);
     document.getElementById('detailDrawer').addEventListener('click', handleAuditAction);
     function resetFilters() {
+      dashUnknownKey = false;
       for (const id of Object.keys(filterFields)) document.getElementById(filterFields[id]).value = '';
       document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); document.getElementById('limit').value = '50';
       document.querySelector('[data-range-minutes="20"]').click();
@@ -2146,6 +2151,9 @@
     if (['20', '60', '360'].includes(legacyMinutes)) {
       document.querySelectorAll('.preset-btn').forEach(button => button.classList.toggle('active', button.dataset.rangeMinutes === legacyMinutes));
       setDefaultTimeRange(Number(legacyMinutes));
+    } else if (legacyDashboardUrl) {
+      // A dashboard link without a supported window (e.g. only keyHash) falls back to the default 20 minutes.
+      document.querySelector('[data-range-minutes="20"]').classList.add('active');
     }
     for (const [name, id] of Object.entries(filterFields)) {
       const value = initialFilters.get(name);
