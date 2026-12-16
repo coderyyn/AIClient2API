@@ -70,6 +70,37 @@ Use a consistent, checkpointed, offline SQLite snapshot for the rebuild. Budget 
 
 The static report page is available at `request-audit.html` (single file, no frontend build).
 
+### 全模型看板
+
+在请求审计页点击「全模型看板」，或打开 `/request-audit.html#dashboard`。Potluck 管理页累计调用卡片可直达，单个 Key 的更多菜单会携带脱敏的 `keyHash`。原列表、GPT SQL 汇总、采集和计费规则保持独立。静态文件还包括 `app/request-audit-dashboard.js` 和 `app/request-audit-dashboard.css`。
+
+- 看板按管理员权限读取已落盘的模型请求审计 JSONL，含轮转文件、压缩归档、精简记录、图片和非 GPT 模型。跳过模型列表、用量查询和内部诊断。未进入应用的拒绝不可见，未识别的模型、最终 Provider 或 Key 归入「未知」。采集失败单列，缺失明细、损坏行、积压与资源上限会影响覆盖，空图不能证明入口健康。
+- 以应用开始时间加响应时长确定完成分钟，证据不足时回退到审计时间，并给出回退条数。时间范围含开始、不含结束，显示最近 20、60 或 360 个自然分钟，末分钟未结束。模型筛选匹配请求、实际、计划、发出和上游报告的任一模型，Provider 匹配最终归属，业务 Key 只用 16 位 SHA-256 前缀。不同维度取交集。同一请求可能命中多个模型名称，不能跨名称相加。
+- 按请求 ID 去重，保留最早记录的终态。成功率只算 `status.outcome=success`。HTTP 200 仍可能流失败、超时或取消。最终 429 按准入、Key 容量、号池、上游、冷却、其他互斥归因。上游 429 尝试次数单独计数。5xx 包括流开始后记录的内部 503/504，超时与服务错误可重叠。
+- 只统计审计可证实的失败后再发送，排除未发送和不同图片子任务。换号需要相邻重试的凭据哈希不同。重试恢复还需要后续尝试成功、请求最终成功。适配器未上报或超出审计保留的尝试不可见。首输出使用下游首个输出耗时，P95 按有效样本计算，缺值不补零。
+- 默认手动刷新，可选 60 秒。读取未完成时每 3 秒续读，查看明细、离开看板或页面隐藏时暂停。点击某分钟或指标查询同一快照的请求，快照变动或过期返回 409，刷新即可。详情按文件位置读取，费用是事件写入时记录的数值，用量结算以原有账本为准。
+
+受保护的只读接口均在 `/api/request-audit/dashboard` 下。
+
+| GET 路径 | 参数 | 返回内容 |
+| --- | --- | --- |
+| 根路径 | `minutes=20/60/360`，可选 `keyHash,model,provider,outcome` | 筛选选项、汇总、分钟序列、覆盖信息和快照版本 |
+| `/requests` | `version`，可选 `minute,category,offset,limit`，每页最多 100 | 匹配总数和当前页，仅允许请求数类指标 |
+| `/detail` | `version,id` | 该快照范围内的单条审计详情，不读取采集原文 |
+
+控制进程首次打开看板时才创建一个读取线程，不给执行进程、审计写入、Redis 或计费增加同步操作。每批约 32 MiB 或 450 毫秒，优先活动文件尾部。缓存按文件身份和游标增量更新，每分钟复用最近三种筛选的统计。相同条件合并并缓存 2 秒，最多 8 个不同在途查询，运行时积压超过 500 时暂缓，忙时返回旧快照或 503。最多保留 15 万条，单行上限 1 MiB，快照最多 96 份、有效期约 5 分钟，空闲 5 分钟释放线程。共享 CPU、磁盘和内存仍有开销。停用入口无需迁移数据，关闭插件或退出进程时释放临时索引。
+
+本地验证使用合成数据，无需上游或生产凭据。
+
+```powershell
+node --test tests/request-audit-dashboard.test.mjs
+node node_modules/jest/bin/jest.js --runInBand --runTestsByPath tests/request-audit-dashboard-api.test.js
+node tests/request-audit-dashboard-ui.smoke.mjs
+node tests/request-audit-dashboard.benchmark.mjs
+```
+
+浏览器测试与下文审计冒烟共用驱动配置。基准使用本机回环 HTTP、异步模拟队列及真实审计存储，对照关闭、冷启动、单页刷新、八页同条件和八页不同条件。它不能替代部署后对执行请求尾延迟、持久化积压和内存的自然观察。
+
 ### 筛选与深链
 
 页面将白名单筛选以 `replaceState` 写入 URL，刷新可保留筛选和秒精度时间。

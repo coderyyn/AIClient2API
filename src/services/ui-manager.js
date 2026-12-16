@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 import { isUIApiPath } from '../utils/ui-utils.js';
+import { handleAuditDashboard } from '../ui-modules/audit-dashboard-api.js';
 import { getPluginManager } from '../core/plugin-manager.js';
 import { resolvePluginStaticFile } from '../core/plugin-security.js';
 
@@ -112,6 +113,10 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
             }));
             return true;
         }
+    }
+
+    if (pathParam.startsWith('/api/request-audit/dashboard')) {
+        return handleAuditDashboard(method, pathParam, req, res);
     }
 
     if (pathParam.startsWith('/api/native-quality')) {

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { initializeConfig, CONFIG } from '../core/config-manager.js';
 import { initApiService, autoLinkProviderConfigs, getProviderPoolManager } from './service-manager.js';
 import { initializeUIManagement } from './ui-manager.js';
+import { configureAuditDashboard, closeAuditDashboard } from '../ui-modules/audit-dashboard-api.js';
 import { initializeAPIManagement } from './api-manager.js';
 import { createRequestHandler } from '../handlers/request-handler.js';
 import { discoverPlugins, getPluginManager } from '../core/plugin-manager.js';
@@ -530,6 +531,7 @@ const requestShutdown = createShutdownCoordinator({
     waitForInFlightHandlers: () => requestActivityTracker.waitForIdle(),
     stopBackgroundServices,
     destroyPlugins: async () => {
+        await closeAuditDashboard();
         const pluginManager = getPluginManager();
         if (pluginManager) {
             await pluginManager.destroyAll({ operationTimeoutMs: null });
@@ -631,6 +633,7 @@ async function startServer() {
         configurable: true
     });
     await pluginManager.initAll(CONFIG);
+    if (!IS_EXECUTION_WORKER) configureAuditDashboard(CONFIG, getRequestAuditMetrics);
     if (IS_WORKER_PROCESS && ['execution', 'control'].includes(RUNTIME_WORKER_ROLE)) {
         runtimeHookStream = createRuntimeHookStreamFromEnv({
             workerId: process.env.RUNTIME_WORKER_ID,

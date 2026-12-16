@@ -6,6 +6,7 @@
   <title>请求审计 · AIClient</title>
   <meta name="theme-color" content="#059669">
   <link rel="stylesheet" href="app/base.css">
+  <link rel="stylesheet" href="app/request-audit-dashboard.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <style>
     :root {
@@ -852,6 +853,7 @@
         </div>
         <div class="nav-actions">
           <a class="btn btn-secondary" href="gpt-diagnostics.html" aria-label="GPT 质量检测"><i class="fas fa-stethoscope"></i> <span class="btn-text">GPT 质量检测</span></a>
+          <button id="openDashboard" class="btn btn-primary" type="button" aria-label="全模型看板">全模型看板</button>
           <button id="openTools" class="btn btn-secondary" type="button" aria-label="请求采集"><i class="fas fa-shield-halved" aria-hidden="true"></i> <span class="btn-text">请求采集</span></button>
           <button id="themeToggle" class="icon-btn" type="button" aria-label="切换主题"><i class="fas fa-moon"></i></button>
         </div>
@@ -948,6 +950,8 @@
         <div class="cap-pager"><span id="capturePageInfo"></span><button id="capturePrev" class="btn btn-secondary">上一页</button><button id="captureNext" class="btn btn-secondary">下一页</button></div>
       </section>
     </section>
+
+    <section id="dashboardWorkspace" class="workspace" hidden aria-label="全模型看板" aria-busy="false"></section>
 
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="detailDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="detailDrawerTitle" aria-hidden="true">
@@ -1595,7 +1599,7 @@
           node.classList.remove('open');
           node.setAttribute('aria-hidden', 'true');
         });
-        document.querySelectorAll('main > .workspace, #captureWorkspace, .audit-navbar').forEach(node => node.inert = true);
+        document.querySelectorAll('main > .workspace, #captureWorkspace, #dashboardWorkspace, .audit-navbar').forEach(node => node.inert = true);
         drawer.classList.add('open');
         drawer.setAttribute('aria-hidden', 'false');
         backdrop.classList.add('open');
@@ -1607,7 +1611,7 @@
         if (!document.querySelector('.drawer.open')) {
           backdrop.classList.remove('open');
           document.body.classList.remove('drawer-open');
-          document.querySelectorAll('main > .workspace, #captureWorkspace, .audit-navbar').forEach(node => node.inert = false);
+          document.querySelectorAll('main > .workspace, #captureWorkspace, #dashboardWorkspace, .audit-navbar').forEach(node => node.inert = false);
           lastDrawerTrigger?.focus?.();
         }
       }
@@ -1792,15 +1796,34 @@
       return data;
     }
 
+    let auditBooted = false;
+    let currentAuditView = '';
+    let legacySearch = location.hash === '#dashboard' ? '' : location.search;
+    let dashboardSearch = location.hash === '#dashboard' ? location.search : '';
     function showView(view, trigger = null) {
-      const capture = view === 'capture';
-      document.querySelector('main > .workspace').hidden = capture;
+      view = view === 'dashboard' ? 'dashboard' : view === 'capture' ? 'capture' : 'audit';
+      if (auditBooted && currentAuditView !== view) {
+        if (currentAuditView === 'dashboard') dashboardSearch = location.search;
+        else legacySearch = location.search;
+        history.replaceState(null, '', location.pathname + (view === 'dashboard' ? dashboardSearch : legacySearch) + '#' + view);
+        queryVersion++; listController?.abort(); summaryController?.abort();
+      }
+      const previous = currentAuditView;
+      currentAuditView = view;
+      const capture = view === 'capture', dashboard = view === 'dashboard';
+      document.querySelector('main > .workspace').hidden = capture || dashboard;
       document.getElementById('captureWorkspace').hidden = !capture;
+      document.getElementById('dashboardWorkspace').hidden = !dashboard;
       document.getElementById('openTools').setAttribute('aria-pressed', String(capture));
+      document.getElementById('openDashboard').setAttribute('aria-pressed', String(dashboard));
       closeCaptureDrawer();
-      const hash = capture ? '#capture' : '#audit';
+      const hash = capture ? '#capture' : dashboard ? '#dashboard' : '#audit';
       if (location.hash !== hash) history.replaceState(null, '', hash);
       if (capture && localStorage.getItem('authToken')) refreshCapturePage();
+      if (auditBooted && previous !== view && localStorage.getItem('authToken')) {
+        if (view === 'audit') { loadKeyOptions(); loadAudit(); }
+        window.dispatchEvent(new CustomEvent('audit-view-change', {detail:view}));
+      }
     }
 
     let queryVersion = 0, listVersion = 0, summaryVersion = 0;
@@ -1943,6 +1966,7 @@
 
     window.addEventListener('hashchange', () => showView(location.hash.replace('#', '')));
     showView(location.hash.replace('#', ''));
+    document.getElementById('openDashboard').addEventListener('click', () => showView('dashboard'));
     document.getElementById('openTools').addEventListener('click', event => showView('capture', event.currentTarget));
     function closeCaptureDrawer() {
       detailVersion++;
@@ -2013,6 +2037,7 @@
     async function handleAuditAction(event) {
       const action = event.target.closest('[data-copy], [data-filter], [data-reset], [data-expand]');
       if (!action) return;
+      if (currentAuditView === 'dashboard' && !action.dataset.copy) return;
       event.stopPropagation();
       if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
       if (action.hasAttribute('data-reset')) return resetFilters();
@@ -2046,7 +2071,7 @@
     applyTheme(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 
     setDefaultTimeRange(20);
-    const initialFilters = new URLSearchParams(location.search);
+    const initialFilters = new URLSearchParams(legacySearch);
     if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
     for (const [name, id] of Object.entries(filterFields)) {
       const value = initialFilters.get(name);
@@ -2063,9 +2088,10 @@
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
-      loadKeyOptions();
-      loadAudit();
+      if (currentAuditView !== 'dashboard') { loadKeyOptions(); loadAudit(); }
     }
+    auditBooted = true;
   </script>
+  <script src="app/request-audit-dashboard.js"></script>
 </body>
 </html>

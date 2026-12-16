@@ -580,7 +580,9 @@ const requestAuditPlugin = {
         return {
             ...(analyzerRunner?.snapshot?.() || {}),
             capturePending: pendingAuditContexts.size,
-            captureFailures: captureFailureCount
+            captureFailures: captureFailureCount,
+            auditLossCount: ['pending usage overflow', 'queue overflow', 'queue byte overflow', 'persistence failure']
+                .reduce((sum, name) => sum + (auditLossCounts.get(name) || 0), 0)
         };
     },
 
@@ -624,7 +626,9 @@ const requestAuditPlugin = {
         {
             method: '*',
             path: '/api/request-audit',
-            handler: handleRequestAuditRoutes
+            // The protected dashboard is owned by the host UI and its runtime.
+            handler: (method, path, req, res, config) => /^\/api\/request-audit\/dashboard(?:\/|$)/.test(path)
+                ? false : handleRequestAuditRoutes(method, path, req, res, config)
         },
         {
             method: '*',
