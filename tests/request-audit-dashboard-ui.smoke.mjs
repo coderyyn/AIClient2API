@@ -29,11 +29,11 @@ await page.route('**/*',async route=>{
 const settled=()=>page.waitForFunction(()=>document.querySelector('#dashboardWorkspace')?.getAttribute('aria-busy')==='false');
 try{
  await page.goto(`http://audit.test/request-audit.html?keyHash=${hash}#dashboard`);await settled();
- assert.equal(calls.filter(c=>['/api/request-audit/requests','/api/request-audit/summary'].includes(c.path)).length,0);
+ assert.equal(new URL(page.url()).hash,'#audit');assert.equal(await page.locator('#openDashboard').count(),0);assert.ok(calls.some(c=>c.path==='/api/request-audit/requests'),'GPT list loads alongside the shared trend section');
  assert.equal(calls.find(c=>c.path.endsWith('/dashboard')).params.keyHash,hash);
  assert.match(await page.locator('#dashNotice').innerText(),/未完整/);assert.match(await page.locator('#dashNotice').innerText(),/陈旧/);
- console.log('PASS dashboard deep link bypasses legacy APIs and shows quality flags');
- await page.selectOption('#dashModel','slow');await page.waitForTimeout(40);await page.selectOption('#dashModel','fast');await settled();await page.waitForTimeout(350);
+ console.log('PASS legacy #dashboard deep link maps to the merged view and shows quality flags');
+ await page.fill('#modelFilter','slow');await page.locator('#load').click();await page.waitForTimeout(40);await page.fill('#modelFilter','fast');await page.locator('#load').click();await settled();await page.waitForTimeout(350);
  assert.equal(await page.locator('[data-dash-metric="requests"] strong').innerText(),'77');
  console.log('PASS stale filter response cannot replace newer snapshot');
  await page.locator('[data-dash-metric="failed"]').click();await page.waitForSelector('#dashRows [data-dash-id]');
@@ -42,9 +42,9 @@ try{
  console.log('PASS metric detail pagination and keyboard original drawer');
  expired=true;await page.locator('#dashPrev').click();await page.waitForTimeout(80);assert.match(await page.locator('#dashDetailStatus').innerText(),/过期.*刷新/);
  console.log('PASS expired snapshot asks refresh');
- expired=false;await page.locator('#dashCloseList').click();await page.locator('#dashBack').click();await page.waitForTimeout(100);assert.equal(new URL(page.url()).searchParams.get('model'),null);assert.equal(await page.locator('#dashboardWorkspace').isVisible(),false);
- console.log('PASS legacy and dashboard filters stay separate');
- await page.locator('#openDashboard').click();await settled();await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#themeToggle').click();assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+ expired=false;await page.locator('#dashCloseList').click();await page.waitForTimeout(100);assert.equal(await page.locator('#auditListCard.dash-open').count(),0);assert.equal(await page.locator('#dashList').isVisible(),false);assert.equal(new URL(page.url()).searchParams.get('model'),'fast');assert.equal(await page.locator('#dashboardWorkspace').isVisible(),true);
+ console.log('PASS closing the drill-down restores the GPT list and shared filters persist');
+ await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.locator('#themeToggle').click();assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
  console.log('PASS mobile no overflow and theme');
  await page.clock.install();
  const dashboardCalls=()=>calls.filter(c=>c.path==='/api/request-audit/dashboard').length;
@@ -57,7 +57,7 @@ try{
  await page.locator('#dashAuto').uncheck();
  delayed=true;const overlapBefore=dashboardCalls();await page.evaluate(()=>{const b=document.getElementById('dashRefresh');b.click();b.click();b.click();});await settled();assert.equal(dashboardCalls(),overlapBefore+2);delayed=false;
  console.log('PASS overlapping refreshes merge into one pending refresh');
- await page.selectOption('#dashMinutes','360');await settled();assert.equal(await page.locator('[data-dash-minute]').count(),720);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));console.log('PASS six-hour empty-minute bars remain bounded on mobile');
+ await page.locator('[data-range-minutes="360"]').click();await page.locator('#load').click();await settled();assert.equal(await page.locator('[data-dash-minute]').count(),720);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));console.log('PASS six-hour empty-minute bars remain bounded on mobile');
  empty=true;await page.locator('#dashRefresh').click();await settled();assert.match(await page.locator('#dashNotice').innerText(),/无已记录请求/);
  console.log('PASS empty data coverage is explicit');
  assert.deepEqual(errors,[]);console.log('PASS no browser page errors');

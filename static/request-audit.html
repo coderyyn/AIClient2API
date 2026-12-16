@@ -655,8 +655,24 @@
     .nav-actions { display: flex; align-items: center; gap: 8px; }
     .icon-btn { width: 42px; height: 42px; padding: 0; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-primary); color: var(--text-secondary); cursor: pointer; }
     .icon-btn:hover { color: var(--primary-color); border-color: var(--primary-30); background: var(--primary-10); }
-    .workspace { max-width: 1680px; margin: 0 auto; padding: 24px; }
-    .audit-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 42px; margin-bottom: 16px; padding: 10px 14px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-primary); color: var(--text-secondary); font-size: 13px; }
+    .audit-navbar-inner { min-height: 56px; padding-top: 6px; padding-bottom: 6px; }
+    .audit-brand-icon { width: 34px; height: 34px; }
+    .audit-brand h1 { font-size: 17px; }
+    .audit-tabs { display: flex; align-self: stretch; align-items: stretch; gap: 2px; margin: -6px auto -6px 20px; }
+    .audit-tab { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 0 16px; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text-secondary); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer; }
+    .audit-tab:hover { color: var(--text-primary); background: transparent; box-shadow: none; }
+    .audit-tab[aria-current="page"] { color: var(--primary-color); }
+    .audit-tab[aria-current="page"]::after { content: ''; position: absolute; inset: auto 12px 0; height: 2px; border-radius: 2px; background: var(--primary-color); }
+    .cap-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger-color, #dc2626); box-shadow: 0 0 0 3px var(--danger-30, rgba(220, 38, 38, .22)); }
+    .cap-dot[hidden] { display: none; }
+    .nav-link { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: var(--radius-lg); color: var(--text-secondary); font-size: 13px; text-decoration: none; }
+    .nav-link:hover { color: var(--primary-color); background: var(--primary-10); }
+    .icon-btn { width: 36px; height: 36px; }
+    .workspace { max-width: 1680px; margin: 0 auto; padding: 20px 24px 24px; }
+    .audit-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 38px; margin-bottom: 12px; padding: 8px 14px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-primary); color: var(--text-secondary); font-size: 13px; }
+    .scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 4px 2px 10px; }
+    .scope-head h3 { margin: 0; font-size: 15px; }
+    .scope-badge { padding: 1px 9px; border-radius: 999px; background: var(--primary-10); color: var(--primary-color); font-size: 11px; font-weight: 700; }
     .audit-meta-left, .audit-meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .stats-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
     .stat-card { min-width: 0; padding: 18px; border: 1px solid var(--border-color); border-radius: var(--radius-xl); background: var(--bg-primary); box-shadow: var(--shadow-sm); position: relative; overflow: hidden; }
@@ -667,11 +683,21 @@
     .stat-card .value { margin-top: 8px; color: var(--text-primary); font-size: clamp(22px, 2vw, 30px); font-weight: 750; letter-spacing: -.03em; }
     .stat-card small { display: block; margin-top: 5px; color: var(--text-tertiary); }
     .filter-card, .request-card { margin-bottom: 20px; border: 1px solid var(--border-color); border-radius: var(--radius-xl); background: var(--bg-primary); box-shadow: var(--shadow-sm); }
-    .filter-card { padding: 18px; }
-    .primary-filters { display: grid; grid-template-columns: minmax(220px, 1.3fr) minmax(180px, 1fr) 170px auto auto; gap: 12px; align-items: end; }
-    .primary-filters label, .advanced-grid label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+    .filter-card { padding: 14px 16px; }
+    .primary-filters { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-end; }
+    .primary-filters > label:nth-of-type(1) { flex: 1 1 240px; }
+    .primary-filters > label:nth-of-type(2) { flex: 1 1 180px; }
+    .primary-filters > label:nth-of-type(3) { flex: 0 0 150px; }
+    .filter-actions { display: flex; gap: 8px; margin-left: auto; }
+    .filter-actions .btn { min-height: 36px; white-space: nowrap; }
+    .primary-filters label, .advanced-grid label { display: grid; gap: 4px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
     .filter-card input, .filter-card select, .tool-drawer input, .tool-drawer select { width: 100%; min-height: 42px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-secondary); color: var(--text-primary); padding: 9px 12px; }
-    .time-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+    .filter-card input, .filter-card select { min-height: 36px; padding: 6px 10px; }
+    .time-presets { display: flex; flex-wrap: wrap; gap: 0; }
+    .time-presets .preset-btn { min-height: 36px; padding: 6px 12px; border-radius: 0; margin-left: -1px; font-size: 13px; }
+    .time-presets .preset-btn:first-child { margin-left: 0; border-radius: var(--radius-lg) 0 0 var(--radius-lg); }
+    .time-presets .preset-btn:last-child { border-radius: 0 var(--radius-lg) var(--radius-lg) 0; }
+    .time-presets .preset-btn.active { position: relative; z-index: 1; font-weight: 700; }
     .preset-btn { min-height: 42px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; }
     .preset-btn.active, .preset-btn:hover { color: var(--primary-color); border-color: var(--primary-30); background: var(--primary-10); }
     .advanced-filter-panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-color); }
@@ -682,7 +708,12 @@
     .card-head, .request-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
     .card-head h2, .request-header h2 { margin: 0; font-size: 17px; }
     .request-card { overflow: hidden; }
-    .request-header { padding: 18px 20px; border-bottom: 1px solid var(--border-color); }
+    .request-header { padding: 14px 18px; border-bottom: 1px solid var(--border-color); }
+    .request-card .when-dash, .request-card.dash-open .when-gpt { display: none; }
+    .request-card.dash-open .when-dash { display: block; }
+    .request-card.dash-open :is(#requestCountLabel, #captureFailures, .request-table-wrap, #mobileRequestList, #listFeedback, .audit-pagination) { display: none; }
+    .audit-list-slot:empty { display: none; }
+    .audit-list-slot #dashList { margin: 0; border: 0; border-radius: 0; }
     .capture-failures { padding: 12px 20px; border-bottom: 1px solid var(--border-color); background: var(--warning-15); color: var(--warning-color); font-size: 12px; line-height: 1.6; }
     .capture-failures[hidden] { display: none; }
     .request-table-wrap { overflow-x: auto; }
@@ -693,13 +724,21 @@
     .request-table tbody tr:hover, .request-table tbody tr:focus-within { background: var(--primary-10); }
     .request-table th, .request-table td { border-bottom: 0; }
     .request-table .time-col { width: 124px; white-space: nowrap; }
-    .request-table .key-col { width: 100px; }
+    .request-table .key-col { width: 140px; }
     .request-table .model-col { width: 190px; }
     .request-table .provider-col { width: 180px; }
     .request-table .number-col { width: 100px; text-align: right; }
     .request-table .input-col { width: 148px; text-align: right; }
     .request-table .timing-col { width: 168px; }
     .request-table .status-col { width: 104px; }
+    .request-table td { padding-top: 6px; padding-bottom: 6px; }
+    .request-table .time-col { width: 156px; }
+    .request-table .inline-actions .inline-filter { padding: 0; border: 0; white-space: nowrap; overflow-wrap: normal; color: var(--text-tertiary); font-family: var(--mono); }
+    .request-table .inline-actions .inline-filter:hover { color: var(--primary-color); }
+    .request-table .inline-filter-icon { opacity: 0; transition: opacity .12s ease; }
+    .request-table tbody tr:hover .inline-filter-icon, .request-table tbody tr:focus-within .inline-filter-icon, .request-table .inline-filter-icon:focus-visible { opacity: 1; }
+    .detail-box.is-empty { padding-top: 6px; padding-bottom: 6px; opacity: .6; }
+    .detail-box.is-empty strong { font-size: 12px; font-weight: 400; color: var(--text-tertiary); }
     .audit-cell { display: grid; gap: 4px; min-width: 0; }
     .audit-cell small { color: var(--text-secondary); font-size: 11px; line-height: 1.4; }
     .audit-truncate { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -768,6 +807,13 @@
       .mobile-request-card { font-variant-numeric: tabular-nums; }
       .drawer, .tool-drawer { width: 100vw; }
       .detail-grid { grid-template-columns: 1fr; }
+      .audit-tabs { order: 3; flex: 1 0 100%; margin: 0 0 -6px; }
+      .audit-tab { flex: 1; justify-content: center; min-height: 42px; padding: 0 8px; }
+      .primary-filters > label, .time-presets, .filter-actions { flex: 1 1 100% !important; }
+      .time-presets { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+      .time-presets .preset-btn { flex: 1 0 auto; padding: 6px 10px; white-space: nowrap; }
+      .filter-actions { margin-left: 0; }
+      .filter-actions .btn { flex: 1; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
@@ -851,10 +897,13 @@
           <span class="audit-brand-icon" aria-hidden="true"><i class="fas fa-magnifying-glass-chart"></i></span>
           <div><h1>请求审计</h1><p>脱敏请求明细、缓存与模型路由分析</p></div>
         </div>
+        <div class="audit-tabs" role="group" aria-label="审计功能">
+          <button id="openAudit" class="audit-tab" type="button" aria-current="page">请求分析</button>
+          <button id="openTools" class="audit-tab" type="button" aria-label="请求采集"><i class="fas fa-shield-halved" aria-hidden="true"></i> <span class="btn-text">请求采集</span><span id="captureDot" class="cap-dot" hidden role="img" aria-label="采集进行中"></span></button>
+          <a class="audit-tab" href="gpt-diagnostics.html" aria-label="GPT 质量检测"><i class="fas fa-stethoscope" aria-hidden="true"></i> <span class="btn-text">质量检测</span></a>
+        </div>
         <div class="nav-actions">
-          <a class="btn btn-secondary" href="gpt-diagnostics.html" aria-label="GPT 质量检测"><i class="fas fa-stethoscope"></i> <span class="btn-text">GPT 质量检测</span></a>
-          <button id="openDashboard" class="btn btn-primary" type="button" aria-label="全模型看板">全模型看板</button>
-          <button id="openTools" class="btn btn-secondary" type="button" aria-label="请求采集"><i class="fas fa-shield-halved" aria-hidden="true"></i> <span class="btn-text">请求采集</span></button>
+          <a class="nav-link" href="/"><i class="fas fa-arrow-left" aria-hidden="true"></i> <span class="btn-text">返回管理台</span></a>
           <button id="themeToggle" class="icon-btn" type="button" aria-label="切换主题"><i class="fas fa-moon"></i></button>
         </div>
       </div>
@@ -885,9 +934,8 @@
           <button class="preset-btn" type="button" data-range-minutes="60">最近 1 小时</button>
           <button class="preset-btn" type="button" data-range-minutes="360">最近 6 小时</button><button class="preset-btn" type="button" data-range-minutes="1440">最近 24 小时</button><button class="preset-btn" type="button" data-range-today="true">今天</button>
         </div>
-        <button id="load" class="btn btn-primary" type="button"><i class="fas fa-filter"></i> 应用筛选</button>
+        <div class="filter-actions"><button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button><button id="load" class="btn btn-primary" type="button"><i class="fas fa-filter"></i> 应用筛选</button></div>
           </div>
-          <button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button> <span id="timezoneLabel" class="muted mini"></span> <a href="/">返回管理台</a>
           <details id="advancedFilters" class="advanced-filter-panel">
             <summary>高级筛选</summary>
             <div class="advanced-grid">
@@ -908,9 +956,10 @@
               <label>模型不一致<select id="modelMismatch"><option value="">全部</option><option value="true">仅不一致</option></select></label>
             </div>
           </details>
-          <div class="filter-footer"><p id="statusLine" class="status-line">正在加载最近 20 分钟请求…</p><span class="muted mini">无需开启原始请求采集</span></div>
+          <div class="filter-footer"><p id="statusLine" class="status-line">正在加载最近 20 分钟请求…</p><span id="timezoneLabel" class="muted mini"></span></div>
         </section>
 
+        <div class="scope-head"><h3>GPT 请求汇总</h3><span class="scope-badge">仅 GPT / Codex 请求</span><span class="muted mini">含 Token、缓存与成本；窗口可选 24 小时及自定义</span></div>
         <div id="summaryFeedback" class="audit-feedback" role="status" hidden><span id="summaryMessage"></span><button id="retrySummary" class="btn btn-secondary" type="button" hidden>重试汇总</button></div>
         <button class="btn btn-secondary mobile-stats-toggle" type="button" id="moreStats" aria-expanded="false">更多指标</button>
         <section class="stats-grid" aria-label="完整时间窗汇总">
@@ -922,8 +971,10 @@
           <div class="stat-card"><div class="label">平均延迟</div><div class="value" id="averageLatency">未记录</div><small id="p95Latency">P95 未记录</small></div>
         </section>
 
-        <section class="request-card" aria-label="逐请求明细">
-          <div class="request-header"><div><h2>最近请求</h2><p class="muted mini">点击请求打开安全详情；无需开启原始请求采集。</p></div><span id="requestCountLabel" class="pill">0 条</span></div>
+        <section id="dashboardWorkspace" class="dash-section" aria-label="全模型趋势与异常" aria-busy="false"></section>
+
+        <section id="auditListCard" class="request-card" aria-label="逐请求明细">
+          <div class="request-header"><div><h2 class="when-gpt">GPT 请求明细</h2><h2 class="when-dash">全模型异常明细</h2><p class="muted mini">点击请求打开安全详情；无需开启原始请求采集。</p></div><span id="requestCountLabel" class="pill">0 条</span></div>
           <div id="captureFailures" class="capture-failures" role="status" hidden></div>
           <div class="request-table-wrap">
             <table class="request-table">
@@ -934,6 +985,7 @@
           <div id="mobileRequestList" class="mobile-request-list"></div>
           <div id="listFeedback" class="audit-feedback" role="status" hidden><span id="listMessage"></span><button id="retryList" class="btn btn-secondary" type="button" hidden>重试本页</button></div>
           <div class="audit-pagination"><span id="pageInfo" aria-live="polite">第 1 页 · 本页 0 条</span><div class="audit-page-actions"><label>每页<select id="limit"><option value="20">20</option><option value="50" selected>50</option><option value="100">100</option></select></label><button id="previousPage" class="btn btn-secondary" type="button" disabled>上一页</button><button id="nextPage" class="btn btn-secondary" type="button" disabled>下一页</button></div></div>
+          <div id="auditListSlot" class="audit-list-slot"></div>
         </section>
       </section>
     </div>
@@ -950,8 +1002,6 @@
         <div class="cap-pager"><span id="capturePageInfo"></span><button id="capturePrev" class="btn btn-secondary">上一页</button><button id="captureNext" class="btn btn-secondary">下一页</button></div>
       </section>
     </section>
-
-    <section id="dashboardWorkspace" class="workspace" hidden aria-label="全模型看板" aria-busy="false"></section>
 
     <div id="drawerBackdrop" class="drawer-backdrop"></div>
     <aside id="detailDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="detailDrawerTitle" aria-hidden="true">
@@ -1242,6 +1292,10 @@
     function renderCaptureFilters() {
       cap('captureFilters').innerHTML = ['all','400','429','partial','failed'].map(filter=>`<button class="cap-filter" data-capture-filter="${filter}" aria-pressed="${captureFilter===filter}">${filterLabels[filter]}</button>`).join('');
     }
+    // Lightweight status probe so the tab can show an active capture from the analysis view.
+    async function refreshCaptureDot() {
+      try { const {data} = await fetchJson(captureApi, {cache:'no-store'}); cap('captureDot').hidden = !data?.enabled; } catch { /* the dot is only a hint */ }
+    }
     async function refreshCapturePage() {
       const version = ++captureVersion;
       refreshInFlight = version;
@@ -1256,6 +1310,7 @@
           renderCaptureFilters();
         }
         rawCaptureState = s;
+        cap('captureDot').hidden = !s.enabled;
         renderCaptureSession(s);
         if (s.sessionId) {
           const params = new URLSearchParams({limit: pageSize, offset: captureOffset});
@@ -1566,7 +1621,7 @@
     }
 
     function detailHtml(event) {
-      const field = (label, value) => `<div class="detail-box"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? '未记录')}</strong></div>`;
+      const field = (label, value) => `<div class="detail-box${value == null || value === '' ? ' is-empty' : ''}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? '未记录')}</strong></div>`;
       const usage = event.usage || {}, routing = event.routing || {}, failure = event.failure || {};
       const reduced = ['compact', 'local-rejection', 'luna-summary', 'luna-exception-summary'].includes(event.detailLevel);
       const attempts = (event.attempts || []).map(attempt => `<div class="reason-item"><strong>#${escapeHtml(attempt.sequence)} ${escapeHtml(attempt.status || '未记录')}</strong><br><span>${escapeHtml(attempt.providerType || '未记录')} · ${escapeHtml(attempt.outboundModel || '未记录')} → ${escapeHtml(attempt.upstreamResponseModel || '未记录')} · HTTP ${escapeHtml(attempt.httpStatus ?? '未记录')} · ${formatDuration(attempt.durationMs)}</span>${attempt.errorCode || attempt.errorType || attempt.errorMessage ? `<p>${escapeHtml(attempt.errorCode || attempt.errorType || '')} · ${escapeHtml(attempt.errorMessage || '')}</p>` : ''}</div>`).join('');
@@ -1690,7 +1745,8 @@
 
     function listTiming(event) {
       const routing = event.routing || {};
-      const waits = ['provider', 'key'].filter(kind => routing[kind + 'QueueOutcome'] || routing[kind + 'QueueWaitMs'] != null).map(kind => `${kind === 'key' ? 'Key' : '号池'}排队 ${formatDuration(routing[kind + 'QueueWaitMs'])}${routing[kind + 'QueueOutcome'] === 'timeout' ? ' · 超时' : ''}`).join(' / ');
+      // Only surface queueing that actually delayed or failed the request; "0ms" waits are noise on every row.
+      const waits = ['provider', 'key'].filter(kind => Number(routing[kind + 'QueueWaitMs']) > 0 || ['timeout', 'cancelled', 'queue_full', 'coordination_lost'].includes(routing[kind + 'QueueOutcome'])).map(kind => `${kind === 'key' ? 'Key' : '号池'}排队 ${formatDuration(routing[kind + 'QueueWaitMs'])}${routing[kind + 'QueueOutcome'] === 'timeout' ? ' · 超时' : ''}`).join(' / ');
       return `<div class="audit-timing"><span>总 ${formatDuration(event.response?.durationMs)}</span><span class="muted" title="从请求开始至首个下游输出，非首 Token">/ 首出 ${formatDuration(event.runtime?.stages?.clientFirstOutputMs)}</span>${waits ? `<small>${escapeHtml(waits)}</small>` : ''}</div>`;
     }
 
@@ -1798,30 +1854,31 @@
 
     let auditBooted = false;
     let currentAuditView = '';
-    let legacySearch = location.hash === '#dashboard' ? '' : location.search;
-    let dashboardSearch = location.hash === '#dashboard' ? location.search : '';
+    // The old standalone dashboard (#dashboard) now lives inside the audit view; map its URL onto shared filters.
+    const legacyDashboardUrl = location.hash === '#dashboard';
+    let legacySearch = legacyDashboardUrl ? '' : location.search;
     function showView(view, trigger = null) {
-      view = view === 'dashboard' ? 'dashboard' : view === 'capture' ? 'capture' : 'audit';
+      view = view === 'capture' ? 'capture' : 'audit';
       if (auditBooted && currentAuditView !== view) {
-        if (currentAuditView === 'dashboard') dashboardSearch = location.search;
-        else legacySearch = location.search;
-        history.replaceState(null, '', location.pathname + (view === 'dashboard' ? dashboardSearch : legacySearch) + '#' + view);
+        legacySearch = location.search;
+        history.replaceState(null, '', location.pathname + legacySearch + '#' + view);
         queryVersion++; listController?.abort(); summaryController?.abort();
       }
       const previous = currentAuditView;
       currentAuditView = view;
-      const capture = view === 'capture', dashboard = view === 'dashboard';
-      document.querySelector('main > .workspace').hidden = capture || dashboard;
+      const capture = view === 'capture';
+      document.querySelector('main > .workspace').hidden = capture;
       document.getElementById('captureWorkspace').hidden = !capture;
-      document.getElementById('dashboardWorkspace').hidden = !dashboard;
-      document.getElementById('openTools').setAttribute('aria-pressed', String(capture));
-      document.getElementById('openDashboard').setAttribute('aria-pressed', String(dashboard));
+      for (const [id, on] of [['openAudit', !capture], ['openTools', capture]]) {
+        const tab = document.getElementById(id);
+        if (on) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+      }
       closeCaptureDrawer();
-      const hash = capture ? '#capture' : dashboard ? '#dashboard' : '#audit';
+      const hash = capture ? '#capture' : '#audit';
       if (location.hash !== hash) history.replaceState(null, '', hash);
       if (capture && localStorage.getItem('authToken')) refreshCapturePage();
       if (auditBooted && previous !== view && localStorage.getItem('authToken')) {
-        if (view === 'audit') { loadKeyOptions(); loadAudit(); }
+        if (view === 'audit') { loadKeyOptions(); loadAudit(); refreshCaptureDot(); }
         window.dispatchEvent(new CustomEvent('audit-view-change', {detail:view}));
       }
     }
@@ -1946,6 +2003,10 @@
         if (!params.has('requestId') && params.get('since') && params.get('since') >= params.get('until')) throw new Error('开始时间必须早于结束时间');
         queryParams = params;
         syncFilterUrl(params);
+        // Key / model / window are shared with the all-model trend section (supports 20 / 60 / 360 minute presets only).
+        const trendMinutes = preset?.dataset.rangeMinutes;
+        window.__dashSyncArgs = { minutes: ['20', '60', '360'].includes(trendMinutes) ? trendMinutes : null, keyHash: params.get('keyHash') || '', model: params.get('model') || '' };
+        window.auditDashboard?.sync(window.__dashSyncArgs);
         pageIndex = 0;
         pageCursors = [null];
         nextCursor = null;
@@ -1966,7 +2027,10 @@
 
     window.addEventListener('hashchange', () => showView(location.hash.replace('#', '')));
     showView(location.hash.replace('#', ''));
-    document.getElementById('openDashboard').addEventListener('click', () => showView('dashboard'));
+    window.__legacyDashboardSearch = legacyDashboardUrl ? location.search : '';
+    // The all-model drill-down list replaces the GPT list in place; clearing it restores the GPT list.
+    window.addEventListener('dash-list-state', event => document.getElementById('auditListCard').classList.toggle('dash-open', Boolean(event.detail?.open)));
+    document.getElementById('openAudit').addEventListener('click', () => showView('audit'));
     document.getElementById('openTools').addEventListener('click', event => showView('capture', event.currentTarget));
     function closeCaptureDrawer() {
       detailVersion++;
@@ -2037,7 +2101,8 @@
     async function handleAuditAction(event) {
       const action = event.target.closest('[data-copy], [data-filter], [data-reset], [data-expand]');
       if (!action) return;
-      if (currentAuditView === 'dashboard' && !action.dataset.copy) return;
+      // Rows from the all-model snapshot list never mutate the GPT query through shortcuts.
+      if (document.getElementById('auditListCard').classList.contains('dash-open') && !action.dataset.copy) return;
       event.stopPropagation();
       if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
       if (action.hasAttribute('data-reset')) return resetFilters();
@@ -2072,7 +2137,16 @@
 
     setDefaultTimeRange(20);
     const initialFilters = new URLSearchParams(legacySearch);
+    if (legacyDashboardUrl) {
+      const old = new URLSearchParams(location.search);
+      for (const name of ['keyHash', 'model']) if (old.get(name)) initialFilters.set(name, old.get(name));
+    }
     if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
+    const legacyMinutes = legacyDashboardUrl ? new URLSearchParams(location.search).get('minutes') : '';
+    if (['20', '60', '360'].includes(legacyMinutes)) {
+      document.querySelectorAll('.preset-btn').forEach(button => button.classList.toggle('active', button.dataset.rangeMinutes === legacyMinutes));
+      setDefaultTimeRange(Number(legacyMinutes));
+    }
     for (const [name, id] of Object.entries(filterFields)) {
       const value = initialFilters.get(name);
       if (!value) continue;
@@ -2088,7 +2162,7 @@
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
-      if (currentAuditView !== 'dashboard') { loadKeyOptions(); loadAudit(); }
+      if (currentAuditView === 'audit') { loadKeyOptions(); loadAudit(); refreshCaptureDot(); }
     }
     auditBooted = true;
   </script>

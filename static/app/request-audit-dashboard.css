@@ -82,7 +82,29 @@
  .dash-bars { gap:var(--dash-gap,1px); }
  .dash-bars small { font-size:8px; }
  .dash-table { min-width:700px; }
- #openDashboard { font-size:12px;padding:8px;min-height:36px;white-space:nowrap; }
  .audit-navbar-inner { flex-wrap:wrap;gap:8px; }
  .nav-actions { gap:6px; }
+}
+
+/* Embedded in the audit analysis view: the section header replaces the old standalone page heading. */
+.dash-section { margin-bottom:20px; }
+.dash-section .dash-heading { margin-bottom:12px; align-items:flex-start; }
+.dash-title { display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-bottom:4px; }
+.dash-title h3 { margin:0;font-size:15px; }
+.dash-section .scope-badge { padding:1px 9px;border-radius:999px;background:var(--info-bg,rgba(59,130,246,.12));color:var(--info-color,#2563eb);font-size:11px;font-weight:700; }
+.dash-refresh select { min-height:32px;padding:4px 8px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-secondary);color:var(--text-primary);font:inherit;font-size:12px; }
+.dash-refresh label { gap:6px; }
+.dash-refresh .btn { min-height:32px;padding:4px 12px;font-size:12px; }
+.dash-status { margin:8px 0; }
+.dash-kpis { gap:10px;margin-bottom:12px; }
+.dash-kpis .dash-metric { padding:12px 14px; }
+.dash-kpis .dash-metric strong { font-size:clamp(18px,1.7vw,24px); }
+.dash-zero strong { color:var(--text-tertiary); font-weight:500; }
+.dash-section .dash-card { padding:16px;margin-bottom:12px; }
+.dash-chart-row:last-child { margin-bottom:22px; }
+.dash-more > summary { cursor:pointer;color:var(--text-secondary);font-size:13px;font-weight:600; }
+.dash-more > summary:hover { color:var(--primary-color); }
+.dash-more[open] > summary { margin-bottom:12px; }
+@media(max-width:860px) {
+ .dash-section .dash-heading { align-items:stretch; }
 }

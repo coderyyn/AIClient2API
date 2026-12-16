@@ -12,15 +12,20 @@
   let snapshot = null, generation = 0, controller, busy = false, queued = false, timer;
   let listGeneration = 0, listController, detailGeneration = 0, detailController, listOpen = false, listBusy = false;
   let offset = 0, total = 0, selectedMinute = '', category = '', keyLabels = new Map(), lastSignature = '', keyError = false;
-  const initial = new URLSearchParams(location.hash === '#dashboard' ? location.search : '');
+  const initial = new URLSearchParams(window.__legacyDashboardSearch || '');
+  let supported = false, lastSync = '';
   root.innerHTML = `
-    <div class="dash-heading"><div><button id="dashBack" class="cap-back" type="button">← 请求审计</button><h2>全模型看板</h2><p>按请求完成时间统计 · 仅含已记录的模型请求，不含应用外拒绝</p></div><div class="dash-refresh"><label><input type="checkbox" id="dashAuto"> 每 60 秒刷新</label><button id="dashRefresh" class="btn btn-primary" type="button">刷新看板</button></div></div>
-    <section class="dash-filters" aria-label="看板筛选"><label>时间窗口<select id="dashMinutes"><option value="20">最近 20 分钟</option><option value="60">最近 1 小时</option><option value="360">最近 6 小时</option></select></label><label>业务 Key 搜索<input id="dashKeySearch" type="search" placeholder="名称 / 掩码 / 哈希" autocomplete="off"></label><label>业务 Key<select id="dashKey"><option value="">全部 Key</option></select></label><label>模型<select id="dashModel"><option value="">全部模型</option></select></label><label>最终 Provider<select id="dashProvider"><option value="">全部 Provider</option></select></label><label>终态<select id="dashOutcome"><option value="">全部终态</option></select></label></section>
+    <div class="dash-heading"><div><div class="dash-title"><h3>全模型趋势与异常</h3><span class="scope-badge">全部模型 · 审计日志</span></div><p>按请求完成时间统计，含非 GPT 模型，不含应用外拒绝。Key、模型与时间窗口和上方筛选共用，Provider 与终态仅作用于本区。</p></div><div class="dash-refresh"><label>Provider<select id="dashProvider"><option value="">全部 Provider</option></select></label><label>终态<select id="dashOutcome"><option value="">全部终态</option></select></label><label><input type="checkbox" id="dashAuto"> 每 60 秒刷新</label><button id="dashRefresh" class="btn btn-secondary" type="button">刷新</button></div></div>
+    <div id="dashUnsupported" class="dash-notice" hidden>趋势与异常仅支持「20 分钟 / 最近 1 小时 / 最近 6 小时」三个窗口；选择其中之一即可查看，其余窗口只显示上方 GPT 汇总与下方明细。</div>
+    <div hidden><select id="dashMinutes"><option value="20">20</option><option value="60">60</option><option value="360">360</option></select><input id="dashKeySearch" type="search"><select id="dashKey"><option value="">全部 Key</option></select><select id="dashModel"><option value="">全部模型</option></select></div>
+    <div id="dashBody">
     <p id="dashStatus" role="status" class="dash-status"></p><div id="dashNotice" role="status" class="dash-notice" hidden></div>
     <section id="dashKpis" class="dash-kpis" aria-label="请求概览"></section>
-    <section class="dash-card"><div class="dash-section-head"><h3>每分钟请求趋势</h3><span class="muted mini">点击柱条查看明细 · 当前分钟仍在更新</span></div><div id="dashChart" class="dash-chart" aria-label="每分钟双排柱状图"></div><div id="dashMinuteSummary" class="dash-minute-summary"></div></section>
-    <div class="dash-columns"><section class="dash-card"><h3>429 归因</h3><p class="muted mini">上游 429 尝试包括重试后成功的请求，不能与最终 429 相加。</p><div id="dash429" class="dash-metrics"></div></section><section class="dash-card"><h3>重试、异常与延迟</h3><div id="dashRetry" class="dash-metrics"></div><div id="dashLatency" class="dash-latency"></div></section></div>
-    <section id="dashList" class="dash-card" hidden aria-label="看板请求明细"><div class="dash-section-head"><h3 id="dashListTitle" tabindex="-1">请求明细</h3><button id="dashCloseList" class="btn btn-secondary" type="button">收起明细</button></div><p id="dashDetailStatus" role="status"></p><div class="dash-table-wrap"><table class="dash-table"><thead><tr><th>时间 / 请求</th><th>模型 / 最终 Provider</th><th>业务 Key</th><th>终态 / HTTP</th><th>重试 / 换号</th><th>耗时 / 首输出</th></tr></thead><tbody id="dashRows"></tbody></table></div><div class="dash-pager"><span id="dashPageInfo"></span><button id="dashPrev" class="btn btn-secondary" type="button">上一页</button><button id="dashNext" class="btn btn-secondary" type="button">下一页</button></div></section>`;
+    <section class="dash-card"><div class="dash-section-head"><h3>每分钟请求趋势</h3><span class="muted mini">点击柱条在下方查看该分钟的全模型明细 · 当前分钟仍在更新</span></div><div id="dashChart" class="dash-chart" aria-label="每分钟双排柱状图"></div><div id="dashMinuteSummary" class="dash-minute-summary"></div></section>
+    <details class="dash-card dash-more"><summary>429 归因、重试与延迟明细</summary><div class="dash-columns"><section><h3>429 归因</h3><p class="muted mini">上游 429 尝试包括重试后成功的请求，不能与最终 429 相加。</p><div id="dash429" class="dash-metrics"></div></section><section><h3>重试、异常与延迟</h3><div id="dashRetry" class="dash-metrics"></div><div id="dashLatency" class="dash-latency"></div></section></div></details>
+    </div>
+    <section id="dashList" class="dash-card" hidden aria-label="全模型异常明细"><div class="dash-section-head"><h3 id="dashListTitle" tabindex="-1">请求明细</h3><button id="dashCloseList" class="btn btn-secondary" type="button">← 返回 GPT 明细</button></div><p id="dashDetailStatus" role="status"></p><div class="dash-table-wrap"><table class="dash-table"><thead><tr><th>时间 / 请求</th><th>模型 / 最终 Provider</th><th>业务 Key</th><th>终态 / HTTP</th><th>重试 / 换号</th><th>耗时 / 首输出</th></tr></thead><tbody id="dashRows"></tbody></table></div><div class="dash-pager"><span id="dashPageInfo"></span><button id="dashPrev" class="btn btn-secondary" type="button">上一页</button><button id="dashNext" class="btn btn-secondary" type="button">下一页</button></div></section>`;
+  document.getElementById('auditListSlot')?.append($('dashList'));
   function fillOptions(id, values, all, selected = $(id).value) {
     const select = $(id), search = $('dashKeySearch').value.toLowerCase();
     const items = [...new Set(values.filter(v => typeof v === 'string' && (id !== 'dashKey' || validKey(v))))];
@@ -51,7 +56,7 @@
     for (const [name,id] of [['keyHash','dashKey'],['model','dashModel'],['provider','dashProvider'],['outcome','dashOutcome']]) if ($(id).value) p.set(name,$(id).value);
     return p;
   }
-  const active = () => !root.hidden && !document.hidden && !!localStorage.getItem('authToken');
+  const active = () => supported && !root.closest('[hidden]') && !document.hidden && !!localStorage.getItem('authToken');
   const paused = () => !active() || listOpen || !!document.querySelector('.drawer.open');
   function schedule() {
     clearTimeout(timer);
@@ -59,7 +64,8 @@
   }
   function metric(key, summary, note = '') {
     const value = key === 'success' ? (summary.requests ? (100*summary.success/summary.requests).toFixed(2)+'%' : '—') : number(summary[key]);
-    return `<button type="button" class="dash-metric" data-dash-metric="${key}" ${countsOnly.has(key)?'disabled':''} aria-pressed="${category===key && listOpen}"><span>${key==='success'?'最终成功率':labels[key]}</span><strong>${value}</strong>${note ? `<small>${esc(note)}</small>` : ''}${countsOnly.has(key)?'<small>次数，非请求数</small>':''}</button>`;
+    const zero=key!=='success'&&key!=='requests'&&!countsOnly.has(key)&&!Number(summary[key]);
+    return `<button type="button" class="dash-metric${zero?' dash-zero':''}" data-dash-metric="${key}" ${countsOnly.has(key)?'disabled':''} aria-pressed="${category===key && listOpen}"><span>${key==='success'?'最终成功率':labels[key]}</span><strong>${value}</strong>${note ? `<small>${esc(note)}</small>` : ''}${countsOnly.has(key)?'<small>次数，非请求数</small>':''}</button>`;
   }
   function render() {
     const s=snapshot.summary||{}, meta=snapshot.meta||{};
@@ -119,6 +125,7 @@
   };
   function closeList() {
     listOpen=false;listGeneration++;detailGeneration++;listController?.abort();detailController?.abort();$('dashList').hidden=true;category='';selectedMinute='';
+    window.dispatchEvent(new CustomEvent('dash-list-state',{detail:{open:false}}));
     if(snapshot&&!busy)render();schedule();
   }
   async function refresh(changed=false) {
@@ -133,7 +140,6 @@
       $('dashNotice').hidden=true;
     }
     closeList();root.setAttribute('aria-busy','true');$('dashStatus').textContent='正在读取审计记录…';
-    history.replaceState(null,'',`${location.pathname}?${p}#dashboard`);
     try {
       const result=await fetchJson(`/api/request-audit/dashboard?${p}`,{signal:controller.signal,cache:'no-store'});
       if(own!==generation||!active())return;
@@ -160,6 +166,7 @@
   function openList(minute,metricName) {
     if(!snapshot||busy||countsOnly.has(metricName))return;
     selectedMinute=minute;category=metricName;offset=0;listOpen=true;$('dashList').hidden=false;
+    window.dispatchEvent(new CustomEvent('dash-list-state',{detail:{open:true}}));
     $('dashListTitle').textContent=`${minute?shortTime(minute):'整个窗口'} · ${labels[category]||'全部请求'}`;
     render();loadList();$('dashListTitle').focus({preventScroll:true});$('dashList').scrollIntoView({block:'nearest'});
   }
@@ -180,11 +187,12 @@
   $('dashRows').addEventListener('click',e=>openDetail(e.target.closest('[data-dash-id]')));
   $('dashRows').addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openDetail(e.target.closest('[data-dash-id]'));}});
   $('dashPrev').onclick=()=>loadList(Math.max(0,offset-50));$('dashNext').onclick=()=>loadList(offset+50);$('dashCloseList').onclick=closeList;
-  $('dashBack').onclick=()=>showView('audit');$('dashRefresh').onclick=()=>refresh();$('dashAuto').onchange=schedule;
-  for(const id of ['dashMinutes','dashKey','dashModel','dashProvider','dashOutcome'])$(id).onchange=()=>refresh(true);
+  $('dashRefresh').onclick=()=>refresh();$('dashAuto').onchange=schedule;
+  for(const id of ['dashProvider','dashOutcome'])$(id).onchange=()=>refresh(true);
   $('dashKeySearch').oninput=updateOptions;
   function leave(){clearTimeout(timer);generation++;controller?.abort();listGeneration++;listController?.abort();detailGeneration++;detailController?.abort();busy=false;queued=false;root.setAttribute('aria-busy','false');}
-  window.addEventListener('audit-view-change',()=>{if(active())refresh();else leave();});
+  // The host re-syncs filters (and so refreshes) when the audit view returns; here we only stop work while hidden.
+  window.addEventListener('audit-view-change',()=>{if(!active())leave();});
   document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else if(active()){ensureKeys();if(listOpen)loadList(offset);else if(!snapshot||$('dashAuto').checked||snapshot.meta?.updating)refresh();else schedule();}});
   new MutationObserver(schedule).observe($('detailDrawer'),{attributes:true,attributeFilter:['aria-hidden']});
   async function loadKeys(){
@@ -194,5 +202,28 @@
   let keysLoaded=false;
   const ensureKeys=()=>{if(!keysLoaded&&active()){keysLoaded=true;loadKeys();}};
   window.addEventListener('audit-view-change',ensureKeys);
-  if(active()){ensureKeys();refresh();}
+  // Key / model / window are owned by the host's shared filter bar.
+  const hostValue=v=>typeof v==='string'&&v.length<=256&&!/[\x00-\x1f]/.test(v)&&!/^(?:maki_|sk-|Bearer )/i.test(v.trim())?v.trim():'';
+  function setSelect(id,value,label){
+    const select=$(id);
+    if(!value){select.value='';return;}
+    if(![...select.options].some(o=>o.value===value))select.add(new Option(label||value,value));
+    select.value=value;
+  }
+  function sync({minutes,keyHash,model}={}) {
+    supported=['20','60','360'].includes(String(minutes));
+    $('dashUnsupported').hidden=supported;$('dashBody').hidden=!supported;
+    if(!supported){closeList();leave();snapshot=null;lastSync='';return;}
+    const key=validKey(keyHash)?keyHash:'';
+    $('dashMinutes').value=String(minutes);
+    setSelect('dashKey',key,key==='unknown'?'未知':keyLabels.get(key));
+    setSelect('dashModel',hostValue(model));
+    const signature=params().toString(),changed=signature!==lastSync;
+    lastSync=signature;
+    ensureKeys();
+    if(changed||!snapshot)refresh(true);
+    else if(!listOpen)refresh();
+  }
+  window.auditDashboard={sync,closeList};
+  if(window.__dashSyncArgs)sync(window.__dashSyncArgs);
 })();

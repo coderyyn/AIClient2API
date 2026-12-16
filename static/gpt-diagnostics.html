@@ -3,15 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#F5F7FA">
+  <meta name="theme-color" content="#059669">
   <title>GPT 质量检测 · AIClient</title>
   <link rel="stylesheet" href="app/gpt-diagnostics.css">
   <script type="module" src="app/gpt-diagnostics.js"></script>
 </head>
 <body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="topbar-brand" href="request-audit.html#audit"><span class="brand-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m20 20-4.9-4.9"/></svg></span>请求审计</a>
+    <nav class="topbar-tabs" aria-label="审计功能">
+      <a class="topbar-tab" href="request-audit.html#audit">请求分析</a>
+      <a class="topbar-tab" href="request-audit.html#capture">请求采集</a>
+      <a class="topbar-tab" href="gpt-diagnostics.html" aria-current="page">质量检测</a>
+    </nav>
+    <a class="topbar-link" href="/">← 返回管理台</a>
+  </div>
+</header>
 <main>
   <header class="page-header">
-    <a class="back" href="request-audit.html">← 返回请求记录</a>
     <div class="heading-row"><h1>GPT 质量检测</h1><span class="eyebrow">凭据诊断</span></div>
     <p class="muted">选择可用凭据，对固定 Codex 模型组逐一执行 ModelTrace 闭集指纹归因。</p>
   </header>
