@@ -86,7 +86,7 @@ await page.route('**/*', async route => {
 });
 const settled = () => page.waitForFunction(() => document.querySelector('.request-card').getAttribute('aria-busy') === 'false' && document.querySelector('.stats-grid').getAttribute('aria-busy') === 'false');
 try {
-  await page.goto('http://audit.test/request-audit.html?since=2026-09-23T07:00:01Z&until=2026-09-23T08:00:02Z&keyHash=sha256:1234567890abcdef&model=gpt-synthetic#capture');
+  await page.goto('http://audit.test/request-audit.html?since=2026-09-23T07:00:01Z&until=2026-09-23T08:00:02Z&keyHash=sha256:1234567890abcdef&model=gpt-synthetic#audit');
   await settled();
   const initial = calls.find(call => call.path.endsWith('/requests')).params;
   assert.equal(initial.since, '2026-09-23T07:00:01.000Z');
@@ -95,7 +95,7 @@ try {
   await page.reload(); await settled();
   assert.equal(new URL(page.url()).searchParams.get('since'),initial.since);
   assert.equal(new URL(page.url()).searchParams.get('keyHash'),fixtureHash);
-  pass('deep link and reload retain seconds, key hash, model and capture hash');
+  pass('deep link and reload retain seconds, key hash, model and audit hash');
   calls.length = 0;
   await page.goto('http://audit.test/request-audit.html');
   await settled();

@@ -1061,6 +1061,7 @@
       unknown_or_upstream_cache_ttl: '未知或上游缓存过期'
     };
     let potluckKeys = [];
+    let keyOptionsState = 'idle'; // idle | loading | ready | error
     let rawCaptureState = null;
 
     const fmt = value => value == null ? '未记录' : Number(value).toLocaleString('zh-CN');
@@ -1212,6 +1213,7 @@
     const filterLabels = { all: '全部', 400: '400', 429: '429', partial: '部分保存', failed: '失败' };
     const pageSize = 50;
     let captureFilter = 'all', captureOffset = 0, selectedHashes = new Set();
+    let pendingPresetHashes = []; // preset Keys of a form opened before the Key list arrived
     let refreshInFlight = 0;
     let captureVersion = 0, detailVersion = 0, captureDetailOpen = false, startingCapture = false;
     const captureKeyHash = key => key.keyRef || key.audit?.keyHash;
@@ -1225,13 +1227,14 @@
       }
       return `${fmt(size)} B`;
     }
+    const knownHashes = hashes => new Set(hashes.filter(hash => potluckKeys.some(key => captureKeyHash(key) === hash)));
     function renderCaptureKeys() {
       const query = cap('captureSearch').value.trim().toLowerCase();
       const available = potluckKeys.filter(key => /^sha256:[a-f\d]{16}$/i.test(captureKeyHash(key)) &&
         !selectedHashes.has(captureKeyHash(key)) && keyName(key).toLowerCase().includes(query));
       cap('captureChoices').innerHTML = available.slice(0, 30).map(key =>
         `<button class="cap-choice" type="button" data-add-hash="${escapeHtml(captureKeyHash(key))}" ${selectedHashes.size >= 2 ? 'disabled' : ''}><span>${escapeHtml(key.name || '未命名 Key')}</span><small>${escapeHtml(key.maskedKey || '')}</small></button>`
-      ).join('') || '<span class="muted mini">没有可选的匹配项</span>';
+      ).join('') || `<span class="muted mini">${potluckKeys.length || keyOptionsState === 'ready' ? '没有可选的匹配项' : keyOptionsState === 'error' ? '业务 Key 列表读取失败，请刷新重试。' : '正在读取业务 Key…'}</span>`;
       cap('captureSelected').innerHTML = [...selectedHashes].map(hash => {
         const key = potluckKeys.find(k => captureKeyHash(k) === hash);
         return `<button class="cap-chip" type="button" data-remove-hash="${escapeHtml(hash)}" aria-label="移除 ${escapeHtml(key?.name || hash)}">${escapeHtml(key ? keyName(key) : hash)} <i class="fas fa-xmark" aria-hidden="true"></i></button>`;
@@ -1240,7 +1243,9 @@
     }
     function openCaptureForm() {
       const s = rawCaptureState || {};
-      selectedHashes = new Set((s.keyHashes || []).filter(hash => potluckKeys.some(key => captureKeyHash(key) === hash)));
+      selectedHashes = knownHashes(s.keyHashes || []);
+      pendingPresetHashes = potluckKeys.length ? [] : s.keyHashes || [];
+      if (keyOptionsState === 'error') loadKeyOptions();
       cap('captureSearch').value = '';
       cap('captureQuota').value = (s.maxTotalBytes || 2 ** 31) / 2 ** 30;
       cap('captureLimit').value = (s.maxBytes || 2 ** 21) / 2 ** 20;
@@ -1494,17 +1499,23 @@
 
 /* CAPTURE_CONTROLLER */
     async function loadKeyOptions() {
+      if (keyOptionsState === 'loading') return;
+      keyOptionsState = 'loading';
       const select = document.getElementById('keySelect');
       try {
         const result = await fetchJson('/api/potluck/key-options', { auth: true });
         potluckKeys = result.data?.keys || [];
+        keyOptionsState = 'ready';
+        if (pendingPresetHashes.length) selectedHashes = knownHashes(pendingPresetHashes);
+        pendingPresetHashes = [];
         renderKeySelect(potluckKeys);
         if (select.options.length <= 1) {
           setStatus('没有可选择的 potluck key，可手动输入完整 key。完整 key 只会在本地计算 hash。');
         }
       } catch (error) {
         select.innerHTML = '<option value="">key 列表加载失败，手动输入完整 key</option>';
-        document.getElementById('captureChoices').textContent = '业务 Key 列表读取失败，请刷新重试。';
+        keyOptionsState = 'error';
+        renderCaptureKeys();
         setStatus(`key 列表加载失败：${error.message}。通常是未登录管理端；仍可手动输入完整 key，本地计算 hash 后查询。`, true);
       }
     }
@@ -2174,7 +2185,8 @@
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
-      if (currentAuditView === 'audit') { loadKeyOptions(); loadAudit(); refreshCaptureDot(); }
+      loadKeyOptions(); // both views pick from the shared Key list
+      if (currentAuditView === 'audit') { loadAudit(); refreshCaptureDot(); }
     }
     auditBooted = true;
   </script>
