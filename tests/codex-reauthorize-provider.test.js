@@ -59,7 +59,9 @@ describe('Codex provider reauthorization', () => {
             'openai-codex-oauth': [
                 {
                     uuid: 'codex-1',
-                    customName: 'primary@example.com',
+                    customName: 'Luna primary',
+                    codexEmail: 'previous@example.com',
+                    CODEX_EMAIL: 'legacy@example.com',
                     CODEX_OAUTH_CREDS_FILE_PATH: 'configs/codex/old.json',
                     PROXY_ID: 'proxy-existing',
                     providerWeight: 7,
@@ -93,10 +95,11 @@ describe('Codex provider reauthorization', () => {
         expect(provider.CODEX_OAUTH_CREDS_FILE_PATH.replace(/\\/g, '/').replace(/^\.\//, '')).toBe('configs/codex/new.json');
         expect(provider).toMatchObject({
             uuid: 'codex-1',
-            customName: 'primary@example.com',
+            customName: 'Luna primary',
             codexAccountKey: 'account-new',
             codexAccountId: 'account-new',
             codexEmail: 'primary@example.com',
+            CODEX_EMAIL: 'legacy@example.com',
             PROXY_ID: 'proxy-existing',
             providerWeight: 7,
             concurrencyLimit: 3,

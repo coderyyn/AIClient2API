@@ -136,11 +136,16 @@ function getProviderDisplayName(provider = {}) {
     return provider.customName || provider.codexEmail || provider.email || provider.uuid || 'unknown';
 }
 
-function renderProviderQuotaChips(provider = {}) {
-    const email = String(provider.accountEmail || '').trim();
+function renderProviderQuotaChips(provider = {}, providerType) {
+    const isCodex = providerType === 'openai-codex-oauth';
+    const email = String((isCodex ? provider.codexEmail : provider.accountEmail) || '').trim();
     const resetDay = Number(provider.quotaResetDay);
     const chips = [];
-    if (email) {
+    if (isCodex) {
+        if (!email || email.toLowerCase() !== String(provider.customName || '').trim().toLowerCase()) {
+            chips.push(`<span class="provider-meta-chip"><i class="fas fa-envelope"></i><span>授权邮箱：${escapeHtml(email || '未获取')}</span></span>`);
+        }
+    } else if (email) {
         chips.push(`<span class="provider-meta-chip" title="${escapeHtml(email)}"><i class="fas fa-envelope"></i><span>${escapeHtml(email)}</span></span>`);
     }
     if (Number.isInteger(resetDay) && resetDay >= 1 && resetDay <= 31) {
@@ -431,6 +436,11 @@ function collectDraftProviderConfig(providerDetail, providerType, uuid) {
     configInputs.forEach(input => {
         const key = input.dataset.configKey;
         let value = input.value;
+        if (providerType === 'openai-codex-oauth') {
+            if (key === 'CODEX_EMAIL' || key === 'codexEmail') return;
+            // 缺省地址回传空串会触发凭据变更检查，保留主动清空已有地址的操作。
+            if (key === 'CODEX_BASE_URL' && value === '' && input.dataset.configValue === '') return;
+        }
         if (providerType === 'openai-codex-oauth' && CODEX_GROUP_FIELDS.includes(key)) {
             value = parseCodexPolicyValue(key, value);
         } else if (key === 'concurrencyLimit' || key === 'queueLimit') {
@@ -1086,6 +1096,7 @@ function getFilteredProviders() {
         // 搜索字段：自定义名称、UUID、API Key、Base URL、OAuth 路径等
         const searchFields = [
             p.customName,
+            p.codexEmail,
             p.uuid,
             p.OPENAI_API_KEY,
             p.OPENAI_BASE_URL,
@@ -1455,7 +1466,7 @@ function renderProviderDetailList(providers) {
                         </div>
                         <div class="provider-meta-chips">
                             ${mixedModeLabel ? `<span class="provider-meta-chip">${mixedModeLabel}</span>` : ''}
-                            ${renderProviderQuotaChips(provider)}
+                            ${renderProviderQuotaChips(provider, currentProviderType)}
                             <span class="provider-meta-chip health-status" title="${t('modal.provider.healthCheckLabel')}: ${healthText}">
                                 <i class="${healthIcon}"></i>
                                 <span ${provider.isArchived ? '' : `data-i18n="${healthI18nKey}"`}>${healthText}</span>
@@ -1507,6 +1518,7 @@ function renderProviderCardList(providers) {
         const mixedModeLabel = currentProviderType === 'openai-codex-oauth' ? (provider.codexAllowNonLuna === false ? '仅 Luna' : '参与 GPT 分流') : '';
         const disabledClass = provider.isArchived ? 'archived' : (isDisabled ? 'disabled' : '');
         const displayName = escapeHtml(provider.customName || provider.uuid);
+        const quotaChips = renderProviderQuotaChips(provider, currentProviderType);
 
         const proxyBadgeHtml = getProviderProxyBadgeHtml(provider);
         return `
@@ -1518,7 +1530,7 @@ function renderProviderCardList(providers) {
                 </div>
                 <div class="card-body">
                     ${mixedModeLabel ? `<span class="provider-meta-chip">${mixedModeLabel}</span>` : ''}
-                    ${renderProviderQuotaChips(provider) ? `<div class="provider-meta-chips">${renderProviderQuotaChips(provider)}</div>` : ''}
+                    ${quotaChips ? `<div class="provider-meta-chips">${quotaChips}</div>` : ''}
                     ${proxyBadgeHtml}
                     ${provider.isArchived ? renderProviderArchiveTime(provider) : ''}
                 </div>
@@ -1786,12 +1798,12 @@ function renderProviderConfig(provider) {
             if (field2Def.type === 'proxy-select') {
                 html += renderProxySelectField(field2Key, field2Label, field2Value, true);
             } else if (field2Def.type === 'select') {
-                const actualValue = field2Value || field2Def.value || 'session';
+                const actualValue = field2Value ?? field2Def.value ?? 'session';
                 html += `
                     <div class="config-item">
                         <label>${field2Label}</label>
                         <select class="form-control" data-config-key="${field2Key}" data-config-value="${actualValue}" disabled>
-                            ${(field2Def.options || []).map(option => `<option value="${option.value}" ${actualValue === option.value ? 'selected' : ''}>${option.label}</option>`).join('')}
+                            ${(field2Def.options || []).map(option => `<option value="${option.value}" ${isProviderConfigSelectOptionSelected(actualValue, option.value) ? 'selected' : ''}>${option.label}</option>`).join('')}
                         </select>
                         ${field2Def.help ? `<small class="form-text">${field2Def.help}</small>` : ''}
                     </div>
@@ -1947,6 +1959,7 @@ function getFieldOrder(provider) {
         'codexAccountKey',
         'codexAccountId',
         'codexEmail',
+        'CODEX_EMAIL',
         'codexFingerprintVersion',
         'codexFingerprintMigrated',
         'codexFingerprintAudit',

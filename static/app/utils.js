@@ -541,12 +541,6 @@ function getProviderTypeFields(providerType) {
                 placeholder: t('modal.provider.field.oauthPath.codex.placeholder')
             },
             {
-                id: 'CODEX_EMAIL',
-                label: `${t('modal.provider.field.email')} <span class="optional-tag">${t('config.optional')}</span>`,
-                type: 'email',
-                placeholder: t('modal.provider.field.email.placeholder')
-            },
-            {
                 id: 'CODEX_BASE_URL',
                 label: `${t('modal.provider.field.codexBaseUrl')} <span class="optional-tag">${t('config.optional')}</span>`,
                 type: 'text',

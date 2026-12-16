@@ -10,7 +10,7 @@ function loadImageHelperFormContext() {
     const context = vm.createContext({
         ...codexEgressUi,
         t: key => key,
-        escapeHtml: value => String(value ?? ''),
+        CODEX_QUOTA_PERCENT_FIELDS: new Set(),
         currentProviderType: 'openai-codex-oauth',
         API_KEY_QUOTA_PROVIDERS: new Set(),
         usesManagedModelList: () => false,
@@ -18,8 +18,8 @@ function loadImageHelperFormContext() {
         renderProxySelectOptions: () => ''
     });
     for (const [source, names] of [
-        [utils, ['getFieldLabel', 'getProviderTypeFields']],
-        [modal, ['getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields', 'collectDraftProviderConfig']]
+        [utils, ['escapeHtml', 'getFieldLabel', 'getProviderTypeFields']],
+        [modal, ['renderProviderQuotaChips', 'getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields', 'collectDraftProviderConfig']]
     ]) {
         for (const name of names) {
             const start = source.indexOf(`function ${name}(`);
@@ -31,6 +31,35 @@ function loadImageHelperFormContext() {
 }
 
 describe('provider modal source regressions', () => {
+    test('Codex shows only the authorized email and keeps it out of both forms', () => {
+        const context = loadImageHelperFormContext();
+        const type = 'openai-codex-oauth';
+        const provider = { uuid: 'node', customName: 'Luna', codexEmail: 'a&b@example.com', CODEX_EMAIL: 'legacy@example.com' };
+        const chips = context.renderProviderQuotaChips(provider, type);
+        expect(chips).toContain('a&amp;b@example.com');
+        expect(chips).not.toContain('legacy');
+        expect(context.renderProviderQuotaChips({ ...provider, customName: ' A&B@example.com ' }, type)).toBe('');
+        expect(context.renderProviderQuotaChips({ ...provider, codexEmail: '' }, type)).toContain('未获取');
+        expect(context.renderProviderConfig(provider)).not.toMatch(/codexEmail|CODEX_EMAIL|legacy@example/);
+        const fields = { innerHTML: '' };
+        context.addDynamicConfigFields({ querySelector: () => fields }, type);
+        expect(fields.innerHTML).not.toContain('CODEX_EMAIL');
+    });
+
+    test('Codex drafts omit email and untouched blank endpoint but preserve explicit edits', () => {
+        const context = loadImageHelperFormContext();
+        const draft = (original, value) => {
+            const inputs = ['CODEX_EMAIL', 'codexEmail', 'CODEX_BASE_URL'].map(configKey =>
+                ({ dataset: { configKey, configValue: original }, value }));
+            return context.collectDraftProviderConfig({
+                querySelectorAll: selector => selector.startsWith('input') ? inputs : []
+            }, 'openai-codex-oauth', 'node');
+        };
+        expect(draft('', '')).toEqual({ notSupportedModels: [] });
+        expect(draft('old', '')).toEqual({ CODEX_BASE_URL: '', notSupportedModels: [] });
+        expect(draft('', 'new')).toEqual({ CODEX_BASE_URL: 'new', notSupportedModels: [] });
+    });
+
     test('Codex policy controls render once and runtime objects remain read-only', () => {
         const context = loadImageHelperFormContext();
         const html = context.renderProviderConfig({ uuid: 'Test-1', codexFingerprintMode: 'full', codexPolicy: { identity: 'fixed' }, codexGroups: {} });
