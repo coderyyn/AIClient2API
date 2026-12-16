@@ -1857,7 +1857,7 @@
     // The old standalone dashboard (#dashboard) now lives inside the audit view; map its URL onto shared filters.
     const legacyDashboardUrl = location.hash === '#dashboard';
     // Old bookmarks may filter the "unknown" Key; only the dashboard can query it, so it is kept apart from the audit-list Key filter.
-    let dashUnknownKey = legacyDashboardUrl && new URLSearchParams(location.search).get('keyHash') === 'unknown';
+    let dashUnknownKey = new URLSearchParams(location.search).get(legacyDashboardUrl ? 'keyHash' : 'dashKey') === 'unknown';
     let legacySearch = legacyDashboardUrl ? '' : location.search;
     function showView(view, trigger = null) {
       view = view === 'capture' ? 'capture' : 'audit';
@@ -2129,6 +2129,10 @@
     function syncFilterUrl(params) {
       const clean = new URLSearchParams();
       for (const name of Object.keys(filterFields)) if (params.has(name)) clean.set(name, params.get(name));
+      // The trend window and the dashboard-only "unknown" Key are not audit-list filters; keep them so a refresh restores the dashboard.
+      const preset = document.querySelector('.preset-btn.active')?.dataset.rangeMinutes;
+      if (['20', '60', '360'].includes(preset)) clean.set('minutes', preset);
+      if (dashUnknownKey) clean.set('dashKey', 'unknown');
       history.replaceState(null, '', `${location.pathname}?${clean}${location.hash}`);
     }
     function applyTheme(theme) {
@@ -2147,7 +2151,7 @@
       for (const name of ['keyHash', 'model']) if (old.get(name)) initialFilters.set(name, old.get(name));
     }
     if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
-    const legacyMinutes = legacyDashboardUrl ? new URLSearchParams(location.search).get('minutes') : '';
+    const legacyMinutes = new URLSearchParams(location.search).get('minutes');
     if (['20', '60', '360'].includes(legacyMinutes)) {
       document.querySelectorAll('.preset-btn').forEach(button => button.classList.toggle('active', button.dataset.rangeMinutes === legacyMinutes));
       setDefaultTimeRange(Number(legacyMinutes));
