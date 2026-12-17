@@ -80,7 +80,8 @@ describe('request audit workspace source', () => {
     expect(html).toContain('/api/request-audit/summary');
     expect(html).toContain('/api/request-audit/requests');
     expect(html).toContain('SQLite 完整汇总');
-    expect(html).toContain('降级汇总');
+    expect(html).toContain('历史覆盖不完整');
+    expect(html).not.toContain("meta.complete ? '' : '降级汇总");
     expect(html).toContain('outcomeCounts');
     expect(html).toContain('cacheHitRatio');
     expect(html).toContain('averageLatency');
@@ -182,5 +183,18 @@ describe('request audit executable rendering regressions', () => {
         expect(chunks[1].startsWith(String.fromCharCode(92))).toBe(true);
       }
     }
+  });
+});
+
+
+describe('unified request audit contract', () => {
+  const html = readFileSync('static/request-audit.html', 'utf8');
+  test('uses unified summary and snapshot list with shared filters', () => {
+    expect(html).toContain("params.set('unified', '1')");
+    expect(html).toContain("params.set('snapshot', auditSnapshot)");
+    expect(html).toContain('data.dashboard');
+    expect(html).toContain('minuteCategory');
+    expect(html).not.toContain('GPT 请求汇总');
+    expect(html).toContain('本页 ${fmt(requests?.length || 0)} 条');
   });
 });

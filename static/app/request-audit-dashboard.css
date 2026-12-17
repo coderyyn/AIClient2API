@@ -108,3 +108,10 @@
 @media(max-width:860px) {
  .dash-section .dash-heading { align-items:stretch; }
 }
+
+.dash-kpis { grid-template-columns: repeat(4,minmax(0,1fr)); }
+@media(max-width:860px) { .dash-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+
+/* Long windows scroll inside the chart; every minute remains independently clickable. */
+.dash-chart-row { min-width:max(100%,calc(var(--dash-points,0) * 6px + 70px)); }
+.dash-bars button { min-width:4px; }

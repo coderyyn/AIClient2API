@@ -17,7 +17,7 @@
       <a class="topbar-tab" href="request-audit.html#capture">请求采集</a>
       <a class="topbar-tab" href="gpt-diagnostics.html" aria-current="page">质量检测</a>
     </nav>
-    <a class="topbar-link" href="/">← 返回管理台</a>
+    <div class="topbar-actions"><a class="topbar-link" href="/">← <span class="return-label">返回管理台</span></a><button id="qualityThemeToggle" type="button" class="theme-toggle" aria-label="切换主题">◐</button></div>
   </div>
 </header>
 <main>
@@ -70,5 +70,13 @@
   </section>
   <footer class="page-note">结果仅用于诊断，不会自动停用凭据。ModelTrace 闭集归因不证明模型身份。</footer>
 </main>
+<script>
+(() => {
+  const button = document.getElementById('qualityThemeToggle');
+  const apply = theme => { document.documentElement.dataset.theme = theme; localStorage.setItem('theme', theme); button.setAttribute('aria-pressed', String(theme === 'dark')); button.textContent = theme === 'dark' ? '☀' : '◐'; };
+  apply(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light'));
+  button.addEventListener('click', () => apply(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+})();
+</script>
 </body>
 </html>

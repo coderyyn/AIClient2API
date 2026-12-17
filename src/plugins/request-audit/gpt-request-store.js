@@ -6,6 +6,7 @@ import { channelCost, withChannelCost } from './channel-cost.js';
 import { getChannelPricing } from '../api-potluck/cost-estimator.js';
 import { exceptionReceipt, LunaRetention } from './luna-retention.js';
 import { setImmediate as yieldWriter } from 'node:timers/promises';
+import { AuditProjection, generationRequest } from './audit-projection.js';
 
 const CAPTURE_FAILURE_SQL = `COALESCE((
     json_extract(payload_json, '$.capture.status') = 'failed'
@@ -123,18 +124,22 @@ export class GptRequestStore {
                     (SELECT event_id FROM ${table} WHERE timestamp < ? LIMIT 128)`)
             }));
         }
-        this.writeTransaction = this.db.transaction(events => {
-            for (const event of events) this._append(event);
+        this.projection = new AuditProjection(this.db, this.clock());
+        this.previousOwner = this.db.prepare('SELECT request_id FROM gpt_requests WHERE event_id=?').pluck();
+        this.writeTransaction = this.db.transaction((events, originals) => {
+            for (const [index,event] of events.entries()) this._append(event, originals[index]);
         });
         return this;
     }
 
-    _append(event) {
+    _append(event, original) {
         if (!event?.requestId || !event?.timestamp) return;
         const provider = String(event.request?.toProvider || '');
         const models = [event.request?.requestedModel, event.request?.plannedModel, event.request?.outboundModel, event.request?.upstreamResponseModel];
         const codexPath = /^\/openai-codex-oauth\/v1\/(?:responses|chat\/completions)$/.test(String(event.request?.path || ''));
-        if (!codexPath && !/openai|codex/i.test(provider) && !models.some(model => /^gpt[-_]/i.test(String(model || '')))) return;
+        const legacy = codexPath || /openai|codex/i.test(provider) || models.some(model => /^gpt[-_]/i.test(String(model || '')));
+        if (!generationRequest(event.request) && (!legacy || event.request?.path || event.request?.normalizedPath)) return;
+        if (original?.requestId !== event.requestId || original.eventId !== event.eventId) throw new Error('Mismatched audit projection');
         const eventId = event.eventId || `request:${event.requestId}`;
         for (const table of this.pausedRetention || []) table.forget.run(eventId);
         if (this.lunaRetention) {
@@ -145,6 +150,7 @@ export class GptRequestStore {
             }
             if (!full) event = exceptionReceipt(event);
         }
+        const prior = this.previousOwner.get(eventId);
         this.statements.request.run({
             eventId,
             requestId: event.requestId,
@@ -161,6 +167,9 @@ export class GptRequestStore {
             httpStatus: event.status?.httpStatus ?? null,
             payloadJson: JSON.stringify(event)
         });
+        (legacy ? this.projection.unmark : this.projection.extended).run(eventId);
+        if (prior && prior !== event.requestId) this.projection.refresh(prior);
+        this.projection.refresh(event.requestId, eventId, original);
         if (this.lunaRetention && this.otherRequest.get(event.requestId, eventId)) {
             const latest = this.statements.detail.get(event.requestId);
             if (latest.event_id !== eventId || event.detailLevel === 'luna-exception-summary') return;
@@ -181,11 +190,15 @@ export class GptRequestStore {
         }
     }
 
-    append(event) { if (!this.db) return false; this.writeTransaction([event]); return true; }
-    appendBatch(events = []) { if (!this.db || events.length === 0) return false; this.writeTransaction(events); return true; }
+    append(event, original = event) { return this.appendBatch([event], [original]); }
+    appendBatch(events = [], originals = events) {
+        if (!this.db || events.length === 0) return false;
+        this.writeTransaction(events, originals);
+        return true;
+    }
 
     buildFilter(filters = {}, { includeCursor = true, includeCaptureFailures = false } = {}) {
-        const clauses = [];
+        const clauses = ['event_id NOT IN (SELECT event_id FROM audit_extended)'];
         const params = {};
         const bind = (name, value, sql) => {
             if (value === undefined || value === null || value === '') return;
@@ -345,6 +358,7 @@ export class GptRequestStore {
     removeEvent(eventId) {
         const removed = this.statements.removeRequest.get(eventId);
         if (!removed) return;
+        this.projection.refresh(removed.request_id);
         const survivor = this.statements.detail.get(removed.request_id);
         if (!survivor) {
             this.statements.deleteAttempts.run(removed.request_id);
@@ -369,5 +383,13 @@ export class GptRequestStore {
 
     cancelCleanup() { this.stopCleanup = true; }
 
-    close() { this.cancelCleanup(); this.db?.close(); this.db = null; }
+    close() {
+        this.cancelCleanup();
+        this.projection?.close();
+        this.db?.close();
+        this.db = null;
+        const reports = this.reports;
+        this.reports = null;
+        return reports?.close();
+    }
 }

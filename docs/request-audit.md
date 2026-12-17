@@ -72,15 +72,18 @@ The static report page is available at `request-audit.html` (single file, no fro
 
 ### 全模型看板
 
-在请求审计页点击「全模型看板」，或打开 `/request-audit.html#dashboard`。Potluck 管理页累计调用卡片可直达，单个 Key 的更多菜单会携带脱敏的 `keyHash`。原列表、GPT SQL 汇总、采集和计费规则保持独立。静态文件还包括 `app/request-audit-dashboard.js` 和 `app/request-audit-dashboard.css`。
+请求审计页的时间、Key、模型、Provider、终态和高级条件作用于整页。点击指标切换全局分类，分钟柱只缩小明细。可从管理台或旧链接 `/request-audit.html#dashboard` 进入。
 
-- 看板按管理员权限读取已落盘的模型请求审计 JSONL，含轮转文件、压缩归档、精简记录、图片和非 GPT 模型。跳过模型列表、用量查询和内部诊断。未进入应用的拒绝不可见，未识别的模型、最终 Provider 或 Key 归入「未知」。采集失败单列，缺失明细、损坏行、积压与资源上限会影响覆盖，空图不能证明入口健康。
-- 以应用开始时间加响应时长确定完成分钟，证据不足时回退到审计时间，并给出回退条数。时间范围含开始、不含结束，显示最近 20、60 或 360 个自然分钟，末分钟未结束。模型筛选匹配请求、实际、计划、发出和上游报告的任一模型，Provider 匹配最终归属，业务 Key 只用 16 位 SHA-256 前缀。不同维度取交集。同一请求可能命中多个模型名称，不能跨名称相加。
+- 统一查询通过管理员接口 `GET /api/request-audit/summary?unified=1` 返回请求数、用量、费用、采集故障、分钟趋势与快照。列表向 `/api/request-audit/requests?unified=1` 传入同一组条件和 `snapshot`，可另传 `cursor`、`limit`、`minute` 和 `minuteCategory=failed`。旧接口不传 `unified` 时保留原查询路径。
+- 生成请求包含图片、非 GPT 和未分配请求，排除模型列表、用量查询和内部诊断。应用外拒绝不可见。采集失败单列。Provider 未分配只表示缺少最终归属，不能据此推断请求未发送。
+- 以应用开始时间加响应时长确定完成分钟，证据不足时回退到审计时间。时间范围含开始、不含结束。模型可匹配请求、实际、计划、发出或上游报告的任一名称。不同维度取交集，同一请求可能命中多个模型名称，不能跨名称相加。
 - 按请求 ID 去重，保留最早记录的终态。成功率只算 `status.outcome=success`。HTTP 200 仍可能流失败、超时或取消。最终 429 按准入、Key 容量、号池、上游、冷却、其他互斥归因。上游 429 尝试次数单独计数。5xx 包括流开始后记录的内部 503/504，超时与服务错误可重叠。
 - 只统计审计可证实的失败后再发送，排除未发送和不同图片子任务。换号需要相邻重试的凭据哈希不同。重试恢复还需要后续尝试成功、请求最终成功。适配器未上报或超出审计保留的尝试不可见。首输出使用下游首个输出耗时，P95 按有效样本计算，缺值不补零。
-- 默认手动刷新，可选 60 秒。读取未完成时每 3 秒续读，查看明细、离开看板或页面隐藏时暂停。点击某分钟或指标查询同一快照的请求，快照变动或过期返回 409，刷新即可。详情按文件位置读取，费用是事件写入时记录的数值，用量结算以原有账本为准。
+- 默认手动刷新，可选每 60 秒刷新。每个查询线程最多保留 6 个快照，有效期 5 分钟。新写入不改变已有页序，快照过期或页内记录被替换、清理时返回 409。SQLite 不可用时统一接口返回 503。显示费用按审计渠道纠正，用量结算以原有账本为准。
+- `audit_metrics` 在写主表的事务内更新，先计算重试等指标再精简 Luna 明细。首次启动按主表行号每批 128 条，仅回填最近 24 小时；历史未入库的模型和已丢弃的尝试无法还原。`meta.updating` 表示仍在回填，`historicalPartial` 表示查询早于连续覆盖起点或保留窗口。回滚旧版本时旧查询仍可能读到新加入的非 GPT 行，应保留数据库备份。再次升级会按变更记录修复索引。
+- 官方 Key 今日费用只在有明确未发送、零用量和零费用等证据时，才在终态去重前排除拒绝记录。无法确认归属或缺少计价依据时保留未知。
 
-受保护的只读接口均在 `/api/request-audit/dashboard` 下。
+以下 `/api/request-audit/dashboard` 只读接口为兼容旧调用方保留，使用独立 JSONL 索引。
 
 | GET 路径 | 参数 | 返回内容 |
 | --- | --- | --- |
@@ -93,7 +96,9 @@ The static report page is available at `request-audit.html` (single file, no fro
 本地验证使用合成数据，无需上游或生产凭据。
 
 ```powershell
-node --test tests/request-audit-dashboard.test.mjs
+node --test tests/request-audit-dashboard.test.mjs tests/request-audit-unified.test.mjs
+node tests/request-audit-unified-browser.smoke.mjs
+node tests/request-audit-unified.benchmark.mjs
 node node_modules/jest/bin/jest.js --runInBand --runTestsByPath tests/request-audit-dashboard-api.test.js
 node tests/request-audit-dashboard-ui.smoke.mjs
 node tests/request-audit-dashboard.benchmark.mjs
@@ -108,10 +113,10 @@ node tests/request-audit-dashboard.benchmark.mjs
 URL 只保存 Key hash，手动输入完整 Key 仅在浏览器计算 hash。
 保留管理台 `credential/provider/since/until` 四参数跳转及 `#audit`、`#capture` 视图。
 快捷时间窗为 20 分钟、1 小时、6 小时、24 小时和今天；重置恢复全部 Key、最近 20 分钟。
-文本输入按 Enter 或应用筛选提交；Key 搜索按名称或 hash 选择后再提交，避免 blur/change 与应用按钮重复发请求。
+模型、Provider、终态、时间和 Key 选定即生效，文本条件变更后统一查询。
 
 - `/api/request-audit/requests` 与 `/summary` 支持 `httpStatus`（SQLite `http_status` 列）、`errorClass`（`status.errorClass`）、`queueOutcome`（`routing.providerQueueOutcome` 或 `routing.keyQueueOutcome` 任一匹配），以及既有 Key、凭据、Provider、模型、时间等筛选。
-- `GET /api/request-audit/requests/:requestId` 精确查询单条；前端填写 Request ID 后使用此接口，不受时间窗或其他列表筛选限制，并隐藏不适用的时间窗汇总。SQLite 和 JSONL fallback 均支持。
+- `GET /api/request-audit/requests/:requestId` 精确查询单条；无时间条件的旧 Request ID 链接可独立读取详情，整页的 Request ID 条件仍与其他条件取交集。SQLite 和 JSONL fallback 均支持。
 - `GET /api/potluck/key-options` 需要管理端认证，只返回 `keyRef/name/enabled/maskedKey`。不读取用量账本、不做用量或速率聚合。页面使用可搜索的输入框，保留隐藏的 `#keySelect`。
 - `/summary` 默认不查询全窗口 request ID 或 diagnostics；显式 `includeDiagnostics=true` 才返回诊断计数。`analysisFreshness` 仍正常返回。
 - `/requests` 带 cursor 时省略重复的 `captureFailures` 统计；正常请求的采集完整性排除条件仍保留，页面沿用首屏故障提示。
@@ -125,7 +130,7 @@ URL 只保存 Key hash，手动输入完整 Key 仅在浏览器计算 hash。
 
 详情顺序为身份归属、失败/限流/排队诊断、上游调用时间线、折叠的 Token 与计费。
 缺失数值显示“未记录”，精简格式明确说明未保留的字段；成功 Luna 摘要仍显示已有 attempts。
-SQLite 收录 OpenAI/Codex provider、Codex path 或 GPT 模型，不能解释为只收 GPT 模型。
+兼容接口的历史口径包括 OpenAI/Codex Provider、Codex 路径或 GPT 模型。
 Luna 异常桶接口仍是时间窗口统计，不能解释为当前 Key 的异常总数。
 
 采集原文入口先通过 `/api/request-audit/captured-request?requestId=...&timestamp=...&metadataOnly=true` 查询可读取性；无可读原文时不显示入口。

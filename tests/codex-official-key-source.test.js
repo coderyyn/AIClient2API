@@ -6,6 +6,7 @@ import { GptRequestStore } from '../src/plugins/request-audit/gpt-request-store.
 import { getOfficialKeyTodaySummary } from '../src/plugins/request-audit/api-routes.js';
 import { summarizeOfficialKeyRows, officialKeyDayWindow } from '../src/services/codex-official-key-summary.js';
 import { estimateUsageCost } from '../src/plugins/api-potluck/cost-estimator.js';
+import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
 const now = Date.parse('2027-03-01T10:00:00Z');
 const event = (id, extra = {}) => ({ requestId: id, eventId: id, timestamp: new Date(now).toISOString(),
     request: { toProvider: 'openaiResponses-custom', model: 'gpt-6-sol', billingModel: 'gpt-6-sol' },
@@ -17,6 +18,82 @@ beforeEach(async () => {
 });
 afterEach(() => { store.close(); fs.rmSync(directory, { recursive: true }); });
 const summary = () => scanOfficialKeyDatabase(store.dbPath, now);
+
+const rejected = (id, extra = {}) => buildRequestAuditEvent({ requestId: id, eventId: id,
+    timestamp: new Date(now).toISOString(), model: 'gpt-6-sol',
+    outcome: 'admission_rejected', response: { httpStatus: 429, completed: true }, ...extra });
+
+test.each([{}, { _codexRouting: { selectedProviderUuid: 'synthetic-selected' } },
+    { toProvider: 'openaiResponses-custom', requestAttempts: [{ status: 'not_sent', providerType: 'openaiResponses-custom', providerUuid: 'synthetic-selected' }] }
+])('real audit pre-send rejection does not poison official cost: %p', async extra => {
+    store.appendBatch([event('billed'), rejected('rejected', extra)]);
+    expect(await summary()).toMatchObject({ available: true, requestCount: 1, missingCostCount: 0 });
+    expect((await summary()).estimatedUsd).toBeGreaterThan(0);
+});
+
+test.each(['failed', 'client_aborted', 'geo_rejected', 'local_rate_limit'])('real v7 %s before provider selection does not hide cost', async outcome => {
+    const empty = rejected('rejected', { outcome });
+    expect(empty).toMatchObject({ schemaVersion: 7, request: { toProvider: null },
+        account: { attribution: 'none-before-selection' }, attempts: [], status: { outcome } });
+    store.appendBatch([event('billed'), empty]);
+    expect(await summary()).toMatchObject({ available: true, requestCount: 1, missingCostCount: 0 });
+});
+
+test.each([0, 1000])('late empty rejection cannot supersede billing before dedup (offset %i)', async offset => {
+    const billed = event('duplicate', { eventId: 'duplicate-billed', timestamp: new Date(now - offset).toISOString() });
+    store.appendBatch([billed, rejected('duplicate', { eventId: 'duplicate-empty' })]);
+    expect(await summary()).toMatchObject({ available: true, requestCount: 1, missingCostCount: 0 });
+    expect((await summary()).estimatedUsd).toBeCloseTo(estimateUsageCost(billed.usage, 'gpt-6-sol',
+        { at: billed.timestamp, trackDiagnostics: false }).usd, 12);
+});
+
+test.each([
+    ['sent attempt', e => { e.attempts = [{ attemptId: 'sent', sequence: 1, status: 'error' }]; }],
+    ['earlier sent attempt', e => { e.attempts = [{ attemptId: 'sent', sequence: 1, status: 'error' }, { attemptId: 'blocked', sequence: 2, status: 'not_sent' }]; }],
+    ['top-level usage', e => { e.usage.totalTokens = 1; }],
+    ['cost', e => { e.cost.actualUsd = 0.01; }],
+    ['unrecognized metering field', e => { e.usage.input_tokens = 1; }],
+    ['invalid metering field', e => { e.usage.totalTokens = '0'; }],
+    ['attempt usage', e => { e.attempts = [{ attemptId: 'blocked', sequence: 1, status: 'not_sent', usage: { totalTokens: 1 } }]; }],
+    ['missing attribution', e => { delete e.account.attribution; }],
+    ['missing usage', e => { delete e.usage; }],
+    ['missing cost', e => { delete e.cost; }],
+    ['missing token field', e => { delete e.usage.promptTokens; }],
+    ['missing attempts', e => { delete e.attempts; }],
+    ['malformed attempts', e => { e.attempts = {}; }],
+    ['capped attempt trace', e => { e.attempts = Array.from({ length: 50 }, (_, i) => ({ attemptId: 'blocked-' + i, sequence: i + 1, status: 'not_sent' })); }],
+    ['failed capture', e => { e.capture = { status: 'failed' }; }],
+    ['missing capture', e => { delete e.capture; }],
+    ['successful delivery', e => { e.status.outcome = 'success'; }],
+    ['missing terminal outcome', e => { delete e.status; }],
+    ['upstream response', e => { e.response.upstreamOutcome = 'failed'; }],
+    ['upstream failure', e => { e.failure = { source: 'upstream' }; }],
+    ['upstream stage', e => { e.runtime = { stages: { upstreamRequestStarted: 1 } }; }]
+])('unproven pre-send row stays unknown: %s', async (_name, mutate) => {
+    const empty = rejected('unknown');
+    mutate(empty);
+    // Direct insert also exercises malformed imported payloads without invoking writer assumptions.
+    store.db.prepare('INSERT INTO gpt_requests(event_id,request_id,timestamp,provider,outcome,payload_json) VALUES (?,?,?,?,?,?)')
+        .run(empty.eventId, empty.requestId, empty.timestamp, null, empty.status?.outcome || null, JSON.stringify(empty));
+    expect(await summary()).toMatchObject({ available: false, requestCount: null, estimatedUsd: null });
+});
+
+test('a late sent/unknown record still supersedes earlier billing rather than silently keeping a known cost', async () => {
+    store.appendBatch([event('duplicate', { eventId: 'billed', timestamp: new Date(now - 1).toISOString() }),
+        rejected('duplicate', { eventId: 'unknown', requestAttempts: [{ status: 'error', providerType: 'openaiResponses-custom' }] })]);
+    expect(await summary()).toMatchObject({ available: true, requestCount: 1, estimatedUsd: null, missingCostCount: 1 });
+});
+
+test('only observed Gemini traffic means known zero; absent data stays unknown', async () => {
+    expect(await summary()).toMatchObject({ available: false, estimatedUsd: null });
+    const gemini = buildRequestAuditEvent({ requestId: 'gemini', eventId: 'gemini', timestamp: new Date(now).toISOString(),
+        model: 'gemini-3-pro', toProvider: 'gemini-antigravity', usage: { promptTokens: 100, completionTokens: 10 },
+        response: { httpStatus: 200, completed: true } });
+    // The main batch expands the writer to all generation requests without a schema change.
+    store.db.prepare('INSERT INTO gpt_requests(event_id,request_id,timestamp,provider,payload_json) VALUES (?,?,?,?,?)')
+        .run(gemini.eventId, gemini.requestId, gemini.timestamp, gemini.request.toProvider, JSON.stringify(gemini));
+    expect(await summary()).toMatchObject({ available: true, requestCount: 0, estimatedUsd: 0 });
+});
 
 test('production SQLite selects only final official Key GPT requests, including direct routes and timestamp ties', async () => {
     store.appendBatch([event('Test-1', { eventId: 'Test-1-old', timestamp: new Date(now - 1000).toISOString() }),

@@ -659,8 +659,8 @@
     .audit-brand-icon { width: 34px; height: 34px; }
     .audit-brand h1 { font-size: 17px; }
     .audit-tabs { display: flex; align-self: stretch; align-items: stretch; gap: 2px; margin: -6px auto -6px 20px; }
-    .audit-tab { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 0 16px; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text-secondary); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer; }
-    .audit-tab:hover { color: var(--text-primary); background: transparent; box-shadow: none; }
+    .audit-tab { position: relative; display: inline-flex; align-items: center; align-self: stretch; min-height: 0; gap: 7px; padding: 0 16px; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text-secondary); font: inherit; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer; }
+    .audit-tab:hover { color: var(--text-primary); background: transparent; box-shadow: none; transform: none; }
     .audit-tab[aria-current="page"] { color: var(--primary-color); }
     .audit-tab[aria-current="page"]::after { content: ''; position: absolute; inset: auto 12px 0; height: 2px; border-radius: 2px; background: var(--primary-color); }
     .cap-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger-color, #dc2626); box-shadow: 0 0 0 3px var(--danger-30, rgba(220, 38, 38, .22)); }
@@ -887,6 +887,14 @@
       .cap-evidence[data-tab="input"] .cap-output, .cap-evidence[data-tab="output"] .cap-input { display: none; }
     }
 
+    [hidden] { display: none !important; }
+    .icon-btn { width:36px; height:36px; min-height:36px; aspect-ratio:1; flex:0 0 36px; border-radius:50%; display:inline-grid; place-items:center; }
+    @media(max-width:860px) { .time-presets { flex-wrap:wrap; overflow:visible; gap:4px; } .time-presets .preset-btn { flex:1 1 auto; border-radius:8px; margin:0; } }
+    .primary-filters > label { min-width:0; flex:1 1 180px; }
+    .active-filters { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; overflow-wrap:anywhere; }
+    .active-filters .pill { white-space:normal; }
+    .stat-value-button { display:block; border:0; padding:0; min-height:0; background:transparent; color:inherit; text-align:left; box-shadow:none; cursor:pointer; }
+    #successRate { font-size:11px; color:var(--text-secondary); }
 </style>
 </head>
 <body>
@@ -923,18 +931,21 @@
             <option value="">加载 key 列表中...</option>
           </select>
         </label>
+        <label>Provider
+          <select id="providerFilter"><option value="">全部 Provider</option><option value="unknown">未分配</option></select>
+        </label>
         <label>模型
-          <input id="modelFilter" autocomplete="off" spellcheck="false" placeholder="全部模型">
+          <select id="modelFilter"><option value="">全部模型</option></select>
         </label>
         <label>状态
-          <select id="outcome"><option value="">全部状态</option><option value="admission_rejected">边缘准入拒绝</option><option value="success">成功</option><option value="upstream_error">上游失败</option><option value="stream_error">流处理失败</option><option value="http_error">HTTP 错误</option><option value="semantic_failure">语义失败</option><option value="client_aborted">客户端取消</option></select>
+          <select id="outcome"><option value="">全部状态</option><option value="failed">请求失败</option><option value="geo_rejected">地区拒绝</option><option value="local_rate_limit">本地限流</option><option value="admission_rejected">边缘准入拒绝</option><option value="success">成功</option><option value="upstream_error">上游失败</option><option value="stream_error">流处理失败</option><option value="http_error">HTTP 错误</option><option value="semantic_failure">语义失败</option><option value="client_aborted">客户端取消</option><option value="deadline_exceeded">超过截止时间</option><option value="truncated">输出截断</option><option value="incomplete">响应未完成</option><option value="unknown">未知终态</option></select>
         </label>
         <div class="time-presets" id="timeHelp" aria-label="时间范围快捷选择">
           <button class="preset-btn active" type="button" data-range-minutes="20">20 分钟</button>
           <button class="preset-btn" type="button" data-range-minutes="60">最近 1 小时</button>
           <button class="preset-btn" type="button" data-range-minutes="360">最近 6 小时</button><button class="preset-btn" type="button" data-range-minutes="1440">最近 24 小时</button><button class="preset-btn" type="button" data-range-today="true">今天</button>
         </div>
-        <div class="filter-actions"><button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button><button id="load" class="btn btn-primary" type="button"><i class="fas fa-filter"></i> 应用筛选</button></div>
+        <div class="filter-actions"><button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button><button id="load" class="btn btn-primary" type="button"><i class="fas fa-rotate"></i> 刷新数据</button></div>
           </div>
           <details id="advancedFilters" class="advanced-filter-panel">
             <summary>高级筛选</summary>
@@ -948,23 +959,22 @@
               <label>Request ID<input id="requestId" autocomplete="off" placeholder="精确查询，不受时间窗限制"></label>
               <label>HTTP 状态<input id="httpStatus" type="number" min="100" max="599" placeholder="如 429"></label>
               <label>Error Class<input id="errorClass" autocomplete="off"></label>
-              <label>排队结果<select id="queueOutcome"><option value="">全部</option><option>direct</option><option>granted</option><option>timeout</option><option>cancelled</option><option>queue_full</option><option>coordination_lost</option></select></label>
+              <label>排队结果<select id="queueOutcome"><option value="">全部</option><option value="direct">直接执行</option><option value="granted">已获准</option><option value="timeout">超时</option><option value="cancelled">已取消</option><option value="queue_full">队列已满</option><option value="coordination_lost">协调连接丢失</option></select></label>
               <label>客户端 IP<input id="clientIp" autocomplete="off" spellcheck="false" placeholder="119.123.77.234"></label>
               <label>原始 Path<input id="requestPath" autocomplete="off" spellcheck="false" placeholder="/openai-codex-oauth/v1/responses"></label>
               <label>凭据 Hash<input id="credential" autocomplete="off" spellcheck="false" placeholder="sha256:..."></label>
-              <label>Provider<input id="providerFilter" autocomplete="off" spellcheck="false" placeholder="openai-codex-oauth"></label>
               <label>模型不一致<select id="modelMismatch"><option value="">全部</option><option value="true">仅不一致</option></select></label>
             </div>
           </details>
-          <div class="filter-footer"><p id="statusLine" class="status-line">正在加载最近 20 分钟请求…</p><span id="timezoneLabel" class="muted mini"></span></div>
+          <div id="activeFilters" class="active-filters" aria-live="polite"></div><div class="filter-footer"><p id="statusLine" class="status-line">正在加载最近 20 分钟请求…</p><span id="timezoneLabel" class="muted mini"></span></div>
         </section>
 
-        <div class="scope-head"><h3>GPT 请求汇总</h3><span class="scope-badge">仅 GPT / Codex 请求</span><span class="muted mini">含 Token、缓存与成本；窗口可选 24 小时及自定义</span></div>
+        <div class="scope-head"><h3>全模型请求汇总</h3><span class="scope-badge">统一筛选 · 全部模型</span><span class="muted mini">含 Token、缓存与成本；窗口可选 24 小时及自定义</span></div>
         <div id="summaryFeedback" class="audit-feedback" role="status" hidden><span id="summaryMessage"></span><button id="retrySummary" class="btn btn-secondary" type="button" hidden>重试汇总</button></div>
         <button class="btn btn-secondary mobile-stats-toggle" type="button" id="moreStats" aria-expanded="false">更多指标</button>
         <section class="stats-grid" aria-label="完整时间窗汇总">
-          <div class="stat-card"><div class="label">请求数</div><div class="value" id="requestCount">0</div><small id="successRate">成功率 未记录</small></div>
-          <div class="stat-card"><div class="label">输入 Tokens</div><div class="value" id="promptTokens">0.00M</div><small>完整筛选窗口</small></div>
+          <div class="stat-card"><div class="label">请求数</div><button type="button" class="value stat-value-button" id="requestCount" aria-label="显示全部请求">0</button><button type="button" class="stat-value-button" id="successRate">成功率 未记录</button></div>
+          <div class="stat-card"><div class="label">输入 Tokens</div><div class="value" id="promptTokens">0.00M</div><small>当前筛选范围</small></div>
           <div class="stat-card"><div class="label">缓存 Tokens</div><div class="value" id="cachedTokens">0.00M</div><small id="cacheHitRatio">缓存率 0.00%</small></div>
           <div class="stat-card"><div class="label">输出 Tokens</div><div class="value" id="completionTokens">0.00M</div><small id="totalTokens">总计 0.00M</small></div>
           <div class="stat-card"><div class="label">总成本</div><div class="value" id="totalCost">未记录</div><small>USD · 完整窗口</small></div>
@@ -974,7 +984,7 @@
         <section id="dashboardWorkspace" class="dash-section" aria-label="全模型趋势与异常" aria-busy="false"></section>
 
         <section id="auditListCard" class="request-card" aria-label="逐请求明细">
-          <div class="request-header"><div><h2 class="when-gpt">GPT 请求明细</h2><h2 class="when-dash">全模型异常明细</h2><p class="muted mini">点击请求打开安全详情；无需开启原始请求采集。</p></div><span id="requestCountLabel" class="pill">0 条</span></div>
+          <div class="request-header"><div><h2 class="when-gpt">请求明细</h2><h2 class="when-dash">全模型异常明细</h2><p class="muted mini">点击请求打开安全详情；无需开启原始请求采集。</p></div><span id="requestCountLabel" class="pill">0 条</span></div>
           <div id="captureFailures" class="capture-failures" role="status" hidden></div>
           <div class="request-table-wrap">
             <table class="request-table">
@@ -1134,6 +1144,7 @@
     async function hashPotluckKeyLocally(value) {
       const key = value.trim();
       if (!key) return '';
+      if (key === 'unknown') return key;
       if (/^sha256:[a-f0-9]{16}$/i.test(key)) return `sha256:${key.slice(7).toLowerCase()}`;
       if (!window.crypto?.subtle || typeof TextEncoder === 'undefined') {
         throw new Error('当前浏览器不支持本地计算 hash。请登录管理端使用下拉 key，或粘贴 sha256:xxxxxxxxxxxxxxxx。');
@@ -1147,6 +1158,8 @@
     async function buildParams() {
       if (!document.getElementById('keySearch').reportValidity()) throw new Error('请从搜索结果中选择一个 Key');
       const params = new URLSearchParams();
+      params.set('unified', '1');
+      if (auditCategory) params.set('category', auditCategory);
       const selectedKeyHash = document.getElementById('keySelect').value.trim();
       const manualKey = document.getElementById('keyInput').value.trim();
       const keyHash = selectedKeyHash || await hashPotluckKeyLocally(manualKey);
@@ -1179,13 +1192,14 @@
 
     function renderKeySelect(keys = []) {
       const select = document.getElementById('keySelect');
-      const current = select.value || document.getElementById('keyInput').value.match(/^sha256:[a-f0-9]{16}$/i)?.[0] || '';
+      const current = select.value || (document.getElementById('keyInput').value === 'unknown' ? 'unknown' : document.getElementById('keyInput').value.match(/^sha256:[a-f0-9]{16}$/i)?.[0]) || '';
       select.innerHTML = '';
 
       const manual = document.createElement('option');
       manual.value = '';
       manual.textContent = '全部 Key';
       select.appendChild(manual);
+      select.add(new Option('未分配 Key', 'unknown'));
 
       for (const key of keys) {
         const keyHash = key.keyRef || key.audit?.keyHash;
@@ -1200,7 +1214,7 @@
         if (![...select.options].some(option => option.value === current)) select.add(new Option(current, current));
         select.value = current;
       }
-      document.getElementById('keyChoices').replaceChildren(...keys.map(key => new Option(keyOptionLabel(key), key.keyRef)));
+      document.getElementById('keyChoices').replaceChildren(new Option('未分配 Key', 'unknown'), ...keys.map(key => new Option(keyOptionLabel(key), key.keyRef)));
       document.getElementById('keySearch').value = select.value;
       renderCaptureKeys();
       if (rawCaptureState) renderCaptureSession(rawCaptureState);
@@ -1549,8 +1563,7 @@
       const meta = data.meta || {};
       const sourceBadge = document.getElementById('dataSourceBadge');
       sourceBadge.className = `pill ${meta.complete ? 'good' : 'warn'}`;
-      sourceBadge.textContent = meta.complete ? 'SQLite 完整汇总' : '降级汇总';
-      if (meta.lunaDetailHours) sourceBadge.textContent = 'SQLite 保留期内汇总';
+      sourceBadge.textContent = meta.historicalPartial ? '历史覆盖不完整' : meta.updating ? '数据更新中' : meta.partial ? '部分记录汇总' : 'SQLite 完整汇总';
       sourceBadge.title = `source=${meta.source || 'unknown'}`;
       document.getElementById('retentionLabel').textContent = meta.lunaDetailHours
         ? `Luna 常规记录 ${fmt(meta.lunaDetailHours)} 小时，异常样例及其他模型 ${fmt(meta.retentionDays)} 天`
@@ -1561,11 +1574,11 @@
     function renderAnalysisFreshness(freshness = {}) {
       const node = document.getElementById('analysisFreshness');
       if (!freshness || freshness.status === 'missing') {
-        node.innerHTML = '<span class="pill warn">missing</span> 尚无离线分析结果。';
+        node.innerHTML = '<span class="pill warn">暂无结果</span> 尚无离线分析结果。';
         return;
       }
       const statusClass = freshness.status === 'fresh' ? 'good' : 'warn';
-      node.innerHTML = `<span class="pill ${statusClass}">${escapeHtml(freshness.status)}</span> 生成于 ${escapeHtml(shortTime(freshness.generatedAt))}，延迟约 ${fmt(freshness.staleSeconds)} 秒。`;
+      node.innerHTML = `<span class="pill ${statusClass}">${escapeHtml(({fresh:'最新',stale:'已过期',updating:'更新中',missing:'暂无结果'})[freshness.status] || '未知')}</span> 生成于 ${escapeHtml(shortTime(freshness.generatedAt))}，延迟约 ${fmt(freshness.staleSeconds)} 秒。`;
     }
 
     function outcomePill(event = {}) {
@@ -1591,7 +1604,8 @@
       }
       if (Number(httpStatus) === 429) return '<span class="pill warn">429·限流</span>';
       if (outcome === 'stream_error') return '<span class="pill bad">流处理失败</span>';
-      return `<span class="pill bad">${escapeHtml(outcome)} ${escapeHtml(httpStatus)}</span>`;
+      const label = ({failed:'请求失败',http_error:'HTTP 错误',semantic_failure:'语义失败',geo_rejected:'地区拒绝',local_rate_limit:'本地限流',client_aborted:'客户端取消',deadline_exceeded:'超过截止时间',truncated:'输出截断',incomplete:'响应未完成',unknown:'未知终态'})[outcome] || '其他终态';
+      return `<span class="pill bad" title="${escapeHtml(outcome)}">${label} ${escapeHtml(httpStatus)}</span>`;
     }
 
     function modelEvidence(event) {
@@ -1635,7 +1649,7 @@
       const field = (label, value) => `<div class="detail-box${value == null || value === '' ? ' is-empty' : ''}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? '未记录')}</strong></div>`;
       const usage = event.usage || {}, routing = event.routing || {}, failure = event.failure || {};
       const reduced = ['compact', 'local-rejection', 'luna-summary', 'luna-exception-summary'].includes(event.detailLevel);
-      const attempts = (event.attempts || []).map(attempt => `<div class="reason-item"><strong>#${escapeHtml(attempt.sequence)} ${escapeHtml(attempt.status || '未记录')}</strong><br><span>${escapeHtml(attempt.providerType || '未记录')} · ${escapeHtml(attempt.outboundModel || '未记录')} → ${escapeHtml(attempt.upstreamResponseModel || '未记录')} · HTTP ${escapeHtml(attempt.httpStatus ?? '未记录')} · ${formatDuration(attempt.durationMs)}</span>${attempt.errorCode || attempt.errorType || attempt.errorMessage ? `<p>${escapeHtml(attempt.errorCode || attempt.errorType || '')} · ${escapeHtml(attempt.errorMessage || '')}</p>` : ''}</div>`).join('');
+      const attempts = (event.attempts || []).map(attempt => `<div class="reason-item"><strong>#${escapeHtml(attempt.sequence)} ${escapeHtml(({success:'成功',error:'失败',failed:'失败',timeout:'超时',started:'已开始',selected:'已选择',not_sent:'未发出',skipped:'已跳过',cancelled:'已取消'})[attempt.status] || '未记录')}</strong><br><span>${escapeHtml(attempt.providerType || '未记录')} · ${escapeHtml(attempt.outboundModel || '未记录')} → ${escapeHtml(attempt.upstreamResponseModel || '未记录')} · HTTP ${escapeHtml(attempt.httpStatus ?? '未记录')} · ${formatDuration(attempt.durationMs)}</span>${attempt.errorCode || attempt.errorType || attempt.errorMessage ? `<p>${escapeHtml(attempt.errorCode || attempt.errorType || '')} · ${escapeHtml(attempt.errorMessage || '')}</p>` : ''}</div>`).join('');
       const diagnosis = [
         field('Error Class', event.status?.errorClass), field('失败 Code / Type', [failure.code, failure.type].filter(Boolean).join(' / ') || null),
         field('失败详情 · 上游错误原文', failure.message), field('异常摘要原因', event.exceptionReason),
@@ -1762,15 +1776,15 @@
     }
 
     function listStatus(event) {
-      const retries = Math.max(Number(event.status?.retryCount || 0), (event.attempts?.length || 0) - 1);
+      const retries = Math.max(Number(event.status?.retryCount || event.routing?.retryCount || event.retryCount || 0), (event.attempts?.length || 0) - 1);
       const error = event.status?.outcome !== 'success' ? event.failure?.type || event.failure?.code || event.status?.errorClass || '' : '';
-      return `<div class="audit-cell">${outcomePill(event)}${event.detailLevel ? `<small>${escapeHtml(event.detailLevel)}</small>` : ''}${retries > 0 ? `<small>重试 ${retries} 次</small>` : ''}${error ? `<small class="audit-truncate" title="${escapeHtml(error)}">${escapeHtml(error)}</small>` : ''}</div>`;
+      return `<div class="audit-cell">${outcomePill(event)}${event.detailLevel ? `<small>${escapeHtml(({'luna-summary':'Luna 摘要','luna-exception-summary':'Luna 异常摘要',compact:'精简明细','local-rejection':'本地拒绝'})[event.detailLevel] || '请求摘要')}</small>` : ''}${retries > 0 ? `<small>重试 ${retries} 次</small>` : ''}${error ? `<small class="audit-truncate" title="${escapeHtml(error)}">${escapeHtml(error)}</small>` : ''}</div>`;
     }
 
     function renderRequests(requests) {
       const body = document.getElementById('requestRows');
       const mobile = document.getElementById('mobileRequestList');
-      document.getElementById('requestCountLabel').textContent = `${fmt(requests?.length || 0)} 条`;
+      document.getElementById('requestCountLabel').textContent = `本页 ${fmt(requests?.length || 0)} 条`;
       body.innerHTML = '';
       mobile.innerHTML = '';
 
@@ -1793,7 +1807,7 @@
           : accountName
             ? (attribution === 'selected-not-sent' ? `${accountName}（未发出）` : accountName)
             : attribution === 'selected-not-sent' ? '已选凭据（账号不可解析）' : '未知账号';
-        const provider = event.request?.toProvider || '未记录';
+        const provider = !event.request?.toProvider || event.request.toProvider === 'unknown' ? '未分配' : event.request.toProvider;
         const key = event.potluckKey?.name || event.potluckKey?.prefix
           || (event.request?.fromProvider === 'gpt-diagnostics' ? '质量检测' : '未命名');
         const providerHtml = `<div class="audit-cell"><div class="audit-value-filter"><span class="audit-truncate" title="${escapeHtml(account)}">${escapeHtml(account)}</span>${identityFilter(event, 'account')}</div><small class="audit-truncate" title="${escapeHtml(provider)}">${escapeHtml(provider)}</small></div>`;
@@ -1869,7 +1883,7 @@
     const legacyDashboardUrl = location.hash === '#dashboard';
     // Old bookmarks may filter the "unknown" Key; only the dashboard can query it, so it is kept apart from the audit-list Key filter.
     let dashUnknownKey = new URLSearchParams(location.search).get(legacyDashboardUrl ? 'keyHash' : 'dashKey') === 'unknown';
-    let legacySearch = legacyDashboardUrl ? '' : location.search;
+    let legacySearch = location.search;
     function showView(view, trigger = null) {
       view = view === 'capture' ? 'capture' : 'audit';
       if (auditBooted && currentAuditView !== view) {
@@ -1897,9 +1911,11 @@
     }
 
     let queryVersion = 0, listVersion = 0, summaryVersion = 0;
+    const auditCategories = new Set(['requests','success','failed','rateLimited','admission429','key429','pool429','cooldown429','upstream429','other429','retried','recovered','switched','serverErrors','cancelled','streamErrors','timeouts']);
+    let auditSnapshot = '', auditCategory = '', auditMinute = '', auditMinuteCategory = '';
     let queryParams = null, pageIndex = 0, pageCursors = [null], nextCursor = null;
     let listController, summaryController, listBusy = false, pageReady = false, failedPage = 0;
-    let paginationSupported = true;
+    let paginationSupported = true, snapshotExpired = false;
 
     function queryFeedback(kind, message, error = false) {
       const node = document.getElementById(`${kind}Feedback`);
@@ -1930,25 +1946,25 @@
     }
 
     async function loadPage(target = 0) {
-      if (!queryParams || target < 0 || target >= pageCursors.length) return;
+      if (!queryParams || !auditSnapshot || target < 0 || target >= pageCursors.length) return;
       const version = ++listVersion, query = queryVersion;
       listController?.abort();
       listController = new AbortController();
       const params = new URLSearchParams(queryParams);
+      params.set('snapshot', auditSnapshot);
+      if (auditMinute) params.set('minute', auditMinute);
+      if (auditMinuteCategory === 'failed') params.set('minuteCategory', 'failed');
       if (pageCursors[target]) params.set('cursor', pageCursors[target]);
       listBusy = true;
       queryFeedback('list', `正在加载第 ${target + 1} 页…`);
       updatePager();
       try {
         const single = params.get('requestId');
-        const response = await fetchJson(single ? `/api/request-audit/requests/${encodeURIComponent(single)}` : `/api/request-audit/requests?${params}`, { signal: listController.signal });
+        const response = await fetchJson(`/api/request-audit/requests?${params}`, { signal: listController.signal });
         if (version !== listVersion || query !== queryVersion) return;
         const data = response.data || {};
-        if (single) { data.requests = data.request ? [data.request] : []; data.pagination = { supported: false }; }
         window.__auditRequests = data.requests || [];
         renderRequests(window.__auditRequests);
-        if (data.captureFailures) renderCaptureFailures(data.captureFailures);
-        else if (target === 0) renderCaptureFailures();
         pageIndex = target;
         pageReady = true;
         paginationSupported = data.pagination?.supported ?? Object.hasOwn(data, 'nextCursor');
@@ -1959,13 +1975,14 @@
         setStatus('列表已更新；汇总状态见上方。');
       } catch (error) {
         if (version !== listVersion || query !== queryVersion || error.name === 'AbortError') return;
+        snapshotExpired = error.status === 409;
         failedPage = target;
         if (!window.__auditRequests) {
           const empty = '<div class="empty">请求列表尚未加载，请重试。</div>';
           document.getElementById('requestRows').innerHTML = `<tr><td colspan="9">${empty}</td></tr>`;
           document.getElementById('mobileRequestList').innerHTML = empty;
         }
-        queryFeedback('list', `${error.message || '列表加载失败'}${window.__auditRequests ? '；已保留原列表。' : ''}`, true);
+        queryFeedback('list', `${error.status === 409 ? '快照已过期，请刷新汇总后重试。' : error.status === 503 ? 'SQLite 暂不可用，请稍后重试。' : error.message || '列表加载失败'}${window.__auditRequests ? '；已保留原列表。' : ''}`, true);
       } finally {
         if (version === listVersion && query === queryVersion) { listBusy = false; updatePager(); }
       }
@@ -1977,7 +1994,6 @@
       summaryController?.abort();
       summaryController = new AbortController();
       const params = new URLSearchParams(queryParams);
-      if (params.has('requestId')) { document.querySelector('.stats-grid').setAttribute('aria-busy', 'false'); queryFeedback('summary', '按 Request ID 精确查询；汇总不适用。'); document.querySelector('.stats-grid').hidden = true; return; }
       document.querySelector('.stats-grid').hidden = false;
       params.delete('limit');
       document.querySelector('.stats-grid').setAttribute('aria-busy', 'true');
@@ -1985,11 +2001,24 @@
       try {
         const response = await fetchJson(`/api/request-audit/summary?${params}`, { signal: summaryController.signal });
         if (version !== summaryVersion || query !== queryVersion) return;
-        renderSummary(response.data || {});
-        queryFeedback('summary', response.data?.meta?.complete ? '' : '降级汇总：仅覆盖部分记录，不代表完整窗口。');
+        const data = response.data || {};
+        if (!data.snapshot || !data.dashboard) throw new Error('统一汇总缺少快照，请刷新重试');
+        auditSnapshot = data.snapshot;
+        renderSummary(data);
+        renderCaptureFailures(data.captureFailures);
+        window.__auditDashboardData = data.dashboard;
+        window.auditDashboard?.render(data.dashboard);
+        updateSharedOptions(data.dashboard.options || {});
+        const meta = data.meta || {};
+        queryFeedback('summary', meta.historicalPartial ? '历史覆盖不完整，部分模型历史未收录；当前统计可能偏低。' : meta.partial ? '当前窗口部分记录未覆盖，统计可能偏低。' : meta.updating ? '数据更新中，自动重查汇总。' : '');
+        listBusy = false;
+        await loadPage(0);
+        window.auditDashboard?.schedule(meta);
+        return true;
       } catch (error) {
         if (version !== summaryVersion || query !== queryVersion || error.name === 'AbortError') return;
-        queryFeedback('summary', `${error.message || '汇总加载失败'}；当前数值尚未更新。`, true);
+        listBusy = false; updatePager();
+        queryFeedback('summary', `${error.status === 503 ? 'SQLite 暂不可用，请稍后重试' : error.message || '汇总加载失败'}；当前数值尚未更新。`, true);
       } finally {
         if (version === summaryVersion && query === queryVersion) document.querySelector('.stats-grid').setAttribute('aria-busy', 'false');
       }
@@ -1997,8 +2026,13 @@
 
     async function loadAudit() {
       const version = ++queryVersion;
+      snapshotExpired = false;
+      auditMinute = auditMinuteCategory = '';
+      queryFeedback('list', '');
       listController?.abort();
       summaryController?.abort();
+      window.auditDashboard?.cancel();
+      auditSnapshot = '';
       queryParams = null;
       pageReady = false;
       listBusy = true;
@@ -2011,22 +2045,19 @@
         const params = await buildParams();
         if (version !== queryVersion) return;
         const now = new Date().toISOString();
+        if (!params.get('since')) params.set('since', new Date(Date.parse(params.get('until') || now) - 20 * 60000).toISOString());
         if (preset || !params.get('until')) params.set('until', now);
         if (preset?.dataset.rangeMinutes) params.set('since', new Date(Date.parse(now) - Number(preset.dataset.rangeMinutes) * 60000).toISOString());
         if (!params.has('requestId') && params.get('since') && params.get('since') >= params.get('until')) throw new Error('开始时间必须早于结束时间');
         queryParams = params;
         syncFilterUrl(params);
-        // Key / model / window are shared with the all-model trend section (supports 20 / 60 / 360 minute presets only).
-        const trendMinutes = preset?.dataset.rangeMinutes;
-        window.__dashSyncArgs = { minutes: ['20', '60', '360'].includes(trendMinutes) ? trendMinutes : null, keyHash: params.get('keyHash') || (dashUnknownKey ? 'unknown' : ''), model: params.get('model') || '' };
-        window.auditDashboard?.sync(window.__dashSyncArgs);
         pageIndex = 0;
         pageCursors = [null];
         nextCursor = null;
         const selected = document.getElementById('keySelect');
         const keyText = selected.value ? selected.options[selected.selectedIndex]?.textContent?.split(' · ')[0] : params.has('keyHash') ? '指定 Key' : '全部 Key';
         document.getElementById('windowLabel').textContent = `${params.get('since') ? shortTime(params.get('since')) : '不限开始时间'} 至 ${shortTime(params.get('until'))} · ${keyText}`;
-        await Promise.allSettled([loadPage(0), loadSummary()]);
+        await loadSummary();
       } catch (error) {
         if (version !== queryVersion) return;
         listBusy = false;
@@ -2038,11 +2069,34 @@
       }
     }
 
+    function updateSharedOptions(options) {
+      for (const [id, values, all] of [['modelFilter', options.models, '全部模型'], ['providerFilter', options.providers, '全部 Provider'], ['outcome', options.outcomes, '全部状态']]) {
+        const select = document.getElementById(id), current = select.value;
+        const existing = new Map([...select.options].map(o => [o.value, o.textContent]));
+        for (const value of values || []) if (typeof value === 'string' && value.length <= 256 && !/^(?:maki_|sk-|Bearer )/i.test(value)) existing.set(value, existing.get(value) || (value === 'unknown' ? (id === 'providerFilter' ? '未分配' : '未知') : id === 'outcome' ? auditFilterLabels[value] || '其他终态' : value));
+        select.replaceChildren(new Option(all, ''));
+        for (const [value, label] of existing) if (value) select.add(new Option(label, value));
+        select.value = current;
+      }
+    }
+    const auditFilterLabels = {success:'成功',failed:'未成功',requests:'全部请求',rateLimited:'最终 429',admission429:'应用准入 429',key429:'Key 容量 429',pool429:'号池并发 429',cooldown429:'账号冷却 429',upstream429:'上游 429',other429:'其他 429',retried:'重试请求',recovered:'重试恢复',switched:'换号请求',serverErrors:'服务错误 5xx',cancelled:'已取消',streamErrors:'流错误',timeouts:'超时',admission_rejected:'边缘准入拒绝',upstream_error:'上游失败',stream_error:'流处理失败',http_error:'HTTP 错误',semantic_failure:'语义失败',geo_rejected:'地区拒绝',local_rate_limit:'本地限流',client_aborted:'客户端取消',deadline_exceeded:'超过截止时间',truncated:'输出截断',incomplete:'响应未完成',direct:'直接执行',granted:'已获准',timeout:'超时',queue_full:'队列已满',coordination_lost:'协调连接丢失'};
+    function renderActiveFilters(params) {
+      const names = {keyHash:'Key',provider:'Provider',model:'模型',outcome:'状态',requestId:'Request ID',httpStatus:'HTTP',errorClass:'错误',queueOutcome:'排队',credential:'凭据',clientIp:'IP',path:'Path',modelMismatch:'模型不一致',category:'指标'};
+      document.getElementById('activeFilters').innerHTML = Object.entries(names).filter(([k]) => params.get(k)).map(([k,label]) => `<span class="pill">${label}：${escapeHtml(params.get(k) === 'unknown' ? (k === 'provider' ? '未分配' : '未知') : (k === 'outcome' || k === 'category' || k === 'queueOutcome') ? auditFilterLabels[params.get(k)] || '其他' : params.get(k))}</span>`).join('') + (auditMinute ? `<button class="btn btn-secondary" id="clearMinute" type="button">明细分钟：${escapeHtml(shortTime(auditMinute))}${auditMinuteCategory === 'failed' ? ' · 未成功' : ''} ×</button>` : '');
+      document.getElementById('clearMinute')?.addEventListener('click', () => window.auditUnified.minute('', ''));
+    }
+    window.auditUnified = {
+      refresh: loadAudit,
+      active: () => currentAuditView === 'audit' && !document.hidden && !!localStorage.getItem('authToken'),
+      category: value => { auditCategory = value === 'requests' || !auditCategories.has(value) ? '' : value; auditMinute = ''; auditMinuteCategory = ''; loadAudit(); },
+      currentCategory: () => auditCategory,
+      minute: (value, kind) => { auditMinute = value; auditMinuteCategory = kind === 'failed' ? 'failed' : ''; pageCursors = [null]; nextCursor = null; pageReady = false; renderActiveFilters(queryParams || new URLSearchParams()); loadPage(0); window.auditDashboard?.schedule(); },
+      paused: () => !!auditMinute || !!document.querySelector('.drawer.open')
+    };
+
     window.addEventListener('hashchange', () => showView(location.hash.replace('#', '')));
     showView(location.hash.replace('#', ''));
     window.__legacyDashboardSearch = legacyDashboardUrl ? location.search : '';
-    // The all-model drill-down list replaces the GPT list in place; clearing it restores the GPT list.
-    window.addEventListener('dash-list-state', event => document.getElementById('auditListCard').classList.toggle('dash-open', Boolean(event.detail?.open)));
     document.getElementById('openAudit').addEventListener('click', () => showView('audit'));
     document.getElementById('openTools').addEventListener('click', event => showView('capture', event.currentTarget));
     function closeCaptureDrawer() {
@@ -2070,14 +2124,17 @@
       }
     });
     document.getElementById('moreStats').addEventListener('click', event => { const grid = document.querySelector('.stats-grid'); const expanded = grid.toggleAttribute('data-expanded'); event.currentTarget.setAttribute('aria-expanded', String(expanded)); });
+    document.getElementById('requestCount').addEventListener('click', () => window.auditUnified.category('requests'));
+    document.getElementById('successRate').addEventListener('click', () => window.auditUnified.category('success'));
     document.getElementById('load').addEventListener('click', () => loadAudit());
     document.getElementById('previousPage').addEventListener('click', () => loadPage(pageIndex - 1));
     document.getElementById('nextPage').addEventListener('click', () => loadPage(pageIndex + 1));
-    document.getElementById('retryList').addEventListener('click', () => loadPage(failedPage));
-    document.getElementById('retrySummary').addEventListener('click', loadSummary);
+    document.getElementById('retryList').addEventListener('click', () => snapshotExpired ? loadAudit() : loadPage(failedPage));
+    document.getElementById('retrySummary').addEventListener('click', () => loadAudit());
     document.getElementById('limit').addEventListener('change', loadAudit);
     for (const id of ['since', 'until']) document.getElementById(id).addEventListener('change', () => {
       document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
+      loadAudit();
     });
     document.getElementById('captureForm').addEventListener('submit', saveRawCaptureSettings);
     document.querySelectorAll('.preset-btn').forEach(button => {
@@ -2103,34 +2160,43 @@
       }
     });
     for (const input of document.querySelectorAll('.filter-card input')) input.addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); if (input.id === 'keySearch') input.dispatchEvent(new Event('change')); loadAudit(); }
+      if (event.key === 'Enter') { event.preventDefault(); if (input.id === 'keySearch') input.dispatchEvent(new Event('change')); else loadAudit(); }
     });
-    for (const id of ['keySelect', 'outcome', 'modelMismatch', 'queueOutcome']) document.getElementById(id).addEventListener('change', loadAudit);
+    document.getElementById('keyInput').addEventListener('input', () => {
+      document.getElementById('keySelect').value = '';
+      document.getElementById('keySearch').value = '';
+      document.getElementById('keySearch').setCustomValidity('');
+    });
+    for (const id of ['keySelect', 'outcome', 'modelFilter', 'providerFilter', 'modelMismatch', 'queueOutcome', 'httpStatus', 'errorClass', 'clientIp', 'requestPath', 'credential', 'requestId', 'keyInput']) document.getElementById(id).addEventListener('change', loadAudit);
     document.getElementById('keySearch').addEventListener('change', event => {
       dashUnknownKey = false;
       const value = event.target.value;
-      const key = potluckKeys.find(key => key.keyRef === value || key.name === value);
-      if (!value || key) { document.getElementById('keySelect').value = key?.keyRef || ''; document.getElementById('keyInput').value = ''; event.target.setCustomValidity(''); } else event.target.setCustomValidity('请从搜索结果中选择一个 Key');
+      const key = value === 'unknown' ? {keyRef:'unknown'} : potluckKeys.find(key => key.keyRef === value || key.name === value);
+      if (!value || key) {
+        const select = document.getElementById('keySelect');
+        if (key && ![...select.options].some(o => o.value === key.keyRef)) select.add(new Option('未分配 Key', key.keyRef));
+        select.value = key?.keyRef || ''; document.getElementById('keyInput').value = ''; event.target.setCustomValidity(''); } else event.target.setCustomValidity('请从搜索结果中选择一个 Key');
+      if (!value || key) loadAudit();
     });
     matchMedia('(max-width: 860px)').addEventListener('change', () => { if (window.__auditRequests) renderRequests(window.__auditRequests); });
     async function handleAuditAction(event) {
       const action = event.target.closest('[data-copy], [data-filter], [data-reset], [data-expand]');
       if (!action) return;
-      // Rows from the all-model snapshot list never mutate the GPT query through shortcuts.
-      if (document.getElementById('auditListCard').classList.contains('dash-open') && !action.dataset.copy) return;
       event.stopPropagation();
       if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
       if (action.hasAttribute('data-reset')) return resetFilters();
       if (action.hasAttribute('data-expand')) { document.querySelector('[data-range-minutes="1440"]').click(); return; }
       if (action.dataset.filter === 'keyInput') { dashUnknownKey = false; document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); }
-      document.getElementById(action.dataset.filter).value = action.dataset.value;
+      const filterNode = document.getElementById(action.dataset.filter);
+      if (filterNode.tagName === 'SELECT' && ![...filterNode.options].some(o => o.value === action.dataset.value)) filterNode.add(new Option(action.dataset.value, action.dataset.value));
+      filterNode.value = action.dataset.value;
       if (action.closest('#detailDrawer')) setDrawer(document.getElementById('detailDrawer'), false);
       loadAudit();
     }
     document.querySelector('.request-card').addEventListener('click', handleAuditAction);
     document.getElementById('detailDrawer').addEventListener('click', handleAuditAction);
     function resetFilters() {
-      dashUnknownKey = false;
+      dashUnknownKey = false; auditCategory = ''; auditMinute = ''; auditMinuteCategory = '';
       for (const id of Object.keys(filterFields)) document.getElementById(filterFields[id]).value = '';
       document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); document.getElementById('limit').value = '50';
       document.querySelector('[data-range-minutes="20"]').click();
@@ -2139,31 +2205,34 @@
     const filterFields = { since:'since', until:'until', keyHash:'keyInput', requestId:'requestId', model:'modelFilter', outcome:'outcome', httpStatus:'httpStatus', errorClass:'errorClass', queueOutcome:'queueOutcome', credential:'credential', provider:'providerFilter', clientIp:'clientIp', path:'requestPath', modelMismatch:'modelMismatch', limit:'limit' };
     function syncFilterUrl(params) {
       const clean = new URLSearchParams();
+      if (auditCategory) clean.set('category', auditCategory);
       for (const name of Object.keys(filterFields)) if (params.has(name)) clean.set(name, params.get(name));
-      // The trend window and the dashboard-only "unknown" Key are not audit-list filters; keep them so a refresh restores the dashboard.
       const preset = document.querySelector('.preset-btn.active')?.dataset.rangeMinutes;
-      if (['20', '60', '360'].includes(preset)) clean.set('minutes', preset);
-      if (dashUnknownKey) clean.set('dashKey', 'unknown');
+      if (['20', '60', '360', '1440'].includes(preset)) clean.set('minutes', preset);
+
+      renderActiveFilters(params);
       history.replaceState(null, '', `${location.pathname}?${clean}${location.hash}`);
     }
     function applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
       localStorage.setItem('theme', theme);
       document.getElementById('themeToggle').setAttribute('aria-pressed', String(theme === 'dark'));
-      document.getElementById('themeToggle').innerHTML = `<i class="fas fa-${theme === 'dark' ? 'sun' : 'moon'}"></i>`;
+      document.getElementById('themeToggle').innerHTML = theme === 'dark' ? '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg>' : '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 15.3A8.5 8.5 0 0 1 8.7 4a8.5 8.5 0 1 0 11.3 11.3Z"/></svg>';
     }
     document.getElementById('themeToggle').addEventListener('click', () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'));
     applyTheme(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 
     setDefaultTimeRange(20);
     const initialFilters = new URLSearchParams(legacySearch);
+    const singleRequestDeepLink = !initialFilters.has('since') && !initialFilters.has('until') ? initialFilters.get('requestId') : '';
+    if (singleRequestDeepLink) initialFilters.delete('requestId');
     if (legacyDashboardUrl) {
       const old = new URLSearchParams(location.search);
       for (const name of ['keyHash', 'model']) if (old.get(name)) initialFilters.set(name, old.get(name));
     }
     if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
     const legacyMinutes = new URLSearchParams(location.search).get('minutes');
-    if (['20', '60', '360'].includes(legacyMinutes)) {
+    if (['20', '60', '360', '1440'].includes(legacyMinutes)) {
       document.querySelectorAll('.preset-btn').forEach(button => button.classList.toggle('active', button.dataset.rangeMinutes === legacyMinutes));
       setDefaultTimeRange(Number(legacyMinutes));
     } else if (legacyDashboardUrl) {
@@ -2175,18 +2244,37 @@
       if (!value) continue;
       if (name === 'since' || name === 'until') {
         if (Number.isFinite(Date.parse(value))) document.getElementById(id).value = toDatetimeLocalValue(new Date(value));
-      } else if (name !== 'keyHash' || /^sha256:[a-f0-9]{16}$/i.test(value)) document.getElementById(id).value = value;
+      } else if (name !== 'keyHash' || value === 'unknown' || /^sha256:[a-f0-9]{16}$/i.test(value)) {
+        const node = document.getElementById(id);
+        if (node.tagName === 'SELECT' && ![...node.options].some(o => o.value === value)) node.add(new Option(value, value));
+        node.value = value;
+      }
     }
     // A URL with only an end time uses the default window relative to that end.
     if (!initialFilters.get('since') && Number.isFinite(Date.parse(initialFilters.get('until')))) {
       document.getElementById('since').value = toDatetimeLocalValue(new Date(Date.parse(initialFilters.get('until')) - 20 * 60000));
     }
+    auditCategory = auditCategories.has(initialFilters.get('category')) ? initialFilters.get('category') : '';
+    if (dashUnknownKey) document.getElementById('keyInput').value = 'unknown';
     document.getElementById('timezoneLabel').textContent = `时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
     } else {
       loadKeyOptions(); // both views pick from the shared Key list
-      if (currentAuditView === 'audit') { loadAudit(); refreshCaptureDot(); }
+      if (currentAuditView === 'audit') {
+        const bootQuery = queryVersion + 1;
+        loadAudit().then(async () => {
+          if (!singleRequestDeepLink || bootQuery !== queryVersion || currentAuditView !== 'audit') return;
+          try {
+            const result = await fetchJson(`/api/request-audit/requests/${encodeURIComponent(singleRequestDeepLink)}`);
+            if (bootQuery !== queryVersion || currentAuditView !== 'audit') return;
+            if (!result.data?.request) throw new Error('未找到该请求，可能已超过明细保留期');
+            const link = new URL(location.href); link.searchParams.delete('since'); link.searchParams.delete('until'); link.searchParams.set('requestId', singleRequestDeepLink); history.replaceState(null, '', link.pathname + link.search + link.hash);
+            openRequestDetail(result.data.request, document.getElementById('load'));
+          } catch (error) { if (bootQuery === queryVersion) setStatus(`请求详情读取失败：${error.message}`, true); }
+        });
+        refreshCaptureDot();
+      }
     }
     auditBooted = true;
   </script>

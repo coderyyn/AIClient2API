@@ -212,7 +212,7 @@ function resolveSelectedAccount(context = {}) {
 async function persistAuditEvent(event) {
     const record = compactAuditRecord(event, compactLocalRejections, compactLuna);
     await store.append(record);
-    gptRequestStore?.append(record);
+    gptRequestStore?.append(record, event);
 }
 
 async function enqueueFinalAudit(context = {}) {
@@ -597,7 +597,7 @@ const requestAuditPlugin = {
         if (batch.length === 0) return;
         const records = batch.map(({ event }) => compactAuditRecord(event, compactLocalRejections, compactLuna));
         await store.appendBatch(records);
-        gptRequestStore?.appendBatch(records);
+        gptRequestStore?.appendBatch(records, batch.map(item => item.event));
         for (const item of batch) {
             if (item.event.capture?.status === 'failed') {
                 captureFailureCount += 1;
@@ -787,7 +787,7 @@ const requestAuditPlugin = {
             rawCaptureStopReason = null;
             executionRawCaptureQueue.length = 0;
             executionRawCaptureFlushPromise = null;
-            gptRequestStore?.close?.();
+            await gptRequestStore?.close?.();
             gptRequestStore = null;
             setGptRequestStore(null);
             gptDiagnosticsRunner = null;

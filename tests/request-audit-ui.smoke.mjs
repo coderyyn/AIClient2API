@@ -72,9 +72,9 @@ await page.route('**/*', async route => {
   if (url.pathname.startsWith('/api/request-audit/')) {
     calls.push({ path: url.pathname, params: Object.fromEntries(url.searchParams) });
     if (url.searchParams.get('model') === 'slow') await new Promise(resolve => setTimeout(resolve, 250));
-    if (url.pathname.endsWith('/summary')) return failSummary ? send(null, 500) : send({ summary: { requestCount: 125, promptTokens: 100000, completionTokens: 1250, totalTokens: 101250, cachedTokens: 80000, cacheHitRatio: .8 }, outcomeCounts: { success: 124 }, cost: { usd: 1.234, pricedRequestCount: 125 }, timing: { average: 3200, p95: 22600 }, analysisFreshness: { status: 'missing' }, meta: { complete: !fallback, source: fallback ? 'jsonl_fallback' : 'gpt_requests_sqlite', retentionDays: 7 } });
+    if (url.pathname.endsWith('/summary')) return failSummary ? send(null, 500) : send({ snapshot:'mock-snapshot', dashboard:{summary:{requests:125},options:{models:['slow','fast','gpt-5.6-sol']},points:[],since:url.searchParams.get('since'),until:url.searchParams.get('until')}, summary: { requestCount: 125, promptTokens: 100000, completionTokens: 1250, totalTokens: 101250, cachedTokens: 80000, cacheHitRatio: .8 }, outcomeCounts: { success: 124 }, cost: { usd: 1.234, pricedRequestCount: 125 }, timing: { average: 3200, p95: 22600 }, analysisFreshness: { status: 'missing' }, meta: { partial:fallback, complete: !fallback, source: fallback ? 'jsonl_fallback' : 'gpt_requests_sqlite', retentionDays: 7 } });
     const start = Number(url.searchParams.get('cursor') || 0), size = Number(url.searchParams.get('limit') || 50);
-    const total = empty ? 0 : 125;
+    const total = empty ? 0 : url.searchParams.has('requestId') ? 1 : 125;
     return failList ? send(null, 500) : send({ requests: Array.from({ length: Math.max(0, Math.min(size, total - start)) }, (_, j) => ({ ...event(start + j), marker: url.searchParams.get('model') })), nextCursor: start + size < total && !fallback ? String(start + size) : null, pagination: { supported: !fallback } });
   }
   const relative = url.pathname === '/' ? 'request-audit.html' : decodeURIComponent(url.pathname.slice(1));
@@ -148,14 +148,15 @@ try {
 
   failSummary = true;
   await page.selectOption('#limit', '20'); await settled();
-  assert.match(await page.locator('#pageInfo').innerText(), /第 1 页/);
-  assert.equal(await page.locator('#requestRows tr').count(), 20);
+  assert.match(await page.locator('#pageInfo').innerText(), /尚未加载/);
+  assert.equal(await page.locator('#requestRows tr').count(), 25);
   assert.equal(await page.locator('#retrySummary').isVisible(), true);
   const listCalls = calls.filter(call => call.path.endsWith('/requests')).length;
   failSummary = false;
   await page.locator('#retrySummary').click(); await settled();
-  assert.equal(calls.filter(call => call.path.endsWith('/requests')).length, listCalls);
-  pass('page size resets pagination; summary failure/retry independent of list');
+  assert.equal(calls.filter(call => call.path.endsWith('/requests')).length, listCalls + 1);
+  assert.equal(await page.locator('#requestRows tr').count(), 20);
+  pass('page size resets pagination; summary failure blocks mismatched list and retry reacquires snapshot');
 
   await page.evaluate(() => { document.getElementById('modelFilter').value = 'slow'; loadAudit(); });
   await page.waitForFunction(() => listBusy);
@@ -181,7 +182,7 @@ try {
     await page.locator('#requestRows tr').nth(index).click();
     assert.match(await page.locator('#detailDrawerSubtitle').innerText(),new RegExp(label));
     assert.doesNotMatch(await page.locator('#detailDrawerContent').innerText(), /旧记录没有/);
-    if(index===6) assert.match(await page.locator('#detailDrawerContent').innerText(),/#1 success/);
+    if(index===6) assert.match(await page.locator('#detailDrawerContent').innerText(),/#1 成功/);
     else { assert.match(await page.locator('#detailDrawerContent').innerText(),/未保留上游尝试/); assert.equal(await page.locator('#detailDrawerContent .barline').count(),0); }
     assert.equal(await page.locator('main > .workspace').first().evaluate(node=>node.inert),true);
     await page.keyboard.press('Escape');
@@ -292,10 +293,10 @@ try {
   await page.locator('#requestId').fill('outside-window');
   await page.locator('#requestId').press('Enter'); await settled();
   assert.equal(await page.evaluate(()=>window.__auditRequests.length),1);
-  assert.equal(await page.locator('.stats-grid').isVisible(),false);
+  assert.equal(await page.locator('.stats-grid').isVisible(),true);
   assert.equal(new URL(page.url()).searchParams.get('requestId'),'outside-window');
   assert.ok(!page.url().includes('mock-only'));
-  pass('request ID uses single endpoint and hides time-window summary');
+  pass('request ID advanced filter uses unified summary and snapshot');
   await page.locator('#resetFilters').click(); await settled();
   await page.setViewportSize({width:1280,height:1000});
   await page.locator('#requestRows tr').first().waitFor();
@@ -336,14 +337,14 @@ try {
   pass('all four inline actions stay inside cells/cards; all three filters receive focus, hit testing and actual clicks');
   assert.equal(await page.locator('#detailDrawer').getAttribute('aria-hidden'),'true');
   assert.equal(new URL(page.url()).searchParams.get('model'),'gpt-5.6-sol');
-  assert.match(await page.locator('#keyChoices option').first().textContent(),/8708/);
+  assert.match(await page.locator('#keyChoices').innerText(),/8708/);
   await page.locator('#keySearch').fill(fixtureHash);
   const beforeKey = calls.length;
   await page.locator('#keySearch').press('Tab');
-  assert.equal(calls.length,beforeKey);
-  await page.locator('#load').click(); await settled();
+  await settled();
+  assert.ok(calls.length>beforeKey);
   assert.equal(new URL(page.url()).searchParams.get('keyHash'),fixtureHash);
-  pass('inline filter avoids detail drawer; searchable Key waits for explicit apply');
+  pass('inline filter avoids detail drawer; searchable Key applies immediately');
   await page.locator('#keySearch').fill('invalid synthetic selection');
   await page.locator('#keySearch').press('Tab');
   assert.equal(await page.locator('#keySearch').evaluate(node=>node.validity.customError),true);
@@ -365,8 +366,7 @@ try {
   await page.locator('#since').fill('');
   await page.locator('#since').press('Tab');
   await page.locator('#load').click(); await settled();
-  assert.equal(new URL(page.url()).searchParams.has('since'), false);
-  assert.match(await page.locator('#windowLabel').innerText(), /不限开始时间/);
+  assert.equal(new URL(page.url()).searchParams.has('since'), true);
   const openUntil = new URL(page.url()).searchParams.get('until');
   const beforeReload = calls.length;
   await page.reload(); await settled();

@@ -1,4 +1,4 @@
-// Keep the dashboard projection independent of the GPT-only detail store. Never
+// Keep dashboard metrics independent of the detail store. Never
 // retain event bodies, raw errors, account names or complete attempts in the index.
 const measure = value => {
     if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
@@ -51,6 +51,14 @@ export function projectRequest(event) {
     const path = req.normalizedPath || req.path || '';
     if (req.method === 'GET' || path.startsWith('/internal/') || path.startsWith('/api/potluckuser/')
         || /^\/(?:[^/]+\/)?v1(?:beta)?\/models\/?$/.test(path)) return null;
+    return projectGenerationMetrics(event);
+}
+
+// The SQLite writer has already checked the dispatcher contract. The legacy
+// JSONL dashboard applies its own source filtering in projectRequest above.
+export function projectGenerationMetrics(event) {
+    const req = event?.request || {};
+    const path = req.normalizedPath || req.path || '';
     const recorded = Date.parse(event.timestamp);
     if (!Number.isFinite(recorded) || !label(event.requestId)) throw new Error('Malformed audit event');
     const status = event.status || {};

@@ -33,6 +33,10 @@ async function scenario(name, run) {
         return send({ keys });
       }
       if (url.pathname === '/api/request-audit/capture-session') return send(mock.session);
+      if (url.pathname === '/api/request-audit/summary') return send({
+        snapshot: 'capture-key-snapshot', summary: { requestCount: 0 },
+        dashboard: { since: url.searchParams.get('since'), until: url.searchParams.get('until'), points: [] }
+      });
       return send({ requests: [], total: 0, summary: {} });
     }
     try {
@@ -80,8 +84,10 @@ try {
     await page.goto(`${base}?keyHash=${hash}#capture`);
     const listed = page.waitForRequest(request => new URL(request.url()).pathname === '/api/request-audit/requests');
     await page.locator('#openAudit').click();
-    assert.equal(new URL((await listed).url()).searchParams.get('keyHash'), hash);
-    await page.waitForFunction(() => document.querySelectorAll('#keyChoices option').length === 1);
+    const params = new URL((await listed).url()).searchParams;
+    assert.equal(params.get('keyHash'), hash);
+    assert.equal(params.get('snapshot'), 'capture-key-snapshot');
+    await page.waitForFunction(value => document.querySelector(`#keyChoices option[value="${value}"]`), hash);
   });
   for (const entry of ['direct', 'switch']) {
     await scenario(`late Keys (${entry}) reach an already open form with its typed search and preset selection`, async ({ page, mock, holdKeys, open, choices }) => {
