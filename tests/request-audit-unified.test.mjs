@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { GptRequestStore } from '../src/plugins/request-audit/gpt-request-store.js';
-import { handleRequestAuditRoutes, setGptRequestStore } from '../src/plugins/request-audit/api-routes.js';
+import { handleAuditReport } from '../src/ui-modules/audit-report-api.js';
+import { setGptRequestStore } from '../src/plugins/request-audit/api-routes.js';
 
 const now = Date.now();
 const iso = offset => new Date(now + offset).toISOString();
@@ -30,7 +31,7 @@ async function query(path, params={}, expected=200) {
     const url = route+'?'+new URLSearchParams({...window,unified:1,...params});
     let status, result;
     const res = {writeHead(code){status=code;},end(body){result=JSON.parse(body);}};
-    await handleRequestAuditRoutes('GET',route,{url},res,{_requestAuditSkipAuth:true,
+    await handleAuditReport('GET',route,{url},res,{_requestAuditSkipAuth:true,
         _requestAuditAnalysisStore:{readFreshness:async()=>({}),readDiagnostics:async()=>({})}});
     assert.equal(status,expected,JSON.stringify(result).slice(0,180));
     return result.data;

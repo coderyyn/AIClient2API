@@ -115,6 +115,11 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
         }
     }
 
+    if (pathParam === '/api/request-audit/summary' || pathParam === '/api/request-audit/requests') {
+        const { handleAuditReport } = await import('../ui-modules/audit-report-api.js');
+        if (await handleAuditReport(method, pathParam, req, res, currentConfig)) return true;
+    }
+
     if (pathParam.startsWith('/api/request-audit/dashboard')) {
         return handleAuditDashboard(method, pathParam, req, res);
     }

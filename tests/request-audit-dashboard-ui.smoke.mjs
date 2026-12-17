@@ -83,15 +83,7 @@ try{
  assert.equal(new URL(page.url()).searchParams.has('since'),false);
  await page.reload();await settled();await page.waitForSelector('#detailDrawer.open');
  console.log('PASS old requestId deep link uses isolated legacy detail, including reload');
- await page.goto('http://audit.test/gpt-diagnostics.html');await page.locator('#qualityThemeToggle').waitFor();
- for(const width of [1440,390,360]){
-  await page.setViewportSize({width,height:1000});
-  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'quality page overflow');
-  assert.equal(await page.locator('.topbar-tab[aria-current="page"]').innerText(),'质量检测');
-  const ratio=await page.locator('#qualityThemeToggle').evaluate(el=>{const r=el.getBoundingClientRect();return r.width/r.height;});assert.equal(ratio,1);
-  await page.locator('#qualityThemeToggle').click();
-  if(output)await page.screenshot({path:path.join(output,`quality-${width}.png`)});
- }
- assert.deepEqual(errors,[]);console.log('PASS quality toolbar desktop/mobile theme and no browser errors');
+ assert.equal(await page.locator('a[href*="gpt-diagnostics"]').count(),0);
+ assert.deepEqual(errors,[]);console.log('PASS no standalone quality entry and no browser errors');
  if(output)await writeFile(path.join(output,'checks.json'),JSON.stringify({checks:'passed',requests:calls.length,viewports:[1440,390,360],errors},null,2));
 }finally{await browser.close();}

@@ -1,5 +1,4 @@
 import { RequestAuditStore } from './audit-store.js';
-import { AuditReports } from './audit-reports.js';
 import { RequestAuditAnalysisStore } from './analysis-store.js';
 import { existsSync, readFileSync } from 'fs';
 import { getRequestBody } from '../../utils/common.js';
@@ -296,6 +295,15 @@ async function ensureRequestAuditAuth(req, res, config = {}) {
     return false;
 }
 
+export function isUnifiedReport(method, path, req) {
+    return method === 'GET' && (path === '/api/request-audit/summary' || path === '/api/request-audit/requests')
+        && new URL(req.url || path, 'http://localhost').searchParams.get('unified') === '1';
+}
+
+export function reportContext(requestUrl, config) {
+    return { source: gptRequestStore, materialized: getAnalysisStore(config), filters: parseQuery(requestUrl) };
+}
+
 function parseQuery(requestUrl) {
     return {
         keyHash: requestUrl.searchParams.get('keyHash') || undefined,
@@ -320,6 +328,8 @@ function parseQuery(requestUrl) {
 
 export async function handleRequestAuditRoutes(method, path, req, res, config = {}) {
     if (!path.startsWith('/api/request-audit') && !path.startsWith('/api/gpt-diagnostics')) return false;
+    // Let the authenticated host UI own the fixed SQLite reader and its worker lifecycle.
+    if (isUnifiedReport(method, path, req)) return false;
     if (!await ensureRequestAuditAuth(req, res, config)) return true;
     if (path === '/api/request-audit/captured-request' || path === '/api/request-audit/capture-session' || path.startsWith('/api/request-audit/capture-session/')) {
         return handleCaptureSessionRoute(method, path, req, res);
@@ -404,42 +414,6 @@ export async function handleRequestAuditRoutes(method, path, req, res, config = 
     const store = getAuditStore(config);
     const materialized = getAnalysisStore(config);
     const filters = parseQuery(requestUrl);
-
-    if (requestUrl.searchParams.get('unified') === '1' &&
-        (path === '/api/request-audit/summary' || path === '/api/request-audit/requests')) {
-        const source = gptRequestStore;
-        try {
-            if (!source?.db || !source.dbPath || source.dbPath === ':memory:') throw new Error();
-            source.reports ??= new AuditReports(source.dbPath);
-            const action = path.endsWith('/summary') ? 'summary' : 'requests';
-            if (filters.requestId && !filters.since && filters.until && Number.isFinite(Date.parse(filters.until))) {
-                filters.since = new Date(Date.parse(filters.until) - source.retentionDays * 86400000).toISOString();
-            }
-            const observedAt = source.clock();
-            const data = await source.reports.query(action, filters, requestUrl.searchParams);
-            if (action === 'summary') {
-                data.meta.retentionDays = source.retentionDays;
-                if (source.lunaRetention) data.meta.lunaDetailHours = 24;
-                const cutoff = observedAt - (source.lunaRetention ? 1 : source.retentionDays) * 86400000;
-                // A rolling 24h request may arrive milliseconds after its client-side end time.
-                if (Date.parse(filters.since) < cutoff - 1000) {
-                    Object.assign(data.meta, { partial:true, complete:false, historicalPartial:true });
-                }
-                data.dashboard.meta = data.meta;
-                data.analysisFreshness = await materialized.readFreshness();
-            } else {
-                const diagnostics = await materialized.readDiagnostics({ requestIds: requestIds(data.requests) });
-                for (const event of data.requests) event.diagnosis = diagnostics[event.requestId] || null;
-            }
-            sendJson(res, 200, { success:true, data });
-        } catch (error) {
-            const code = error.statusCode || 503;
-            const message = code === 409 ? '查询快照已过期，请刷新整页' : code === 400 ? '请检查时间范围与筛选条件'
-                : code === 413 ? '记录过多，请缩短时间范围' : '审计统计暂不可用，请稍后重试';
-            sendJson(res, code, {success:false,error:{message}});
-        }
-        return true;
-    }
 
     if (path === '/api/request-audit/luna-exceptions' && gptRequestStore?.lunaRetention) {
         const retention = gptRequestStore.lunaRetention;

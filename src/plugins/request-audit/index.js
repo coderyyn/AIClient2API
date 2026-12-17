@@ -621,7 +621,7 @@ const requestAuditPlugin = {
             pendingAuditContexts.delete(item.requestId);
         }
     },
-    staticPaths: ['request-audit.html', 'gpt-diagnostics.html'],
+    staticPaths: ['request-audit.html'],
     routes: [
         {
             method: '*',

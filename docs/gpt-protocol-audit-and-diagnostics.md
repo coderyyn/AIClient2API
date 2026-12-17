@@ -31,7 +31,7 @@ Filters include `since`, `until`, `keyHash`, `credential`, `provider`, `model`, 
 
 ## GPT diagnostics
 
-Open `gpt-diagnostics.html` as an authenticated administrator. Select up to ten enabled GPT/OpenAI credentials. Each credential is tested against `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` without falling back to another credential. These diagnostics do not establish GPT-6.3 access.
+The standalone GPT diagnostics page and its audit navigation entry have been removed. The existing usage-query quality checks are unchanged; no new entry is added there. Authenticated administrators can still use the APIs below to create and cancel tasks and read historical runs. Each run accepts up to ten enabled GPT/OpenAI credentials. Each credential is tested against `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` without falling back to another credential. These diagnostics do not establish GPT-6.3 access.
 
 - `POST /api/gpt-diagnostics/runs`
 - `GET /api/gpt-diagnostics/runs`

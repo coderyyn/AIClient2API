@@ -1,13 +1,12 @@
 import { GptDiagnosticsRunner, FIXED_MODELS } from '../src/plugins/request-audit/gpt-diagnostics.js';
 import { MODELTRACE_BANK_VERSION, parseModelTraceNumbers, modelTraceChallenges } from '../src/plugins/request-audit/modeltrace.js';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import requestContext from '../src/utils/context.js';
 import { getRequestAbortSignal, throwIfRequestAborted } from '../src/runtime/request-abort.js';
 
-const diagnosticsPage = readFileSync(new URL('../static/gpt-diagnostics.html', import.meta.url), 'utf8');
 
 jest.mock('../src/plugins/request-audit/modeltrace.js', () => ({
   ...jest.requireActual('../src/plugins/request-audit/modeltrace.js'),
@@ -81,10 +80,14 @@ describe('GPT diagnostics safety and fingerprint inputs', () => {
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
   });
 
-  test('page removes legacy preview, scoring and knowledge surfaces', () => {
-    expect(diagnosticsPage).not.toMatch(/pelican|鹈鹕|iframe|\/score|知识时间/);
-    expect(diagnosticsPage).toContain('检测历史');
-    expect(diagnosticsPage).toContain('固定模型组');
+  test('standalone diagnostics assets and audit navigation are removed', () => {
+    for (const asset of ['gpt-diagnostics.html', 'app/gpt-diagnostics.css', 'app/gpt-diagnostics.js']) {
+      expect(existsSync(new URL(`../static/${asset}`, import.meta.url))).toBe(false);
+    }
+    const auditPage = readFileSync(new URL('../static/request-audit.html', import.meta.url), 'utf8');
+    expect(auditPage).not.toMatch(/href=["'][^"']*gpt-diagnostics/);
+    const usagePage = readFileSync(new URL('../static/app/usage-manager.js', import.meta.url), 'utf8');
+    expect(usagePage).toContain('./native-quality-monitor.js');
   });
 
   test('expands each credential into the fixed model set and matches the advertised budget', async () => {

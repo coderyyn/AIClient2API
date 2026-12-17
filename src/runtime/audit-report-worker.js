@@ -1,12 +1,13 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { metricNames, usageFields, costFields } from './audit-projection.js';
-import { aggregateWindow } from './dashboard-metrics.js';
-import { captureStatus } from './capture-status.js';
-import { withChannelCost } from './channel-cost.js';
+import { metricNames, usageFields, costFields } from '../plugins/request-audit/audit-projection.js';
+import { aggregateWindow } from '../plugins/request-audit/dashboard-metrics.js';
+import { captureStatus } from '../plugins/request-audit/capture-status.js';
+import { withChannelCost } from '../plugins/request-audit/channel-cost.js';
 
 const db = new Database(workerData.path,{readonly:true,fileMustExist:true});
+db.pragma('query_only = ON');
 const snapshots = new Map();
 const minuteMs = 60000;
 const floor = at => Math.floor(at/minuteMs)*minuteMs;

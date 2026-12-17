@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { GptRequestStore } from '../src/plugins/request-audit/gpt-request-store.js';
-import { AuditReports } from '../src/plugins/request-audit/audit-reports.js';
+import { AuditReports } from '../src/runtime/audit-reports.js';
 
 const dir=mkdtempSync(join(tmpdir(),'audit-load-'));
 const dbPath=join(dir,'report.sqlite');

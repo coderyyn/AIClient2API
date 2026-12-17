@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { GptRequestStore } from '../src/plugins/request-audit/gpt-request-store.js';
-import { handleRequestAuditRoutes, setGptRequestStore } from '../src/plugins/request-audit/api-routes.js';
+import { handleAuditReport } from '../src/ui-modules/audit-report-api.js';
+import { setGptRequestStore } from '../src/plugins/request-audit/api-routes.js';
 const { chromium }=await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const dir=mkdtempSync(path.join(tmpdir(),'audit-browser-'));
 const dbPath=path.join(dir,'report.sqlite');
@@ -30,7 +31,7 @@ try {
         if (url.hostname!=='audit.test') return route.fulfill({body:''});
         if (['/api/request-audit/summary','/api/request-audit/requests'].includes(url.pathname)) {
             let status,body;
-            await handleRequestAuditRoutes('GET',url.pathname,{url:url.href},{writeHead(s){status=s;},end(b){body=b;}},
+            await handleAuditReport('GET',url.pathname,{url:url.href},{writeHead(s){status=s;},end(b){body=b;}},
                 {_requestAuditSkipAuth:true,_requestAuditAnalysisStore:{readDiagnostics:async()=>({}),readFreshness:async()=>({})}});
             if(status!==200) errors.push([status,body]);
             return route.fulfill({status,body,contentType:'application/json'});
