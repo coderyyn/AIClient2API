@@ -1,4 +1,5 @@
 const MODES = new Set(['off', 'shadow', 'enforce']);
+const RETRY_EGRESS_MODES = new Set(['off', 'prefer']);
 const LIMITS = Object.freeze({
     windowMs: [60000, 1000, 300000, true], failureAccounts: [2, 2, 100, true],
     cooldownMs: [10000, 1000, 60000, true], maxCooldownMs: [60000, 1000, 300000, true],
@@ -15,11 +16,15 @@ export function normalizeLunaRetryConfig(value, { strict = false } = {}) {
     if (value === null || value === undefined) return undefined;
     try {
         if (typeof value !== 'object' || Array.isArray(value)
-            || Object.keys(value).some(key => !['egressMode','budgetMode',...Object.keys(LIMITS)].includes(key))) throw invalid();
+            || Object.keys(value).some(key => !['egressMode','budgetMode','retryEgressMode',...Object.keys(LIMITS)].includes(key))) throw invalid();
         const result = {};
         for (const key of ['egressMode','budgetMode']) {
             if (Object.hasOwn(value,key) && !MODES.has(value[key])) throw invalid();
             result[key] = Object.hasOwn(value,key) ? value[key] : 'off';
+        }
+        if (Object.hasOwn(value,'retryEgressMode')) {
+            if (!RETRY_EGRESS_MODES.has(value.retryEgressMode)) throw invalid();
+            result.retryEgressMode = value.retryEgressMode;
         }
         for (const [key, [fallback, min, max, integer]] of Object.entries(LIMITS)) {
             const v = value[key];
@@ -38,5 +43,5 @@ export function normalizeLunaRetryConfig(value, { strict = false } = {}) {
 export function lunaRetrySettings(config = {}) {
     const normalized = normalizeLunaRetryConfig(config.lunaRetry) || {};
     return { ...Object.fromEntries(Object.entries(LIMITS).map(([k,v]) => [k,v[0]])),
-        egressMode:'off',budgetMode:'off', ...normalized };
+        egressMode:'off',budgetMode:'off',retryEgressMode:'off', ...normalized };
 }

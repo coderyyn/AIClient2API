@@ -35,10 +35,10 @@ afterEach(()=>{
 
 test.each([undefined,null,{},false,'enforce',[],{egressMode:true},{egressMode:'ENFORCE'},{budgetMode:'enforce',retryBurst:99},{budgetMode:'enforce',maxRetryRatio:'0.1'},{budgetMode:'enforce',unknown:true}])('missing or invalid file settings never implicitly enable %p',value=>{
     const settings=lunaRetrySettings({lunaRetry:value});
-    expect(settings.egressMode).toBe('off');expect(settings.budgetMode).toBe('off');
+    expect(settings.egressMode).toBe('off');expect(settings.budgetMode).toBe('off');expect(settings.retryEgressMode).toBe('off');
 });
 
-test.each([false,[],{budgetMode:'on'},{egressMode:'enforce',failureAccounts:1},{budgetMode:'enforce',retryBurst:1.5},{maxCooldownMs:1000,cooldownMs:2000},
+test.each([false,[],{budgetMode:'on'},{retryEgressMode:'enforce'},{egressMode:'enforce',failureAccounts:1},{budgetMode:'enforce',retryBurst:1.5},{maxCooldownMs:1000,cooldownMs:2000},
     {windowMs:1000.5},{cooldownMs:1000.5},{maxCooldownMs:1000.5},{redisTimeoutMs:20.5},{probeTtlMs:1000.5}])('invalid API value %p rejects before changing any config or file',async value=>{
     const config={MAX_ERROR_COUNT:10,lunaRetry:{egressMode:'shadow'}};
     const original=JSON.stringify(config),files=[...mockFiles.entries()],res=response();

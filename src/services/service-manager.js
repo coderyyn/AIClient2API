@@ -2355,7 +2355,7 @@ export async function getCodexNoContentAlternative(config, model, { providerType
                     store.lunaRetryIsRetry = true;
                     recordLunaRouting({ sourceGroup, targetGroup, crossGroup: sourceGroup !== targetGroup,
                         reason: reservation?.shadowReason ? `shadow_${reservation.shadowReason}`
-                            : `${guard.settings().egressMode === 'shadow' ? 'shadow_' : ''}${sourceGroup !== targetGroup ? 'cross_egress_retry' : 'same_egress_capacity_fallback'}` });
+                            : `${guard.settings().egressMode === 'shadow' && guard.settings().retryEgressMode !== 'prefer' ? 'shadow_' : ''}${sourceGroup !== targetGroup ? 'cross_egress_retry' : 'same_egress_capacity_fallback'}` });
                 }
                 return { service, uuid, serviceConfig };
             } catch (error) {

@@ -99,6 +99,52 @@ test.each(['shadow','off'])('egress %s keeps the existing account selection',asy
     await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('b');await manager.releaseAccountSlot(type,r.uuid);});
 });
 
+describe('retryEgressMode prefer with observed-only egress health',()=>{
+    const levels=map=>guard.call.mockImplementation(async(op,payload)=>op==='snapshot'
+        ?{candidates:Object.fromEntries(payload.candidates.map(c=>[c.uuid,{level:map[c.uuid]||'healthy',free:10}]))}
+        :op==='reserve'?{allowed:true,reserved:true,reason:'retry_budget_available',budgetRemaining:2}:{ok:true});
+    const preferB=()=>jest.spyOn(manager,'_selectCodexHotShardProvider').mockImplementation(async c=>c.find(x=>x.uuid==='b')||c[0]);
+    beforeEach(()=>{config.lunaRetry={egressMode:'shadow',budgetMode:'shadow',retryEgressMode:'prefer'};});
+    test('picks an account on another exit and reports an actual cross-exit switch',async()=>{
+        preferB();
+        await scoped(async store=>{const r=await alternative();expect(r.uuid).toBe('c');
+            expect(store.requestAudit.lunaRouting.crossGroup).toBe(true);await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test('falls back to the source exit when every other exit is full',async()=>{
+        const c=manager.providerStatus[type].find(x=>x.uuid==='c');c.config.concurrencyLimit=1;c.state.activeCount=1;
+        await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('b');expect(c.state.activeCount).toBe(1);await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test.each(['suspect','open','half_open'])('tries a healthy exit before another %s exit',async level=>{
+        const d=manager.providerStatus[type].find(x=>x.uuid==='b');d.config.PROXY_ID='exit-c';levels({b:level});preferB();
+        await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('c');await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test('still prefers another exit when health observation is unavailable',async()=>{
+        guard.call.mockImplementation(async op=>{if(op==='snapshot')throw new Error('synthetic');return {allowed:true,reserved:true,ok:true};});preferB();
+        await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('c');await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test.each([['prefer','c'],['off','b']])('with enforced health and retryEgressMode %s a suspect other exit versus the healthy source exit picks %p',async(retryEgressMode,expected)=>{
+        config.lunaRetry={egressMode:'enforce',budgetMode:'off',retryEgressMode};levels({c:'suspect'});
+        await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe(expected);await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test('enforced health still excludes an open exit under prefer',async()=>{
+        config.lunaRetry={egressMode:'enforce',budgetMode:'off',retryEgressMode:'prefer'};levels({c:'open'});
+        await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('b');await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test('works with both other policies off and never ranks first dispatch',async()=>{
+        config.lunaRetry={retryEgressMode:'prefer'};preferB();
+        await scoped(async store=>{
+            const providers=manager.providerStatus[type];expect(await guard.filterPrimary(providers)).toBe(providers);
+            expect(store.lunaPrimaryHealthRanks).toBeUndefined();
+            const r=await alternative();expect(r.uuid).toBe('c');await manager.releaseAccountSlot(type,r.uuid);
+        });
+    });
+    test('suspect source exit does not change first dispatch in shadow',async()=>{
+        levels({a:'open'});
+        await scoped(async store=>{const providers=manager.providerStatus[type];
+            expect(await guard.filterPrimary(providers)).toBe(providers);expect(store.lunaPrimaryHealthRanks).toBeUndefined();});
+    });
+});
+
 test('budget denial keeps a deterministic failure reason and does not acquire an account',async()=>{
     config.lunaRetry.budgetMode='enforce';
     guard.call.mockImplementation(async(op,payload)=>{

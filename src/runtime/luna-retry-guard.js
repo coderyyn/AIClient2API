@@ -231,7 +231,7 @@ export class LunaRetryGuard {
             settings:lunaRetrySettings(this.pool.globalConfig)};
     }
     settings() { return this.session().settings; }
-    enabled() { const s = this.settings(); return s.egressMode !== 'off' || s.budgetMode !== 'off'; }
+    enabled() { const s = this.settings(); return s.egressMode !== 'off' || s.budgetMode !== 'off' || s.retryEgressMode !== 'off'; }
 
     async call(op, payload = {}) {
         const {coordination,namespace} = this.session();
@@ -442,13 +442,24 @@ export class LunaRetryGuard {
             } catch { flagGuardFailure(store, 'lunaRetryTelemetryFailed'); }
         }
         const sourceGroup = lunaEgressGroup(source.config || source);
+        // Ordering only: every account keeps its own exit, RPM and concurrency
+        // limits, and the source exit stays available as the last resort.
+        const advisoryGroups = levels => {
+            if (s.retryEgressMode !== 'prefer') return [{ group: null, providers }];
+            const ranked = [[], [], []];
+            for (const p of providers) {
+                const level = levels?.[p.uuid]?.level;
+                ranked[lunaEgressGroup(p.config || p) === sourceGroup ? 2 : level && level !== 'healthy' ? 1 : 0].push(p);
+            }
+            return ranked.filter(list => list.length).map(list => ({ group: null, providers: list }));
+        };
         let snapshot;
         try { snapshot = await this.snapshot(providers); }
         catch {
             flagGuardFailure(store, 'lunaRetryTelemetryFailed');
             recordLunaRouting({ sourceGroup, eligibleCount: 0, reason: 'retry_coordination_unavailable' });
             if (s.budgetMode === 'enforce' || s.egressMode === 'enforce') return [];
-            return [{ group: null, providers }];
+            return advisoryGroups();
         }
         throwIfRequestAborted(signal);
         const groups = new Map();
@@ -458,11 +469,13 @@ export class LunaRetryGuard {
             if (!groups.has(group)) groups.set(group, { group, providers: [], suspect: state.level === 'suspect' });
             groups.get(group).providers.push(p);
         }
-        const ordered = [...groups.values()].sort((a,b) => Number(a.suspect)-Number(b.suspect)
-            || Number(a.group === sourceGroup)-Number(b.group === sourceGroup) || a.group.localeCompare(b.group));
+        const bySource = (a,b) => Number(a.group === sourceGroup)-Number(b.group === sourceGroup);
+        const bySuspect = (a,b) => Number(a.suspect)-Number(b.suspect);
+        const [first, second] = s.retryEgressMode === 'prefer' ? [bySource, bySuspect] : [bySuspect, bySource];
+        const ordered = [...groups.values()].sort((a,b) => first(a,b) || second(a,b) || a.group.localeCompare(b.group));
         recordLunaRouting({ sourceGroup, eligibleCount: ordered.reduce((n,g) => n+g.providers.length,0),
             reason: ordered.length ? `retry_${retryCause === 'ECONNRESET' ? 'reset' : retryCause === 'timeout' ? 'timeout' : 'no_content'}_eligible` : 'no_healthy_egress' });
-        if (s.egressMode !== 'enforce') return [{ group: null, providers }];
+        if (s.egressMode !== 'enforce') return advisoryGroups(snapshot);
         return ordered;
     }
 
