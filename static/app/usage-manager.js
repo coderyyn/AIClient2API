@@ -1652,10 +1652,9 @@ function renderAccountUsageCost(usage = {}) {
     if (!cost) return '';
     if (Number(cost.missingPriceTokens) > 0) return '<div class="account-usage-period-cost">费用不可完整估算</div>';
     const amount = Number(cost.usd ?? (Number(cost.actualUsd || 0) + Number(cost.estimatedUsd || 0)));
-    const hasEstimate = Number(cost.estimatedPriceTokens || 0) > 0 || Number(cost.estimatedUsd || 0) > 0;
     return `
         <div class="account-usage-period-cost" title="按实际渠道折算。月限额和实际账单单独计算。">
-            <span>等价美元 ${formatUsd(amount)}${hasEstimate ? '（含估算）' : ''}</span>
+            <span>${formatUsd(amount)}</span>
         </div>
     `;
 }

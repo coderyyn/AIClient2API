@@ -33,12 +33,16 @@ describe('admin equivalent dollar display', () => {
         [{ actualUsd: 0, estimatedUsd: 3 }, '$3.00'],
         [{ usd: 7, actualUsd: 1, estimatedUsd: 2 }, '$7.00'],
         [{ actualUsd: 2, estimatedPriceTokens: 10 }, '$2.00']
-    ])('account and admin displays mark estimated portions while retaining the amount: %j', (cost, amount) => {
-        for (const html of [accountCost({ cost }), loadAdmin().formatDisplayCost(cost)]) {
-            expect(html).toContain(amount);
-            expect(html).toContain('含估算');
-            expect(html).toContain('等价美元');
-        }
+    ])('account displays the amount alone and admin labels estimated portions: %j', (cost, amount) => {
+        const accountHtml = accountCost({ cost });
+        expect(accountHtml).toContain(`<span>${amount}</span>`);
+        expect(accountHtml).toContain('title="按实际渠道折算。月限额和实际账单单独计算。"');
+        expect(accountHtml).not.toMatch(/等价美元|含估算/);
+
+        const adminHtml = loadAdmin().formatDisplayCost(cost);
+        expect(adminHtml).toContain(amount);
+        expect(adminHtml).toContain('含估算');
+        expect(adminHtml).toContain('等价美元');
     });
 
     test('known prices do not gain an estimation marker and missing-price notice survives', () => {

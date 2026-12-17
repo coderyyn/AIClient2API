@@ -198,15 +198,13 @@ describe('usage manager display source regressions', () => {
         expect(source).toContain('当前周期金额或官方额度不足，继续采样中');
     });
 
-    test('account usage summary renders equivalent total cost with pricing estimate badges', () => {
+    test('account usage summary renders the formatted cost amount', () => {
         const source = fs.readFileSync(path.join(process.cwd(), 'static/app/usage-manager.js'), 'utf8').replace(/\r\n/g, '\n');
 
         expect(source).toContain('function renderAccountUsageCost(usage = {})');
         expect(source).toContain('account-usage-period-cost');
         expect(source).toContain('cost.usd ?? (Number(cost.actualUsd || 0) + Number(cost.estimatedUsd || 0))');
-        expect(source).toContain('Number(cost.estimatedPriceTokens || 0) > 0 || Number(cost.estimatedUsd || 0) > 0');
-        expect(source).toContain('等价美元 ${formatUsd(amount)}');
-        expect(source).toContain('（含估算）');
+        expect(source).toContain('<span>${formatUsd(amount)}</span>');
         expect(source).not.toContain('均价估算');
         expect(source).not.toContain('missingPriceTokens > 0');
         expect(source).not.toContain('account-usage-cost-missing');
