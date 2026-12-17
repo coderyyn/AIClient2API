@@ -22,7 +22,7 @@ await page.route('**/*', async route => {
     return route.fulfill({ body: await readFile(file), contentType: relative.endsWith('.html') ? 'text/html' : relative.endsWith('.css') ? 'text/css' : 'text/javascript' });
   } catch { return route.fulfill({ status: 404, body: '' }); }
 });
-const dashState = () => page.evaluate(() => ({ minutes: document.querySelector('.preset-btn.active')?.dataset.rangeMinutes, key: document.getElementById('keySelect').value || document.getElementById('keyInput').value }));
+const dashState = () => page.evaluate(() => ({ minutes: document.querySelector('.preset-btn.active')?.dataset.rangeMinutes, key: queryParams.get('keyHash') || '' }));
 const settled = () => page.waitForFunction(() => document.querySelector('.request-card').getAttribute('aria-busy') === 'false');
 try {
   for (const [search, minutes, key] of [[`?keyHash=${hash}`, '20', hash], ['?keyHash=unknown&minutes=60', '60', 'unknown']]) {

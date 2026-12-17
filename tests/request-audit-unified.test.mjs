@@ -28,7 +28,12 @@ async function setup(t, options={}) {
 }
 async function query(path, params={}, expected=200) {
     const route = '/api/request-audit/'+path;
-    const url = route+'?'+new URLSearchParams({...window,unified:1,...params});
+    const search = new URLSearchParams({...window,unified:1});
+    for (const [name,value] of Object.entries(params)) {
+        search.delete(name);
+        for (const item of Array.isArray(value) ? value : [value]) search.append(name,item);
+    }
+    const url = route+'?'+search;
     let status, result;
     const res = {writeHead(code){status=code;},end(body){result=JSON.parse(body);}};
     await handleAuditReport('GET',route,{url},res,{_requestAuditSkipAuth:true,
@@ -236,4 +241,65 @@ test('query latency does not shorten Luna coverage',async t=>{
     store.reports.query=(...args)=>{time+=3000;return run(...args);};
     assert.equal((await query('summary')).meta.complete,true);
     assert.equal((await query('summary')).meta.historicalPartial,true);
+});
+
+test('unified multiselect normalizes repeats, intersects dimensions and preserves reordered snapshots',async t=>{
+    const store=await setup(t);
+    const keyA='sha256:1111111111111111', keyB='sha256:2222222222222222';
+    const row=(id,key,provider,model,outcome='success')=>event(id,{
+        potluckKey:{hash:key},request:{path:'/v1/responses',toProvider:provider,requestedModel:model,actualModel:'shared'},
+        status:{outcome,httpStatus:outcome==='success'?200:500}});
+    store.appendBatch([row('a',keyA,'p1','m1'),row('b',keyB,'p2','m2','failed'),
+        row('c',keyA,'p3','m3'),row('d',keyB,'p1','m2')]);
+    const filters={keyHash:[keyB,'',keyA,keyB],model:[' m2 ','m1','m1'],
+        provider:['p2','p1'],outcome:['failed','success']};
+    const data=await query('summary',filters);
+    assert.equal(data.summary.requestCount,3);
+    const page=await query('requests',{...filters,keyHash:[keyA,keyB],model:['m1','m2'],
+        provider:['p1','p2'],outcome:['success','failed'],snapshot:data.snapshot});
+    assert.deepEqual(page.requests.map(r=>r.requestId).sort(),['a','b','d']);
+    await query('requests',{...filters,model:['m1'],snapshot:data.snapshot},409);
+    assert.equal((await query('summary',{model:['shared','m1']})).summary.requestCount,4);
+    assert.equal((await query('summary',{model:['','  '],provider:['']})).summary.requestCount,4);
+    const single=await query('summary',{model:'m1'});
+    assert.equal(single.summary.requestCount,1);
+    assert.equal((await query('requests',{model:[' m1 ','m1',''],snapshot:single.snapshot})).total,1);
+});
+
+test('facet candidates exclude their own dimension, count each request once and honor advanced conditions',async t=>{
+    const store=await setup(t);
+    const keyA='sha256:1111111111111111',keyB='sha256:2222222222222222';
+    const row=(id,key,provider,model,outcome='success',extra={})=>event(id,{
+        potluckKey:{hash:key},request:{path:'/v1/responses',toProvider:provider,model,actualModel:'shared'},
+        network:{clientIp:'192.0.2.1'},status:{outcome,httpStatus:200},...extra});
+    store.appendBatch([row('a',keyA,'p1','m1'),row('b',keyB,'p1','m1'),
+        row('c',keyA,'p2','m1'),row('d',keyA,'p1','m2'),row('e',keyA,'p1','m1','failed'),
+        row('fault',keyA,'p1','hidden','success',{capture:{status:'failed',missingFields:['usage']}}),
+        row('outside',keyA,'p1','outside','success',{network:{clientIp:'192.0.2.2'}})]);
+    const data=await query('summary',{keyHash:keyA,provider:'p1',model:['m1','shared'],outcome:'success',clientIp:'192.0.2.1'});
+    assert.equal(data.summary.requestCount,2);
+    assert.deepEqual(data.dashboard.optionCounts,{
+        keys:{[keyA]:2,[keyB]:1},models:{m1:1,m2:1,shared:2},providers:{p1:2,p2:1},outcomes:{success:2,failed:1}});
+    assert.deepEqual(data.dashboard.options.models,['m1','m2','shared']);
+    const empty=await query('summary',{model:'absent',provider:'absent'});
+    assert.equal(empty.summary.requestCount,0);
+    assert.deepEqual(empty.dashboard.optionCounts,{keys:{},models:{},providers:{},outcomes:{}});
+});
+
+test('multiselect bounds apply after deduplication and retain the existing candidate cap',async t=>{
+    const store=await setup(t);
+    for (const [name,max] of Object.entries({model:5,keyHash:100,provider:100,outcome:100})) {
+        const values=Array.from({length:max+1},(_,i)=>name==='keyHash'?'sha256:'+String(i).padStart(16,'0'):'v'+i);
+        await query('summary',{[name]:values},400);
+        await query('summary',{[name]:values.slice(1)});
+        await query('summary',{[name]:Array(max+2).fill(values[0])});
+    }
+    await query('summary',{keyHash:['unknown','invalid-placeholder']},400);
+    store.appendBatch(Array.from({length:1002},(_,i)=>event('cap'+i,{
+        request:{path:'/v1/responses',model:'m'+i,toProvider:'p'}})));
+    const data=await query('summary');
+    assert.equal(data.summary.requestCount,1002);
+    assert.equal(data.dashboard.options.models.length,1000);
+    assert.equal(Object.keys(data.dashboard.optionCounts.models).length,1000);
+    assert.equal(data.meta.optionsLimited,true);
 });

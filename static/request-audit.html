@@ -925,20 +925,13 @@
       <section id="auditPanel" aria-label="请求审计工作台">
         <section class="filter-card" aria-label="请求筛选">
           <div class="primary-filters">
-        <label>Potluck Key（可选）
-          <input id="keySearch" list="keyChoices" placeholder="搜索 Key 名称、掩码或 Hash" autocomplete="off"><datalist id="keyChoices"></datalist><select id="keySelect" hidden>
-            <option value="">加载 key 列表中...</option>
-          </select>
-        </label>
-        <label>Provider
-          <select id="providerFilter"><option value="">全部 Provider</option><option value="unknown">未分配</option></select>
-        </label>
-        <label>模型
-          <select id="modelFilter"><option value="">全部模型</option></select>
-        </label>
-        <label>状态
-          <select id="outcome"><option value="">全部状态</option><option value="failed">请求失败</option><option value="geo_rejected">地区拒绝</option><option value="local_rate_limit">本地限流</option><option value="admission_rejected">边缘准入拒绝</option><option value="success">成功</option><option value="upstream_error">上游失败</option><option value="stream_error">流处理失败</option><option value="http_error">HTTP 错误</option><option value="semantic_failure">语义失败</option><option value="client_aborted">客户端取消</option><option value="deadline_exceeded">超过截止时间</option><option value="truncated">输出截断</option><option value="incomplete">响应未完成</option><option value="unknown">未知终态</option></select>
-        </label>
+            <div id="auditScope" class="audit-scope" role="group" aria-label="范围筛选">
+              <button type="button" id="keySelect" data-scope="keyHash">业务 Key</button>
+              <button type="button" id="providerFilter" data-scope="provider">Provider</button>
+              <button type="button" id="modelFilter" data-scope="model">模型</button>
+              <button type="button" id="outcome" data-scope="outcome">状态</button>
+              <button type="button" id="clearScope" hidden>清除全部范围</button>
+            </div>
         <div class="time-presets" id="timeHelp" aria-label="时间范围快捷选择">
           <button class="preset-btn active" type="button" data-range-minutes="20">20 分钟</button>
           <button class="preset-btn" type="button" data-range-minutes="60">最近 1 小时</button>
@@ -946,6 +939,7 @@
         </div>
         <div class="filter-actions"><button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button><button id="load" class="btn btn-primary" type="button"><i class="fas fa-rotate"></i> 刷新数据</button></div>
           </div>
+          <div id="scopeTags" aria-live="polite"></div>
           <details id="advancedFilters" class="advanced-filter-panel">
             <summary>高级筛选</summary>
             <div class="advanced-grid">
@@ -1043,6 +1037,7 @@
     </aside>
   </main>
 
+  <script src="app/request-audit-scope.js"></script>
   <script>
     const SECTION_LABELS = {
       instructions: '系统 / 开发者指令',
@@ -1155,14 +1150,12 @@
     }
 
     async function buildParams() {
-      if (!document.getElementById('keySearch').reportValidity()) throw new Error('请从搜索结果中选择一个 Key');
       const params = new URLSearchParams();
       params.set('unified', '1');
       if (auditCategory) params.set('category', auditCategory);
-      const selectedKeyHash = document.getElementById('keySelect').value.trim();
+      scope.append(params);
       const manualKey = document.getElementById('keyInput').value.trim();
-      const keyHash = selectedKeyHash || await hashPotluckKeyLocally(manualKey);
-      if (keyHash) params.set('keyHash', keyHash);
+      if (manualKey) params.set('keyHash', await hashPotluckKeyLocally(manualKey));
       for (const id of ['since', 'until']) {
         const value = document.getElementById(id).value.trim();
         if (value) params.set(id, localDatetimeToIso(value));
@@ -1175,12 +1168,6 @@
       const modelMismatch = document.getElementById('modelMismatch').value;
       if (credential) params.set('credential', credential);
       if (modelMismatch) params.set('modelMismatch', modelMismatch);
-      const model = document.getElementById('modelFilter').value.trim();
-      const provider = document.getElementById('providerFilter').value.trim();
-      const outcome = document.getElementById('outcome').value;
-      if (model) params.set('model', model);
-      if (provider) params.set('provider', provider);
-      if (outcome) params.set('outcome', outcome);
       for (const id of ['requestId', 'httpStatus', 'errorClass', 'queueOutcome']) {
         const value = document.getElementById(id).value.trim();
         if (value) params.set(id, value);
@@ -1190,31 +1177,7 @@
     }
 
     function renderKeySelect(keys = []) {
-      const select = document.getElementById('keySelect');
-      const current = select.value || (document.getElementById('keyInput').value === 'unknown' ? 'unknown' : document.getElementById('keyInput').value.match(/^sha256:[a-f0-9]{16}$/i)?.[0]) || '';
-      select.innerHTML = '';
-
-      const manual = document.createElement('option');
-      manual.value = '';
-      manual.textContent = '全部 Key';
-      select.appendChild(manual);
-      select.add(new Option('未分配 Key', 'unknown'));
-
-      for (const key of keys) {
-        const keyHash = key.keyRef || key.audit?.keyHash;
-        if (!keyHash) continue;
-        const option = document.createElement('option');
-        option.value = keyHash;
-        option.textContent = keyOptionLabel(key);
-        select.appendChild(option);
-      }
-
-      if (current) {
-        if (![...select.options].some(option => option.value === current)) select.add(new Option(current, current));
-        select.value = current;
-      }
-      document.getElementById('keyChoices').replaceChildren(new Option('未分配 Key', 'unknown'), ...keys.map(key => new Option(keyOptionLabel(key), key.keyRef)));
-      document.getElementById('keySearch').value = select.value;
+      scope.keys(keys);
       renderCaptureKeys();
       if (rawCaptureState) renderCaptureSession(rawCaptureState);
     }
@@ -1514,7 +1477,6 @@
     async function loadKeyOptions() {
       if (keyOptionsState === 'loading') return;
       keyOptionsState = 'loading';
-      const select = document.getElementById('keySelect');
       try {
         const result = await fetchJson('/api/potluck/key-options', { auth: true });
         potluckKeys = result.data?.keys || [];
@@ -1522,11 +1484,8 @@
         if (pendingPresetHashes.length) selectedHashes = knownHashes(pendingPresetHashes);
         pendingPresetHashes = [];
         renderKeySelect(potluckKeys);
-        if (select.options.length <= 1) {
-          setStatus('没有可选择的 potluck key，可手动输入完整 key。完整 key 只会在本地计算 hash。');
-        }
       } catch (error) {
-        select.innerHTML = '<option value="">key 列表加载失败，手动输入完整 key</option>';
+        scope.keys(potluckKeys, true);
         keyOptionsState = 'error';
         renderCaptureKeys();
         setStatus(`key 列表加载失败：${error.message}。通常是未登录管理端；仍可手动输入完整 key，本地计算 hash 后查询。`, true);
@@ -1880,8 +1839,6 @@
     let currentAuditView = '';
     // The old standalone dashboard (#dashboard) now lives inside the audit view; map its URL onto shared filters.
     const legacyDashboardUrl = location.hash === '#dashboard';
-    // Old bookmarks may filter the "unknown" Key; only the dashboard can query it, so it is kept apart from the audit-list Key filter.
-    let dashUnknownKey = new URLSearchParams(location.search).get(legacyDashboardUrl ? 'keyHash' : 'dashKey') === 'unknown';
     let legacySearch = location.search;
     function showView(view, trigger = null) {
       view = view === 'capture' ? 'capture' : 'audit';
@@ -2007,7 +1964,7 @@
         renderCaptureFailures(data.captureFailures);
         window.__auditDashboardData = data.dashboard;
         window.auditDashboard?.render(data.dashboard);
-        updateSharedOptions(data.dashboard.options || {});
+        scope.update(data.dashboard);
         const meta = data.meta || {};
         queryFeedback('summary', meta.historicalPartial ? '历史覆盖不完整，部分模型历史未收录；当前统计可能偏低。' : meta.partial ? '当前窗口部分记录未覆盖，统计可能偏低。' : meta.updating ? '数据更新中，自动重查汇总。' : '');
         listBusy = false;
@@ -2017,13 +1974,16 @@
       } catch (error) {
         if (version !== summaryVersion || query !== queryVersion || error.name === 'AbortError') return;
         listBusy = false; updatePager();
+        scope.invalidateCounts();
         queryFeedback('summary', `${error.status === 503 ? 'SQLite 暂不可用，请稍后重试' : error.message || '汇总加载失败'}；当前数值尚未更新。`, true);
       } finally {
         if (version === summaryVersion && query === queryVersion) document.querySelector('.stats-grid').setAttribute('aria-busy', 'false');
       }
     }
 
-    async function loadAudit() {
+    let pendingScope;
+    async function loadAudit(debounce = false) {
+      clearTimeout(pendingScope);
       const version = ++queryVersion;
       snapshotExpired = false;
       auditMinute = auditMinuteCategory = '';
@@ -2036,6 +1996,10 @@
       pageReady = false;
       listBusy = true;
       updatePager();
+      if (debounce === true) {
+        pendingScope = setTimeout(() => { if (version === queryVersion) loadAudit(); }, 180);
+        return;
+      }
       setStatus('正在查询审计数据…');
       try {
         const preset = document.querySelector('.preset-btn.active');
@@ -2053,14 +2017,14 @@
         pageIndex = 0;
         pageCursors = [null];
         nextCursor = null;
-        const selected = document.getElementById('keySelect');
-        const keyText = selected.value ? selected.options[selected.selectedIndex]?.textContent?.split(' · ')[0] : params.has('keyHash') ? '指定 Key' : '全部 Key';
+        const keyText = params.has('keyHash') ? `已选 ${params.getAll('keyHash').length} 个 Key` : '全部 Key';
         document.getElementById('windowLabel').textContent = `${params.get('since') ? shortTime(params.get('since')) : '不限开始时间'} 至 ${shortTime(params.get('until'))} · ${keyText}`;
         await loadSummary();
       } catch (error) {
         if (version !== queryVersion) return;
         listBusy = false;
         document.querySelector('.stats-grid').setAttribute('aria-busy', 'false');
+        scope.invalidateCounts();
         queryFeedback('summary', '筛选无效，旧汇总尚未更新。');
         queryFeedback('list', '筛选无效，修改后重新查询；旧列表已保留。');
         setStatus(error.message || '查询失败', true);
@@ -2068,20 +2032,10 @@
       }
     }
 
-    function updateSharedOptions(options) {
-      for (const [id, values, all] of [['modelFilter', options.models, '全部模型'], ['providerFilter', options.providers, '全部 Provider'], ['outcome', options.outcomes, '全部状态']]) {
-        const select = document.getElementById(id), current = select.value;
-        const existing = new Map([...select.options].map(o => [o.value, o.textContent]));
-        for (const value of values || []) if (typeof value === 'string' && value.length <= 256 && !/^(?:maki_|sk-|Bearer )/i.test(value)) existing.set(value, existing.get(value) || (value === 'unknown' ? (id === 'providerFilter' ? '未分配' : '未知') : id === 'outcome' ? auditFilterLabels[value] || '其他终态' : value));
-        select.replaceChildren(new Option(all, ''));
-        for (const [value, label] of existing) if (value) select.add(new Option(label, value));
-        select.value = current;
-      }
-    }
     const auditFilterLabels = {success:'成功',failed:'未成功',requests:'全部请求',rateLimited:'最终 429',admission429:'应用准入 429',key429:'Key 容量 429',pool429:'号池并发 429',cooldown429:'账号冷却 429',upstream429:'上游 429',other429:'其他 429',retried:'重试请求',recovered:'重试恢复',switched:'换号请求',serverErrors:'服务错误 5xx',cancelled:'已取消',streamErrors:'流错误',timeouts:'超时',admission_rejected:'边缘准入拒绝',upstream_error:'上游失败',stream_error:'流处理失败',http_error:'HTTP 错误',semantic_failure:'语义失败',geo_rejected:'地区拒绝',local_rate_limit:'本地限流',client_aborted:'客户端取消',deadline_exceeded:'超过截止时间',truncated:'输出截断',incomplete:'响应未完成',direct:'直接执行',granted:'已获准',timeout:'超时',queue_full:'队列已满',coordination_lost:'协调连接丢失'};
     function renderActiveFilters(params) {
-      const names = {keyHash:'Key',provider:'Provider',model:'模型',outcome:'状态',requestId:'Request ID',httpStatus:'HTTP',errorClass:'错误',queueOutcome:'排队',credential:'凭据',clientIp:'IP',path:'Path',modelMismatch:'模型不一致',category:'指标'};
-      document.getElementById('activeFilters').innerHTML = Object.entries(names).filter(([k]) => params.get(k)).map(([k,label]) => `<span class="pill">${label}：${escapeHtml(params.get(k) === 'unknown' ? (k === 'provider' ? '未分配' : '未知') : (k === 'outcome' || k === 'category' || k === 'queueOutcome') ? auditFilterLabels[params.get(k)] || '其他' : params.get(k))}</span>`).join('') + (auditMinute ? `<button class="btn btn-secondary" id="clearMinute" type="button">明细分钟：${escapeHtml(shortTime(auditMinute))}${auditMinuteCategory === 'failed' ? ' · 未成功' : ''} ×</button>` : '');
+      const names = {keyHash:'手动 Key',requestId:'Request ID',httpStatus:'HTTP',errorClass:'错误',queueOutcome:'排队',credential:'凭据',clientIp:'IP',path:'Path',modelMismatch:'模型不一致',category:'指标'};
+      document.getElementById('activeFilters').innerHTML = Object.entries(names).filter(([k]) => params.get(k) && (k !== 'keyHash' || document.getElementById('keyInput').value)).map(([k,label]) => `<span class="pill">${label}：${escapeHtml(params.get(k) === 'unknown' ? (k === 'provider' ? '未分配' : '未知') : (k === 'outcome' || k === 'category' || k === 'queueOutcome') ? auditFilterLabels[params.get(k)] || '其他' : params.get(k))}</span>`).join('') + (auditMinute ? `<button class="btn btn-secondary" id="clearMinute" type="button">明细分钟：${escapeHtml(shortTime(auditMinute))}${auditMinuteCategory === 'failed' ? ' · 未成功' : ''} ×</button>` : '');
       document.getElementById('clearMinute')?.addEventListener('click', () => window.auditUnified.minute('', ''));
     }
     window.auditUnified = {
@@ -2149,34 +2103,12 @@
         loadAudit();
       });
     });
-    document.getElementById('keySelect').addEventListener('change', event => {
-      dashUnknownKey = false;
-      if (event.target.value) {
-        document.getElementById('keyInput').value = '';
-        setStatus('已选择 key。完整 key 不会显示在输入框中，查询时使用该 key 的 hash。');
-      } else {
-        setStatus('已选择全部 Key；也可在高级筛选中手动输入完整 Key。');
-      }
+    const scope = createAuditScope({ labels: auditFilterLabels, keyOptionLabel, retry: loadKeyOptions, changed: () => loadAudit(true) });
+    for (const input of document.querySelectorAll('.advanced-grid input')) input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); loadAudit(); }
     });
-    for (const input of document.querySelectorAll('.filter-card input')) input.addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); if (input.id === 'keySearch') input.dispatchEvent(new Event('change')); else loadAudit(); }
-    });
-    document.getElementById('keyInput').addEventListener('input', () => {
-      document.getElementById('keySelect').value = '';
-      document.getElementById('keySearch').value = '';
-      document.getElementById('keySearch').setCustomValidity('');
-    });
-    for (const id of ['keySelect', 'outcome', 'modelFilter', 'providerFilter', 'modelMismatch', 'queueOutcome', 'httpStatus', 'errorClass', 'clientIp', 'requestPath', 'credential', 'requestId', 'keyInput']) document.getElementById(id).addEventListener('change', loadAudit);
-    document.getElementById('keySearch').addEventListener('change', event => {
-      dashUnknownKey = false;
-      const value = event.target.value;
-      const key = value === 'unknown' ? {keyRef:'unknown'} : potluckKeys.find(key => key.keyRef === value || key.name === value);
-      if (!value || key) {
-        const select = document.getElementById('keySelect');
-        if (key && ![...select.options].some(o => o.value === key.keyRef)) select.add(new Option('未分配 Key', key.keyRef));
-        select.value = key?.keyRef || ''; document.getElementById('keyInput').value = ''; event.target.setCustomValidity(''); } else event.target.setCustomValidity('请从搜索结果中选择一个 Key');
-      if (!value || key) loadAudit();
-    });
+    document.getElementById('keyInput').addEventListener('input', () => scope.replace('keyHash', ''));
+    for (const id of ['modelMismatch', 'queueOutcome', 'httpStatus', 'errorClass', 'clientIp', 'requestPath', 'credential', 'requestId', 'keyInput']) document.getElementById(id).addEventListener('change', loadAudit);
     matchMedia('(max-width: 860px)').addEventListener('change', () => { if (window.__auditRequests) renderRequests(window.__auditRequests); });
     async function handleAuditAction(event) {
       const action = event.target.closest('[data-copy], [data-filter], [data-reset], [data-expand]');
@@ -2185,25 +2117,26 @@
       if (action.dataset.copy) { try { await navigator.clipboard.writeText(action.dataset.copy); setStatus('Request ID 已复制'); } catch { setStatus('复制失败，请从详情复制 Request ID', true); } return; }
       if (action.hasAttribute('data-reset')) return resetFilters();
       if (action.hasAttribute('data-expand')) { document.querySelector('[data-range-minutes="1440"]').click(); return; }
-      if (action.dataset.filter === 'keyInput') { dashUnknownKey = false; document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); }
-      const filterNode = document.getElementById(action.dataset.filter);
-      if (filterNode.tagName === 'SELECT' && ![...filterNode.options].some(o => o.value === action.dataset.value)) filterNode.add(new Option(action.dataset.value, action.dataset.value));
-      filterNode.value = action.dataset.value;
+      const field = action.dataset.filter;
+      if (field === 'keyInput' || field === 'modelFilter') {
+        scope.replace(field === 'keyInput' ? 'keyHash' : 'model', action.dataset.value);
+      } else document.getElementById(field).value = action.dataset.value;
       if (action.closest('#detailDrawer')) setDrawer(document.getElementById('detailDrawer'), false);
       loadAudit();
     }
     document.querySelector('.request-card').addEventListener('click', handleAuditAction);
     document.getElementById('detailDrawer').addEventListener('click', handleAuditAction);
     function resetFilters() {
-      dashUnknownKey = false; auditCategory = ''; auditMinute = ''; auditMinuteCategory = '';
+      scope.clear(); auditCategory = ''; auditMinute = ''; auditMinuteCategory = '';
       for (const id of Object.keys(filterFields)) document.getElementById(filterFields[id]).value = '';
-      document.getElementById('keySelect').value = ''; document.getElementById('keySearch').value = ''; document.getElementById('keySearch').setCustomValidity(''); document.getElementById('limit').value = '50';
+      document.getElementById('keyInput').value = ''; document.getElementById('limit').value = '50';
       document.querySelector('[data-range-minutes="20"]').click();
     }
     document.getElementById('resetFilters').addEventListener('click', resetFilters);
-    const filterFields = { since:'since', until:'until', keyHash:'keyInput', requestId:'requestId', model:'modelFilter', outcome:'outcome', httpStatus:'httpStatus', errorClass:'errorClass', queueOutcome:'queueOutcome', credential:'credential', provider:'providerFilter', clientIp:'clientIp', path:'requestPath', modelMismatch:'modelMismatch', limit:'limit' };
+    const filterFields = { since:'since', until:'until', requestId:'requestId', httpStatus:'httpStatus', errorClass:'errorClass', queueOutcome:'queueOutcome', credential:'credential', clientIp:'clientIp', path:'requestPath', modelMismatch:'modelMismatch', limit:'limit' };
     function syncFilterUrl(params) {
       const clean = new URLSearchParams();
+      for (const name of scope.names) for (const value of params.getAll(name)) clean.append(name, value);
       if (auditCategory) clean.set('category', auditCategory);
       for (const name of Object.keys(filterFields)) if (params.has(name)) clean.set(name, params.get(name));
       const preset = document.querySelector('.preset-btn.active')?.dataset.rangeMinutes;
@@ -2225,10 +2158,8 @@
     const initialFilters = new URLSearchParams(legacySearch);
     const singleRequestDeepLink = !initialFilters.has('since') && !initialFilters.has('until') ? initialFilters.get('requestId') : '';
     if (singleRequestDeepLink) initialFilters.delete('requestId');
-    if (legacyDashboardUrl) {
-      const old = new URLSearchParams(location.search);
-      for (const name of ['keyHash', 'model']) if (old.get(name)) initialFilters.set(name, old.get(name));
-    }
+    if (!initialFilters.has('keyHash') && initialFilters.get('dashKey') === 'unknown') initialFilters.set('keyHash', 'unknown');
+    scope.restore(initialFilters);
     if (initialFilters.size) document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
     const legacyMinutes = new URLSearchParams(location.search).get('minutes');
     if (['20', '60', '360', '1440'].includes(legacyMinutes)) {
@@ -2243,7 +2174,7 @@
       if (!value) continue;
       if (name === 'since' || name === 'until') {
         if (Number.isFinite(Date.parse(value))) document.getElementById(id).value = toDatetimeLocalValue(new Date(value));
-      } else if (name !== 'keyHash' || value === 'unknown' || /^sha256:[a-f0-9]{16}$/i.test(value)) {
+      } else {
         const node = document.getElementById(id);
         if (node.tagName === 'SELECT' && ![...node.options].some(o => o.value === value)) node.add(new Option(value, value));
         node.value = value;
@@ -2254,7 +2185,6 @@
       document.getElementById('since').value = toDatetimeLocalValue(new Date(Date.parse(initialFilters.get('until')) - 20 * 60000));
     }
     auditCategory = auditCategories.has(initialFilters.get('category')) ? initialFilters.get('category') : '';
-    if (dashUnknownKey) document.getElementById('keyInput').value = 'unknown';
     document.getElementById('timezoneLabel').textContent = `时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
     if (!localStorage.getItem('authToken')) {
       window.location.href = `/login.html?returnUrl=${encodeURIComponent(location.pathname + location.search + location.hash)}`;

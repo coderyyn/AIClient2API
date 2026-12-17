@@ -75,6 +75,8 @@ The static report page is available at `request-audit.html` (single file, no fro
 请求审计页的时间、Key、模型、Provider、终态和高级条件作用于整页。点击指标切换全局分类，分钟柱只缩小明细。可从管理台或旧链接 `/request-audit.html#dashboard` 进入。
 
 - 统一查询通过管理员接口 `GET /api/request-audit/summary?unified=1` 返回请求数、用量、费用、采集故障、分钟趋势与快照。列表向 `/api/request-audit/requests?unified=1` 传入同一组条件和 `snapshot`，可另传 `cursor`、`limit`、`minute` 和 `minuteCategory=failed`。旧接口不传 `unified` 时保留原查询路径。
+- 统一查询支持重复参数，例如 `provider=a&provider=b&outcome=success`。业务 Key（`keyHash`）、Provider（`provider`）、模型（`model`）和状态（`outcome`）同维取并集，跨维取交集。去重后模型最多 5 个，其他各 100 个，超限返回 400。旧单值链接仍有效。业务 Key 查询仅传哈希或 `unknown`。
+- `dashboard.options` 与 `dashboard.optionCounts` 按 `keys/providers/models/outcomes` 返回候选列表和各值请求数。每项统计保留时间窗、指标和其他筛选，忽略本维选择，排除采集失败。每维最多返回 1,000 项，超限时 `meta.optionsLimited` 为真。下拉另合并管理端 Key 目录，零请求的 Key 也能选择。
 - 生成请求包含图片、非 GPT 和未分配请求，排除模型列表、用量查询和内部诊断。应用外拒绝不可见。采集失败单列。Provider 未分配只表示缺少最终归属，不能据此推断请求未发送。
 - 以应用开始时间加响应时长确定完成分钟，证据不足时回退到审计时间。时间范围含开始、不含结束。模型可匹配请求、实际、计划、发出或上游报告的任一名称。不同维度取交集，同一请求可能命中多个模型名称，不能跨名称相加。
 - 按请求 ID 去重，保留最早记录的终态。成功率只算 `status.outcome=success`。HTTP 200 仍可能流失败、超时或取消。最终 429 按准入、Key 容量、号池、上游、冷却、其他互斥归因。上游 429 尝试次数单独计数。5xx 包括流开始后记录的内部 503/504，超时与服务错误可重叠。

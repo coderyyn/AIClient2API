@@ -13,6 +13,16 @@ export class AuditReports {
     query(action, params, search) {
         if (this.queue.length>=8 || this.closed) return Promise.reject(unavailable());
         const {cursor,limit,...filters}=params;
+        // Unified reports alone accept repeated facet parameters. Canonical arrays
+        // also make snapshot identity independent of URL order and duplicates.
+        for (const [name,max] of Object.entries({keyHash:100,model:5,provider:100,outcome:100})) {
+            const values=search.has(name) ? search.getAll(name) : [filters[name]];
+            filters[name]=[...new Set(values.filter(value=>typeof value==='string')
+                .map(value=>name==='keyHash' ? value.trim().toLowerCase() : value.trim()).filter(Boolean))].sort();
+            if (filters[name].length>max || (name==='keyHash' && filters[name].some(value=>!/^(?:unknown|sha256:[0-9a-f]{16})$/.test(value)))) {
+                return Promise.reject(Object.assign(new Error('Invalid audit filters'),{statusCode:400}));
+            }
+        }
         filters.category=search.get('category');
         const options={cursor,limit,snapshot:search.get('snapshot'),minute:search.get('minute'),minuteCategory:search.get('minuteCategory')};
         return new Promise((resolve,reject)=>{

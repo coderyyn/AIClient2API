@@ -115,3 +115,42 @@
 /* Long windows scroll inside the chart; every minute remains independently clickable. */
 .dash-chart-row { min-width:max(100%,calc(var(--dash-points,0) * 6px + 70px)); }
 .dash-bars button { min-width:4px; }
+
+/* Audit scope uses the host theme and stays above the trend chart. */
+.audit-scope, #scopeTags { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
+.audit-scope { flex:1 1 600px; }
+.audit-scope button, #scopeTags button {
+  min-height:36px; padding:6px 12px; font:inherit; font-size:13px; line-height:1.4;
+  border-radius:999px; border:1px solid var(--border-color); box-shadow:none;
+  background:var(--bg-primary); color:var(--text-secondary); transform:none;
+}
+.audit-scope [data-scope] { display:flex; max-width:100%; align-items:center; gap:8px; white-space:nowrap; }
+.audit-scope b { max-width:155px; overflow:hidden; text-overflow:ellipsis; color:var(--text-primary); }
+.audit-scope [data-scope]::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); }
+.audit-scope [aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
+.audit-scope button:hover, .audit-scope button:is([data-active=true],[aria-expanded=true]), #scopeTags button {
+  color:var(--primary-color); background:var(--primary-10); border-color:color-mix(in srgb,var(--primary-color) 38%,var(--border-color));
+}
+.audit-scope [hidden] { display:none; }
+.audit-scope #clearScope, .audit-options button { color:var(--primary-color); border:0; padding:4px; background:transparent; }
+#scopeTags:not(:empty) { margin-top:12px; }
+#scopeTags button { min-height:28px; padding:3px 10px; font-size:12px; max-width:100%; overflow-wrap:anywhere; }
+#scopeTags button:hover { border-color:currentColor; }
+.audit-options {
+  position:fixed; z-index:100; width:min(380px,calc(100vw - 16px)); display:flex; flex-direction:column;
+  padding:10px; border:1px solid var(--border-color); border-radius:14px; background:var(--bg-primary);
+  color:var(--text-secondary); font-size:13px; box-shadow:0 12px 34px #0f172a24; overflow:auto;
+}
+.scope-list { overflow:auto; overscroll-behavior:contain; max-height:min(340px,45vh); margin:8px 0; }
+.audit-options .scope-list label { display:flex; align-items:center; padding:9px 6px; gap:10px; border-radius:7px; cursor:pointer; font-size:13px; color:var(--text-primary); font-weight:500; }
+.audit-options .scope-list label:hover, .scope-list label:has(:checked) { background:var(--primary-10); }
+.audit-options .scope-list input { flex:none; width:16px; height:16px; min-height:0; margin:0; padding:0; accent-color:var(--primary-color); }
+.scope-list span { overflow-wrap:anywhere; }
+.scope-list small { margin-left:auto; font-variant-numeric:tabular-nums; color:var(--text-secondary); font-size:12px; }
+.scope-list label:has(:disabled) { opacity:.55; }
+.audit-options footer { display:flex; align-items:center; gap:8px; justify-content:space-between; border-top:1px solid var(--border-color); font-size:12px; }
+.audit-options footer button { flex:none; }
+@media(max-width:600px) {
+  .audit-scope [data-scope] { flex:1 1 45%; min-width:0; justify-content:space-between; min-height:40px; }
+  .audit-scope [data-scope]::after { flex:none; }
+}

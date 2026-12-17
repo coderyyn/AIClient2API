@@ -26,16 +26,11 @@ function detail(seq) {
 function select(filters, since, until) {
     const clauses = ['at>=@since','at<@until'];
     const params = {since,until};
-    for (const [name,column] of Object.entries({keyHash:'key_hash',credential:'credential',provider:'provider',
-        outcome:'outcome',httpStatus:'http_status',errorClass:'error_class',requestId:'request_id',clientIp:'client_ip',path:'path'})) {
+    for (const [name,column] of Object.entries({credential:'credential',httpStatus:'http_status',errorClass:'error_class',requestId:'request_id',clientIp:'client_ip',path:'path'})) {
         if (filters[name]) {
             clauses.push(column+'=@'+name);
             params[name]=filters[name];
         }
-    }
-    if (filters.model) {
-        clauses.push("instr(char(10)||models||char(10),char(10)||@model||char(10))>0");
-        params.model=filters.model;
     }
     if (filters.queueOutcome) {
         clauses.push('(key_queue=@queueOutcome OR provider_queue=@queueOutcome)');
@@ -58,19 +53,35 @@ function summary(filters) {
     if (!Number.isFinite(since) || !Number.isFinite(until) || until<=since || until-since>31*86400000) fail(400);
     const progress = db.prepare('SELECT *, EXISTS(SELECT 1 FROM audit_dirty) dirty FROM audit_progress').get();
     const buckets = new Map(), ids = [], examples = [], outcomeCounts = Object.create(null);
-    const choices = {models:new Set(),providers:new Set(),outcomes:new Set(),keys:new Set()};
+    const dimensions = {models:'model',providers:'provider',outcomes:'outcome',keys:'keyHash'};
+    const selected=Object.fromEntries(Object.entries(dimensions).map(([name,filter])=>[name,new Set(filters[filter])]));
+    const optionCounts=Object.fromEntries(Object.keys(dimensions).map(name=>[name,Object.create(null)]));
     const usage = zeros(usageFields);
     const cost = zeros([...costFields,'missingPriceRequestCount','pricedRequestCount','estimatedRequestCount']);
     let limited=false;
-    function option(set,value) {
-        if (set.size<1000) set.add(value);
-        else if (!set.has(value)) limited=true;
+    const optionSizes=zeros(Object.keys(dimensions));
+    function option(name,value) {
+        const counts=optionCounts[name];
+        if (Object.hasOwn(counts,value)) counts[value]++;
+        else if (optionSizes[name]<1000) { counts[value]=1; optionSizes[name]++; }
+        else limited=true;
     }
     for (let t=floor(since);t<until;t+=minuteMs) {
         buckets.set(t,{counts:zeros(counters),durations:[],firsts:[],captureFailures:0,timestampFallbacks:0});
     }
+    // Apply advanced filters in SQLite, then evaluate all facets in one scan.
+    // Each facet drops only its own selection while retaining the other three.
+    const facets=Object.keys(dimensions);
     for (const row of select(filters,since,until)) {
         const [seq,at,flags,retries,switches,upstream,duration,first,capture,fallback,outcome,models,provider,key,price] = row;
+        const values={models:[...new Set(models.split('\n'))],providers:[provider],outcomes:[outcome],keys:[key]};
+        const misses=facets.filter(name=>selected[name].size && !values[name].some(value=>selected[name].has(value)));
+        if (!capture && misses.length<=1) {
+            for (const name of facets) {
+                if (!misses.length || misses[0]===name) for (const value of values[name]) option(name,value);
+            }
+        }
+        if (misses.length) continue;
         const bucket = buckets.get(floor(at));
         if (capture) {
             bucket.captureFailures++;
@@ -85,10 +96,6 @@ function summary(filters) {
         // denote failed requests, so drill-down never rescans the database.
         bucket.start ??= ids.length;
         ids.push(outcome==='success' ? seq : -seq);
-        for (const name of models.split('\n')) option(choices.models,name);
-        option(choices.providers,provider);
-        option(choices.outcomes,outcome);
-        option(choices.keys,key);
         outcomeCounts[outcome]=(outcomeCounts[outcome]||0)+1;
         for (let i=0;i<metricNames.length;i++) if (flags & (1<<i)) bucket.counts[metricNames[i]]++;
         bucket.counts.retries+=retries;
@@ -117,10 +124,10 @@ function summary(filters) {
     const snapshot=randomUUID();
     while (snapshots.size>=6) snapshots.delete(snapshots.keys().next().value);
     snapshots.set(snapshot,{filters:JSON.stringify(filters),ids:Float64Array.from(ids),ranges,expires:Date.now()+300000});
-    const options=Object.fromEntries(Object.entries(choices).map(([key,set])=>[key,[...set].sort()]));
+    const options=Object.fromEntries(Object.entries(optionCounts).map(([key,counts])=>[key,Object.keys(counts).sort()]));
     return {snapshot,summary:{...usage,requestCount:counts.requests,cacheHitRatio:usage.promptTokens?usage.cachedTokens/usage.promptTokens:0},
         outcomeCounts,cost,timing:counts.duration,meta,captureFailureCount:captureFailures,captureFailures:{count:captureFailures,requests:examples},
-        dashboard:{since:iso(since),until:iso(until),summary:counts,points,meta,options}};
+        dashboard:{since:iso(since),until:iso(until),summary:counts,points,meta,options,optionCounts}};
 }
 
 function page(filters,{snapshot,minute,minuteCategory,limit,cursor}) {

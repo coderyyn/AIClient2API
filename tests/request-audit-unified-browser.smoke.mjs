@@ -14,9 +14,10 @@ setGptRequestStore(store);
 let browser;
 try {
     const now=Date.now();
+    const keys=['Alpha','Beta','Unused'].map((name,i)=>({name,keyRef:'sha256:'+String(i).padStart(16,'0'),maskedKey:'demo…'+i}));
     store.appendBatch(['openai-custom','gemini',null,null].map((provider,i)=>({
-        requestId:'sample-'+i,timestamp:new Date(now-[10000,10000,80000,3600000][i]).toISOString(),
-        request:{path:'/v1/chat/completions',toProvider:provider,model:['gpt-test','gemini-test'][i] || 'unknown'},
+        potluckKey:i<2?{hash:keys[i].keyRef}:undefined,requestId:'sample-'+i,timestamp:new Date(now-[10000,10000,80000,3600000][i]).toISOString(),
+        request:{...(i===0?{requestedModel:'test-a',actualModel:'test-b',plannedModel:'test-c',outboundModel:'test-d'}:{}),path:'/v1/chat/completions',toProvider:provider,model:['gpt-test','gemini-test'][i] || 'unknown'},
         status:{outcome:provider?'success':'client_aborted',httpStatus:provider?200:499},
         response:{durationMs:100},usage:{totalTokens:provider?25:0}
     })));
@@ -36,7 +37,7 @@ try {
             if(status!==200) errors.push([status,body]);
             return route.fulfill({status,body,contentType:'application/json'});
         }
-        if(url.pathname.startsWith('/api/'))return route.fulfill({json:{success:true,data:{keys:[]}}});
+        if(url.pathname.startsWith('/api/'))return route.fulfill({json:{success:true,data:{keys}}});
         const file=path.resolve('static','.'+url.pathname);
         assert.ok(file.startsWith(path.resolve('static')+path.sep));
         try {return route.fulfill({body:readFileSync(file),contentType:file.endsWith('.html')?'text/html':file.endsWith('.css')?'text/css':'text/javascript'});}
@@ -52,7 +53,20 @@ try {
     await verify(3);
     await page.locator('[data-range-minutes="1440"]').click();
     await verify(4);
-    await page.locator('#providerFilter').selectOption('unknown');
+    await page.locator('#providerFilter').click();
+    const provider = value => page.locator('#scope-provider input[type=checkbox]').and(page.locator('[value="'+value+'"]'));
+    await provider('unknown').check();
+    await verify(2);
+    await provider('gemini').check();
+    await verify(3);
+    assert.deepEqual(new URL(page.url()).searchParams.getAll('provider').sort(),['gemini','unknown']);
+    await page.reload();
+    await verify(3);
+    await page.locator('#providerFilter').click();
+    assert.equal(await provider('gemini').isChecked(),true);
+    assert.match(await page.locator('#scope-provider').innerText(),/openai-custom/);
+    await provider('gemini').uncheck();
+    await page.keyboard.press('Escape');
     await verify(2);
     assert.deepEqual(await page.evaluate(()=>window.__auditRequests.map(e=>e.requestId)),['sample-2','sample-3']);
     await page.locator('[data-dash-category="failed"][title$=" 1"]').last().click();
@@ -60,9 +74,35 @@ try {
     await page.locator('#clearMinute').click();
     await verify(2);
     await page.setViewportSize({width:390,height:844});
-    await page.locator('#providerFilter').selectOption('gemini');
+    await page.locator('#providerFilter').click();
+    await provider('gemini').check();
+    await provider('unknown').uncheck();
+    await page.keyboard.press('Escape');
     await verify(1);
     assert.equal(await page.evaluate(()=>window.__auditRequests[0].requestId),'sample-1');
+    await page.locator('#clearScope').click();
+    await verify(4);
+    await page.locator('#keySelect').click();
+    const keyRow = name => page.locator('#scope-keyHash label').filter({hasText:name});
+    assert.equal(await keyRow('Unused').locator('small').innerText(),'0');
+    await keyRow('Alpha').click();
+    await keyRow('Beta').click();
+    await verify(2);
+    assert.deepEqual(new URL(page.url()).searchParams.getAll('keyHash').sort(),keys.slice(0,2).map(k=>k.keyRef));
+    assert.doesNotMatch(await page.locator('#scopeTags').innerText(),/sha256/);
+    await page.keyboard.press('Escape');
+    await page.reload();
+    await verify(2);
+    await page.locator('#modelFilter').click();
+    const boxes=page.locator('#scope-model input[type=checkbox]');
+    assert.equal(await boxes.count(),6);
+    for (let i=0;i<5;i++) await boxes.nth(i).check();
+    assert.equal(await boxes.nth(5).isDisabled(),true);
+    await page.keyboard.press('Escape');
+    await page.locator('#scopeTags button').filter({hasText:'Alpha'}).click();
+    await page.locator('#clearScope').click();
+    await verify(4);
+    assert.equal(new URL(page.url()).searchParams.has('model'),false);
     assert.deepEqual(errors,[]);
     console.log('PASS Chrome + SQLite: 20m, 24h, unassigned, minute, mobile Gemini');
 } finally {

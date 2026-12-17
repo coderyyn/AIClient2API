@@ -24,7 +24,7 @@ await page.route('**/*',async route=>{
    if(mode==='summary503')return send(route,{},503);
    const snapshot='snapshot-'+(++sequence);snapshots.set(snapshot,p);
    if(delayed&&p.provider==='slow')await new Promise(r=>setTimeout(r,200));
-   return send(route,{snapshot,summary:{requestCount:mode==='empty'?0:p.provider==='slow'?99:3,promptTokens:12,cachedTokens:0,completionTokens:3,totalTokens:15,cacheHitRatio:0},outcomeCounts:{success:2},cost:{},timing:{average:120,p95:180},meta:{complete:mode!=='luna',lunaDetailHours:24,retentionDays:7,historicalPartial:mode==='historical'},analysisFreshness:{status:'missing'},captureFailures:{count:1,requests:[{requestId:'capture-failure'}]},dashboard:{since:p.since,until:p.until,options:{models:['gemini-test','gpt-test'],providers:['unknown','slow','fast'],outcomes:['success','truncated']},summary:{requests:mode==='empty'?0:3,failed:1,rateLimited:0,serverErrors:0,recovered:1,retried:1,retries:2,switched:0,switches:0,cancelled:0,streamErrors:1,timeouts:0},points:mode==='empty'?[]:[{minute,requests:3,failed:1}],meta:{}}});
+   return send(route,{snapshot,summary:{requestCount:mode==='empty'?0:p.provider==='slow'?99:3,promptTokens:12,cachedTokens:0,completionTokens:3,totalTokens:15,cacheHitRatio:0},outcomeCounts:{success:2},cost:{},timing:{average:120,p95:180},meta:{complete:mode!=='luna',lunaDetailHours:24,retentionDays:7,historicalPartial:mode==='historical'},analysisFreshness:{status:'missing'},captureFailures:{count:1,requests:[{requestId:'capture-failure'}]},dashboard:{since:p.since,until:p.until,optionCounts:{providers:{unknown:3}},options:{models:['gemini-test','gpt-test'],providers:['unknown','slow','fast'],outcomes:['success','truncated']},summary:{requests:mode==='empty'?0:3,failed:1,rateLimited:0,serverErrors:0,recovered:1,retried:1,retries:2,switched:0,switches:0,cancelled:0,streamErrors:1,timeouts:0},points:mode==='empty'?[]:[{minute,requests:3,failed:1}],meta:{}}});
   }
   if(url.pathname==='/api/request-audit/requests/old-id') return send(route,{request:{...fixture,requestId:'old-id',timestamp:'2026-12-01T00:00:00Z'}});
   if(url.pathname.endsWith('/requests')){
@@ -53,9 +53,15 @@ try{
  assert.equal(await page.locator('#retryList').isVisible(),false);assert.equal(await page.locator('#retrySummary').isVisible(),false);
  assert.ok(!calls.some(c=>c.path.includes('/dashboard')));await layout();
  console.log('PASS unified snapshot, single count, actual terminal, retry, capture failures');
- await page.locator('#providerFilter').selectOption('unknown');await settled();assert.equal(summaryCalls().at(-1).p.provider,'unknown');
- await page.locator('#modelFilter').selectOption('gemini-test');await settled();assert.equal(summaryCalls().at(-1).p.model,'gemini-test');
- await page.locator('#outcome').selectOption('truncated');await settled();assert.equal(summaryCalls().at(-1).p.outcome,'truncated');
+ await page.locator('#providerFilter').click();
+ await page.locator('#scope-provider input[value="unknown"]').check();
+ await page.keyboard.press('Escape');await settled();assert.equal(summaryCalls().at(-1).p.provider,'unknown');
+ await page.locator('#modelFilter').click();
+ await page.locator('#scope-model input[value="gemini-test"]').check();
+ await page.keyboard.press('Escape');await settled();assert.equal(summaryCalls().at(-1).p.model,'gemini-test');
+ await page.locator('#outcome').click();
+ await page.locator('#scope-outcome input[value="truncated"]').check();
+ await page.keyboard.press('Escape');await settled();assert.equal(summaryCalls().at(-1).p.outcome,'truncated');
  await page.locator('[data-dash-metric="failed"]').click();await settled();assert.equal(summaryCalls().at(-1).p.category,'failed');
  const beforeMinute=summaryCalls().length;await page.locator('[data-dash-category="failed"]').click();await settled();assert.equal(summaryCalls().length,beforeMinute);assert.equal(listCalls().at(-1).p.minute,minute);assert.equal(listCalls().at(-1).p.minuteCategory,'failed');
  await page.locator('#nextPage').click();await settled();assert.equal(listCalls().at(-1).p.cursor,'cursor2');
@@ -69,9 +75,12 @@ try{
  mode='historical';await page.locator('#dashRefresh').click();await settled();assert.match(await page.locator('#summaryFeedback').innerText(),/历史覆盖不完整/);
  mode='list409';await page.locator('#dashRefresh').click();await settled();assert.match(await page.locator('#listFeedback').innerText(),/快照已过期/);assert.equal(await page.locator('#retryList').isVisible(),true);
  mode='summary503';await page.locator('#dashRefresh').click();await settled();assert.match(await page.locator('#summaryFeedback').innerText(),/SQLite 暂不可用/);assert.equal(await page.locator('#retrySummary').isVisible(),true);
+ await page.locator('#providerFilter').click();
+ assert.equal(await page.locator('#scope-provider label:has(input[value="unknown"]) small').innerText(),'—');
+ await page.keyboard.press('Escape');
  mode='';await page.locator('#retrySummary').click();await settled();assert.equal(await page.locator('#retrySummary').isVisible(),false);
  console.log('PASS Luna retention, historical partial, 409, 503 and recovery');
- delayed=true;await page.evaluate(()=>{const s=document.getElementById('providerFilter');s.value='slow';s.dispatchEvent(new Event('change'));});await page.waitForTimeout(10);await page.locator('#providerFilter').selectOption('fast');await settled();await page.waitForTimeout(250);assert.equal(await page.locator('#requestCount').innerText(),'3');assert.equal(listCalls().at(-1).p.provider,'fast');delayed=false;
+ delayed=true;await page.evaluate(()=>{scope.replace('provider','slow');loadAudit();});await page.waitForTimeout(10);await page.evaluate(()=>{scope.replace('provider','fast');loadAudit();});await settled();await page.waitForTimeout(250);assert.equal(await page.locator('#requestCount').innerText(),'3');assert.equal(listCalls().at(-1).p.provider,'fast');delayed=false;
  console.log('PASS delayed stale response cannot overwrite newer filter');
  for(const width of [1440,390,360]){await page.setViewportSize({width,height:1000});await layout();if(output)await page.screenshot({path:path.join(output,`unified-${width}.png`),fullPage:true});}
  mode='empty';await page.locator('#dashRefresh').click();await settled();assert.match(await page.locator('#dashNotice').innerText(),/无已记录请求/);await layout();
