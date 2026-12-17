@@ -37,12 +37,28 @@ describe('AGY new credential defaults', () => {
         expect(applyNewProviderConcurrencyDefaults('gemini-antigravity', {})).toEqual({ concurrencyLimit: 15, queueLimit: 15 });
         expect(applyNewProviderConcurrencyDefaults('gemini-antigravity', { concurrencyLimit: 0, queueLimit: 3 }))
             .toEqual({ concurrencyLimit: 0, queueLimit: 3 });
-        expect(applyNewProviderConcurrencyDefaults('openai-codex-oauth', {})).toEqual({});
+        expect(applyNewProviderConcurrencyDefaults('openaiResponses-custom', {})).toEqual({});
     });
     test('OAuth and file scanning factory supplies AGY defaults only', () => {
         expect(createProviderConfig({ credPathKey: 'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH', credPath: 'fixture' }))
             .toMatchObject({ concurrencyLimit: 15, queueLimit: 15 });
         expect(createProviderConfig({ credPathKey: 'CODEX_OAUTH_CREDS_FILE_PATH', credPath: 'fixture' }).queueLimit).toBeUndefined();
+    });
+});
+
+describe('Codex new account defaults', () => {
+    const defaults = { rpmLimit: 200, lunaRpmLimit: 180, nonLunaRpmLimit: 20, lunaConcurrencyLimit: 5, nonLunaConcurrencyLimit: 2, concurrencyLimit: 7 };
+    test.each([{}, { rpmLimit: 0, concurrencyLimit: 0 }, { rpmLimit: null, lunaRpmLimit: null, concurrencyLimit: '' }])(
+        'blank or unlimited form values %p become the safe starting limits', config => {
+            expect(applyNewProviderConcurrencyDefaults('openai-codex-oauth', config)).toEqual(defaults);
+        });
+    test('explicit limits win and the total follows the group sum when omitted', () => {
+        expect(applyNewProviderConcurrencyDefaults('openai-codex-oauth', { rpmLimit: 90, lunaConcurrencyLimit: 16 }))
+            .toEqual({ ...defaults, rpmLimit: 90, lunaConcurrencyLimit: 16, concurrencyLimit: 18 });
+    });
+    test('OAuth and file scanning factory applies the same limits', () => {
+        expect(createProviderConfig({ credPathKey: 'CODEX_OAUTH_CREDS_FILE_PATH', credPath: 'fixture' }))
+            .toMatchObject({ ...defaults, codexAllowNonLuna: false });
     });
 });
 

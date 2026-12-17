@@ -379,7 +379,7 @@ export function createProviderConfig(options) {
     }
     
     return applyNewProviderConcurrencyDefaults(
-        credPathKey === 'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH' ? 'gemini-antigravity' : '', newProvider
+        { ANTIGRAVITY_OAUTH_CREDS_FILE_PATH: 'gemini-antigravity', CODEX_OAUTH_CREDS_FILE_PATH: 'openai-codex-oauth' }[credPathKey] || '', newProvider
     );
 }
 

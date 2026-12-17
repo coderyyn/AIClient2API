@@ -21,7 +21,7 @@ function response() {
     return { writeHead: jest.fn(), end: jest.fn() };
 }
 afterEach(() => jest.clearAllMocks());
-test.each([-1, 1.5, 'invalid', null, true])('create and edit reject invalid RPM %p before saving', async rpmLimit => {
+test.each([-1, 1.5, 'invalid', true])('create and edit reject invalid RPM %p before saving', async rpmLimit => {
     for (const action of ['add', 'update']) {
         const res = response();
         const req = request({ providerType: 'openai-codex-oauth', providerConfig: { uuid: 'a', rpmLimit } });
@@ -30,6 +30,18 @@ test.each([-1, 1.5, 'invalid', null, true])('create and edit reject invalid RPM 
         expect(res.writeHead.mock.calls[0][0]).toBe(400);
         expect(res.end.mock.calls[0][0]).toContain('INVALID_PROVIDER_RPM_LIMIT');
     }
+    expect(atomicWriteFile).not.toHaveBeenCalled();
+});
+test('null RPM is filled with the default on create but rejected on edit', async () => {
+    const created = response();
+    await handleAddProvider(request({ providerType: 'openai-codex-oauth', providerConfig: { uuid: 'new', rpmLimit: null } }), created, {}, null);
+    expect(created.writeHead.mock.calls[0][0]).toBe(200);
+    expect(JSON.parse(atomicWriteFile.mock.calls[0][1])['openai-codex-oauth'].find(p => p.uuid === 'new'))
+        .toMatchObject({ rpmLimit: 200, lunaRpmLimit: 180, nonLunaRpmLimit: 20 });
+    atomicWriteFile.mockClear();
+    const edited = response();
+    await handleUpdateProvider(request({ providerConfig: { rpmLimit: null } }), edited, {}, null, 'openai-codex-oauth', 'a');
+    expect(edited.writeHead.mock.calls[0][0]).toBe(400);
     expect(atomicWriteFile).not.toHaveBeenCalled();
 });
 test('edit persists integer RPM and publishes the canonical configuration', async () => {

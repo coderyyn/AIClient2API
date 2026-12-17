@@ -3,7 +3,12 @@
 ## Behavior
 
 `openai-codex-oauth` provider configuration accepts `rpmLimit`, a non-negative
-safe integer. Missing or `0` disables the limiter. Other provider types do not
+safe integer. Missing or `0` disables the limiter on an existing account. New
+accounts (OAuth, credential scan and the add form) start at `rpmLimit` 200,
+`lunaRpmLimit` 180, `nonLunaRpmLimit` 20, `lunaConcurrencyLimit` 5 and
+`nonLunaConcurrencyLimit` 2; `concurrencyLimit` defaults to the group sum. Blank
+or `0` in the add form means these defaults. Existing accounts are not migrated.
+Other provider types do not
 show this field. The editor and create form use the existing provider API and
 revisioned worker synchronization. Credential manifest hashes include the limit.
 

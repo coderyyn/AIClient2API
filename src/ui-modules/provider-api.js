@@ -586,10 +586,10 @@ async function _handleAddProvider(req, res, currentConfig, providerPoolManager, 
         }
         
         // 过滤掉脱敏字段
-        const filteredConfig = applyNewProviderConcurrencyDefaults(providerType, normalizeCodexFingerprintProviderConfig(
+        const filteredConfig = normalizeCodexFingerprintProviderConfig(
             providerType,
-            normalizeProviderConfigFields(filterMaskedData(providerConfig))
-        ));
+            normalizeProviderConfigFields(applyNewProviderConcurrencyDefaults(providerType, filterMaskedData(providerConfig)))
+        );
         if (usesManagedModelList(providerType)) {
             filteredConfig.supportedModels = normalizeModelIds(filteredConfig.supportedModels);
             if (Object.hasOwn(filteredConfig, 'notSupportedModels')) filteredConfig.notSupportedModels = normalizeModelIds(filteredConfig.notSupportedModels);

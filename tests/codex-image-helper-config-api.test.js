@@ -394,6 +394,34 @@ test('control persists and publishes account policy fields without adding defaul
     expect(manager.publishProviderConfig.mock.calls[0][1][0]).toMatchObject(fields);
 });
 
+describe('adding a Codex account through the API', () => {
+    const limits = { rpmLimit: 200, lunaRpmLimit: 180, nonLunaRpmLimit: 20, lunaConcurrencyLimit: 5, nonLunaConcurrencyLimit: 2, concurrencyLimit: 7 };
+    const add = async providerConfig => {
+        process.env.RUNTIME_WORKER_ROLE = 'control';
+        const res = response();
+        await handleAddProvider(request({ providerType, providerConfig: { uuid: 'new-account', ...providerConfig } }), res, {}, null);
+        return { status: res.writeHead.mock.calls[0][0],
+            saved: (JSON.parse(mockFiles.get(poolsPath))[providerType] || []).find(p => p.uuid === 'new-account') };
+    };
+    test.each([undefined, null, '', 0, '0'])('every limit submitted as %p is saved with the starting limits', async value => {
+        const { status, saved } = await add(Object.fromEntries(Object.keys(limits).map(key => [key, value])));
+        expect(status).toBe(200);
+        expect(saved).toMatchObject(limits);
+    });
+    test.each(Object.keys(limits).filter(key => key !== 'concurrencyLimit'))('invalid %s is still rejected instead of defaulted', async key => {
+        for (const value of [-1, 1.5, 'invalid', true, [5], { toString: 1 }]) {
+            const { status, saved } = await add({ [key]: value });
+            expect(status).toBe(400);
+            expect(saved).toBeUndefined();
+        }
+    });
+    test.each([[12, 3, 15], ['12', '3', 15], [Number.MAX_SAFE_INTEGER, undefined, undefined]])('group limits %p and %p give a blank total of %p', async (lunaConcurrencyLimit, nonLunaConcurrencyLimit, total) => {
+        const { status, saved } = await add({ lunaConcurrencyLimit, nonLunaConcurrencyLimit });
+        expect(status).toBe(200);
+        expect(saved.concurrencyLimit).toBe(total);
+    });
+});
+
 test.each(['lunaConcurrencyLimit', 'lunaRpmLimit', 'nonLunaConcurrencyLimit', 'nonLunaRpmLimit'])('API rejects invalid %s before persisting', async key => {
     for (const value of [0, -1, 1.5, 'invalid']) {
         const res = response();

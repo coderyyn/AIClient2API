@@ -2319,7 +2319,7 @@ function showAddProviderForm(providerType) {
             </div>
             <div class="form-group">
                 <label><span data-i18n="modal.provider.concurrencyLimit">并发限制</span> <span class="optional-mark" data-i18n="config.optional">(选填)</span></label>
-                <input type="number" id="newConcurrencyLimit" value="${providerType === 'gemini-antigravity' ? '15' : '0'}" placeholder="默认0不限制">
+                <input type="number" id="newConcurrencyLimit" value="${{ 'gemini-antigravity': '15', 'openai-codex-oauth': '' }[providerType] ?? '0'}" placeholder="${providerType === 'openai-codex-oauth' ? '留空则为 Luna 与非 Luna 并发之和，默认 7' : '默认0不限制'}">
             </div>
             <div class="form-group">
                 <label><span data-i18n="modal.provider.queueLimit">队列限制</span> <span class="optional-mark" data-i18n="config.optional">(选填)</span></label>
@@ -2327,8 +2327,8 @@ function showAddProviderForm(providerType) {
             </div>
             ${providerType === 'openai-codex-oauth' ? `<div class="config-item">
                 <label>每分钟上游请求上限</label>
-                <input type="number" min="0" step="1" id="newRpmLimit" value="0">
-                <small>包含重试；0 表示不限制；按滚动 60 秒统计</small>
+                <input type="number" min="0" step="1" id="newRpmLimit" placeholder="默认 200">
+                <small>包含重试，按滚动 60 秒统计。新号默认 Luna 180、非 Luna 20，Luna 并发 5、非 Luna 并发 2；留空或 0 均使用默认值</small>
             </div><div class="config-item">
                 <label>参与非 Luna GPT 分流</label>
                 <select id="newCodexAllowNonLuna"><option value="false">关闭，仅 Luna</option><option value="true">开启</option></select>
