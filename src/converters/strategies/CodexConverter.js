@@ -942,7 +942,7 @@ export class CodexConverter extends BaseConverter {
             contentText = [contentText, ...imageMarkdownParts].filter(Boolean).join('\n\n');
         }
 
-        const schemaFinalText = selectCodexChatSchemaFinal(root);
+        const schemaFinalText = selectCodexChatSchemaFinal(root, contentText);
         if (schemaFinalText !== null) contentText = schemaFinalText;
         if (contentText) openaiResponse.choices[0].message.content = contentText;
         if (refusalText) openaiResponse.choices[0].message.refusal = refusalText;

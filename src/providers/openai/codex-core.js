@@ -60,7 +60,7 @@ import { normalizeCodexImageHelperModel, resolveCodexImageHelperModel } from './
 import { CONFIG } from '../../core/config-manager.js';
 import { codexPromptCacheObservability } from './codex-prompt-cache-observability.js';
 import requestContext from '../../utils/context.js';
-import { clearCodexChatSchemaEvidence, recordCodexChatSchemaEvidence } from '../../runtime/codex-chat-schema.js';
+import { clearCodexChatSchemaEvidence, recordCodexChatSchemaEvidence, isSafeChatSchemaItem } from '../../runtime/codex-chat-schema.js';
 import { performance } from 'node:perf_hooks';
 import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
@@ -2234,8 +2234,7 @@ export class CodexApiService {
                         break;
                     }
                     case 'response.output_item.added':
-                        if (captureSchemaEvidence && parsed.item && (!['message', 'reasoning'].includes(parsed.item.type)
-                            || (Array.isArray(parsed.item.content) && parsed.item.content.some(p => p?.type !== 'output_text')))) schemaUnsafe = true;
+                        if (captureSchemaEvidence && parsed.item && !isSafeChatSchemaItem(parsed.item)) schemaUnsafe = true;
                         if (parsed.item) {
                             outputItems.set(parsed.item.id || `index:${parsed.output_index ?? outputItems.size}`, parsed.item);
                             activeItem = fragmentItem(parsed);
@@ -2244,8 +2243,7 @@ export class CodexApiService {
                     case 'response.output_item.done':
                         if (captureSchemaEvidence) {
                             schemaDone.push({ index: parsed.output_index, item: parsed.item });
-                            if (parsed.item && (!['message', 'reasoning'].includes(parsed.item.type)
-                                || (Array.isArray(parsed.item.content) && parsed.item.content.some(p => p?.type !== 'output_text')))) schemaUnsafe = true;
+                            if (parsed.item && !isSafeChatSchemaItem(parsed.item)) schemaUnsafe = true;
                         }
                         this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
                         break;

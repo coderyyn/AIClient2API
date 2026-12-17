@@ -69,6 +69,19 @@ export function selectMixedKeyChatSchemaFinal(response) {
     return selectCodexChatSchemaFinal(root);
 }
 
+function partsMatch(parts, type) {
+    return parts == null || (Array.isArray(parts) && parts.every(part =>
+        part?.type === type && typeof part.text === 'string'));
+}
+
+// Reasoning metadata can accompany a structured answer, but never supplies answer text.
+export function isSafeChatSchemaItem(item) {
+    if (item?.type === 'reasoning') {
+        return partsMatch(item.content, 'reasoning_text') && partsMatch(item.summary, 'summary_text');
+    }
+    return item?.type === 'message' && partsMatch(item.content, 'output_text');
+}
+
 export function clearCodexChatSchemaEvidence() {
     const policy = requestContext.get(CONTEXT);
     if (policy) policy.evidence = null;
@@ -95,7 +108,7 @@ function sameContent(left, right) {
 
 // Return a replacement string only after positive, unambiguous evidence. A null
 // result means the existing converter handles the entire response unchanged.
-export function selectCodexChatSchemaFinal(root) {
+export function selectCodexChatSchemaFinal(root, combinedText) {
     const policy = requestContext.get(CONTEXT);
     if (!policy?.active || !policy.phaseEnabled) return null;
     // Request-local weak keys do not retain upstream responses after delivery.
@@ -104,6 +117,11 @@ export function selectCodexChatSchemaFinal(root) {
         const diagnostic = { outcome, messages, finals };
         requestContext.set('codexChatSchemaDiagnostic', diagnostic);
         logger.debug(`[Codex Chat Schema] outcome=${outcome} messages=${messages} finals=${finals}`);
+        if (text === null && combinedText && root?.response?.status === 'completed'
+            && outcome !== 'single_final_json' && (outcome === 'single_final_mixed' || jsonKind(combinedText) === 'invalid')) {
+            const items = Array.isArray(root.response.output) ? root.response.output.length : 0;
+            logger.warn(`[Codex Chat Schema] invalid_json outcome=${outcome} items=${items}`);
+        }
         return text;
     };
     if (!evidence || !evidence.terminal
@@ -141,10 +159,10 @@ export function selectCodexChatSchemaFinal(root) {
     for (const { item, index } of entries) {
         if (item?.id && seenIds.has(item.id)) return finish('conflicting_phase');
         if (item?.id) seenIds.add(item.id);
-        if (item?.type === 'reasoning') continue;
-        if (item?.type !== 'message' || item.role !== 'assistant' || (item.status && item.status !== 'completed')
-            || !Array.isArray(item.content) || !item.content.length
-            || item.content.some(p => p?.type !== 'output_text' || typeof p.text !== 'string')) return finish('mixed_output');
+        if (!isSafeChatSchemaItem(item)) return finish('mixed_output');
+        if (item.type === 'reasoning') continue;
+        if (item.role !== 'assistant' || (item.status && item.status !== 'completed')
+            || !item.content?.length) return finish('mixed_output');
         let phase = item.phase;
         if (phase === undefined || phase === null) {
             if (typeof item.id !== 'string' || !item.id) return finish('missing_phase');

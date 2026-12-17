@@ -207,6 +207,36 @@ test.each(Object.entries({ ...unsafeNativeCases, ...unsafeSseCases }))(
     })
 );
 
+test.each(['added', 'done', 'terminal', 'done-only'])('reasoning content preserves trusted final: %s', source => scope(() => {
+    const reasoning = {
+        type: 'reasoning', id: 'r', status: 'completed', encrypted_content: 'opaque',
+        summary: [{ type: 'summary_text', text: 'summary' }],
+        content: [{ type: 'reasoning_text', text: 'private fixture' }]
+    };
+    const items = [reasoning, ...output()];
+    const events = [];
+    if (source === 'added') events.push({ ...done(reasoning, 0), type: 'response.output_item.added' });
+    if (source.startsWith('done')) events.push(...items.map(done));
+    events.push(terminal(source === 'done-only' ? [] : items));
+    const result = converter.toOpenAIResponse(parse(events), 'synthetic');
+    expect(result.choices[0].message.content).toBe('{"answer":true}');
+    expect(requestContext.get('codexChatSchemaDiagnostic').outcome).toBe('filtered');
+}));
+
+test.each([
+    ['reasoning', 'output_text'], ['reasoning', 'refusal'], ['reasoning', 'unknown'],
+    ['reasoning', 'summary_text'], ['message', 'reasoning_text']
+])('unexpected %s part %s prevents phase filtering', (type, partType) => scope(() => {
+    const item = { id: 'r', type, content: [{ type: partType, text: 'fixture' }] };
+    for (const eventType of ['response.output_item.added', 'response.output_item.done']) {
+        const root = parse([{ ...done(item, 2), type: eventType }, terminal(output())]);
+        expect(selectCodexChatSchemaFinal(root)).toBeNull();
+    }
+    if (type === 'reasoning') {
+        expect(selectCodexChatSchemaFinal(parse([terminal([item, ...output()])]))).toBeNull();
+    }
+}));
+
 test('a complete out-of-order done set includes reasoning in the output indexes', () => scope(() => {
  const [comment, final] = output();
  const reasoning = { id: 'r', type: 'reasoning', status: 'completed', summary: [] };
@@ -289,4 +319,15 @@ test.each([['{}','single_final_json'],['preface {}','single_final_mixed']])('sin
  const root=parse([terminal([message('f','final_answer',text)])]);
  expect(converter.toOpenAIResponse(root,'synthetic')).toEqual(legacy(root));
  expect(requestContext.get('codexChatSchemaDiagnostic')).toEqual({outcome,messages:1,finals:1});
+}));
+
+test('strict Chat warns only on invalid delivered text and omits content', () => scope(() => {
+    const log = require('../src/utils/logger.js').default;
+    log.warn.mockClear();
+    converter.toOpenAIResponse(parse([terminal(output())]), 'synthetic');
+    converter.toOpenAIResponse(parse([terminal(withoutPhase([output()[1]]))]), 'synthetic');
+    expect(log.warn).not.toHaveBeenCalled();
+    converter.toOpenAIResponse(parse([terminal(withoutPhase(output()))]), 'synthetic');
+    expect(log.warn).toHaveBeenCalledWith('[Codex Chat Schema] invalid_json outcome=missing_phase items=2');
+    expect(log.warn).toHaveBeenCalledTimes(1);
 }));
