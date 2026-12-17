@@ -33,7 +33,17 @@ afterEach(()=>{
     process.send=send;
 });
 
-test.each([undefined,null,{},false,'enforce',[],{egressMode:true},{egressMode:'ENFORCE'},{budgetMode:'enforce',retryBurst:99},{budgetMode:'enforce',maxRetryRatio:'0.1'},{budgetMode:'enforce',unknown:true}])('missing or invalid file settings never implicitly enable %p',value=>{
+test.each([undefined,null,{},{egressMode:'shadow',budgetMode:'shadow'}])('missing retry exit preference defaults to prefer without being written back %p',value=>{
+    expect(lunaRetrySettings({lunaRetry:value}).retryEgressMode).toBe('prefer');
+    expect(normalizeLunaRetryConfig(value)||{}).not.toHaveProperty('retryEgressMode');
+    expect(lunaRetrySettings({lunaRetry:{...value,retryEgressMode:'off'}}).retryEgressMode).toBe('off');
+});
+
+test.each([undefined,null,{}])('missing file settings never implicitly enable health or budget policies %p',value=>{
+    expect(lunaRetrySettings({lunaRetry:value})).toMatchObject({egressMode:'off',budgetMode:'off'});
+});
+
+test.each([false,'enforce',[],{egressMode:true},{egressMode:'ENFORCE'},{budgetMode:'enforce',retryBurst:99},{budgetMode:'enforce',maxRetryRatio:'0.1'},{budgetMode:'enforce',unknown:true}])('invalid file settings turn every policy off %p',value=>{
     const settings=lunaRetrySettings({lunaRetry:value});
     expect(settings.egressMode).toBe('off');expect(settings.budgetMode).toBe('off');expect(settings.retryEgressMode).toBe('off');
 });

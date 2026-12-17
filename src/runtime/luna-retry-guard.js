@@ -231,7 +231,9 @@ export class LunaRetryGuard {
             settings:lunaRetrySettings(this.pool.globalConfig)};
     }
     settings() { return this.session().settings; }
-    enabled() { const s = this.settings(); return s.egressMode !== 'off' || s.budgetMode !== 'off' || s.retryEgressMode !== 'off'; }
+    // Health and budget policies need shared telemetry; the retry exit preference does not.
+    observing() { const s = this.settings(); return s.egressMode !== 'off' || s.budgetMode !== 'off'; }
+    enabled() { return this.observing() || this.settings().retryEgressMode !== 'off'; }
 
     async call(op, payload = {}) {
         const {coordination,namespace} = this.session();
@@ -291,7 +293,7 @@ export class LunaRetryGuard {
     }
 
     observe(store = requestContext.getStore()) {
-        if (!this.enabled()) return;
+        if (!this.observing()) return;
         store.lunaRetryObserver = (phase, attempt) => {
             if (attempt.providerType !== 'openai-codex-oauth' || attempt.stream !== false
                 || !isLunaRetryModel(attempt.plannedModel || attempt.outboundModel)) return;
@@ -431,16 +433,6 @@ export class LunaRetryGuard {
     async retryGroups(providers, source, { signal, retryCause } = {}) {
         const s = this.settings();
         const store = requestContext.getStore();
-        this.observe(store);
-        if (store.lunaRetryPending?.size) await Promise.all([...store.lunaRetryPending]);
-        throwIfRequestAborted(signal);
-        if (['timeout','ECONNRESET'].includes(retryCause)
-            && !store.lunaRetryObservedFailures?.has(source.uuid) && account(source.config || source)) {
-            try {
-                await this.call('event', { id: hash(`source:${store.requestId || randomUUID()}:${source.uuid}`),
-                    failure: true, group: lunaEgressGroup(source.config || source), account: hash(account(source.config || source)) });
-            } catch { flagGuardFailure(store, 'lunaRetryTelemetryFailed'); }
-        }
         const sourceGroup = lunaEgressGroup(source.config || source);
         // Ordering only: every account keeps its own exit, RPM and concurrency
         // limits, and the source exit stays available as the last resort.
@@ -453,6 +445,23 @@ export class LunaRetryGuard {
             }
             return ranked.filter(list => list.length).map(list => ({ group: null, providers: list }));
         };
+        const eligibleReason = `retry_${retryCause === 'ECONNRESET' ? 'reset' : retryCause === 'timeout' ? 'timeout' : 'no_content'}_eligible`;
+        // The exit preference alone is a local sort: it must not spend any of
+        // the remaining retry deadline on Redis.
+        if (!this.observing()) {
+            recordLunaRouting({ sourceGroup, eligibleCount: providers.length, reason: eligibleReason });
+            return advisoryGroups();
+        }
+        this.observe(store);
+        if (store.lunaRetryPending?.size) await Promise.all([...store.lunaRetryPending]);
+        throwIfRequestAborted(signal);
+        if (['timeout','ECONNRESET'].includes(retryCause)
+            && !store.lunaRetryObservedFailures?.has(source.uuid) && account(source.config || source)) {
+            try {
+                await this.call('event', { id: hash(`source:${store.requestId || randomUUID()}:${source.uuid}`),
+                    failure: true, group: lunaEgressGroup(source.config || source), account: hash(account(source.config || source)) });
+            } catch { flagGuardFailure(store, 'lunaRetryTelemetryFailed'); }
+        }
         let snapshot;
         try { snapshot = await this.snapshot(providers); }
         catch {
@@ -474,7 +483,7 @@ export class LunaRetryGuard {
         const [first, second] = s.retryEgressMode === 'prefer' ? [bySource, bySuspect] : [bySuspect, bySource];
         const ordered = [...groups.values()].sort((a,b) => first(a,b) || second(a,b) || a.group.localeCompare(b.group));
         recordLunaRouting({ sourceGroup, eligibleCount: ordered.reduce((n,g) => n+g.providers.length,0),
-            reason: ordered.length ? `retry_${retryCause === 'ECONNRESET' ? 'reset' : retryCause === 'timeout' ? 'timeout' : 'no_content'}_eligible` : 'no_healthy_egress' });
+            reason: ordered.length ? eligibleReason : 'no_healthy_egress' });
         if (s.egressMode !== 'enforce') return advisoryGroups(snapshot);
         return ordered;
     }

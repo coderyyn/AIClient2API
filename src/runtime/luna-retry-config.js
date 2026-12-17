@@ -10,8 +10,9 @@ const LIMITS = Object.freeze({
 });
 const invalid = () => Object.assign(new Error('Invalid lunaRetry configuration'), {status:400, code:'invalid_luna_retry_config'});
 
-// A complete object replaces this policy. Missing modes remain off; null resets
-// it. Bad on-disk/IPC input fails closed, whereas management writes reject it.
+// A complete object replaces this policy. Missing health and budget modes remain
+// off and retries prefer another exit; null resets it. Bad on-disk/IPC input
+// turns everything off, whereas management writes reject it.
 export function normalizeLunaRetryConfig(value, { strict = false } = {}) {
     if (value === null || value === undefined) return undefined;
     try {
@@ -36,12 +37,12 @@ export function normalizeLunaRetryConfig(value, { strict = false } = {}) {
         return result;
     } catch (error) {
         if (strict) throw error;
-        return {egressMode:'off',budgetMode:'off'};
+        return {egressMode:'off',budgetMode:'off',retryEgressMode:'off'};
     }
 }
 
 export function lunaRetrySettings(config = {}) {
     const normalized = normalizeLunaRetryConfig(config.lunaRetry) || {};
     return { ...Object.fromEntries(Object.entries(LIMITS).map(([k,v]) => [k,v[0]])),
-        egressMode:'off',budgetMode:'off',retryEgressMode:'off', ...normalized };
+        egressMode:'off',budgetMode:'off',retryEgressMode:'prefer', ...normalized };
 }

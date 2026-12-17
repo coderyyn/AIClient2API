@@ -1,6 +1,6 @@
 # Luna 出口观察与共享重试预算
 
-本模块是可选的本地实现。`lunaRetry.egressMode` 与 `lunaRetry.budgetMode` 分别支持 `off`、`shadow`、`enforce`，缺省均为 `off`。没有修改真实配置、账号出口或生产服务。
+本模块是可选的本地实现。`lunaRetry.egressMode` 与 `lunaRetry.budgetMode` 分别支持 `off`、`shadow`、`enforce`，缺省均为 `off`；`lunaRetry.retryEgressMode` 缺省为 `prefer`。没有修改真实配置、账号出口或生产服务。
 
 ## 作用范围与接口
 
@@ -24,15 +24,15 @@
 
 ## 仅重试优先换出口
 
-`lunaRetry.retryEgressMode` 支持 `off`（缺省）和 `prefer`，与 `egressMode`、`budgetMode` 相互独立。`prefer` 只排列安全换号时的备选账号，不影响普通首发，也不改变账号绑定的出口：
+`lunaRetry.retryEgressMode` 支持 `prefer`（缺省）和 `off`，与 `egressMode`、`budgetMode` 相互独立。`prefer` 只排列安全换号时的备选账号，不影响普通首发，也不改变账号绑定的出口：
 
 1. 其他出口中当前观察为健康的账号；
 2. 其他出口中 suspect、open 或 half_open 的账号；
 3. 原出口的其他账号，作为最后备选。
 
-每一档仍由原有准入检查 RPM、并发、冷却和额度，没有立即可用的账号才进入下一档，不新增等待或发送次数。出口健康观察不可用时按“其他出口、原出口”排列。`egressMode=enforce` 时 open、half_open 出口仍不参与重试，其余同样先排其他出口。任一其他策略为 `enforce` 且观察不可用时，不再换号重试。
+每一档仍由原有准入检查 RPM、并发、冷却和额度，没有立即可用的账号才进入下一档，不新增等待或发送次数。`egressMode` 和 `budgetMode` 均为 `off` 时没有健康观察，重试只在本地按“其他出口、原出口”排列，不访问 Redis；观察已开启但暂时不可用时也按此排列。`egressMode=enforce` 时 open、half_open 出口仍不参与重试，其余同样先排其他出口。任一其他策略为 `enforce` 且观察不可用时，不再换号重试。
 
-旧版本不认识这个字段，会把整个 `lunaRetry` 当作非法配置并关闭观察。回退镜像前先移除该字段；单独停用则设为 `off`。管理接口提交 `lunaRetry` 会整体替换，启用或停用时须带上原有的两个 mode 和自定义参数。
+未配置该字段就按 `prefer` 生效，无需写入配置；停用时设为 `off`。管理接口提交 `lunaRetry` 会整体替换，停用时须带上原有的两个 mode 和自定义参数。旧版本不认识这个字段，会把整个 `lunaRetry` 当作非法配置并关闭观察；若曾显式写入，回退镜像前先移除。
 
 ## 跨 worker 预算
 
@@ -75,9 +75,9 @@ egress shadow 保留原始首发和备选账号选择，只报告当前已知候
 
 影子预算在取得账号后检查整个合格目标出口组，补回本次已占用的一个槽，避免重复扣减。两个时间点之间仍可能出现并发变化。这些记录只反映观察时的条件。
 
-现有管理接口在取得保存锁后读取最新共享策略。省略整个对象时保留锁内最新值，避免旧请求将已关闭的策略重新启用。显式传入对象则完整替换，省略的 mode 为 off。非法字段、类型、范围或 mode 在共享配置变更和文件写入前返回 400。磁盘或 IPC 中非法对象会关闭全部三个策略。
+现有管理接口在取得保存锁后读取最新共享策略。省略整个对象时保留锁内最新值，避免旧请求将已关闭的策略重新启用。显式传入对象则完整替换，省略的 `egressMode`、`budgetMode` 为 off，省略的 `retryEgressMode` 为 prefer。非法字段、类型、范围或 mode 在共享配置变更和文件写入前返回 400。磁盘或 IPC 中非法对象会关闭全部三个策略；之后保存任何配置都会把三个 `off` 写入磁盘，修正时须重新提交完整对象。
 
-`lunaRetry: null` 或删除文件字段后 reload 可复位；同步事件有显式 reset 标记，兼容不带此字段的旧/部分事件。旧事件或过期 revision 不能清除/重新开启新策略。独立回退可以只把其中一个 mode 改成 off；全部回退把 `egressMode`、`budgetMode`、`retryEgressMode` 都设为 off，或删除并 reload。正在执行的请求仍按其原策略完成资源回收。
+`lunaRetry: null` 或删除文件字段后 reload 可复位；同步事件有显式 reset 标记，兼容不带此字段的旧/部分事件。旧事件或过期 revision 不能清除/重新开启新策略。独立回退可以只把其中一个 mode 改成 off；全部回退须把 `egressMode`、`budgetMode`、`retryEgressMode` 都显式设为 off；删除字段只恢复缺省，换出口优先仍会生效。正在执行的请求仍按其原策略完成资源回收。
 
 ## 验证入口与边界
 

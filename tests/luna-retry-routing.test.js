@@ -93,8 +93,8 @@ test('all UUID aliases of the same canonical account are excluded across exits',
     await scoped(async()=>{const result=await alternative();expect(result.uuid).toBe('b');await manager.releaseAccountSlot(type,'b');});
 });
 
-test.each(['shadow','off'])('egress %s keeps the existing account selection',async mode=>{
-    config.lunaRetry.egressMode=mode;
+test.each(['shadow','off'])('egress %s with retry preference off keeps the existing account selection',async mode=>{
+    Object.assign(config.lunaRetry,{egressMode:mode,retryEgressMode:'off'});
     jest.spyOn(manager,'_selectCodexHotShardProvider').mockImplementation(async candidates=>candidates.find(x=>x.uuid==='b')||candidates[0]);
     await scoped(async()=>{const r=await alternative();expect(r.uuid).toBe('b');await manager.releaseAccountSlot(type,r.uuid);});
 });
@@ -136,6 +136,22 @@ describe('retryEgressMode prefer with observed-only egress health',()=>{
             const providers=manager.providerStatus[type];expect(await guard.filterPrimary(providers)).toBe(providers);
             expect(store.lunaPrimaryHealthRanks).toBeUndefined();
             const r=await alternative();expect(r.uuid).toBe('c');await manager.releaseAccountSlot(type,r.uuid);
+        });
+    });
+    test('is the default when no policy is configured',async()=>{
+        delete config.lunaRetry;preferB();
+        await scoped(async store=>{const r=await alternative();expect(r.uuid).toBe('c');
+            expect(store.requestAudit.lunaRouting.crossGroup).toBe(true);await manager.releaseAccountSlot(type,r.uuid);});
+    });
+    test.each(['timeout','ECONNRESET'])('default preference never waits for shared telemetry on first dispatch or %s retry',async retryCause=>{
+        delete config.lunaRetry;
+        guard.call.mockImplementation(()=>new Promise(()=>{}));
+        await scoped(async store=>{
+            const providers=manager.providerStatus[type];
+            expect(await guard.filterPrimary(providers)).toBe(providers);expect(store.lunaRetryObserver).toBeUndefined();
+            const pending=store.lunaRetryPending=new Set([new Promise(()=>{})]);
+            const r=await alternative({retryCause});expect(r.uuid).toBe('c');await manager.releaseAccountSlot(type,r.uuid);
+            expect(guard.call).not.toHaveBeenCalled();pending.clear();
         });
     });
     test('suspect source exit does not change first dispatch in shadow',async()=>{
