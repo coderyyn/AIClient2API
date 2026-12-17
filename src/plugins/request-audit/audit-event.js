@@ -232,6 +232,7 @@ function normalizeAttempts(context = {}) {
             upstreamResponseModel: attempt.upstreamResponseModel || null,
             reasoningEffort: attempt.reasoningEffort || null,
             serviceTier: attempt.serviceTier || null,
+            ...(attempt.upstreamServiceTier ? { upstreamServiceTier: attempt.upstreamServiceTier } : {}),
             // [turn-state-disabled 2026-09-23] turnStateEnabled: attempt.turnStateEnabled === true,
             // turnStateSource: attempt.turnStateSource || null,
             // turnStateRequestLength: toNumber(attempt.turnStateRequestLength),

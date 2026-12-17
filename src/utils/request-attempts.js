@@ -6,11 +6,22 @@ const ATTEMPTS_KEY = '_requestAuditAttempts';
 // Keep elapsed time independent of wall-clock corrections and off the wire.
 const attemptStartTimes = new WeakMap();
 
+function ensureAttempts(body) {
+    if (!storedAttempts(body)) {
+        Object.defineProperty(body, ATTEMPTS_KEY, { value: [], writable: true, enumerable: false });
+    }
+    return body[ATTEMPTS_KEY];
+}
+
+// A pre-send rejection may rebuild the body before the first attempt exists.
+export function shareRetryAttempts(previous, retry) {
+    Object.defineProperty(retry, ATTEMPTS_KEY, {
+        value: ensureAttempts(previous), writable: true, enumerable: false
+    });
+}
+
 export function beginRequestAttempt(requestBody = {}, fields = {}) {
     if (!requestBody || typeof requestBody !== 'object') return null;
-    if (!Array.isArray(requestBody[ATTEMPTS_KEY])) {
-        Object.defineProperty(requestBody, ATTEMPTS_KEY, { value: [], writable: true, enumerable: false });
-    }
     const attempt = {
         attemptId: crypto.randomUUID(),
         startedAt: new Date().toISOString(),
@@ -22,7 +33,7 @@ export function beginRequestAttempt(requestBody = {}, fields = {}) {
         const generation = requestContext.get('providerRuntimeBindings')?.get(`openai-codex-oauth/${attempt.providerUuid}`);
         if (generation) attempt.qualityGeneration = generation;
     }
-    requestBody[ATTEMPTS_KEY].push(attempt);
+    ensureAttempts(requestBody).push(attempt);
     const auditLifecycle = requestContext.get('requestAudit');
     if (auditLifecycle && typeof auditLifecycle === 'object') {
         auditLifecycle.attempts ||= [];
@@ -45,8 +56,14 @@ export function finishRequestAttempt(attempt, fields = {}) {
     return attempt;
 }
 
+function storedAttempts(body) {
+    // Client JSON fields are enumerable and must never supply billing evidence.
+    const field = body && Object.getOwnPropertyDescriptor(body, ATTEMPTS_KEY);
+    return field && !field.enumerable && Array.isArray(field.value) ? field.value : null;
+}
+
 export function getRequestAttempts(requestBody = {}) {
-    return Array.isArray(requestBody?.[ATTEMPTS_KEY]) ? requestBody[ATTEMPTS_KEY] : [];
+    return storedAttempts(requestBody) || [];
 }
 
 export function tieredCodexBillingModel(outboundModel, tier, exactOfficialCatalog = false) {

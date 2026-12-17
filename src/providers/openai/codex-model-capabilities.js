@@ -96,7 +96,15 @@ export function applyGpt63ResponseTier(attempt, response, outboundModel = attemp
     const normalized = String(outboundModel).replace(/-(?:fast|ultrafast)$/i, '');
     const wasAlias = attempt.outboundModel !== normalized;
     attempt.outboundModel = normalized;
-    if (['default', 'priority', 'fast'].includes(response?.service_tier)) attempt.serviceTier = response.service_tier;
+    const reportedTier = response?.service_tier;
+    const knownTier = ['default', 'priority', 'fast'].includes(reportedTier);
+    // Codex OAuth can echo default even for Fast. Its attempt already records
+    // the final wire tier after alias expansion, remapping and retries.
+    if (/^openai-codex-oauth(?:-|$)/.test(attempt.providerType)) {
+        if (knownTier) attempt.upstreamServiceTier = reportedTier;
+        return;
+    }
+    if (knownTier) attempt.serviceTier = reportedTier;
     else if ((attempt.serviceTier == null || wasAlias) && ['default', 'priority', 'fast'].includes(sentTier)) attempt.serviceTier = sentTier;
 }
 

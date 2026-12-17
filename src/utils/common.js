@@ -32,7 +32,7 @@ import {
     extractOriginalCodexWindowNumber
 } from '../providers/openai/codex-fingerprint.js';
 import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../providers/openai/codex-turn-state.js';
-import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, tieredCodexBillingModel } from './request-attempts.js';
+import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, shareRetryAttempts, tieredCodexBillingModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
 import { prepareCodexChatSchema } from '../runtime/codex-chat-schema.js';
@@ -1249,6 +1249,7 @@ export async function mixedRetryBody(body, previousProvider, nextProvider, retry
     converted = await _applySystemPromptFromFile(retryContext.CONFIG, converted, nextProvider);
     await _manageSystemPrompt(converted, nextProvider);
     if (retryContext.CONFIG.customConfig) _applyCustomModelParameters(converted, retryContext.CONFIG.customConfig, nextProvider);
+    shareRetryAttempts(body, converted);
     return converted;
 }
 
@@ -4184,6 +4185,7 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
         && tieredCodexBillingModel(pricingAttempt?.outboundModel, pricingAttempt?.serviceTier, officialCatalog);
     const usagePricingModel = tieredModel
         || getSuccessfulOutboundModel(processedRequestBody, { requireOverride: true }) || finalUsageModelForAudit;
+    const finalUsageProvider = retryContext.mixedRequestSource ? successfulAttempt?.providerType : toProvider;
     const finalUsageAccount = resolveFinalUsageAccountContext(finalRouteResult, {
         providerUuid: actualUuid,
         providerName: actualCustomName,
@@ -4213,7 +4215,7 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
             originalRequestBody,
             processedRequestBody,
             fromProvider,
-            toProvider,
+            toProvider: finalUsageProvider || toProvider,
             ...finalUsageAccount,
             model: finalUsageModelForAudit,
             usagePricingModel,

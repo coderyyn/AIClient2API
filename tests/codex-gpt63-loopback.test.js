@@ -143,15 +143,25 @@ test('actual converters and OAuth/Key adapters emit verified bodies on loopback 
         for (const stream of [false, true]) {
             const body = { model, input: 'synthetic', service_tier: 'priority' };
             if (stream) {
-                for await (const event of service.generateContentStream(model, body)) expect(event.type).toBe('response.completed');
+                for await (const event of service.generateContentStream(model, body)) {
+                    expect(event.response.service_tier).toBe('default');
+                }
             } else await service.generateContent(model, body);
             expect(captured.at(-1).body.service_tier).toBe('priority');
-            expect(getRequestAttempts(body).at(-1).serviceTier).toBe('default');
+            expect(getRequestAttempts(body).at(-1).serviceTier).toBe('priority');
             const audit = buildRequestAuditEvent({ model, processedRequestBody: body,
                 usage: { promptTokens: 300000, cachedTokens: 260000, completionTokens: 1000, totalTokens: 301000 } });
             expect(audit.request.toProvider).toBe('openai-codex-oauth');
-            expect(audit.cost.usd).toBeCloseTo(0.464, 10);
+            expect(audit.attempts.at(-1).upstreamServiceTier).toBe('default');
+            expect(audit.request.billingModel).toBe(`${model}-fast`);
+            expect(audit.cost.usd).toBeCloseTo(0.928, 10);
         }
+        service.config.MODEL_PROVIDER = 'openai-codex-oauth-team';
+        const teamBody = { model, input: 'synthetic', service_tier: 'priority' };
+        await service.generateContent(model, teamBody);
+        expect(getRequestAttempts(teamBody).at(-1)).toMatchObject({
+            serviceTier: 'priority', upstreamServiceTier: 'default'
+        });
     } finally {
         service.stopCacheCleanup();
         server.close();

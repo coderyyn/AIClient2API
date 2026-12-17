@@ -39,7 +39,9 @@ const remaps = {
     'from-63-fast-to-62': { request: 'gpt-6.3-astra-fast', target: 'gpt-6.2-sol', tier: 'priority', bill: 'gpt-6.2-sol-fast' },
     'into-63': { request: 'gpt-6-astra', target: 'gpt-6.3-astra' },
     'into-63-fast': { request: 'gpt-6-astra-fast', target: 'gpt-6.3-astra', tier: 'priority', bill: 'gpt-6.3-astra-fast' },
-    'into-63-downgraded': { request: 'gpt-6-astra-fast', target: 'gpt-6.3-astra', tier: 'default' },
+    'into-63-default-echo': { request: 'gpt-6-astra-fast', target: 'gpt-6.3-astra', tier: 'default', bill: 'gpt-6.3-astra-fast' },
+    'into-63-priority-echo': { request: 'gpt-6-astra', target: 'gpt-6.3-astra', tier: 'priority' },
+    'key-to-oauth': { request: 'gpt-6.3-astra', target: 'gpt-6.3-astra', tier: 'default', bill: 'gpt-6.3-astra-fast' },
 };
 
 test.each(['local', 'runtime'].flatMap(mode => [
@@ -50,7 +52,8 @@ test.each(['local', 'runtime'].flatMap(mode => [
     const mapping = remaps[scenario];
     const requestedModel = mapping?.request || 'gpt-6-astra';
     const outboundModel = mapping?.target || (scenario === 'remap' ? 'gpt-5.6-sol' : 'gpt-6-luna');
-    const fallback = scenario === 'gemini-codex-fallback';
+    const mixed = scenario === 'key-to-oauth';
+    const fallback = scenario === 'gemini-codex-fallback' || mixed;
     const failed = scenario === 'all-failed';
     const expectedBillingModel = mapping?.bill || outboundModel;
     const baselinePricingModel = failed ? requestedModel : expectedBillingModel;
@@ -89,7 +92,19 @@ test.each(['local', 'runtime'].flatMap(mode => [
         potluckApiKey: 'synthetic-fixture-key', PROMPT_LOG_MODE: 'none', CREDENTIAL_SWITCH_MAX_RETRIES: 0,
         codexEmail: 'pricing@example.invalid' };
     const path = '/openai-codex-oauth/v1/responses';
-    if (fallback) {
+    if (mixed) {
+        const reject = () => { throw Object.assign(new Error('local RPM'), {
+            origin: 'local_provider_rpm', code: 'PROVIDER_RPM_LIMIT_EXCEEDED'
+        }); };
+        mockRoute.mockResolvedValueOnce({ service: { generateContent: reject, async *generateContentStream() { reject(); } },
+            actualProviderType: 'openaiResponses-custom', actualModel: requestedModel, uuid: 'pricing-key' });
+        mockRoute.mockImplementationOnce(async config => {
+            config._codexRouteResult = { selectedProviderUuid: 'pricing-codex', actualProviderType: codex,
+                actualModel: requestedModel, accountEmail: 'pricing@example.invalid' };
+            return { service, actualProviderType: codex, actualModel: requestedModel,
+                uuid: 'pricing-codex', serviceConfig: { codexEmail: 'pricing@example.invalid' } };
+        });
+    } else if (fallback) {
         config.MODEL_PROVIDER = 'gemini-antigravity';
         config.CREDENTIAL_SWITCH_MAX_RETRIES = 1;
         mockRoute.mockResolvedValueOnce({ service: { async *generateContentStream() {
@@ -108,10 +123,13 @@ test.each(['local', 'runtime'].flatMap(mode => [
     const pool = fallback ? { releaseSlot: jest.fn(), markProviderHealthy: jest.fn(), markProviderUnhealthy: jest.fn() } : null;
     try {
         queueMicrotask(() => {
-            req.emit('data', Buffer.from(JSON.stringify({ model: requestedModel, stream, input: [] })));
+            req.emit('data', Buffer.from(JSON.stringify({ model: requestedModel, stream, input: [],
+                ...(mixed ? { service_tier: 'priority', tools: [] } : {}) })));
             req.emit('end');
         });
-        await requestContext.run({ requestAudit: audit }, () => handleContentGenerationRequest(req, res,
+        const context = { requestAudit: audit };
+        if (mixed) context.gptMixedState = { selection: { model: requestedModel } };
+        await requestContext.run(context, () => handleContentGenerationRequest(req, res,
             fallback ? null : service, ENDPOINT_TYPE.OPENAI_RESPONSES, config, null, pool, 'pricing-codex', path));
         const generated = mockHook.mock.calls.find(([name]) => name === 'onContentGenerated')?.[1];
         expect(generated).toBeDefined();
@@ -145,6 +163,12 @@ test.each(['local', 'runtime'].flatMap(mode => [
         expect(record.request.model).toBe(generated.model);
         // Audit has its own existing override pricing rule, including incomplete responses.
         expect(record.request.billingModel).toBe(expectedBillingModel);
+        if (scenario.endsWith('-echo')) {
+            const fast = requestedModel.endsWith('-fast');
+            expect(axios.request.mock.calls[0][0].data.service_tier).toBe(fast ? 'priority' : undefined);
+            expect(record.attempts.at(-1).upstreamServiceTier).toBe(mapping.tier);
+            expect(record.cost.priceMultiplier).toBe(fast ? 2 : 1);
+        }
         expect(record.cost.usd).toBeCloseTo(estimateUsageCost(usage, expectedBillingModel).usd, 12);
         if (fallback) expect(mockRoute).toHaveBeenCalledTimes(2);
     } finally {

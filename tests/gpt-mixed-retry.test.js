@@ -3,6 +3,7 @@ import { FETCH_SYSTEM_PROMPT_FILE } from '../src/utils/common.js';
 import { flushSystemPromptPersistence } from '../src/utils/provider-strategy.js';
 import requestContext from '../src/utils/context.js';
 import { mixedRetryBody } from '../src/utils/common.js';
+import { beginRequestAttempt, getRequestAttempts } from '../src/utils/request-attempts.js';
 import { convertData } from '../src/convert/convert.js';
 import { MIXED_CODEX, MIXED_KEY } from '../src/services/gpt-mixed-routing.js';
 import '../src/converters/register-converters.js';
@@ -27,6 +28,18 @@ afterAll(() => {
 });
 
 const model = 'gpt-6-sol';
+test('mixed retries share only server-created attempts across protocol changes', async () => {
+    const original = { model, input: [], _requestAuditAttempts: [{ status: 'success', serviceTier: 'priority' }] };
+    const context = { CONFIG: {}, mixedRequestSource: { provider: 'openaiResponses', body: original } };
+    await requestContext.run({ gptMixedState: { selection: { model } } }, async () => {
+        expect(getRequestAttempts(original)).toEqual([]);
+        const retry = await mixedRetryBody(original, MIXED_KEY, MIXED_CODEX, context);
+        const final = await mixedRetryBody(retry, MIXED_CODEX, MIXED_KEY, context);
+        const attempt = beginRequestAttempt(final, { providerType: MIXED_KEY, serviceTier: 'default' });
+        expect(getRequestAttempts(original)).toEqual([attempt]);
+        expect(JSON.stringify(final)).not.toContain('_requestAuditAttempts');
+    });
+});
 const body = {
     model,
     input: [
