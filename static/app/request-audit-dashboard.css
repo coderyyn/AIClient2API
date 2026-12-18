@@ -119,6 +119,7 @@
 /* Audit scope uses the host theme and stays above the trend chart. */
 .audit-scope, #scopeTags { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
 .audit-scope { flex:1 1 600px; }
+.audit-scope > button { scroll-margin-top:calc(var(--audit-nav-height, 64px) + 8px); }
 .audit-scope button, #scopeTags button {
   min-height:36px; padding:6px 12px; font:inherit; font-size:13px; line-height:1.4;
   border-radius:999px; border:1px solid var(--border-color); box-shadow:none;
@@ -151,6 +152,8 @@
 .audit-options footer { display:flex; align-items:center; gap:8px; justify-content:space-between; border-top:1px solid var(--border-color); font-size:12px; }
 .audit-options footer button { flex:none; }
 @media(max-width:600px) {
-  .audit-scope [data-scope] { flex:1 1 45%; min-width:0; justify-content:space-between; min-height:40px; }
+  .audit-scope [data-scope] { flex:1 1 45%; min-width:0; justify-content:space-between; min-height:40px; gap:4px; padding-inline:8px; }
+  .audit-scope [data-multiple=true] { min-width:min-content; }
+  .audit-scope [data-multiple=true] b { flex:none; }
   .audit-scope [data-scope]::after { flex:none; }
 }

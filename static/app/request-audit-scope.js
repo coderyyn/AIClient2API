@@ -9,6 +9,12 @@ function createAuditScope({labels, keyOptionLabel, retry, changed}) {
   const selected = Object.fromEntries(names.map(name => [name, new Set()]));
   const buttons = new Map();
   const keyLabels = new Map();
+  const openOrder = new Map();
+  const compact = matchMedia('(max-width: 600px)');
+  const navbar = document.querySelector('.audit-navbar');
+  new ResizeObserver(() => {
+    root.style.setProperty('--audit-nav-height', navbar.offsetHeight + 'px');
+  }).observe(navbar);
   let dashboard = {}, open = '', keyError = false;
   const panel = document.createElement('div');
   panel.className = 'audit-options';
@@ -34,25 +40,37 @@ function createAuditScope({labels, keyOptionLabel, retry, changed}) {
     return value;
   }
 
+  function renderButton(name) {
+    const {button} = buttons.get(name);
+    const texts = [...selected[name]].map(v => label(name,v));
+    const multiple = texts.length > 1;
+    button.dataset.active = String(!!texts.length);
+    button.dataset.multiple = String(multiple);
+    button.querySelector('b').textContent = multiple && compact.matches ? '已选 ' + texts.length : texts[0] || '全部';
+    const suffix = button.querySelector('small');
+    suffix.hidden = !multiple || compact.matches;
+    suffix.textContent = suffix.hidden ? '' : '等 ' + texts.length + ' 个';
+    button.title = texts.join('、');
+  }
+
+  compact.addEventListener('change', () => {
+    names.forEach(renderButton);
+    position();
+  });
+
   function render() {
     tags.replaceChildren();
-    for (const [name, {button,title}] of buttons) {
-      const values = [...selected[name]];
-      const texts = values.map(v => label(name,v));
-      button.dataset.active = String(!!values.length);
-      button.querySelector('b').textContent = texts[0] || '全部';
-      button.querySelector('small').textContent = values.length > 1 ? '等 ' + values.length + ' 个' : '';
-      button.querySelector('small').hidden = values.length < 2;
-      button.title = texts.join('、');
-      values.forEach((value,i) => {
+    for (const [name, {title}] of buttons) {
+      renderButton(name);
+      for (const value of selected[name]) {
         const tag = document.createElement('button');
         tag.type = 'button';
-        tag.title = title + ' · ' + texts[i];
+        tag.title = title + ' · ' + label(name,value);
         tag.setAttribute('aria-label','移除' + tag.title);
         tag.textContent = tag.title + ' ×';
         tag.onclick = () => { selected[name].delete(value); commit(name); };
         tags.append(tag);
-      });
+      }
     }
     reset.hidden = !tags.childElementCount;
     if (open) renderList();
@@ -66,8 +84,13 @@ function createAuditScope({labels, keyOptionLabel, retry, changed}) {
     if (name === 'keyHash') for (const hash of keyLabels.keys()) values.add(hash);
     if (name === 'provider' || name === 'keyHash') values.add('unknown');
     const term = search.value.trim().toLowerCase();
-    const matches = [...values].filter(v => valid(name,v) && (label(name,v)+' '+v).toLowerCase().includes(term));
-    matches.sort((a,b) => (count(b) ?? -1) - (count(a) ?? -1));
+    // Keep ranks across searches and async count updates until this panel closes.
+    const candidates = [...values].filter(v => valid(name,v));
+    const incoming = candidates.filter(v => !openOrder.has(v));
+    incoming.sort((a,b) => (count(b) ?? -1) - (count(a) ?? -1));
+    for (const v of incoming) openOrder.set(v,openOrder.size);
+    const matches = candidates.filter(v => (label(name,v)+' '+v).toLowerCase().includes(term));
+    matches.sort((a,b) => openOrder.get(a) - openOrder.get(b));
     const focus = list.contains(document.activeElement) ? document.activeElement.value : null;
     const scroll = list.scrollTop;
     const fragment = document.createDocumentFragment();
@@ -109,6 +132,7 @@ function createAuditScope({labels, keyOptionLabel, retry, changed}) {
 
   function close() {
     if (open) buttons.get(open).button.setAttribute('aria-expanded','false');
+    openOrder.clear();
     panel.hidden = true;
     open = '';
   }
