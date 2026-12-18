@@ -1,6 +1,6 @@
 import { hashSecret } from '../src/plugins/request-audit/audit-event.js';
 import requestContext from '../src/utils/context.js';
-import { prepareCodexChatSchema, selectCodexChatSchemaFinal } from '../src/runtime/codex-chat-schema.js';
+import { preflightChatSchema, validateSelectedChatSchema, prepareCodexChatSchema, selectCodexChatSchemaFinal } from '../src/runtime/codex-chat-schema.js';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { CodexConverter } from '../src/converters/strategies/CodexConverter.js';
 import { mixedRetryBody } from '../src/utils/common.js';
@@ -132,13 +132,6 @@ function finalWithParts(...parts) {
 
 test.each([
     ['parts', [finalWithParts('{"answer":', 'true}')], '{"answer":true}'],
-    ['multiple final fragments', [splitFinal('{"answer":', 'true}')], '{"answer":true}'],
-    ['numeric fragment inside object', [splitFinal('{"answer":', '1', '}')], '{"answer":1}'],
-    ['terminal phase outranks done', [
-        done({ ...output()[0], phase: 'final_answer' }, 0),
-        done({ ...output()[1], phase: 'commentary' }, 1),
-        terminal(output())
-    ], '{"answer":true}'],
     ['matching done phases', [...output().map(done), terminal(withoutPhase(output()))], '{"answer":true}'],
     ['done-only output', [...output().map(done), terminal([])], '{"answer":true}']
 ])('reliable ordered evidence filters: %s', (_name, events, expected) => scope(() => {
@@ -147,6 +140,9 @@ test.each([
 
 // Native Responses and Codex SSE share these terminal shapes.
 const unsafeNativeCases = {
+    'multiple final fragments': [splitFinal('{"answer":', 'true}')],
+    'numeric fragments': [splitFinal('{"answer":','1','}')],
+    'contradictory phases': [done({ ...output()[0], phase:'final_answer' },0),terminal(output())],
     'no commentary': [terminal([output()[1]])],
     'no final': [terminal([output()[0]])],
     'missing phase': [terminal(withoutPhase(output()))],
@@ -199,11 +195,19 @@ const unsafeSseCases = {
     'empty terminal recovered delta': [...deltas, terminal([])]
 };
 
+function assertContract(name, convert) {
+    if (['no commentary','search'].includes(name)) return expect(convert().choices[0].message.content).toBe('{"answer":true}');
+    if (name === 'function') return expect(convert().choices[0]).toMatchObject({finish_reason:'tool_calls',message:{content:null,tool_calls:[{id:'call'}]}});
+    if (name === 'refusal') return expect(convert().choices[0].message).toMatchObject({content:null,refusal:'synthetic refusal'});
+    if (name === 'incomplete') return expect(convert().choices[0].finish_reason).toBe('length');
+    if (name === 'image') return expect(convert()).toEqual(requestContext.run({}, convert));
+    expect(convert).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
+}
+
 test.each(Object.entries({ ...unsafeNativeCases, ...unsafeSseCases }))(
-    'unsafe evidence preserves complete legacy semantics: %s', (_name, events) => scope(() => {
+    'strict response contract: %s', (name, events) => scope(() => {
         const root = parse(events);
-        expect(selectCodexChatSchemaFinal(root)).toBeNull();
-        expect(converter.toOpenAIResponse(root, 'synthetic')).toEqual(legacy(root));
+        assertContract(name, () => converter.toOpenAIResponse(root,'synthetic'));
     })
 );
 
@@ -230,10 +234,10 @@ test.each([
     const item = { id: 'r', type, content: [{ type: partType, text: 'fixture' }] };
     for (const eventType of ['response.output_item.added', 'response.output_item.done']) {
         const root = parse([{ ...done(item, 2), type: eventType }, terminal(output())]);
-        expect(selectCodexChatSchemaFinal(root)).toBeNull();
+        expect(() => selectCodexChatSchemaFinal(root)).toThrow();
     }
     if (type === 'reasoning') {
-        expect(selectCodexChatSchemaFinal(parse([terminal([item, ...output()])]))).toBeNull();
+        expect(() => selectCodexChatSchemaFinal(parse([terminal([item, ...output()])]))).toThrow();
     }
 }));
 
@@ -246,9 +250,9 @@ test('a complete out-of-order done set includes reasoning in the output indexes'
 
 test('stale or cloned response identity cannot reuse request evidence',()=>scope(()=>{
  const first=parse([terminal(output())]);
- expect(selectCodexChatSchemaFinal(structuredClone(first))).toBeNull();
+ expect(()=>selectCodexChatSchemaFinal(structuredClone(first))).toThrow();
  parse([terminal([message('x',undefined,'plain')])]);
- expect(selectCodexChatSchemaFinal(first)).toBeNull();
+ expect(()=>selectCodexChatSchemaFinal(first)).toThrow();
 }));
 
 test('parallel contexts with the same default converter requestId keep independent intent',async()=>{
@@ -307,27 +311,107 @@ test.each([
 }, config, body, options));
 
 test.each(Object.entries(unsafeNativeCases))(
-    'mixed Key unsafe output preserves legacy semantics: %s', (_name, events) => scope(() => {
+    'mixed Key response contract: %s', (name, events) => scope(() => {
         requestContext.set('gptMixedState', { selection: { providerType: MIXED_KEY } });
         const native = events[0].response;
         const convert = () => convertData(native, 'response', MIXED_KEY, 'openai', 'gpt-6-luna');
-        expect(convert()).toEqual(requestContext.run({}, convert));
+        assertContract(name, convert);
     })
 );
 
-test.each([['{}','single_final_json'],['preface {}','single_final_mixed']])('single final diagnostic for %s preserves text',(text,outcome)=>scope(()=>{
- const root=parse([terminal([message('f','final_answer',text)])]);
- expect(converter.toOpenAIResponse(root,'synthetic')).toEqual(legacy(root));
- expect(requestContext.get('codexChatSchemaDiagnostic')).toEqual({outcome,messages:1,finals:1});
+test.each(['web_search_call', 'file_search_call'])('hosted %s between commentary and answer', type => scope(() => {
+    const [comment, answer] = output();
+    const items = [comment, { type, id:'w', status:'completed' }, answer];
+    const root = parse([...items.map(done), terminal(items)]);
+    expect(converter.toOpenAIResponse(root, 'synthetic').choices[0].message.content).toBe('{"answer":true}');
 }));
 
-test('strict Chat warns only on invalid delivered text and omits content', () => scope(() => {
+test('single unphased non-JSON message fails closed', () => scope(() => {
+    const root = parse([terminal([message('f', undefined, 'Step 1 {}')])]);
+    expect(() => converter.toOpenAIResponse(root, 'synthetic')).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
+}));
+
+test.each([
+    [{type:'object'}, '{}', true],
+    [{type:'object',properties:{date:{type:'string',format:'date'}}}, '{"date":"invalid"}', false],
+    [{type:'object', required:['answer']}, '{}', false],
+    [{type:'object', additionalProperties:false}, '{"answer":true}', false],
+
+    [{type:'object',properties:{a:{$ref:'#/$defs/item'}},$defs:{item:{type:'integer'}}}, '{"a":1}', true]
+])('schema validation %j', (schema, text, valid) => scope(async () => {
+    const root = parse([terminal([message('x',undefined,text)])]);
+    const response = converter.toOpenAIResponse(root,'synthetic');
+    const check = validateSelectedChatSchema(response);
+    if (valid) await expect(check).resolves.toBeUndefined();
+    else await expect(check).rejects.toMatchObject({status:502,code:'invalid_structured_output'});
+    expect(response.choices[0].message.content).toBe(text);
+}, {}, {response_format:{type:'json_schema',json_schema:{strict:true,schema}}}));
+
+test.each([
+    ['no implicit search',{},false],
+    ['explicit none',{tool_choice:'none'},false],
+    ['explicit search',{tools:[{type:'web_search'}],tool_choice:{type:'web_search'}},true],
+    ['history',{messages:[{role:'tool',tool_call_id:'c',content:'ok'}]},true],
+    ['named function',{tools:[{type:'function',function:{name:'lookup'}}],tool_choice:{type:'function',function:{name:'lookup'}}},true],
+])('wire: %s', (_,extra,search) => scope(async () => {
+    const svc = new CodexApiService({});
+    svc.stopCacheCleanup();
+    const model = 'gpt-6-luna';
+    const converted = converter.toOpenAIRequestToCodexRequest({model,messages:[],...body,...extra});
+    const wire = await svc.prepareRequestBody(model,converted,true);
+    expect(Boolean(wire.tools?.some(t=>t.type==='web_search'))).toBe(search);
+    expect(wire.text.format.strict).toBe(true);
+    if (extra.tool_choice?.function) expect(wire.tool_choice).toEqual({type:'function',name:'lookup'});
+    else if (extra.tool_choice) expect(wire.tool_choice).toEqual(extra.tool_choice);
+}, {}, {...body,...extra}));
+
+test('logs only structural metadata for invalid final',()=>scope(()=>{
     const log = require('../src/utils/logger.js').default;
     log.warn.mockClear();
-    converter.toOpenAIResponse(parse([terminal(output())]), 'synthetic');
-    converter.toOpenAIResponse(parse([terminal(withoutPhase([output()[1]]))]), 'synthetic');
-    expect(log.warn).not.toHaveBeenCalled();
-    converter.toOpenAIResponse(parse([terminal(withoutPhase(output()))]), 'synthetic');
-    expect(log.warn).toHaveBeenCalledWith('[Codex Chat Schema] invalid_json outcome=missing_phase items=2');
+    expect(()=>converter.toOpenAIResponse(parse([splitFinal('CANARY')]),'synthetic')).toThrow();
     expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain('CANARY');
+}));
+
+test('invalid remote ref fails before a paid call', () => scope(async()=>{
+    await expect(preflightChatSchema(true)).resolves.toMatchObject({status:400, code:'invalid_json_schema'});
+}, {}, {response_format:{type:'json_schema',json_schema:{strict:true,schema:{$ref:'https://example.invalid/remote'}}}}));
+
+test('concurrent validation queues instead of rejecting a ninth valid answer',async()=>{
+    await Promise.all(Array.from({length:10},()=>scope(async()=>{
+        const result = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
+        await validateSelectedChatSchema(result);
+    })));
+});
+
+test('reasoning with optional status and empty parts cannot veto an intact final',()=>scope(()=>{
+    const item = {id:'r',type:'reasoning'};
+    const root = parse([done({...item,content:[]},0),terminal([item,...output()])]);
+    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+}));
+
+test('empty terminal reconstructs statusless reasoning and completed message only',()=>scope(()=>{
+    const items = [{id:'r',type:'reasoning'},output()[1]];
+    const root = parse([...items.map(done).reverse(),terminal([])]);
+    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+    items[0].status = 'in_progress';
+    expect(()=>selectCodexChatSchemaFinal(parse([...items.map(done),terminal([])]))).toThrow();
+}));
+
+test.each([true,false])('hosted failure does not invalidate final, explicit=%p', explicit=>scope(()=>{
+    const items = [output()[0],{type:'web_search_call', id:'w',status:'failed'},output()[1]];
+    const root = parse([...items.map(done),terminal(explicit ? items : [])]);
+    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+}));
+
+test('done-only reconstruction must not cross response identities',()=>scope(()=>{
+    const answer = {...done(output()[1],0),response_id:'other'};
+    expect(()=>selectCodexChatSchemaFinal(parse([answer,terminal([])]))).toThrow();
+    const matching = {...answer,response_id:'synthetic'};
+    expect(selectCodexChatSchemaFinal(parse([matching,terminal([])]))).toBe('{"answer":true}');
+    expect(()=>selectCodexChatSchemaFinal(parse([{...matching,item_id:'other'},terminal([])]))).toThrow();
+}));
+test('refusal-shaped data outside a message must not bypass validation',()=>scope(()=>{
+    const event = terminal([{type:'reasoning',content:[{type:'refusal',refusal:'x'}]}]);
+    expect(()=>selectCodexChatSchemaFinal(parse([event]))).toThrow();
 }));

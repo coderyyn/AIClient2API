@@ -1074,3 +1074,18 @@ test.each(['/v1/chat/completions','/v1/responses'].flatMap(path=>['reset','timeo
   expect(mockHooks.find(([n])=>n==='onRequestCompleted')[1].requestAttempts[0]).toMatchObject({status:'error',errorCode:'server_is_overloaded'});
  }finally{clearTimeout(timer);await f.close();}
 });
+
+test.each([[],[{type:'reasoning',id:'r',summary:[]}]].map(items=>[items]))('strict empty completion stops before replay %j',async items=>{
+ const f=await fixture({timeout:1500,upstream:({res})=>{
+  const event=completed('');event.response.output=items;
+  res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(event));
+ }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/',{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  const result=await response.json();
+  expect(f.wires).toHaveLength(1);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(response.status).toBe(502);
+  expect(result.error.code).toBe('invalid_structured_output');
+ }finally{await f.close();}
+});
