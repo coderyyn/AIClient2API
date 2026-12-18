@@ -42,7 +42,15 @@ export class ProviderWeightedQueue {
         const deadlineAt = Number(options.deadlineAt ?? store.providerQueueDeadlineAt ?? (started + 60000));
         const audit = store.requestAudit;
         const record = outcome => {
-            if (audit) { audit.providerQueueWaitMs = (audit.providerQueueWaitMs || 0) + Date.now()-started; audit.providerQueueOutcome=outcome; }
+            if (!audit) return;
+            if (options.rpmReselection) {
+                // This is a non-waiting capacity probe. Preserve the initial queue result.
+                audit.luna ||= {};
+                audit.luna.rpmSelectionOutcome = outcome === 'timeout' ? 'no_capacity' : outcome;
+                return;
+            }
+            audit.providerQueueWaitMs = (audit.providerQueueWaitMs || 0) + Date.now()-started;
+            audit.providerQueueOutcome = outcome;
         };
         if (signal.aborted || scope.closed) { record('cancelled'); throw providerQueueError('cancelled'); }
         await this.coordinator._ensureWeightedReady();

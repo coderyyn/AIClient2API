@@ -21,7 +21,7 @@ import {
 } from '../oauth-credential-sync.js';
 import axios from 'axios';
 import { qualityBusinessUsage, qualityGeneration, qualitySegment } from '../../services/native-quality-policy.js';
-import { providerRpmState, createProviderRpmError } from '../../runtime/provider-rpm.js';
+import { providerRpmState, createProviderRpmError, CODEX_RPM_SEND_DENIAL } from '../../runtime/provider-rpm.js';
 import logger from '../../utils/logger.js';
 import crypto from 'crypto';
 import {promises as fs} from 'fs';
@@ -596,7 +596,13 @@ export class CodexApiService {
                 providerRpmLimit: state.limit, providerRpmUsed: state.used,
                 providerRpmRetryAfterMs: state.retryAfterMs, providerRpmReason: 'PROVIDER_RPM_LIMIT_EXCEEDED'
             });
-            throw createProviderRpmError(state);
+            const error = createProviderRpmError(state);
+            if (!state.recovering && group.limitGroup === 'luna' && policy?.retryPolicy === 'legacy') {
+                error[CODEX_RPM_SEND_DENIAL] = {
+                    uuid: this.config.uuid, model, accountKey: policy.config?.codexAccountKey
+                };
+            }
+            throw error;
         }
         // A state event can arrive while Redis is deciding the RPM permit.
         if (manager?.coordination) this.assertCodexDispatchAllowed();
@@ -976,8 +982,15 @@ export class CodexApiService {
                         throw Object.assign(internalRetryError, {skipRetry:true,shouldSwitchCredential:false});
                     }
                 }
+                const handoff = requestContext.get('codexRpmHandoff');
+                const current = () => handoff.validTarget(fingerprintState.policy.config, body.model || selectedModel);
+                if (handoff && !current()) throw handoff.rejection;
                 await withLunaDeadline(() => this.consumeProviderRpm(body.model || selectedModel, fingerprintState.policy));
                 throwIfRequestAborted(requestAbortSignal);
+                if (handoff) {
+                    if (!current()) throw handoff.rejection;
+                    requestContext.set('codexRpmHandoff', null);
+                }
                 imageEdit?.signal.throwIfAborted();
                 const attempt = beginRequestAttempt(requestBody, {
                     ...this.requestAttemptPolicy(fingerprintState, body.model || selectedModel, headers),

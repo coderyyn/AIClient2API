@@ -1,6 +1,7 @@
+import { CoordinationUnavailableError } from '../runtime/redis-lease-coordinator.js';
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
-import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision } from '../runtime/luna-deadline.js';
+import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision, isLunaModel } from '../runtime/luna-deadline.js';
 import { STREAM_USAGE_STATE, extractUsage, mergeUsage, normalizeUsageCandidate, usageKnown } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
@@ -47,7 +48,7 @@ import {
     classifyProviderInitializationError
 } from './gemini-diagnostics.js';
 import { getCachedModelList } from '../services/model-list-cache.js';
-import { RPM_ERROR } from '../runtime/provider-rpm.js';
+import { RPM_ERROR, CODEX_RPM_SEND_DENIAL, codexAlternativeFilter } from '../runtime/provider-rpm.js';
 import { getProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { hasCodexRetryBudget, rememberCodexAvailabilityBody } from '../providers/openai/codex-retry-policy.js';
 import { rememberCodexHttpLimit, SHARING_LIMIT } from '../providers/openai/codex-limit.js';
@@ -112,12 +113,34 @@ const DEFAULT_ANTIGRAVITY_CAPACITY_MAX_UPSTREAM_ATTEMPTS = 6;
 const DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES = 2;
 const GEMINI_MALFORMED_FUNCTION_CALL_MAX_RETRIES = 2;
 
-function accountSlotRelease(manager, providerType, uuid) {
+function accountSlotRelease(manager, providerType, uuid, failClosed = false) {
     let operation;
     return () => operation ||= Promise.resolve().then(() => {
         if (!manager || !uuid) return;
         return (manager.releaseAccountSlot || manager.releaseSlot)?.call(manager, providerType, uuid);
+    }).catch(error => {
+        if (!failClosed) throw error;
+        return false;
     });
+}
+
+async function releaseBeforeCodexAlternative(release, signal, required = true) {
+    const released = await release();
+    // A cancellation/deadline that won while release was pending keeps its terminal.
+    throwIfRequestAborted(signal);
+    if (required && released === false) {
+        throw new CoordinationUnavailableError('Provider lease release acknowledgement is unavailable');
+    }
+}
+
+function protectCodexAlternativeTarget(result) {
+    if (result?.validTarget) {
+        // Reuse the adapter's check on both sides of the async RPM permit.
+        // A destination chosen after the first send must retain its snapshot too.
+        requestContext.set('codexRpmHandoff', {
+            validTarget: result.validTarget, rejection: noContentError('no_different_account', false)
+        });
+    }
 }
 
 function requestAbortSignal(retryContext) {
@@ -1306,26 +1329,97 @@ export async function mixedRetryBody(body, previousProvider, nextProvider, retry
     return converted;
 }
 
+// A denied permit before the very first send is still primary admission. The
+// legacy unary handler charged one tentative attempt on entry. Only undo that
+// exact charge, never one belonging to a prior wire attempt or another adapter.
+function unchargeInitialLunaDenial(error, body, policy, uuid, model, provider, charge) {
+    const denial = error[CODEX_RPM_SEND_DENIAL];
+    if (!denial || error.origin !== 'local_provider_rpm' || error.code !== RPM_ERROR || error.skipRetry
+        || provider !== MODEL_PROVIDER.CODEX_API || !uuid || denial.uuid !== uuid
+        || !isLunaModel(model) || denial.model !== model.replace(/-(?:ultra)?fast$/i, '')
+        || body[REQUEST_ROUTING_MODE] !== 'pool' || policy?.sends !== 0 || policy.retried
+        || policy.hasContent || policy.outputObserved || policy.transportInterrupted || policy.retryVeto
+        || charge !== 1 || getRequestAttempts(body).length) return false;
+    const store = requestContext.getStore();
+    if (!store.lunaDeadline || store.upstreamAttempts !== charge || store.upstreamAttemptReservations
+        || store.requestAudit?.attempts?.length || store.lunaRetryIsRetry) return false;
+    store.upstreamAttempts = 0;
+    return true;
+}
+
 async function handleLocalProviderRpmFailure(error, args) {
     const { res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE,
         PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext,
         accountIdentity, accountEmail, stream } = args;
-    await args.releaseAccountSlotOnce();
-    if (retryContext?.abortSignal?.aborted) {
-        recordTerminalRequestFailure(requestAbortedError(retryContext.abortSignal));
+    const signal = retryContext?.abortSignal;
+    const reselections = retryContext?.rpmReselections ?? 0;
+    if (args.initialRpmDenial) recordLunaDecision({rpmRejections: reselections + 1, rpmReselections: reselections});
+    const slotReleased = await args.releaseAccountSlotOnce();
+    if (signal?.aborted && !args.initialRpmDenial) {
+        recordTerminalRequestFailure(requestAbortedError(signal));
         return;
     }
     const excluded = [...new Set([...(retryContext?.rpmExcludedUuids || []), pooluuid].filter(Boolean))];
     requestContext.set('providerRpmExcludedUuids', excluded);
     const audit = requestContext.get('requestAudit');
-    if (audit) {
+    if (audit && error !== requestContext.get('codexRpmHandoff')?.rejection) {
         const field = error.origin === 'local_provider_policy' ? 'providerPolicyRejections' : 'providerRpmRejections';
         audit[field] ||= [];
         audit[field].push({ providerType: toProvider, providerUuid: pooluuid,
             code: error.code, limit: error.details?.rpmLimit, used: error.details?.used,
-            reason: error.details?.reason, retryAfterMs: error.retryAfterMs });
+            reason: error.details?.reason, retryAfterMs: error.retryAfterMs, phase: 'send' });
     }
-    if (!error.skipRetry && !activeNoContentPolicy(requestBody) && (error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
+    // A lost Redis release reply leaves ownership uncertain. Do not acquire a
+    // second account until the old slot is known to be released. Local pools
+    // normally return undefined on success, so only explicit false blocks.
+    if (args.initialRpmDenial && slotReleased === false) {
+        recordLunaDecision({rpmSelectionOutcome: 'coordination_lost'});
+        error = new CoordinationUnavailableError('Provider lease release acknowledgement is unavailable');
+    }
+    if (args.initialRpmDenial && slotReleased !== false && providerPoolManager && retryContext.CONFIG && !signal.aborted
+        && reselections < Math.min(2, retryContext.maxRetries ?? DEFAULT_CREDENTIAL_SWITCH_MAX_RETRIES)
+        && !res.headersSent && !res.writableEnded && !res.destroyed
+        && !requestBody.previous_response_id && !requestContext.get('gptRequestPolicy')?.previousResponseId
+        && !requestContext.get('gptMixedState')?.selection) {
+        const { getCodexRpmAlternative } = await import('../services/service-manager.js');
+        let next;
+        try {
+            next = await getCodexRpmAlternative(retryContext.CONFIG, model, {
+                providerType: toProvider, providerUuid: pooluuid, accountIdentity, signal,
+                deniedAccountKey: error[CODEX_RPM_SEND_DENIAL].accountKey,
+                excludeProviderUuids: [...new Set([...(retryContext.failedCredentialUuids || []), ...excluded])]
+            });
+        } catch (selectionError) {
+            // No immediate capacity keeps the original RPM response and Retry-After.
+            if (selectionError.code === 'COORDINATION_UNAVAILABLE') {
+                recordLunaDecision({rpmSelectionOutcome: 'coordination_lost'});
+                error = selectionError;
+            } else if (selectionError.noContentReason === 'no_different_account') {
+                recordLunaDecision({rpmSelectionOutcome: 'no_eligible_account'});
+            }
+        }
+        if (next?.service) {
+            if (!signal.aborted && !res.headersSent && !res.writableEnded && !res.destroyed) {
+                requestContext.set('codexRpmHandoff', { validTarget: next.validTarget, rejection: error });
+                recordLunaDecision({rpmReselections: reselections + 1});
+                // Same protocol and original body. Never invoke mixed routing or reset the replay observer.
+                return await handleUnaryRequest(res, next.service, model, requestBody, fromProvider, toProvider,
+                    PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, next.uuid, next.serviceConfig.customName || null,
+                    { ...retryContext, rpmExcludedUuids: excluded, rpmReselections: reselections + 1,
+                        rpmTargetCurrent: next.validTarget },
+                    next.serviceConfig.codexAccountKey, next.serviceConfig.codexEmail || null);
+            }
+            await providerPoolManager.releaseAccountSlot(toProvider, next.uuid);
+        }
+    }
+    if (args.initialRpmDenial) {
+        if (signal.aborted) {
+            error = requestAbortedError(signal);
+            if (error.code === 'LUNA_DEADLINE_EXCEEDED') return deliverLunaDeadline(res, error, fromProvider);
+            if (error.status === 499) { recordTerminalRequestFailure(error); return; }
+        }
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
+    } else if (!error.skipRetry && !activeNoContentPolicy(requestBody) && (error.code === RPM_ERROR || error.code === MIXED_POLICY_ERROR) && retryContext?.CONFIG && providerPoolManager) {
         try {
             const { getApiServiceWithFallback } = await import('../services/service-manager.js');
             const result = await getApiServiceWithFallback(retryContext.CONFIG, model, {
@@ -3183,9 +3277,14 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const onClientClose = () => { if (!res.writableEnded) localAbortController.abort(); };
     if (ownsAbortController) res.on?.('close', onClientClose);
     retryContext = { ...retryContext, abortSignal, abortController: localAbortController };
-    const releaseAccountSlotOnce = accountSlotRelease(providerPoolManager, toProvider, pooluuid);
+    const protectedCodexRetry = toProvider === MODEL_PROVIDER.CODEX_API
+        && (CONFIG?._codexRouting?.routingMode || CONFIG?.potluckKeyData?.routingMode) === 'pool';
+    const releaseAccountSlotOnce = accountSlotRelease(providerPoolManager, toProvider, pooluuid, protectedCodexRetry);
+    const entryAttemptCount = getRequestAttempts(requestBody).length;
+    const entrySends = activeNoContentPolicy(requestBody)?.sends || 0;
     const cleanupStartedAt = performance.now();
     let genericAttempt = null;
+    let unaryCharge;
     let nativeResponse;
     let chatResultReceived = false;
     
@@ -3205,7 +3304,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerType: toProvider,
             stream: false
         });
-        if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) recordUpstreamAttempt();
+        if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) unaryCharge = recordUpstreamAttempt();
         if (isCodexProvider(toProvider) && requestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY]) {
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].downstreamCodexTurnState;
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].upstreamResponseModel;
@@ -3231,13 +3330,26 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     || !providerPoolManager || currentRetry >= maxRetries
                     || !hasUpstreamAttemptBudget(CONFIG, null, resolveRetryBudgetModel(retryContext, model))) return false;
                 const pool = providerPoolManager.providerStatus?.[toProvider];
-                if (!Array.isArray(pool)) return true;
+                if (!Array.isArray(pool)) return !retryContext.rpmReselections;
+                if (retryContext.rpmReselections && !retryContext.rpmTargetCurrent?.()) return false;
+                // Without a verified alternative, keep waiting for the buffered
+                // answer. Do not do asynchronous credential I/O from the timer.
+                const eligible = retryContext.rpmReselections && codexAlternativeFilter(
+                    pool.map(({config:c}) => ({uuid:c?.uuid, key:c?.codexAccountKey})), {
+                        sourceUuid:pooluuid, sourceIdentity:accountIdentity,
+                        excludedUuids:retryContext.rpmExcludedUuids,
+                        excludedAccounts:requestContext.get('providerRpmExcludedAccounts')
+                    });
                 return pool.some(({config:c, state}) => c?.uuid && c.uuid !== pooluuid
-                    && (!accountIdentity || !c.codexAccountKey || c.codexAccountKey !== accountIdentity)
+                    && (eligible ? eligible(c.uuid, c.codexAccountKey)
+                        : !accountIdentity || !c.codexAccountKey || c.codexAccountKey !== accountIdentity)
                     && !c.isDisabled && !c.isArchived && !c.needsRefresh && c.isHealthy !== false
                     && !c.notSupportedModels?.includes(model)
                     && !(Number(c.concurrencyLimit) > 0 && state?.activeCount >= Number(c.concurrencyLimit)));
             }});
+            // A pre-send handoff retains the policy but the capacity check belongs to the new account.
+            const policy = activeNoContentPolicy(requestBody);
+            if (policy?.sends === 0) policy.canReplaceBufferedText = requestBody[CAN_REPLACE_BUFFERED_TEXT];
         }
         nativeResponse = await service.generateContent(model, requestBody);
         // The adapter owns transport retries. Once it returns a result,
@@ -3387,7 +3499,19 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         const noContentPolicy = activeNoContentPolicy(requestBody);
         if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]?.state === 'delivered') return;
         if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'failed';
-        if (noContentPolicy) noContentPolicy.lastError = error;
+        if (error === requestContext.get('codexRpmHandoff')?.rejection && noContentPolicy?.sends === entrySends
+            && getRequestAttempts(requestBody).length === entryAttemptCount) {
+            // The gate rejected before an actual attempt, including a target
+            // selected after an earlier successful pre-send RPM handoff.
+            if (unaryCharge && requestContext.get('upstreamAttempts') === unaryCharge) requestContext.set('upstreamAttempts', unaryCharge - 1);
+            if (entrySends === 0) recordLunaDecision({rpmSelectionOutcome:'binding_changed'});
+            else {
+                getRequestAttempts(requestBody).at(-1).noContentRetryResult = 'binding_changed';
+                recordLunaDecision({retryDecision:'blocked',retryBlockedReason:'binding_changed'});
+            }
+        }
+        const initialRpmDenial = unchargeInitialLunaDenial(error, requestBody, noContentPolicy, pooluuid, model, toProvider, unaryCharge);
+        if (noContentPolicy && !initialRpmDenial) noContentPolicy.lastError = error;
         if (noContentPolicy && (noContentPolicy.hasContent
             || noContentPolicy.replayDisabled || noContentPolicy.retryVeto
             || noContentPolicy.transportInterrupted || noContentPolicy.sends >= 2)) {
@@ -3416,12 +3540,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 const retryCause = error.isCodexSafeReset ? 'ECONNRESET'
                     : ['timeout','completion_timeout'].includes(error.noContentReason) ? 'timeout' : undefined;
                 recordLunaDecision({retryDecision:'selecting', ...(retryCause ? {retryCause} : {})});
-                await releaseAccountSlotOnce();
                 try {
+                    await releaseBeforeCodexAlternative(releaseAccountSlotOnce, abortSignal, protectedCodexRetry);
                     throwIfRequestAborted(abortSignal);
                     const { getCodexNoContentAlternative } = await import('../services/service-manager.js');
                     const result = await getCodexNoContentAlternative(CONFIG, model, {
-                        providerType: toProvider, providerUuid: pooluuid, signal: abortSignal,
+                        providerType: toProvider, providerUuid: pooluuid, accountIdentity, signal: abortSignal,
                         allowExpiredDeadline: Boolean(retryCause), ...(retryCause ? {retryCause} : {})
                     });
                     if (abortSignal.aborted || res.headersSent || res.writableEnded || res.destroyed) {
@@ -3434,12 +3558,13 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     }
                     getRequestAttempts(requestBody).at(-1).noContentRetryResult = 'switched';
                     recordLunaDecision({retryDecision:'switched'});
+                    protectCodexAlternativeTarget(result);
                     return await handleUnaryRequest(res, result.service, model, requestBody, fromProvider, toProvider,
                         PROMPT_LOG_MODE, PROMPT_LOG_FILENAME, providerPoolManager, result.uuid,
                         result.serviceConfig?.customName, retryContext, result.serviceConfig?.codexAccountKey,
                         result.serviceConfig?.codexEmail);
                 } catch (selectionError) {
-                    error = originalOverload || selectionError;
+                    error = selectionError.code === 'COORDINATION_UNAVAILABLE' ? selectionError : originalOverload || selectionError;
                     getRequestAttempts(requestBody).at(-1).noContentRetryResult = selectionError.noContentReason || 'cancelled';
                     recordLunaDecision({retryDecision:'blocked', retryBlockedReason:selectionError.noContentReason || 'selection_failed'});
                 }
@@ -3453,6 +3578,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 }
                 return;
             }
+            recordTerminalRequestFailure(error);
             const response = createErrorResponse(error, fromProvider);
             await handleUnifiedResponse(res, JSON.stringify(response), false, getNumericHttpStatus(error) ?? 504);
             return;
@@ -3483,7 +3609,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             return await handleLocalProviderRpmFailure(error, {
                 res, service, model, requestBody, fromProvider, toProvider, PROMPT_LOG_MODE,
                 PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, customName, retryContext,
-                accountIdentity, accountEmail, releaseAccountSlotOnce, stream: false
+                accountIdentity, accountEmail, releaseAccountSlotOnce, stream: false, initialRpmDenial
             });
         }
 
@@ -3629,22 +3755,16 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             updateGeminiRequestMetadata({ retryCount: currentRetry + 1 });
             logGeminiRetryDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'scheduled' });
             logger.info(`[Unary Retry] Credential switch requested. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
-            await releaseAccountSlotOnce();
             try {
+                await releaseBeforeCodexAlternative(releaseAccountSlotOnce, abortSignal, protectedCodexRetry);
                 await waitWithAbort(randomDelay, abortSignal);
                 throwIfRequestAborted(abortSignal);
-            } catch (abortError) {
-                recordTerminalRequestFailure(abortError);
-                return;
-            }
-            
-            try {
                 // 动态导入以避免循环依赖
                 const { getApiServiceWithFallback, getCodexNoContentAlternative } = await import('../services/service-manager.js');
                 const selectionDiagnostics = {};
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
                 const result = noContentPolicy
-                    ? await getCodexNoContentAlternative(CONFIG, model, { providerType: toProvider, providerUuid: pooluuid, signal: abortSignal })
+                    ? await getCodexNoContentAlternative(CONFIG, model, { providerType: toProvider, providerUuid: pooluuid, accountIdentity, signal: abortSignal })
                     : await getApiServiceWithFallback(CONFIG, model, {
                     acquireSlot: true,
                     abortSignal,
@@ -3666,6 +3786,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         throw abortSignal.aborted ? requestAbortedError(abortSignal) : noContentError('attempt_budget', false);
                     }
                     noContentPolicy.retried = true;
+                    protectCodexAlternativeTarget(result);
                 }
                 if (shouldRecordRetryAudit(error)) {
                     codexTransientRetryObservability.record({
@@ -3749,7 +3870,16 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     });
                 }
             } catch (retryError) {
-                if (abortSignal.aborted) { recordTerminalRequestFailure(requestAbortedError(abortSignal)); return; }
+                if (abortSignal.aborted) {
+                    const aborted = requestAbortedError(abortSignal);
+                    recordTerminalRequestFailure(aborted);
+                    if (aborted.code === 'LUNA_DEADLINE_EXCEEDED') await deliverLunaDeadline(res, aborted, fromProvider);
+                    return;
+                }
+                if (protectedCodexRetry && retryError.code === 'COORDINATION_UNAVAILABLE') {
+                    error = retryError;
+                    recordTerminalRequestFailure(error);
+                }
                 if (shouldRecordRetryAudit(error)) {
                     codexTransientRetryObservability.record({
                         ...getCodexRetryAuditFields(CONFIG, error),

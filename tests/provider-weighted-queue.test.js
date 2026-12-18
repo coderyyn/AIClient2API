@@ -336,6 +336,84 @@ suite('Codex weighted queue with real Redis', () => {
         expect(await clients[0].command(['KEYS',`${namespace}:weighted:*`])).toEqual([]);
     });
 
+    test.each(['group','total','reroute','other-group'])(
+        'one queue pump cannot issue duplicate RPM capacity (%s)', async mode=>{
+            const root=workers[0].providerRpmNamespace;
+            // Stop direct admission while all requests enter the isolated test queue.
+            await clients[0].command(['SET',root+':epoch',String(Date.now()+60000)]);
+            const a=codex('a',{concurrencyLimit:4,groupConcurrencyLimit:4,limitGroup:'luna',
+                rpmLimit:mode==='total'?2:10,groupRpmLimit:mode==='total'?10:2});
+            const b={...a,uuid:'b'};
+            const ids=['first','second','third'];
+            const admission={requestedModel:'gpt-6-luna',affinityKey:'sticky',routedProviderKey:a.providerType+':a'};
+            for (const id of ids) {
+                const owner=id==='second'?workers[1]:workers[0];
+                const candidates=mode==='reroute'?[a,b]:mode==='other-group'&&id==='second'
+                    ?[{...a,limitGroup:'nonLuna'}]:[a];
+                const args=requestContext.run({lunaDeadline:{}},()=>owner._providerAcquireArgs(candidates,admission,id));
+                expect(await owner._weightedQueueCall('enqueue',{id,keyId:'same-key',weight:1,
+                    deadlineAt:Date.now()+5000,maxWaiters:30,args})).toMatchObject({queued:true});
+            }
+            await clients[0].command(['SET',root+':epoch','0']);
+            const state=consume=>providerRpmState(workers[0],a.providerType,a.uuid,a.rpmLimit,consume,
+                {group:'luna',limit:a.groupRpmLimit});
+            expect(await state(true)).toMatchObject({allowed:true,used:1,groupUsed:1});
+            const dispatch=await workers[0]._weightedQueueCall('pump',{ids,random:0.5});
+            const claim=await workers[1]._weightedQueueCall('pump',{ids:['second'],skipDispatch:true});
+            const grants=[dispatch,claim].flatMap(r=>Array.isArray(r.grants)?r.grants:[]);
+            const expected=mode==='reroute'?['a','b','b']:mode==='other-group'?['a','a']:['a'];
+            expect(grants.map(g=>g.uuid).sort()).toEqual(expected);
+            expect(grants.find(g=>g.id==='first').uuid).toBe('a');
+            expect((await workers[0].providerQueueSnapshot()).total).toBe(3-expected.length);
+            // A claim is not a debit. Cancellation and a fresh pump can reuse the headroom.
+            expect(await state(false)).toMatchObject({allowed:true,used:1,groupUsed:1});
+            for(const g of grants) await workers[g.id==='second'?1:0].release(g.leaseId);
+            if(expected.length===1) {
+                const fresh=await workers[1]._weightedQueueCall('pump',{ids:['second'],random:0.5});
+                expect(fresh.grants.map(g=>g.id)).toEqual(['second']);
+                await workers[1].release(fresh.grants[0].leaseId);
+            }
+            for(const id of ids) await workers[0]._weightedQueueCall('cancel',{id});
+            expect((await workers[0].listProviderLeases()).total).toBe(0);
+            expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+        });
+
+    test('unclaimed worker grants occupy remaining RPM until cancellation without changing the sticky binding', async()=>{
+        const [dispatcher,owner]=workers;
+        const key=dispatcher.providerRpmNamespace+':epoch';
+        const a=codex('a',{limitGroup:'luna',concurrencyLimit:4,rpmLimit:5,groupRpmLimit:1});
+        const b={...a,uuid:'b'};
+        const opts={requestedModel:'gpt-6-luna',affinityKey:'old-binding',routedProviderKey:a.providerType+':a'};
+        const argsFor=(worker,list,id)=>requestContext.run({lunaDeadline:{}},()=>worker._providerAcquireArgs(list,opts,id));
+        const affinity=namespace+':affinity:'+argsFor(owner,[a],'seed')[7];
+        await clients[0].command(['SET',affinity,a.providerType+':a']);
+        await clients[0].command(['SET',key,String(Date.now()+60000)]);
+        for(const id of ['owned','wait']) {
+            const args=argsFor(owner,[a],id);
+            await owner._weightedQueueCall('enqueue',{id,keyId:'older',weight:1,deadlineAt:Date.now()+5000,maxWaiters:10,args});
+        }
+        await clients[0].command(['SET',key,'0']);
+        await dispatcher._weightedQueueCall('pump',{ids:[],random:0.2});
+        expect((await dispatcher.providerQueueSnapshot()).total).toBe(1);
+        // Before the owner claims, a second pump must not redispatch that last permit.
+        await dispatcher._weightedQueueCall('pump',{ids:[],random:0.3});
+        expect((await dispatcher.providerQueueSnapshot()).total).toBe(1);
+        expect(await clients[0].command(['GET',affinity])).toBe(a.providerType+':a');
+        await owner._weightedQueueCall('cancel',{id:'wait'});
+        // The queue is now empty but another worker still owns the outstanding grant.
+        const direct=await dispatcher._weightedQueueCall('enqueue',{id:'new',keyId:'new',weight:1,
+            deadlineAt:Date.now()+5000,maxWaiters:10,args:argsFor(dispatcher,[a,b],'new')});
+        expect(direct.uuid).toBe('b');
+        expect(await clients[0].command(['GET',affinity])).toBe(a.providerType+':a');
+        await dispatcher.release(direct.leaseId);
+        await owner._weightedQueueCall('cancel',{id:'owned'});
+        const next=await dispatcher._weightedQueueCall('enqueue',{id:'reuse',keyId:'new',weight:1,
+            deadlineAt:Date.now()+5000,maxWaiters:10,args:argsFor(dispatcher,[a,b],'reuse')});
+        expect(next.uuid).toBe('a');
+        await dispatcher.release(next.leaseId);
+        expect((await dispatcher.listProviderLeases()).total).toBe(0);
+    });
+
     test('RPM-full candidates queue and honor retryAfter while claims keep polling',async()=>{
         const candidate=codex('rpm-fixture',{rpmLimit:1});
         await clients[0].command(['SET',`${workers[0].providerRpmNamespace}:epoch`,'0']);

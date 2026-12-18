@@ -37,9 +37,12 @@ function releaseRecord(scope, record, reason) {
     ids?.delete(record.leaseId);
     if (!ids?.size) scope.byProvider.delete(key);
     let operation;
-    operation = Promise.resolve().then(() => record.release()).then(() => {
-        logLease('provider_lease_released', record, reason);
-        return true;
+    operation = Promise.resolve().then(() => record.release()).then(result => {
+        // Redis can reply normally without confirming ownership. Preserve
+        // that result for admission, while accepting local void releases.
+        const confirmed = result !== false;
+        logLease(confirmed ? 'provider_lease_released' : 'provider_lease_release_failed', record, reason);
+        return confirmed;
     }).catch(() => {
         // Coordinator.release stops renewal before contacting Redis; TTL is the fallback.
         logLease('provider_lease_release_failed', record, reason);

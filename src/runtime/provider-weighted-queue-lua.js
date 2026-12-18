@@ -2,8 +2,7 @@
 // normalized scheduling data is stored here; request bodies and secrets never are.
 export function weightedQueueScript(acquireBody, releaseBody, rpmBody) {
     return `
-local function rpm_status(ARGV) ${rpmBody} end
-local function acquire(ARGV) ${acquireBody} end
+local function live_rpm(ARGV) ${rpmBody} end
 local function release(id) local ARGV = {id}; ${releaseBody} end
 local payload = cjson.decode(ARGV[2])
 local boot = redis.call('GET', KEYS[1] .. ':recovery:boot')
@@ -11,6 +10,37 @@ local root = KEYS[1] .. ':weighted:' .. payload.bootId .. ':openai-codex-oauth'
 local waiting, meta, weights, grants = root .. ':waiting', root .. ':meta', root .. ':weights', root .. ':grants'
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+-- Every grant is visible in this boot's grants ZSET until the owning worker
+-- claims it. Include existing unclaimed grants once and add each new grant
+-- to this invocation's counts. Neither operation debits the send window.
+local pending = nil
+local function count_grant(key, group)
+  local counts = pending[key] or {total=0,luna=0}
+  counts.total = counts.total + 1
+  if group == 'luna' then counts.luna = counts.luna + 1 end
+  pending[key] = counts
+end
+local function rpm_status(args, candidate)
+  local raw = live_rpm(args)
+  if not candidate or not candidate.unaryLuna then return raw end
+  if not pending then
+    pending = {}
+    for _, id in ipairs(redis.call('ZRANGE', grants, 0, -1)) do
+      local fields = redis.call('HMGET', KEYS[1] .. ':lease:' .. id, 'providerKey', 'limitGroup')
+      if fields[1] then count_grant(fields[1], fields[2]) end
+    end
+  end
+  local counts = pending[candidate.key]
+  if not counts then return raw end
+  local state = cjson.decode(raw)
+  if state.allowed and ((state.limit > 0 and state.used + counts.total >= state.limit)
+      or (state.groupLimit > 0 and state.groupUsed + counts.luna >= state.groupLimit)) then
+    -- Retry on the next queue tick. A cancelled grant never used a permit.
+    return cjson.encode({allowed=false, pendingGrant=true, retryAfterMs=75})
+  end
+  return raw
+end
+local function acquire(ARGV) ${acquireBody} end
 local function read(id)
   local raw = redis.call('HGET', meta, id)
   return raw and cjson.decode(raw) or nil
@@ -23,7 +53,7 @@ local function groupExpiry(item, expiresAt)
       local key = KEYS[1] .. ':active:' .. lease.providerType .. ':' .. lease.uuid .. ':' .. candidate.limitGroup
       if expiresAt then redis.call('ZADD',key,expiresAt,lease.leaseId)
       else redis.call('ZREM',key,lease.leaseId) end
-      break
+      return candidate.limitGroup
     end
   end
 end
@@ -136,7 +166,8 @@ if operation == 'pump' then
         -- Unclaimed grants cannot retain live capacity after the claim grace.
         redis.call('PEXPIRE',KEYS[1] .. ':lease:' .. lease.leaseId,math.max(1,item.claimUntil-now))
         redis.call('ZADD',KEYS[1] .. ':active:' .. lease.providerType .. ':' .. lease.uuid,item.claimUntil,lease.leaseId)
-        groupExpiry(item,item.claimUntil)
+        local group=groupExpiry(item,item.claimUntil)
+        if pending then count_grant(lease.providerType .. ':' .. lease.uuid, group) end
       else
         excluded[selected]=true
         local retry=math.max(1,tonumber(lease.retryAfterMs) or 75)

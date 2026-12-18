@@ -1,10 +1,14 @@
+import net from 'node:net';
+import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
+import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
+import { ProviderPoolManager } from '../src/providers/provider-pool-manager.js';
 import { hashSecret } from '../src/plugins/request-audit/audit-event.js';
 import http from 'node:http';
 import { CodexApiServiceAdapter } from '../src/providers/adapter.js';
 import { createRequestHandler } from '../src/handlers/request-handler.js';
 import requestContext from '../src/utils/context.js';
 import { getProviderLeaseScope, registerProviderLease } from '../src/runtime/provider-lease-scope.js';
-import { getApiServiceWithFallback, getCodexNoContentAlternative } from '../src/services/service-manager.js';
+import { getApiServiceWithFallback, getCodexNoContentAlternative, getCodexRpmAlternative } from '../src/services/service-manager.js';
 import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.js';
 import { getAccountKey } from '../src/plugins/model-usage-stats/stats-manager.js';
 import '../src/converters/register-converters.js';
@@ -19,7 +23,7 @@ jest.mock('../src/ui-modules/auth.js',()=>({checkAuth:async()=>true}));
 jest.mock('../src/services/ui-manager.js',()=>({handleUIApiRequests:async()=>false,serveStaticFiles:async()=>false}));
 jest.mock('../src/utils/grok-assets-proxy.js',()=>({handleGrokAssetsProxy:jest.fn()}));
 jest.mock('../src/core/config-manager.js',()=>({CONFIG:{},PROMPT_LOG_FILENAME:null}));
-jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>mockCoordinationManager,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn()}));
+jest.mock('../src/services/service-manager.js',()=>({getProviderPoolManager:()=>mockCoordinationManager,getApiService:jest.fn(),getProviderStatus:jest.fn(),getApiServiceWithFallback:jest.fn(),getCodexNoContentAlternative:jest.fn(),getCodexRpmAlternative:jest.fn()}));
 jest.mock('../src/utils/proxy-utils.js',()=>({configureTLSSidecar:c=>c,configureAxiosProxy:c=>c,isTLSSidecarEnabledForProvider:()=>false,getProxyConfigForProvider:()=>null}));
 jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicRoute:()=>false,isPluginStaticPath:()=>false,
  executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>{mockBeforeContent?.();return {handled:false};},
@@ -43,7 +47,7 @@ const overload=()=>({type:'response.failed',sequence_number:3,response:{id:'synt
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){for(let i=0;i<200;i++){if(predicate())return;await sleep(5);}throw new Error('condition did not settle');}
 
-async function fixture({timeout=60,retryPolicy='legacy',upstream,entry,accounts=[]}={}) {
+async function fixture({timeout=60,retryPolicy='legacy',upstream,entry,accounts=[],ids=['a','b']}={}) {
  const wires=[],events=[],stores=[],adapters=[];
  const upstreamServer=http.createServer(async(req,res)=>{
   const chunks=[];for await(const c of req)chunks.push(c);
@@ -57,7 +61,7 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry,accounts=
  await new Promise(r=>upstreamServer.listen(0,'127.0.0.1',r));
  const config={MODEL_PROVIDER:type,UI_ENABLED:false,PROMPT_LOG_MODE:'none',CODEX_NO_CONTENT_TIMEOUT_MS:timeout,
   potluckKeyData:{id:'synthetic-key',routingMode:'pool',queueTimeoutMs:40000},CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:0};
- for(const uuid of ['a','b']){
+ for(const uuid of ids){
   const a=new CodexApiServiceAdapter({...config,uuid,identity:'fixed',retryPolicy,session:'off',timeContext:'native',CODEX_BASE_URL:`http://127.0.0.1:${upstreamServer.address().port}`});
   const s=a.codexApiService;s.isInitialized=true;s.accessToken='synthetic';s.accountId=uuid;s.isExpiryDateNear=()=>false;
   s._applySidecar=c=>{c.proxy=false;return c;};s.triggerBackgroundRefresh=jest.fn();adapters.push(a);
@@ -72,20 +76,106 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry,accounts=
   const store=requestContext.getStore();
   if(index===0){mockBeforeContent();}
   else {expect(store.potluckKeyConcurrencyLease).toBeDefined();expect(release).toHaveBeenCalledWith('a');}
-  await registerProviderLease(getProviderLeaseScope(),{release},{leaseId:index?'b':'a',providerType:type,uuid:index?'b':'a'},model);
-  return {service:adapters[index],uuid:index?'b':'a',actualProviderType:type,serviceConfig:{codexAccountKey:index?'canonical-b':'canonical-a',...accounts[index]}};
+  const uuid=ids[index];
+  await registerProviderLease(getProviderLeaseScope(),{release},{leaseId:uuid,providerType:type,uuid},model);
+  return {service:adapters[index],uuid,actualProviderType:type,validTarget:()=>true,
+   serviceConfig:{codexAccountKey:'canonical-'+uuid,...accounts[index]}};
  };
  getApiServiceWithFallback.mockImplementation(()=>select(0));
+ getCodexRpmAlternative.mockImplementation(()=>select(1));
  getCodexNoContentAlternative.mockImplementation(async(_config,_model,options)=>{events.push('select-b');expect(options.providerType).toBe(type);return select(1);});
  const manager={releaseAccountSlot:async(t,id)=>{
   const {releaseProviderLease}=await import('../src/runtime/provider-lease-scope.js');return releaseProviderLease(t,id);
  },markProviderRequestSucceeded:jest.fn(),markProviderUnhealthy:jest.fn(),markProviderUnhealthyImmediately:jest.fn(),markProviderUnhealthyWithRecoveryTime:jest.fn(),markCodexQuotaBucketUnhealthy:jest.fn()};
  const server=http.createServer(createRequestHandler(config,manager));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
- return {wires,events,stores,release,keyRelease,manager,adapters,config,url:`http://127.0.0.1:${server.address().port}`,
+ return {wires,events,stores,release,keyRelease,manager,adapters,config,select,url:`http://127.0.0.1:${server.address().port}`,
   close:async()=>{server.closeAllConnections();upstreamServer.closeAllConnections();await Promise.all([new Promise(r=>server.close(r)),new Promise(r=>upstreamServer.close(r))]);adapters.forEach(a=>a.codexApiService.stopCacheCleanup());}};
 }
 beforeEach(()=>{mockHooks.length=0;mockCoordinationManager=null;jest.clearAllMocks();});
+
+test.each(['empty','http429'].flatMap(cause=>['throw','zero','manager-throw','ack','local-void'].map(release=>({cause,release}))))(
+ 'post-RPM retry requires the sent account release receipt: $cause / $release', async ({cause,release})=>{
+ const f=await fixture({ids:['a','b','c'],timeout:1000,upstream:wire=>{
+  if(wire.account==='b'&&cause.startsWith('http')){
+   wire.res.writeHead(Number(cause.slice(4)),{'content-type':'application/json','retry-after':'1'});wire.res.end(JSON.stringify({error:{code:'offline',message:'offline'}}));return;
+  }
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  wire.res.end(frame(completed(wire.account==='b'?'':'synthetic')));
+ }});
+ try{
+  const coordinator=new RedisLeaseCoordinator({redis:{evalScript:jest.fn()},epoch:'synthetic-retry-release'});
+  coordinator._eval=jest.fn(async()=>{if(release==='throw')throw new Error('offline');return release==='zero'?0:1;});
+  coordinator.activeLeases.set('b',{leaseId:'b',providerType:type,uuid:'b',model});
+  const baseRelease=f.release.getMockImplementation();
+  f.release.mockImplementation(async id=>id==='b'&&release!=='local-void'?coordinator.release(id):baseRelease(id));
+  const originalRelease=f.manager.releaseAccountSlot;
+  f.manager.releaseAccountSlot=async(t,id)=>{
+   if(id==='b'&&release==='manager-throw')throw new Error('offline');
+   const value=await originalRelease(t,id);return id==='b'&&release==='local-void'?undefined:value;
+  };
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({allowed:uuid!=='a',limit:200,used:180,group:'luna',groupLimit:180,groupUsed:180,blockedGroup:'luna',retryAfterMs:1000})};
+  getCodexNoContentAlternative.mockImplementation(()=>f.select(2));
+  const path='/v1/responses',response=await post(f,path,source(path));
+  const body=await response.json();
+  const failed=['throw','zero','manager-throw'].includes(release);
+  expect(response.status).toBe(failed?503:200);
+  if(failed)expect(body.error.code).toBe('COORDINATION_UNAVAILABLE');
+  expect(f.wires.map(w=>w.account)).toEqual(failed?['b']:['b','c']);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(failed?0:1);
+  if(!failed)expect(getCodexNoContentAlternative.mock.calls[0][2].accountIdentity).toBe('canonical-b');
+  expect(f.stores[0].requestAudit.attempts.map(a=>a.providerUuid)).toEqual(failed?['b']:['b','c']);
+  expect(f.stores[0].upstreamAttempts).toBe(failed?1:2);
+  if(cause==='http429')expect(f.manager.markProviderUnhealthyWithRecoveryTime).toHaveBeenCalled();
+  if(cause==='empty')expect(mockHooks.filter(([name,args])=>name==='onStreamChunk'&&args.usageAttempt?.status==='error')).toHaveLength(1);
+ }finally{await f.close();}
+});
+
+test.each(['empty','http429'].flatMap(cause=>['deadline','cancel'].map(terminal=>({cause,terminal}))))(
+ 'post-RPM uncertain release preserves a racing terminal: $cause / $terminal',async({cause,terminal})=>{
+ const controller=new AbortController();
+ const f=await fixture({ids:['a','b','c'],timeout:1000,upstream:wire=>{
+  wire.res.writeHead(cause==='http429'?429:200,{'content-type':cause==='http429'?'application/json':'text/event-stream'});
+  wire.res.end(cause==='http429'?JSON.stringify({error:{code:'offline',message:'offline'}}):frame(completed('')));
+ }});
+ try{
+  f.release.mockImplementation(async id=>{
+   if(id==='b'){
+    await sleep(10);
+    if(terminal==='deadline')f.stores[0].lunaDeadline.expire();
+    else {controller.abort();await until(()=>f.stores[0].providerLeaseScope.closed);}
+    return false;
+   }return true;
+  });
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({allowed:uuid!=='a',limit:200,used:180,group:'luna',groupLimit:180,groupUsed:180,blockedGroup:'luna',retryAfterMs:1000})};
+  getCodexNoContentAlternative.mockImplementation(()=>f.select(2));
+  const path='/v1/responses',pending=post(f,path,source(path),controller.signal);
+  if(terminal==='cancel')await expect(pending).rejects.toThrow();
+  else {const response=await pending;expect(response.status).toBe(504);expect((await response.json()).error.code).toBe('LUNA_DEADLINE_EXCEEDED');}
+  await until(()=>f.keyRelease.mock.calls.length===1);
+  expect(f.wires.map(w=>w.account)).toEqual(['b']);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(f.stores[0].requestAudit.terminal.errorClass).toBe(terminal==='cancel'?'client_aborted':'LUNA_DEADLINE_EXCEEDED');
+ }finally{await f.close();}
+});
+
+test.each(['before','during'])('post-RPM no-content destination is rechecked at its send gate (%s)',async mode=>{
+ const f=await fixture({ids:['a','b','c'],timeout:1000,upstream:wire=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed('')));
+ }});
+ try{
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({allowed:uuid!=='a',limit:200,used:180,group:'luna',groupLimit:180,groupUsed:180,blockedGroup:'luna',retryAfterMs:1000})};
+  getCodexNoContentAlternative.mockImplementation(async()=>{
+   let checks=0;return {...await f.select(2),validTarget:()=>mode==='during'&&++checks===1};
+  });
+  const path='/v1/responses',response=await post(f,path,source(path));await response.json();
+  expect(response.status).toBe(504);
+  expect(f.wires.map(w=>w.account)).toEqual(['b']);
+  expect(f.stores[0].requestAudit.attempts.map(a=>a.providerUuid)).toEqual(['b']);
+  expect(f.stores[0].upstreamAttempts).toBe(1);
+  expect(f.stores[0].requestAudit.luna.retryBlockedReason).toBe('binding_changed');
+ }finally{await f.close();}
+});
 async function post(f,path,body,signal){return fetch(f.url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});}
 function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'fixture'},...(path.includes('/chat/')?{messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]}:{input:'synthetic'}),...extra};}
 
@@ -93,6 +183,91 @@ function source(path,extra={}){return {model,stream:false,metadata:{synthetic:'f
 // the cases that simulate a request with just 350 ms left after admission.
 test('cold adapter preserves the complete overload pair with the default production deadline',
  async()=>checkOverloadMirror('/v1/chat/completions',true));
+
+test.each(['ordinary','tools','strict','cancel','deadline','coordination','after-send','stale-before','stale-during'])(
+ 'Luna RPM handoff preserves delivery, budget and lifecycle (%s)', async mode=>{
+ const f=await fixture({timeout:1000,retryPolicy:mode==='strict'?'strict':'legacy',upstream:wire=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});
+  wire.res.end(frame(completed(mode==='after-send'?'':'synthetic')));
+ }});
+ const controller=new AbortController();
+ try {
+  const denied={allowed:false,limit:200,used:180,group:'luna',groupLimit:180,groupUsed:180,blockedGroup:'luna',retryAfterMs:1300};
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>
+   (mode==='after-send'?uuid==='b':uuid==='a') ? denied : {allowed:true}};
+  if(mode==='coordination') getCodexRpmAlternative.mockRejectedValueOnce(Object.assign(new Error('offline'),{
+   code:'COORDINATION_UNAVAILABLE',status:503,statusCode:503,origin:'local_provider_rpm'}));
+  if(mode.startsWith('stale-')) getCodexRpmAlternative.mockImplementationOnce(async()=>{
+   let checks=0;
+   return {...await f.select(1),validTarget:()=>mode==='stale-during' && ++checks===1};
+  });
+  if(mode==='cancel'||mode==='deadline') getCodexRpmAlternative.mockImplementationOnce(async()=>{
+   const result=await f.select(1);
+   if(mode==='cancel') { controller.abort(); await until(()=>f.stores[0].providerLeaseScope.closed); }
+   else f.stores[0].lunaDeadline.expire();
+   return result;
+  });
+  const extra=mode==='tools'?{tools:[{type:'function',function:{name:'offline',parameters:{type:'object',properties:{}}}}]}:{};
+  const path='/v1/chat/completions';
+  const pending=post(f,path,source(path,extra),controller.signal);
+  if(mode==='cancel') await expect(pending).rejects.toThrow();
+  else {
+   const response=await pending;
+   const body=await response.json();
+   const status={strict:429,coordination:503,deadline:504,'after-send':429,'stale-before':429,'stale-during':429}[mode]||200;
+   expect(response.status).toBe(status);
+   if(status===200) expect(body.choices[0].message.content).toBe('synthetic');
+   if(status===429) expect(response.headers.get('retry-after')).toBe('2');
+  }
+  const recovered=mode==='ordinary'||mode==='tools';
+  const selectedB=recovered||['cancel','deadline','after-send','stale-before','stale-during'].includes(mode);
+  await until(()=>f.keyRelease.mock.calls.length===1&&f.release.mock.calls.length===(selectedB?2:1));
+  expect(f.release.mock.calls.map(([id])=>id)).toEqual(selectedB?['a','b']:['a']);
+  expect(f.wires.map(w=>w.account)).toEqual(recovered?['b']:mode==='after-send'?['a']:[]);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+  expect(getCodexRpmAlternative).toHaveBeenCalledTimes(['strict','after-send'].includes(mode)?0:1);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(mode==='after-send'?1:0);
+  const store=f.stores[0];
+  if(mode!=='after-send') expect(store.upstreamAttempts||0).toBe(recovered?1:0);
+  if(mode.startsWith('stale-')){
+   expect(store.requestAudit.providerRpmRejections).toMatchObject([{providerUuid:'a'}]);
+   expect(store.requestAudit.luna.rpmSelectionOutcome).toBe('binding_changed');
+  }
+  if(recovered){
+   expect(store.requestAudit.attempts.map(a=>[a.providerUuid,a.status])).toEqual([['b','success']]);
+   expect(store.requestAudit.providerRpmRejections).toMatchObject([{providerUuid:'a',phase:'send'}]);
+   expect(store.codexNoContentPolicy).toMatchObject({sends:1,retried:false});
+   expect(mockHooks.filter(([name])=>name==='onUnaryResponse')).toHaveLength(1);
+   expect(f.manager.markProviderUnhealthy).not.toHaveBeenCalled();
+  }
+ } finally {await f.close();}
+});
+
+test.each([true,false])('Luna pre-send admission makes at most two new selections, third ready=%s',async ready=>{
+ const f=await fixture({ids:['a','b','c','d'],timeout:1000,upstream:wire=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed()));
+ }});
+ try {
+  f.config.CREDENTIAL_SWITCH_MAX_RETRIES=5;
+  f.config.MAX_UPSTREAM_ATTEMPTS_PER_REQUEST=1;
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({
+   allowed:uuid==='d'||(uuid==='c'&&ready),used:180,limit:200,group:'luna',groupUsed:180,groupLimit:180,
+   blockedGroup:'luna',retryAfterMs:1100
+  })};
+  let index=0;
+  getCodexRpmAlternative.mockImplementation(()=>f.select(++index));
+  const path='/v1/responses';
+  const response=await post(f,path,source(path));
+  await response.json();
+  expect(response.status).toBe(ready?200:429);
+  expect(getCodexRpmAlternative.mock.calls.map(c=>c[2].excludeProviderUuids)).toEqual([['a'],['a','b']]);
+  expect(f.wires.map(w=>w.account)).toEqual(ready?['c']:[]);
+  await until(()=>f.keyRelease.mock.calls.length===1);
+  expect(f.release.mock.calls.map(([id])=>id)).toEqual(['a','b','c']);
+  expect(f.stores[0].upstreamAttempts).toBe(ready?1:0);
+  expect(f.stores[0].requestAudit.luna).toMatchObject({rpmRejections:ready?2:3,rpmReselections:2});
+ } finally {await f.close();}
+});
 
 test.each(['tool','refusal','unknown','strict','half-frame','tools-input'])(
  'HTTP absolute deadline remains a server 504 after replay is forbidden: %s',async kind=>{
@@ -671,6 +846,69 @@ test('real 40s Luna deadline outlives the selection deadline and completes on ac
  }finally{await f.close();}
 },65000);
 
+test.each(['alias','current-alias','unknown','removed','source-removed','source-unknown','source-rebound','source-generation'])(
+ 'after a pre-send handoff, a buffered Luna reply survives the soft deadline (%s)',async mode=>{
+ let generationCurrent=true;
+ const f=await fixture({timeout:150,upstream:({res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.write(frame({type:'response.output_text.delta',item_id:'m',delta:'usable'}));
+  const pool=f.manager.providerStatus[type];
+  if(mode==='source-removed') f.manager.providerStatus[type]=pool.filter(p=>p.config.uuid!=='b');
+  if(mode==='source-unknown') delete pool[1].config.codexAccountKey;
+  if(mode==='source-rebound') pool[1].config.codexAccountKey='replacement-account';
+  if(mode==='source-generation') generationCurrent=false;
+  setTimeout(()=>{ if(!res.destroyed) res.end(frame(completed('usable final'))); },300);
+ }});
+ try {
+  const cKey=mode.startsWith('source-')?'canonical-c':mode==='current-alias'?'CANONICAL-B':mode==='unknown'?undefined:'  CANONICAL-A ';
+  f.manager.providerStatus={[type]:[
+   ...(mode==='removed'?[]:[{config:{uuid:'a',codexAccountKey:'canonical-a'}}]),
+   {config:{uuid:'b',codexAccountKey:'canonical-b'}},{config:{uuid:'c',codexAccountKey:cKey}}
+  ]};
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({allowed:uuid!=='a',used:180,limit:200,retryAfterMs:1000})};
+  getCodexRpmAlternative.mockImplementationOnce(async()=>{
+   requestContext.getStore().providerRpmExcludedAccounts=new Set(['canonical-a']);
+   return {...await f.select(1),validTarget:()=>generationCurrent};
+  });
+  getCodexNoContentAlternative.mockRejectedValue(Object.assign(new Error('no eligible account'),{status:504}));
+  const path='/v1/chat/completions';
+  const response=await post(f,path,source(path));
+  const result=await response.json();
+  expect(response.status).toBe(200);
+  expect(result.choices[0].message.content).toBe('usable final');
+  expect(f.wires.map(w=>w.account)).toEqual(['b']);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(f.stores[0].requestAudit.attempts).toMatchObject([{providerUuid:'b',status:'success',
+   noContentRetryResult:'no_eligible_alternative'}]);
+  expect(mockHooks.filter(([n])=>n==='onUnaryResponse')).toHaveLength(1);
+ }finally{await f.close();}
+});
+
+test('after a pre-send handoff a distinct eligible account retains normal no-content recovery',async()=>{
+ const f=await fixture({ids:['a','b','c'],timeout:170,upstream:({res},n)=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n===1) res.write(frame({type:'response.output_text.delta',item_id:'m',delta:'unfinished'}));
+  else res.end(frame(completed('replacement')));
+ }});
+ try {
+  f.manager.providerStatus={[type]:['a','b','c'].map(uuid=>({config:{uuid,codexAccountKey:'canonical-'+uuid}}))};
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>({allowed:uuid!=='a',used:180,limit:200,retryAfterMs:1000})};
+  getCodexRpmAlternative.mockImplementationOnce(async()=>{
+   requestContext.getStore().providerRpmExcludedAccounts=new Set(['canonical-a']);
+   return f.select(1);
+  });
+  getCodexNoContentAlternative.mockImplementationOnce(()=>f.select(2));
+  const path='/v1/chat/completions';
+  const response=await post(f,path,source(path));
+  const result=await response.json();
+  expect(response.status).toBe(200);
+  expect(result.choices[0].message.content).toBe('replacement');
+  expect(f.wires.map(w=>w.account)).toEqual(['b','c']);
+  expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
+  expect(f.stores[0].requestAudit.attempts.map(attempt=>attempt.status)).toEqual(['error','success']);
+ }finally{await f.close();}
+});
+
 test('Luna discards only buffered unfinished text, switches once and delivers only the second answer',async()=>{
  const f=await fixture({timeout:180,upstream:({res},n)=>{
   res.writeHead(200,{'content-type':'text/event-stream'});
@@ -1227,4 +1465,113 @@ test.each(['empty','reasoning','conflict','idle','reset'])('strict completed tur
   expect(metering[0][1].usageAttempt).toMatchObject({status:'error',usageKnown:true,isStream:false});
   expect(extractUsage(metering[0][1].nativeChunk).totalTokens).toBe(15);
  }finally{clearTimeout(timer);await f.close();}
+});
+
+// The RESP boundary executes the release, then drops its reply. No external Redis,
+// credentials, quota mutation or service is used; HTTP entry/adapter and both
+// release layers are real. The before-execution variant proves possible overlap.
+test.each(['disconnect-before','disconnect-after','no-owner','acknowledged','local-undefined'])(
+ 'Luna initial RPM release must settle before new admission (%s)', async mode=>{
+ const commands=[],remoteLeases=new Set(['a']);
+ const sockets=new Set();
+ const peer=net.createServer(socket=>{
+  sockets.add(socket);socket.on('close',()=>sockets.delete(socket));
+  let data=Buffer.alloc(0),handled=false;
+  socket.on('data',chunk=>{
+   data=Buffer.concat([data,chunk]);
+   // This isolated client sends one EVALSHA command with the final leaseId a.
+   if(handled||!data.toString().endsWith('$1\r\na\r\n'))return;
+   handled=true;commands.push(data.toString().split('\r\n')[2]);
+   if(mode!=='disconnect-before')remoteLeases.delete('a');
+   if(mode.startsWith('disconnect-'))socket.destroy();else socket.end(mode==='no-owner'?':0\r\n':':1\r\n');
+  });
+ });
+ await new Promise(r=>peer.listen(0,'127.0.0.1',r));
+ const redis=new RedisRespClient({host:'127.0.0.1',port:peer.address().port,commandTimeoutMs:1000});
+ const coordinator=new RedisLeaseCoordinator({redis,epoch:'offline-release-receipt'});
+ const original={leaseId:'a',providerType:type,uuid:'a',model};
+ coordinator.activeLeases.set('a',original);
+ const renewal=setInterval(()=>{},10000);coordinator.renewTimers.set('a',renewal);
+ const f=await fixture({timeout:1000,upstream:wire=>{
+  wire.res.writeHead(200,{'content-type':'text/event-stream'});wire.res.end(frame(completed()));
+ }});
+ let releasedValue,localReturnValue;
+ try {
+  const denied={allowed:false,limit:200,used:180,group:'luna',groupLimit:180,groupUsed:180,blockedGroup:'luna',retryAfterMs:1300};
+  mockCoordinationManager={getCodexLocalRpmState:({uuid})=>uuid==='a'?denied:{allowed:true}};
+  const release=f.manager.releaseAccountSlot;
+  const localState={activeCount:1,queue:[]};
+  f.release.mockImplementation(async id=>{
+   f.events.push('release:'+id);
+   if(id!=='a')return true;
+   if(mode==='local-undefined')return true;
+   return coordinator.release(id);
+  });
+  f.manager.releaseAccountSlot=async(t,id)=>{
+   if(mode==='local-undefined'&&id==='a'){
+    // Exercise the real local pool return contract while also cleaning the
+    // fixture's synthetic scope record (which a real local Codex slot lacks).
+    await release(t,id);
+    const local={coordination:null,_findProvider:()=>({state:localState}),_notifyGeminiElasticWaiters:()=>{},
+     _releaseLocalAccountSlot:ProviderPoolManager.prototype._releaseLocalAccountSlot};
+    releasedValue=localReturnValue=ProviderPoolManager.prototype.releaseAccountSlot.call(local,t,id);
+   }else releasedValue=await release(t,id);
+   return releasedValue;
+  };
+  const path='/v1/responses',response=await post(f,path,source(path));
+  const body=await response.json();
+  await until(()=>f.keyRelease.mock.calls.length===1);
+  const failed=mode.startsWith('disconnect-') || mode==='no-owner';
+  expect(response.status).toBe(failed?503:200);
+  if(failed){
+   expect(body.error.code).toBe('COORDINATION_UNAVAILABLE');
+   expect(releasedValue).toBe(false);
+   expect(coordinator.uncertainReleases.get('a')).toBe(original);
+   expect(coordinator.unresolvedWrites).toBe(mode==='no-owner'?0:1);
+   await expect(coordinator.drainPending()).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+   expect(coordinator.activeLeases.has('a')).toBe(false);
+   expect(coordinator.renewTimers.has('a')).toBe(false);
+   expect(getCodexRpmAlternative).not.toHaveBeenCalled();
+   expect(f.wires).toHaveLength(0);
+   expect(f.release.mock.calls.map(([id])=>id)).toEqual(['a']);
+  }else{
+   expect(getCodexRpmAlternative).toHaveBeenCalledTimes(1);
+   expect(f.wires.map(w=>w.account)).toEqual(['b']);
+   expect(f.release.mock.calls.map(([id])=>id)).toEqual(['a','b']);
+   if(mode==='local-undefined'){expect(localReturnValue).toBeUndefined();expect(localState.activeCount).toBe(0);}
+  }
+  expect(commands).toEqual(mode==='local-undefined'?[]:['EVALSHA']);
+  expect(f.keyRelease).toHaveBeenCalledTimes(1);
+  expect(f.stores[0].providerLeaseScope.leases.size).toBe(0);
+ }finally{
+  clearInterval(renewal);await f.close();await redis.close();
+  for(const socket of sockets)socket.destroy();await new Promise(r=>peer.close(r));
+ }
+});
+
+// An established coordinator does not reject a fresh acquire just because a
+// previous release was unresolved. This is why the HTTP handoff must check it.
+test('Luna release receipt loss does not itself close the coordinator admission gate',async()=>{
+ const remote=new Set(['a']),ops=[];
+ const redis={evalScript:async(name,_script,_keys,args)=>{
+  ops.push(name);
+  if(name==='release-provider-lease')throw Object.assign(new Error('synthetic connection lost'),{redisUnavailable:true});
+  if(name==='provider-rpm')return JSON.stringify({allowed:true,limit:180,used:0,retryAfterMs:0});
+  if(name==='acquire-provider-lease'){
+   const candidate=JSON.parse(args[4])[0];remote.add(candidate.uuid);
+   return JSON.stringify({leaseId:args[1],providerType:candidate.providerType,uuid:candidate.uuid});
+  }
+  throw new Error('unexpected isolated Redis operation '+name);
+ }};
+ const coordinator=new RedisLeaseCoordinator({redis,epoch:'offline-release-reachability'});
+ coordinator.bootId='synthetic-established-boot';
+ coordinator.activeLeases.set('a',{leaseId:'a',providerType:type,uuid:'a'});
+ try{
+  await expect(coordinator.release('a')).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+  expect(coordinator.uncertainReleases.has('a')).toBe(true);
+  expect(coordinator.unresolvedWrites).toBe(1);expect(coordinator.ready).toBe(true);
+  const lease=await coordinator.acquire([{providerType:type,uuid:'b',concurrencyLimit:1,rpmLimit:180}],{requestedModel:model});
+  expect(lease.uuid).toBe('b');expect([...remote]).toEqual(['a','b']);
+  expect(ops).toEqual(['release-provider-lease','provider-rpm','acquire-provider-lease']);
+ }finally{for(const timer of coordinator.renewTimers.values())clearInterval(timer);}
 });

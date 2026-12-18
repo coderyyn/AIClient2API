@@ -31,14 +31,14 @@ test('luna summary omits routing when no queue diagnostics exist', () => {
 test('luna summary retains cross-layer diagnostics and hashes routing group names', () => {
     const event = rejection({});
     event.correlation = { ingressRequestId: 'a'.repeat(32), edgeRequestId: 'server-edge-id', ingressTimingKnown: true, preApplicationMs: 250, raw: 'private-marker' };
-    event.luna = { elapsedMs: 1000, remainingMs: 109000, attemptCount: 0, retryDecision: 'blocked', raw: 'private-marker' };
+    event.luna = { elapsedMs: 1000, remainingMs: 109000, attemptCount: 0, rpmRejections: 2, rpmReselections: 1, rpmSelectionOutcome: 'no_capacity', retryDecision: 'blocked', raw: 'private-marker' };
     event.lunaRouting = { sourceGroup: 'private-source', targetGroup: 'private-target', crossGroup: true, eligibleCount: 12, reason: 'capacity', raw: 'private-marker' };
     event.runtime = { stages: { bodyReadStart: 25, bodyFirstChunk: 50, bodyReadEnd: 100, bodyParseStart: 100, bodyParsed: 110 } };
     event.timeline = { origin: 'application-entry', preApplicationMs: 250, milestones: event.runtime.stages, durations: { bodyReadMs: 75 } };
     const compact = compactAuditRecord(event, false, true);
     expect(compact.detailLevel).toBe('luna-summary');
     expect(compact.correlation.ingressRequestId).toBe('a'.repeat(32));
-    expect(compact.luna).toMatchObject({ elapsedMs: 1000, remainingMs: 109000, attemptCount: 0 });
+    expect(compact.luna).toMatchObject({ elapsedMs: 1000, remainingMs: 109000, attemptCount: 0, rpmRejections: 2, rpmReselections: 1, rpmSelectionOutcome: 'no_capacity' });
     expect(compact.lunaRouting.sourceGroup).toMatch(/^sha256:/);
     expect(compact.timeline).toEqual(event.timeline);
     expect(compact.runtime.stages.bodyFirstChunk).toBe(50);

@@ -8,9 +8,9 @@ import { beginRequestAttempt, finishRequestAttempt } from '../src/utils/request-
 import { LunaRetryGuard, lunaEgressGroup, reserveLunaInternalRetry } from '../src/runtime/luna-retry-guard.js';
 
 jest.mock('../src/utils/logger.js', () => ({__esModule:true,default:{info:jest.fn(),warn:jest.fn(),error:jest.fn(),debug:jest.fn(),getCurrentRequestId:()=>null}}));
-jest.mock('../src/providers/adapter.js', () => ({getServiceAdapter:jest.fn(c=>({providerUuid:c.uuid})),getRegisteredProviders:()=>['openai-codex-oauth'],invalidateServiceAdapter:jest.fn(),serviceInstances:{}}));
+jest.mock('../src/providers/adapter.js', () => ({getServiceAdapter:jest.fn(c=>({providerUuid:c.uuid,config:c})),getRegisteredProviders:()=>['openai-codex-oauth'],invalidateServiceAdapter:jest.fn(),serviceInstances:{}}));
 jest.mock('../src/utils/proxy-pool-store.js', () => ({assertCodexProxyBinding:jest.fn(),assertVerifiedCodexProxy:jest.fn()}));
-import { initApiService, getProviderPoolManager, getCodexNoContentAlternative, getApiServiceWithFallback } from '../src/services/service-manager.js';
+import { initApiService, getProviderPoolManager, getCodexNoContentAlternative, getApiServiceWithFallback, getCodexRpmAlternative } from '../src/services/service-manager.js';
 
 const type='openai-codex-oauth', model='gpt-6-luna';
 const p=(uuid,proxy,extra={})=>({uuid,codexAccountKey:`account-${uuid}`,PROXY_ID:proxy,lastKnownCodexPlan:'pro',supportedModels:[model,'gpt-6-sol'],...extra});
@@ -40,6 +40,76 @@ afterEach(()=>{
 });
 const alternative=(extra={})=>getCodexNoContentAlternative(config,model,{providerType:type,providerUuid:'a',retryCause:'timeout',allowExpiredDeadline:true,...extra});
 
+test.each(['rebind','remove','earlier-source-removed','during-await'])(
+ 'sent identity survives asynchronous retry source mutation (%s)',async mode=>{
+ await scoped(async store=>{
+  store.providerRpmExcludedUuids=['a'];store.providerRpmExcludedAccounts=new Set(['account-a']);
+  const providers=manager.providerStatus[type], b=providers.find(p=>p.uuid==='b'),c=providers.find(p=>p.uuid==='c');
+  // b has already sent as account-b. The pool can now move that identity to c.
+  c.config.codexAccountKey='ACCOUNT-B';
+  if(mode==='during-await'){
+   b.config.codexAccountKey='account-b';
+   queueMicrotask(()=>{b.config.codexAccountKey='new-b';});
+  }else if(mode==='remove')manager.providerStatus[type]=providers.filter(p=>p!==b);
+  else b.config.codexAccountKey='new-b';
+  if(mode==='earlier-source-removed')manager.providerStatus[type]=providers.filter(p=>p.uuid!=='a');
+  const result=await alternative({providerUuid:'b',accountIdentity:'account-b'}).catch(error=>error.noContentReason);
+  expect(result).toEqual(expect.any(String));
+  expect(store.providerRpmExcludedAccounts.has('account-b')).toBe(true);
+  expect(providers.every(p=>p.state.activeCount===0)).toBe(true);
+ });
+});
+
+test.each([
+ ['gpt-5.6-luna-fast','gpt-5.6-luna'],
+ ['gpt-5.6-luna','gpt-5.6-luna'],
+ ['gpt-6-luna','gpt-6-luna']
+])('post-send validation binds the wire model of %s and rejects changed bindings',async (requested,wire)=>{
+ await scoped(async store=>{
+  jest.spyOn(guard,'enabled').mockReturnValue(false);
+  const providers=manager.providerStatus[type];
+  for (const {config:p} of providers) p.supportedModels=[...new Set([...p.supportedModels,requested,wire])];
+  store.providerRpmExcludedUuids=['a'];
+  store.providerRpmExcludedAccounts=new Set(['account-a']);
+  const selected=await getCodexNoContentAlternative(config,requested,{
+   providerType:type,providerUuid:'b',accountIdentity:'account-b',allowExpiredDeadline:true
+  });
+  try {
+   expect(selected.uuid).toBe('c');
+   expect(selected.validTarget(selected.serviceConfig,wire)).toBe(true);
+   expect(selected.validTarget(selected.serviceConfig,'wrong-wire-model')).toBe(false);
+   manager._findProvider(type,'c').config.codexAccountKey='other-identity';
+   expect(selected.validTarget(selected.serviceConfig,wire)).toBe(false);
+  } finally {await manager.releaseAccountSlot(type,selected.uuid);}
+ });
+});
+
+test.each(['grant-rebind','permit-rebind','ordinary'])(
+ 'post-send alternative retains its destination snapshot (%s)',async mode=>{
+ await scoped(async()=>{
+  jest.spyOn(guard,'enabled').mockReturnValue(false);
+  const providers=manager.providerStatus[type];
+  const acquire=manager.acquireSlotWithFallback.bind(manager);
+  if(mode==='grant-rebind')jest.spyOn(manager,'acquireSlotWithFallback').mockImplementationOnce(async(...args)=>{
+   const result=await acquire(...args);
+   manager.providerStatus[type]=providers.map(p=>p.uuid===result.config.uuid?{...p,config:{...p.config,codexAccountKey:'account-a'}}:p);
+   return result;
+  });
+  const pending=alternative({accountIdentity:'account-a'});
+  if(mode==='grant-rebind'){
+   await expect(pending).rejects.toMatchObject({noContentReason:'no_immediate_account'});
+   expect(providers.every(p=>p.state.activeCount===0)).toBe(true);return;
+  }
+  const result=await pending;
+  expect(result.validTarget()).toBe(true);
+  if(mode==='permit-rebind'){
+   manager.providerStatus[type]=providers.map(p=>p.uuid===result.uuid?{...p,config:{...p.config,codexAccountKey:'account-a'}}:p);
+   expect(result.validTarget()).toBe(false);
+  }
+  await manager.releaseAccountSlot(type,result.uuid);
+ });
+});
+
 test('late telemetry and release failures emit only the two fixed warnings once after request audit', async () => {
     const store={requestAudit:{}};
     logger.warn.mockClear();
@@ -54,6 +124,130 @@ test('late telemetry and release failures emit only the two fixed warnings once 
     expect(store.providerLeaseScope.pending.size).toBe(0);
 });
 async function scoped(fn,store={requestAudit:{}}){return requestContext.run(store,async()=>{try{return await fn(store);}finally{await closeProviderLeaseScope(store);}});}
+
+describe('Luna primary RPM admission',()=>{
+    const select=()=>getCodexRpmAlternative(config,model,{providerType:type,providerUuid:'a',accountIdentity:'account-a',deniedAccountKey:'ACCOUNT-A',excludeProviderUuids:['a']});
+    function primary(fn) {
+        return scoped(async store=>{
+            store.lunaDeadline={startedAt:performance.now(),controller:new AbortController()};
+            store.codexNoContentPolicy={startedAt:performance.now(),sends:0,retried:false};
+            store.providerQueueDeadlineAt=Date.now()+10000;
+            config._codexRouteResult={routingMode:'pool',selectedProviderUuid:'a',actualProviderType:type};
+            config.GPT_MIXED_ROUTING_ENABLED=true;
+            return fn(store);
+        });
+    }
+    test.each([undefined,'other'])('identity missing or changed at source (%s) does not hand off',async deniedAccountKey=>{
+        const acquire=jest.spyOn(manager,'acquireSlotWithFallback');
+        await primary(async()=>{
+            expect(await getCodexRpmAlternative(config,model,{providerType:type,providerUuid:'a',
+                accountIdentity:'account-a',deniedAccountKey})).toBeNull();
+            expect(acquire).not.toHaveBeenCalled();
+        });
+    });
+    test.each(['fixed','restricted','continuation','sent','mixed'])('does not widen %s routes',async mode=>{
+        const acquire=jest.spyOn(manager,'acquireSlotWithFallback');
+        await primary(async store=>{
+            if(mode==='sent') store.codexNoContentPolicy.sends=1;
+            else if(mode==='mixed') store.gptMixedState={selection:{providerType:'openaiResponses-custom'}};
+            else if(mode==='continuation') store.gptRequestPolicy={previousResponseId:'synthetic'};
+            else config.potluckKeyData.routingMode=mode;
+            expect(await select()).toBeNull();
+            expect(acquire).not.toHaveBeenCalled();
+        });
+    });
+    test('a second UUID for the old account is ineligible',async()=>{
+        manager.providerStatus[type].find(x=>x.uuid==='b').config.codexAccountKey='ACCOUNT-A';
+        const c=manager.providerStatus[type].find(x=>x.uuid==='c');
+        await primary(async store=>{
+            const result=await select();
+            expect(result.uuid).toBe('c');
+            expect(store.lunaRetryIsRetry).not.toBe(true);
+            expect(config._codexRouteResult).toMatchObject({selectedProviderUuid:'c',accountIdentity:'account-c',
+                actualProviderType:type,actualModel:model,consistencyStatus:'consistent'});
+            expect(guard.call.mock.calls.filter(([op])=>op==='reserve')).toHaveLength(0);
+            await manager.releaseAccountSlot(type,result.uuid);
+            expect(c.state.activeCount).toBe(0);
+        });
+    });
+    test.each(['unknown','remapped','expired','saturated'])('no usable alternate (%s) cannot escape to mixed routing',async kind=>{
+        const b=manager.providerStatus[type].find(x=>x.uuid==='b');
+        const c=manager.providerStatus[type].find(x=>x.uuid==='c');
+        c.config.codexAccountKey='ACCOUNT-A';
+        if(kind==='unknown') delete b.config.codexAccountKey;
+        if(kind==='remapped') b.config.codexModelRemap={[model]:'gpt-5.6-luna'};
+        if(kind==='saturated') {
+            Object.assign(b.config,{concurrencyLimit:1,queueLimit:10});
+            b.state.activeCount=1;
+        }
+        await primary(async store=>{
+            if(kind==='expired') store.providerQueueDeadlineAt=Date.now()-1;
+            const deadline=store.providerQueueDeadlineAt;
+            await expect(select()).rejects.toBeDefined();
+            expect(config._codexRouteResult.selectedProviderUuid).toBe('a');
+            expect(config.MODEL_PROVIDER).toBe(type);
+            expect(store.providerQueueDeadlineAt).toBe(deadline);
+            expect(b.state.waitingCount).toBe(0);
+            expect(b.state.activeCount).toBe(kind==='saturated'?1:0);
+            expect(c.state.activeCount).toBe(0);
+        });
+    });
+    test.each(['remove','replace'])('keeps a rejected identity across a second selection after %s',async mode=>{
+        const providers=manager.providerStatus[type];
+        providers.find(p=>p.uuid==='c').config.codexAccountKey='ACCOUNT-A';
+        await primary(async()=>{
+            const first=await select();
+            expect(first.uuid).toBe('b');
+            await manager.releaseAccountSlot(type,first.uuid);
+            const original=providers.find(p=>p.uuid==='a');
+            if(mode==='remove') manager.providerStatus[type]=providers.filter(p=>p!==original);
+            else original.config.codexAccountKey='new-a';
+            const second=await getCodexRpmAlternative(config,model,{providerType:type,providerUuid:'b',
+                accountIdentity:'account-b',deniedAccountKey:'account-b',excludeProviderUuids:['a','b']}).catch(error=>error.noContentReason);
+            expect(second).toBe('no_different_account');
+            expect(providers.every(p=>p.state.activeCount===0)).toBe(true);
+        });
+    });
+    test.each(['identity','generation','model','adapter'])('a stale %s during selection releases the new slot',async change=>{
+        manager.providerStatus[type].find(p=>p.uuid==='c').config.codexAccountKey='account-a';
+        const acquire=manager.acquireSlotWithFallback.bind(manager);
+        const original=manager.providerStatus[type];
+        const release=jest.spyOn(manager,'_releaseLocalAccountSlot');
+        await primary(async()=>{
+            jest.spyOn(manager,'acquireSlotWithFallback').mockImplementationOnce(async(...args)=>{
+                const result=await acquire(...args);
+                const updated={...result.config};
+                if(change==='identity') updated.codexAccountKey='account-a';
+                if(change==='model') updated.codexModelRemap={[model]:'gpt-5.6-luna'};
+                if(change==='generation') updated._runtimeState={...updated._runtimeState,generation:'changed'};
+                if(change==='adapter') jest.requireMock('../src/providers/adapter.js').getServiceAdapter.mockImplementationOnce(c=>({
+                    config:c,codexApiService:{config:{...c,codexAccountKey:'account-a'}}
+                }));
+                manager.providerStatus[type]=original.map(p=>p.uuid==='b'?{...p,config:updated}:p);
+                return result;
+            });
+            await expect(select()).rejects.toMatchObject({noContentReason:'no_different_account'});
+            expect(release).toHaveBeenCalledTimes(1);
+            expect(original.every(p=>p.state.activeCount===0)).toBe(true);
+            expect(config._codexRouteResult.selectedProviderUuid).toBe('a');
+        });
+    });
+    test('a late local grant is returned once, preserving the original route and deadline',async()=>{
+        const acquire=manager.acquireSlotWithFallback.bind(manager);
+        const release=jest.spyOn(manager,'_releaseLocalAccountSlot');
+        await primary(async store=>{
+            jest.spyOn(manager,'acquireSlotWithFallback').mockImplementationOnce(async(...args)=>{
+                const result=await acquire(...args);
+                store.lunaDeadline.controller.abort();
+                return result;
+            });
+            await expect(select()).rejects.toMatchObject({code:'REQUEST_ABORTED'});
+            expect(config._codexRouteResult.selectedProviderUuid).toBe('a');
+            expect(manager.providerStatus[type].every(p=>p.state.activeCount===0)).toBe(true);
+            expect(release).toHaveBeenCalledTimes(1);
+        });
+    });
+});
 
 test('prefers a different actual account and fixed exit while retaining the original queue deadline',async()=>{
     // Force the legacy local selection to choose b if both b and c are exposed.

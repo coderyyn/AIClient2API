@@ -2,6 +2,33 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export const CODEX_RPM_PROVIDER = 'openai-codex-oauth';
 export const RPM_ERROR = 'PROVIDER_RPM_LIMIT_EXCEEDED';
+// Set only by the model send gate. A routing error or upstream 429 cannot attest to this boundary.
+export const CODEX_RPM_SEND_DENIAL = Symbol('codexRpmSendDenial');
+
+export function normalizeRpmAccount(key) {
+    return typeof key === 'string' ? key.trim().toLowerCase() : '';
+}
+
+// Both the synchronous buffered-text check and the live selector must reject
+// every alias of a denied account, even if its original UUID has disappeared.
+export function codexAlternativeFilter(candidates, { sourceUuid, sourceIdentity, excludedUuids, excludedAccounts }) {
+    const blocked = new Set([sourceUuid, ...(excludedUuids || [])]);
+    const source = normalizeRpmAccount(sourceIdentity);
+    const identities = new Set([source, ...Array.from(excludedAccounts || [], normalizeRpmAccount)]);
+    let sourceConfirmed = false;
+    for (const {uuid, key} of candidates) {
+        if (!blocked.has(uuid)) continue;
+        const identity = normalizeRpmAccount(key);
+        if (uuid === sourceUuid) sourceConfirmed = Boolean(source && source === identity);
+        identities.add(identity);
+    }
+    // A move needs both ends. Losing the current account invalidates even
+    // an otherwise eligible destination while a reply is still buffered.
+    return (uuid, account) => {
+        const key = normalizeRpmAccount(account);
+        return Boolean(sourceConfirmed && uuid && key && !blocked.has(uuid) && !identities.has(key));
+    };
+}
 
 export function normalizeRpmLimit(value = 0) {
     if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);

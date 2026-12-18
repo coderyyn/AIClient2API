@@ -78,6 +78,7 @@ local best_health_rank = nil
 local best_preferred = false
 local affinity_candidate = nil
 local affinity_active = nil
+local affinity_pending = false
 local probe_blocked = false
 local cooling_count = 0
 local rpm_blocked_count = 0
@@ -138,9 +139,11 @@ for _, candidate in ipairs(candidates) do
   local queued = not diagnostic_only and candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
     and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0
   local rpm_blocked = false
+  local pending_grant = false
   if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
-    local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)}))
+    local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)},candidate))
     rpm_blocked = not state.allowed
+    pending_grant = state.pendingGrant == true
     if rpm_blocked then
       rpm_blocked_count = rpm_blocked_count + 1
       if not rpm_retry or state.retryAfterMs < rpm_retry then rpm_retry=state.retryAfterMs end
@@ -176,8 +179,11 @@ for _, candidate in ipairs(candidates) do
   yield_slot[candidate.key] = quality_priority(candidate, active_key, active, group_active, group_allowed,
     not rpm_blocked and not cooling and not probe_busy)
   if not group_allowed then table.insert(blocked_groups, candidate) end
-  if group_allowed and not queued and not rpm_blocked and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
+  -- An outstanding grant is temporary capacity pressure. Keep the binding
+  -- even when this request must use a different account.
+  if group_allowed and not queued and (not rpm_blocked or pending_grant) and not cooling and not probe_busy and affinity_provider_key and candidate.key == affinity_provider_key then
     affinity_candidate = candidate
+    affinity_pending = pending_grant
     affinity_active = active
   end
   if group_allowed and not yield_slot[candidate.key] and not queued and not rpm_blocked and not cooling and not probe_busy and (limit <= 0 or active < limit) then
@@ -217,7 +223,7 @@ for _, candidate in ipairs(candidates) do
 end
 if affinity_candidate then
   local affinity_limit = tonumber(affinity_candidate.concurrencyLimit or 0)
-  if not yield_slot[affinity_candidate.key] and (affinity_limit <= 0 or affinity_active < affinity_limit)
+  if not affinity_pending and not yield_slot[affinity_candidate.key] and (affinity_limit <= 0 or affinity_active < affinity_limit)
     and (not best_health_rank or tonumber(affinity_candidate.lunaHealthRank or 0) <= best_health_rank) then
     best = affinity_candidate
   end
@@ -240,7 +246,7 @@ if routed_provider_key ~= '' then
       local routed_limit = tonumber(candidate.concurrencyLimit or 0)
       local routed_rpm_allowed = true
       if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
-        routed_rpm_allowed = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)})).allowed
+        routed_rpm_allowed = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)},candidate)).allowed
       end
       local routed_group_limit = tonumber(candidate.groupConcurrencyLimit or 0)
       local routed_group_active = 0
@@ -1271,7 +1277,9 @@ export class RedisLeaseCoordinator {
 
     _providerAcquireArgs(candidates, options = {}, leaseId = randomUUID()) {
         const normalized = candidates.map(normalizeCandidate);
+        const unaryLuna = Boolean(requestContext.get('lunaDeadline'));
         if (options.requestedModel) for (const candidate of normalized) {
+            if (unaryLuna && candidate.limitGroup === 'luna') candidate.unaryLuna = true;
             candidate.cooldownHash = hashAffinityKey(cooldownScope(candidate.providerType, candidate.uuid, options.requestedModel, candidate.cooldownGeneration));
             if(candidate.probeRequired) candidate.probeHash=candidate.cooldownHash;
         }

@@ -32,7 +32,7 @@ import {
 } from '../utils/provider-utils.js';
 import { readCodexCredentialDisplayName, readCodexCredentialIdentity } from '../utils/codex-utils.js';
 import { withFileLock, atomicWriteFile } from '../utils/file-lock.js';
-import { codex63ConfigRejection, assertGpt63Speed, GPT62_MODELS, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
+import { codex63ConfigRejection, assertGpt63Speed, resolveCodexOutboundModel, GPT62_MODELS, requiresCodex62Ultrafast, codex62UltrafastUnavailable } from '../providers/openai/codex-model-capabilities.js';
 import { MODEL_PROVIDER } from '../utils/constants.js';
 import { getProviderModels, getConfiguredSupportedModels } from '../providers/provider-models.js';
 import { codexOverloadFailoverStore } from '../providers/openai/codex-overload-failover.js';
@@ -45,6 +45,8 @@ import { performance } from 'node:perf_hooks';
 import { runtimeMetrics } from '../runtime/runtime-metrics.js';
 import requestContext, { accumulateRoutingWait, computeSelectionStages } from '../utils/context.js';
 import { getProviderLeaseScope, setProviderLeaseKey, rollbackProviderLeases } from '../runtime/provider-lease-scope.js';
+import { runtimeBinding } from '../runtime/provider-runtime-state.js';
+import { codexAlternativeFilter, normalizeRpmAccount } from '../runtime/provider-rpm.js';
 import { PotluckKeyConcurrencyLimiter } from '../plugins/api-potluck/key-concurrency-limiter.js';
 import { buildGeminiSelectionDiagnostic } from '../utils/gemini-diagnostics.js';
 import { hashSecret } from '../plugins/request-audit/audit-event.js';
@@ -2239,12 +2241,60 @@ export async function getProviderStatus(config, options = {}) {
 
 // The only post-deadline direct selection exception. Keep the original deadline
 // untouched; weighted admission still decides whether a newcomer may take a slot.
-export async function getCodexNoContentAlternative(config, model, { providerType, providerUuid, signal, allowExpiredDeadline = false, retryCause } = {}) {
+export function getCodexNoContentAlternative(config, model, options) {
+    return selectCodexPoolAlternative(config, model, options);
+}
+
+// A rejected primary permit is not a retry. Use the same identity and lease
+// checks but never enter mixed routing, reserve retry capacity or join a queue.
+export async function getCodexRpmAlternative(config, model, {
+    providerType, providerUuid, accountIdentity, deniedAccountKey, signal, excludeProviderUuids = []
+}) {
+    const store = requestContext.getStore();
+    const rejected = normalizeRpmAccount(accountIdentity);
+    if (!rejected || normalizeRpmAccount(deniedAccountKey) !== rejected
+        || providerType !== MODEL_PROVIDER.CODEX_API || config.MODEL_PROVIDER !== providerType
+        || !isLunaRetryModel(model) || !store.lunaDeadline || store.codexNoContentPolicy?.sends !== 0
+        || !config.potluckKeyData || resolveKeyRoutingAssignment(config.potluckKeyData).routingMode !== 'pool'
+        || store.gptMixedState?.selection || store.gptRequestPolicy?.previousResponseId) return null;
+    // UUIDs can disappear or be rebound between two independent selections.
+    (store.providerRpmExcludedAccounts ||= new Set()).add(rejected);
+    return selectCodexPoolAlternative(config, model, {providerType, providerUuid, accountIdentity: rejected, signal}, new Set([providerUuid, ...excludeProviderUuids]));
+}
+
+// Compare the authorization snapshot with the actual grant, cached adapter and
+// current pool. Re-read the pool after each await instead of trusting its old array.
+function rpmTargetValidator(providerType, uuid, expected, model, selected, service) {
+    const matches = c => c?.uuid === uuid && !c.isDisabled && !c.isArchived
+        && runtimeBinding(c) === expected.generation
+        && normalizeRpmAccount(c.codexAccountKey) === expected.key
+        && resolveCodexOutboundModel(model, c) === model;
+    return (policyConfig, outboundModel = model) => {
+        if (!expected || outboundModel !== model || (providerPoolManager.protectedRuntime && !expected.generation)) return false;
+        try {
+            const live = providerPoolManager._findProvider(providerType, uuid)?.config;
+            const adapter = service?.codexApiService?.config || service?.config;
+            return providerPoolManager.isSelectableRuntime(providerType, uuid) && matches(live)
+                && matches(selected) && adapter?.MODEL_PROVIDER === providerType
+                && matches(adapter) && (!policyConfig || matches(policyConfig));
+        } catch {
+            return false;
+        }
+    };
+}
+
+async function selectCodexPoolAlternative(config, model, {
+    providerType, providerUuid, accountIdentity, signal, allowExpiredDeadline = false, retryCause
+} = {}, rpmExclusions = null) {
     signal = getRequestAbortSignal(null, signal);
     throwIfRequestAborted(signal);
     if ((config._codexRouting?.routingMode || config.potluckKeyData?.routingMode) !== 'pool') throw noContentError('pool_required', false);
     const store = requestContext.getStore();
-    const candidateGuard = providerType === MODEL_PROVIDER.CODEX_API && isLunaRetryModel(model)
+    // The caller captured this identity for the completed send (or denied
+    // send gate). Pool UUIDs are mutable and cannot replace that evidence.
+    const capturedIdentity = normalizeRpmAccount(accountIdentity);
+    if (capturedIdentity) (store.providerRpmExcludedAccounts ||= new Set()).add(capturedIdentity);
+    const candidateGuard = !rpmExclusions && providerType === MODEL_PROVIDER.CODEX_API && isLunaRetryModel(model)
         && (['timeout', 'ECONNRESET'].includes(retryCause) || store.lunaDeadline)
         ? providerPoolManager?.getLunaRetryGuard?.() : null;
     const guard = candidateGuard?.enabled() ? candidateGuard : null;
@@ -2262,20 +2312,32 @@ export async function getCodexNoContentAlternative(config, model, { providerType
     const identity = async p => {
         const value = { ...(p.config || p) };
         await ensureCodexIdentityForServiceConfig(value, providerType, p.uuid || value.uuid);
-        return String(value.codexAccountKey || '').trim().toLowerCase();
+        return normalizeRpmAccount(value.codexAccountKey);
     };
-    const sourceIdentity = await identity(source);
+    const sourceIdentity = capturedIdentity || await identity(source);
     if (!sourceIdentity) {
         if (guard) recordLunaRouting({reason:'account_identity_unknown',eligibleCount:0});
         throw noContentError('account_identity_unknown', false);
     }
-    const allowed = [];
+    const candidates = new Map();
+    // Codex sends speed as service_tier. Initial RPM handoffs and subsequent
+    // retries validate the same wire model, while selection keeps the alias.
+    const baseModel = String(model || '').trim().replace(/-(?:ultra)?fast$/i, '');
     for (const p of providers) {
         throwIfRequestAborted(signal);
+        const generation = runtimeBinding(p.config || p);
         const key = await identity(p);
         throwIfRequestAborted(signal);
-        if (key && key !== sourceIdentity) allowed.push(p.uuid || p.config.uuid);
+        const uuid = p.uuid || p.config.uuid;
+        candidates.set(uuid, {uuid, key, generation, config:p.config || p});
     }
+    const eligible = codexAlternativeFilter(candidates.values(), {
+        sourceUuid: providerUuid, sourceIdentity,
+        excludedUuids: rpmExclusions || store.providerRpmExcludedUuids,
+        excludedAccounts: store.providerRpmExcludedAccounts
+    });
+    const allowed = [...candidates.values()].filter(p => eligible(p.uuid, p.key)
+        && (!rpmExclusions || resolveCodexOutboundModel(baseModel, p.config) === baseModel)).map(p => p.uuid);
     if (!allowed.length) {
         if (guard) recordLunaRouting({reason:'no_different_account',eligibleCount:0});
         throw noContentError('no_different_account', false);
@@ -2339,36 +2401,52 @@ export async function getCodexNoContentAlternative(config, model, { providerType
                 }
             }
             try {
-                const service = await getApiServiceInternal(config, model, {
+                let grantConfig;
+                const selectionConfig = rpmExclusions ? { ...config } : config;
+                const service = await getApiServiceInternal(selectionConfig, model, {
                     acquireSlot: true, signal: selectionSignal, abortSignal: selectionSignal,
+                    ...(rpmExclusions ? {rpmReselection:true, preserveRequestedCodexModel:true, allowExcludedProviderFallback:false,
+                        serviceTier:config._codexRequestedServiceTier} : {}),
                     allowedProviderUuids: groupAllowed,
-                    excludeProviderUuids: [providerUuid, ...(store.providerRpmExcludedUuids || [])],
+                    excludeProviderUuids: rpmExclusions ? [...rpmExclusions] : [providerUuid, ...(store.providerRpmExcludedUuids || [])],
                     disableProviderFallback: true, noContentImmediateOnly: true,
                     skipCredentialQueue: true, lunaRetrySelection: Boolean(guard),
                     allowExpiredImmediateSelection: true
                 }, selected => {
+                    grantConfig = selected;
                     // Redis leases are rolled back by checkpoint. A local Codex slot
                     // has no lease record and must be released on its original owner.
                     const owner = !providerPoolManager.coordination && (providerPoolManager.localAcquisitionOwners?.get(selected)
                         || providers.find(p => p.config === selected));
                     if (owner) localAcquisition = {owner,uuid:selected.uuid};
                 });
-                const uuid = config.uuid;
-                const provider = providers.find(p => (p.uuid || p.config?.uuid) === uuid);
+                const uuid = selectionConfig.uuid;
+                const provider = rpmExclusions ? grantConfig : providers.find(p => (p.uuid || p.config?.uuid) === uuid);
                 const serviceConfig = { ...(provider?.config || provider) };
                 await ensureCodexIdentityForServiceConfig(serviceConfig, providerType, uuid);
-                const selectedIdentity = String(serviceConfig.codexAccountKey || '').trim().toLowerCase();
+                const selectedIdentity = normalizeRpmAccount(serviceConfig.codexAccountKey);
+                const validTarget = rpmExclusions || capturedIdentity
+                    ? rpmTargetValidator(providerType, uuid, candidates.get(uuid), baseModel, serviceConfig, service) : null;
                 const targetGroup = lunaEgressGroup(serviceConfig);
-                if (!service || config.MODEL_PROVIDER !== providerType || !groupAllowed.includes(uuid)
-                    || !selectedIdentity || selectedIdentity === sourceIdentity
+                if (!service || selectionConfig.MODEL_PROVIDER !== providerType || !groupAllowed.includes(uuid)
+                    || !eligible(uuid, selectedIdentity)
+                    || (validTarget && !validTarget())
                     || group.group && targetGroup !== group.group) throw noContentError('no_different_account', false);
                 throwIfRequestAborted(selectionSignal);
+                if (rpmExclusions && Number.isFinite(originalDeadline) && Date.now() >= originalDeadline) {
+                    throw noContentError('queue_deadline', false);
+                }
                 if (guard && remaining() <= 0) throw noContentError('retry_deadline', false);
                 if (guard?.settings().budgetMode === 'shadow') {
                     const groupProviders=retryEligible.filter(p=>lunaEgressGroup(p.config||p)===targetGroup);
                     reservation = await guard.reserve(groupProviders.length ? groupProviders : [provider], targetGroup,
                         { signal: selectionSignal, ttlMs: remaining(), slotHeldProviderUuid:uuid });
                     throwIfRequestAborted(selectionSignal);
+                }
+                if (rpmExclusions) {
+                    config.uuid = uuid;
+                    config.customName = selectionConfig.customName;
+                    config._codexRouting = selectionConfig._codexRouting;
                 }
                 finalizeCodexRouteResult(config, {selectedProviderUuid: uuid, actualProviderType: providerType, serviceConfig, actualModel: model});
                 if (guard) {
@@ -2378,7 +2456,7 @@ export async function getCodexNoContentAlternative(config, model, { providerType
                         reason: reservation?.shadowReason ? `shadow_${reservation.shadowReason}`
                             : `${guard.settings().egressMode === 'shadow' && guard.settings().retryEgressMode !== 'prefer' ? 'shadow_' : ''}${sourceGroup !== targetGroup ? 'cross_egress_retry' : 'same_egress_capacity_fallback'}` });
                 }
-                return { service, uuid, serviceConfig };
+                return { service, uuid, serviceConfig, ...(validTarget ? {validTarget} : {}) };
             } catch (error) {
                 await rollbackProviderLeases(checkpoint, store);
                 if (localAcquisition) providerPoolManager._releaseLocalAccountSlot(providerType, localAcquisition.uuid, localAcquisition.owner);
@@ -2395,6 +2473,7 @@ export async function getCodexNoContentAlternative(config, model, { providerType
         if (localAcquisition) providerPoolManager._releaseLocalAccountSlot(providerType, localAcquisition.uuid, localAcquisition.owner);
         await reservation?.release();
         if (signal?.aborted) throw requestAbortedError(signal);
+        if (rpmExclusions) throw error;
         if (guard && selectionController?.signal.aborted) recordLunaRouting({reason:'retry_selection_deadline'});
         else if (guard && store.requestAudit?.lunaRouting?.reason === 'retry_selecting') {
             recordLunaRouting({reason: error.origin === 'local_provider_rpm' ? 'retry_local_capacity_unavailable'

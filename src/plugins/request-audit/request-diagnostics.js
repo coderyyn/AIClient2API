@@ -18,7 +18,8 @@ export function safeLuna(value) {
     return pick({ elapsedMs: number(value.elapsedMs), remainingMs: number(value.remainingMs),
         deadlineExceeded: typeof value.deadlineExceeded === 'boolean' ? value.deadlineExceeded : undefined,
         retryDecision: code(value.retryDecision), retryCause: code(value.retryCause), retryBlockedReason: code(value.retryBlockedReason),
-        attemptCount: number(value.attemptCount) });
+        attemptCount: number(value.attemptCount), rpmRejections: number(value.rpmRejections),
+        rpmReselections: number(value.rpmReselections), rpmSelectionOutcome: code(value.rpmSelectionOutcome) });
 }
 
 export function safeLunaRouting(value) {

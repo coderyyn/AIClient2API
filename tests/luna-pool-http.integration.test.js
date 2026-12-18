@@ -86,7 +86,8 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
     beforeEach(async () => { mockHooks.length = 0; });
     afterEach(async () => { await f?.close(); f = null; });
 
-    async function fixture({ scenario='ok', timeout=250, enteredAgoMs=0, upstreamDelay=0 } = {}) {
+    async function fixture({ scenario='ok', timeout=250, enteredAgoMs=0, upstreamDelay=0,
+        accounts=candidate('phase1').accounts, rpmLimit=180, lunaRpmLimit=180, expectUnconfirmedRelease=false } = {}) {
         const internal = scenario.startsWith('strict-overload');
         // A caller cannot redirect this test to another Redis or use a live URL.
         assertIsolation();
@@ -99,11 +100,27 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
         const wires=[], stores=[], adapters=new Map(), timers=new Set(), releases=[],keyReleases=[];
         const later = (fn, ms) => { const t=setTimeout(()=>{timers.delete(t); fn();}, ms); timers.add(t); };
         const upstream = http.createServer(async(req,res)=>{
-            for await (const _chunk of req) { /* discard the fixed synthetic input */ }
+            const fast = scenario.startsWith('fast-');
+            const chunks = [];
+            for await (const chunk of req) if (fast) chunks.push(chunk);
             const uuid = req.headers['chatgpt-account-id'];
             const wire = { uuid, group:uuid?.[0], at:performance.now(), closed:false };
             wires.push(wire); res.on('close', ()=>{wire.closed=true;});
             const first = wires.length === 1;
+            if (fast) {
+                const body = JSON.parse(Buffer.concat(chunks));
+                wire.model = body.model;
+                wire.tier = body.service_tier;
+                if (first && scenario === 'fast-429') {
+                    res.writeHead(429, {'content-type':'application/json','retry-after':'1'});
+                    return res.end(JSON.stringify({ error:{ code:'offline', message:'offline' } }));
+                }
+                const answer = completed();
+                answer.response.model = 'gpt-5.6-luna';
+                if (first) answer.response.output = [];
+                res.writeHead(200, {'content-type':'text/event-stream'});
+                return res.end(frame(answer));
+            }
             if (first && scenario === 'reset') return res.destroy();
             res.writeHead(200, {'content-type':'text/event-stream'});
             if (['max_output_tokens','content_filter'].includes(scenario)) {
@@ -147,11 +164,11 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
             lunaRetry:{egressMode:'enforce',budgetMode:'enforce',
                 ...(internal ? {maxRetryRatio:0,retryBurst:scenario==='strict-overload-allow'?1:0} : {})},
             potluckKeyData:{id:'synthetic-luna-key',routingMode:'pool',queueTimeoutMs:40000,concurrencyLimit:214,queueLimit:1200},
-            providerPools:{[TYPE]:candidate('phase1').accounts.map(a=>({uuid:a.id,customName:a.id,
+            providerPools:{[TYPE]:accounts.map(a=>({uuid:a.id,customName:a.id,
                 isHealthy:true, lastKnownCodexPlan:'pro', codexAccountKey:`synthetic-${a.id.toLowerCase()}`,
                 codexAllowNonLuna:a.nonLunaText, PROXY_ID:`synthetic-${a.group}`,
                 concurrencyLimit:a.total,lunaConcurrencyLimit:a.luna,nonLunaConcurrencyLimit:a.nonLuna,
-                providerWeight:a.weight,rpmLimit:180,lunaRpmLimit:180,nonLunaRpmLimit:180,
+                providerWeight:a.weight,rpmLimit,lunaRpmLimit,nonLunaRpmLimit:180,
                 identity:'fixed',retryPolicy:internal?'strict':'legacy',session:'off',timeContext:'native'}))} };
         mockAdapterFactory = nodeConfig => {
             if (adapters.has(nodeConfig.uuid)) return adapters.get(nodeConfig.uuid);
@@ -168,7 +185,7 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
         // Exercise the actual reload path, then check the field the scheduler reads.
         await initApiService(config,false,{persistenceEnabled:false,coordination});
         expect(manager.providerStatus[TYPE].map(p=>({uuid:p.uuid,weight:p.config.providerWeight})))
-            .toEqual(candidate('phase1').accounts.map(a=>({uuid:a.id,weight:a.weight})));
+            .toEqual(accounts.map(a=>({uuid:a.id,weight:a.weight})));
         // Observe the real release; never replace its lease implementation.
         const release = coordination.release.bind(coordination);
         coordination.release=async id=>{releases.push({id,at:performance.now()});return release(id);};
@@ -203,7 +220,10 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
                 clearTimeout(manager.saveTimer); manager.pendingSaves?.clear();
                 coordination.providerQueue?.close(); coordination.renewTimers.forEach(clearInterval);
                 adapters.forEach(a=>a.codexApiService.stopCacheCleanup());
-                await coordination.drainPending(); await redis.close();
+                if (expectUnconfirmedRelease) {
+                    await expect(coordination.drainPending()).rejects.toMatchObject({code:'COORDINATION_UNAVAILABLE'});
+                } else await coordination.drainPending();
+                await redis.close();
                 fs.rmSync(runtimeDir,{recursive:true});
             }};
         f.rpmBefore=await rpmUsed();
@@ -240,8 +260,8 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
     }
     async function rpmUsed() {
         let used=0;
-        for(const a of candidate('phase1').accounts){
-            const hash=createHash('sha256').update(`${TYPE}:${a.id}`).digest('hex');
+        for(const a of f.config.providerPools[TYPE]){
+            const hash=createHash('sha256').update(`${TYPE}:${a.uuid}`).digest('hex');
             used+=Number(await f.redis.command(['ZCARD',`${f.coordination.providerRpmNamespace}:${hash}:window`]));
         }
         return used-(f.rpmBefore||0);
@@ -254,6 +274,209 @@ suite('Luna pool HTTP / exclusive offline Redis', () => {
         expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['success']);
         expect(hooks('onUnaryResponse')).toHaveLength(1); expect(metering().totalTokens).toBe(15);
         expect(await rpmUsed()).toBe(1);
+    });
+
+    test.each(['empty','429','rebind'])('Fast Luna retries use the base wire model after RPM handoff (%s)',async mode=>{
+        const accounts=candidate('phase1').accounts.filter(a=>['A1','B1','C1'].includes(a.id))
+            .map(a=>({...a,id:a.id+'-fast-'+randomUUID()}));
+        expect(accounts).toHaveLength(3);
+        await fixture({scenario:'fast-'+mode,accounts,rpmLimit:200,lunaRpmLimit:180,timeout:40000});
+        const original=f.coordination._eval;
+        const selected=[];
+        let denial;
+        try {
+            f.coordination._eval=async function(name,script,args,...rest){
+                if (name!=='provider-rpm'||args[2]!=='consume') return original.call(this,name,script,args,...rest);
+                const [lease]=this.activeLeases.values();
+                selected.push(lease.providerKey.split(':').at(-1));
+                // Fill the first account's Redis window after selection but before its send.
+                if (selected.length===1) {
+                    const competitor={_eval:original.bind(this)};
+                    for(let i=0;i<180;i++) {
+                        const admission=await providerRpmState(competitor,TYPE,selected[0],200,true,{group:'luna',limit:180});
+                        expect(admission.allowed).toBe(true);
+                    }
+                }
+                const result=await original.call(this,name,script,args,...rest);
+                if (selected.length===1) denial=typeof result==='string'?JSON.parse(result):result;
+                if(mode==='rebind' && selected.length===3) {
+                    f.manager._findProvider(TYPE,selected[2]).config.codexAccountKey='changed';
+                }
+                return result;
+            };
+            const response=await f.post({model:'gpt-5.6-luna-fast'});
+            const body=await response.json();
+            await released();
+            expect(denial).toMatchObject({allowed:false,used:180,groupUsed:180,blockedGroup:'luna'});
+            expect(f.stores[0].requestAudit.luna).toMatchObject({rpmRejections:1,rpmReselections:1});
+            expect(response.status).toBe(mode==='rebind'?504:200);
+            expect(new Set(selected).size).toBe(3);
+            expect(f.wires.map(w=>w.uuid)).toEqual(mode==='rebind'?[selected[1]]:selected.slice(1));
+            for(const wire of f.wires) expect(wire).toMatchObject({model:'gpt-5.6-luna',tier:'priority'});
+            expect(f.stores[0].requestAudit.attempts.map(a=>a.providerUuid)).toEqual(f.wires.map(w=>w.uuid));
+            if(mode==='rebind') expect(f.stores[0].requestAudit.luna.retryBlockedReason).toBe('binding_changed');
+            else {
+                expect(body.output[0].content[0].text).toBe('luna-synthetic-ok');
+                expect(metering().totalTokens).toBe(15);
+            }
+        } finally { f.coordination._eval=original; }
+    });
+
+    test.each(['available','full','queued','lost-reply','already-removed'])('legacy chat reselects after a real send-time Luna RPM race, spare=%s',async mode=>{
+        const spareAvailable=mode==='available';
+        const uncertain=mode==='lost-reply'||mode==='already-removed';
+        // Unique synthetic accounts keep these full real-clock windows out of
+        // other tests; the shared namespace has already warmed naturally.
+        const suffix=randomUUID();
+        const accounts=candidate('phase1').accounts.filter(a=>['A1','B1'].includes(a.id))
+            .map(a=>({...a,id:`${a.id}-rpm-${suffix}`}));
+        await fixture({accounts,rpmLimit:200,lunaRpmLimit:180,timeout:40000,expectUnconfirmedRelease:uncertain});
+        const peerRedis=new RedisRespClient({host:'127.0.0.1',port:6379});
+        // A separate worker connection performs real atomic RPM consumes only;
+        // it does not register/recover provider leases owned by this fixture.
+        const peer=new RedisLeaseCoordinator({redis:peerRedis,epoch:f.coordination.epoch,
+            providerRpmNamespace:f.coordination.providerRpmNamespace,workerId:'synthetic-rpm-racer'});
+        const originalEval=f.coordination._eval;
+        const evalScript=f.redis.evalScript.bind(f.redis);
+        let injected=0, releaseReceipt;
+        if (uncertain) f.redis.evalScript=async (name,script,keys,args,...rest)=>{
+            if (name==='release-provider-lease' && args[0]===originalLease) {
+                injected++;
+                // Execute the real Lua. Simulate a lost reply, or a different
+                // owner removing the lease before this worker calls release.
+                if (mode==='lost-reply') {
+                    releaseReceipt=Number(await evalScript(name,script,keys,args,...rest));
+                    throw Object.assign(new Error('release response lost'),{redisUnavailable:true});
+                }
+                releaseReceipt=Number(await peerRedis.evalScript(name,script,keys,args,...rest));
+            }
+            return evalScript(name,script,keys,args,...rest);
+        };
+        const hashes=new Map(accounts.map(a=>[createHash('sha256').update(`${TYPE}:${a.id}`).digest('hex'),a.id]));
+        const consumes=[];
+        const prior = new AbortController();
+        let raced, originalLease, candidateLease, beforeRace, competitor, denial, waiting;
+        try {
+            for (const [index,a] of accounts.entries()) {
+                const count=mode==='full'&&index===1?180:179;
+                for(let i=0;i<count;i++) {
+                    const state=await providerRpmState(peer,TYPE,a.id,200,true,{group:'luna',limit:180});
+                    expect(state.allowed).toBe(true);
+                }
+            }
+            f.coordination._eval=async function(name,script,args,...rest) {
+                if(name!=='provider-rpm'||args[2]!=='consume') return originalEval.call(this,name,script,args,...rest);
+                const uuid=hashes.get(args[0]);
+                consumes.push(uuid);
+                if(!raced) {
+                    raced=uuid;
+                    const leases=[...this.activeLeases.values()];
+                    expect(leases).toHaveLength(1);
+                    originalLease=leases[0].leaseId;
+                    expect(leases[0].providerKey).toBe(`${TYPE}:${uuid}`);
+                    expect((await this.listProviderLeases()).total).toBe(1);
+                    expect(f.wires).toHaveLength(0);
+                    beforeRace=await providerRpmState(peer,TYPE,uuid,200,false,{group:'luna',limit:180});
+                    if (mode==='queued') {
+                        // An older request can only run on A. B is free, but the
+                        // newcomer must not bypass the weighted queue to take B.
+                        waiting=mockRequestContext.run({},()=>f.coordination.acquireWeighted([{
+                            providerType:TYPE, uuid, concurrencyLimit:1, limitGroup:'luna',
+                            groupConcurrencyLimit:1, rpmLimit:200, groupRpmLimit:180
+                        }],{requestedModel:MODEL},{keyId:'older',signal:prior.signal,deadlineAt:Date.now()+15000}))
+                            .catch(error=>error.code);
+                        await until(async()=>(await f.coordination.providerQueueSnapshot()).total===1,'older queue entry');
+                    }
+                    competitor=await providerRpmState(peer,TYPE,uuid,200,true,{group:'luna',limit:180});
+                    const result=await originalEval.call(this,name,script,args,...rest);
+                    denial=typeof result==='string'?JSON.parse(result):result;
+                    return result;
+                }
+                const leases=[...this.activeLeases.values()];
+                expect(leases).toHaveLength(1);
+                candidateLease=leases[0].leaseId;
+                expect(leases[0].providerKey).toBe(`${TYPE}:${uuid}`);
+                expect(this.activeLeases.has(originalLease)).toBe(false);
+                expect(f.releases.filter(r=>r.id===originalLease)).toHaveLength(1);
+                return originalEval.call(this,name,script,args,...rest);
+            };
+            const response=await fetch(f.url+'/v1/chat/completions',{method:'POST',
+                headers:{'content-type':'application/json'},
+                body:JSON.stringify({model:MODEL,stream:false,messages:[{role:'user',content:'synthetic fixture'}]}),
+                signal:AbortSignal.timeout(8000)});
+            const body=await response.json();
+            expect(beforeRace).toMatchObject({allowed:true,used:179,groupUsed:179});
+            expect(competitor).toMatchObject({allowed:true,used:180,groupUsed:180});
+            expect(denial).toMatchObject({allowed:false,used:180,groupUsed:180,blockedGroup:'luna'});
+            expect(denial.retryAfterMs).toBeGreaterThan(0);
+            if (uncertain) {
+                expect(response.status).toBe(503);
+                expect(body.error.code).toBe('COORDINATION_UNAVAILABLE');
+                expect(injected).toBe(1);
+                expect(releaseReceipt).toBe(1);
+                expect(consumes).toEqual([raced]);
+                expect(f.wires).toHaveLength(0);
+                await released();
+                expect(f.releases.map(r=>r.id)).toEqual([originalLease]);
+                expect(f.coordination.uncertainReleases.has(originalLease)).toBe(true);
+                expect(f.coordination.unresolvedWrites).toBe(mode==='lost-reply'?1:0);
+                expect(f.stores[0].requestAudit.luna).toMatchObject({rpmSelectionOutcome:'coordination_lost',rpmReselections:0});
+                expect(await rpmUsed()).toBe(359);
+                return;
+            }
+            expect(response.status).toBe(spareAvailable?200:429);
+            if(spareAvailable) {
+                const spare=accounts.find(a=>a.id!==raced).id;
+                expect(body.choices[0].message.content).toBe('luna-synthetic-ok');
+                expect(consumes).toEqual([raced,spare]);
+                expect(f.wires.map(w=>w.uuid)).toEqual([spare]);
+            } else {
+                expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
+                expect(consumes).toEqual([raced]);
+                expect(f.wires).toHaveLength(0);
+            }
+            if (waiting) {
+                expect((await f.coordination.providerQueueSnapshot()).total).toBe(1);
+                prior.abort();
+                expect(await waiting).toBe('REQUEST_ABORTED');
+            }
+            await released();
+            expect(f.releases).toHaveLength(spareAvailable?2:1);
+            expect(f.releases.filter(r=>r.id===originalLease)).toHaveLength(1);
+            if(spareAvailable) {
+                expect(candidateLease).not.toBe(originalLease);
+                expect(f.releases.filter(r=>r.id===candidateLease)).toHaveLength(1);
+                expect(f.releases[0].at).toBeLessThanOrEqual(f.wires[0].at);
+            }
+            expect(f.stores).toHaveLength(1);
+            const store=f.stores[0];
+            expect(store.lunaRetryIsRetry).not.toBe(true);
+            expect(store.upstreamAttempts).toBe(spareAvailable?1:0);
+            expect(store.requestAudit.providerQueueOutcome).toBe('direct');
+            expect(store.requestAudit.luna).toMatchObject({rpmRejections:1,rpmReselections:spareAvailable?1:0,
+                rpmSelectionOutcome:spareAvailable?'direct':'no_capacity'});
+            expect(hooks('onRequestCompleted')[0].args.providerQueueOutcome).toBe('direct');
+            expect(store.requestAudit.attempts?.length||0).toBe(spareAvailable?1:0);
+            expect(metering().totalTokens||0).toBe(spareAvailable?15:0);
+            expect(hooks('onRequestCompleted')[0].args.providerRpmRejections).toEqual(expect.arrayContaining([
+                expect.objectContaining({providerUuid:raced,phase:'send',code:'PROVIDER_RPM_LIMIT_EXCEEDED'})
+            ]));
+            expect(Number(await f.redis.command(['ZCARD',f.coordination.namespace+':luna-retry:v1:retries']))).toBe(0);
+            for(const a of accounts) {
+                const state=await providerRpmState(peer,TYPE,a.id,200,false,{group:'luna',limit:180});
+                const expected=mode==='queued'&&a.id!==raced?179:180;
+                expect(state).toMatchObject({used:expected,groupUsed:expected});
+                expect(state.used).toBeLessThan(200);
+            }
+            expect(await rpmUsed()).toBe(mode==='queued'?359:360);
+        } finally {
+            prior.abort();
+            await waiting;
+            f.coordination._eval=originalEval;
+            f.redis.evalScript=evalScript;
+            await peer.drainPending();
+            await peerRedis.close();
+        }
     });
 
     test.each([['content_filter','incomplete'],['max_output_tokens','truncated']])(

@@ -67,6 +67,33 @@ stay excluded for the remainder of that request. No switch occurs after visible
 stream output. Local refusals do not trigger upstream cooldown or account health
 penalties; health checks blocked locally report `skipped`.
 
+For non-streaming Luna requests in the Codex OAuth pool, a legacy send-gate
+denial before any model attempt may hand off initial admission at most twice
+(subject to the configured credential-switch maximum). Each handoff releases
+the previous account slot and selects a different eligible account immediately
+within the same model and provider. It keeps the original request deadline,
+Key lease, queue priority and no-content protection. No new wait, mixed-provider
+fallback or upstream retry is allowed by this admission path. A previous response
+binding, a strict-policy denial, RPM recovery, or evidence of an earlier attempt
+blocks the handoff. No capacity preserves the RPM 429 and `Retry-After`.
+Coordination loss remains a 503.
+
+For these Luna requests the weighted queue also counts unclaimed grants
+against the account and Luna headroom when making its next selection. This
+covers grants in the same dispatch batch and grants awaiting another worker.
+An ineligible queue head keeps its original deadline and position. A grant
+that is cancelled or expires before claim does not consume RPM. A claimed
+lease can still race another sender, so the atomic send check stays in force.
+The 60-second window uses Redis admission time. Network transit can change
+the number of requests observed in a receiving server's own 60-second window.
+
+The Luna audit fields `rpmRejections` and `rpmReselections` count denied initial
+permits and completed handoffs separately from upstream attempts and retries.
+`rpmSelectionOutcome` records the immediate selection separately, preserving
+the original Key and provider queue outcomes. These fields survive Luna
+summary compaction. Use the original JSONL for exception
+details when the SQLite projection contains only a sampled receipt.
+
 Client responses use `PROVIDER_RPM_LIMIT_EXCEEDED`, HTTP 429 and integer-second
 `Retry-After`. Responses contain no account email. The provider list/detail API
 adds a read-only `rpm` object with `limit`, `used`, `allowed`, `retryAfterMs`,
