@@ -207,11 +207,13 @@ const configuration = r => Object.fromEntries(Object.entries(r).filter(([k]) => 
 export function createOverloadEchoGuard(wire, validateResponse, plannedModel) {
     let anchor, activeCount = 0, phase = 0, lastSequence = -1, invalid = false, extended = false;
     let firstError, completePair = false, metadataCount = 0;
+    const noTools = wire?.tools === undefined || (Array.isArray(wire.tools) && wire.tools.length === 0);
+    const singleSearch = Array.isArray(wire?.tools) && wire.tools.length === 1
+        && isDeepStrictEqual(wire.tools[0], { type: 'web_search', external_web_access: true });
     const outbound = plannedModel === 'gpt-6-luna' && wire && wire.model === 'gpt-6-luna' && wire.service_tier === undefined
         && wire.store === false && wire.background !== true && wire.previous_response_id == null && wire.conversation == null
         && wire.reasoning?.experimental === undefined
-        && wire.tool_choice === 'auto' && Array.isArray(wire.tools) && wire.tools.length === 1
-        && isDeepStrictEqual(wire.tools[0], { type: 'web_search', external_web_access: true });
+        && wire.tool_choice === 'auto' && (noTools || singleSearch);
     return {
         observe(event) {
             const r = event.response;
@@ -224,7 +226,8 @@ export function createOverloadEchoGuard(wire, validateResponse, plannedModel) {
                     || !only(event, ['type', 'sequence_number', 'response']) || !projection
                     || !r.id || r.model !== wire?.model || r.object !== 'response' || r.status !== 'in_progress'
                     || r.service_tier !== 'default' || r.error !== null || r.usage !== null || !Array.isArray(r.output) || r.output.length
-                    || r.store !== false || r.background !== false || r.tool_choice !== 'auto' || !Array.isArray(r.tools) || r.tools.length !== 1
+                    || r.store !== false || r.background !== false || r.tool_choice !== 'auto'
+                    || !Array.isArray(r.tools) || r.tools.length !== (noTools ? 0 : 1)
                     || validateResponse({ ...projection.response, status: 'failed' }, wire)) invalid = true;
                 const config = r && configuration(r);
                 if (activeCount === 0) anchor = config;

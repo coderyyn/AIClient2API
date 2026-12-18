@@ -1,6 +1,6 @@
 // Entirely synthetic. The three extra keys are public configuration examples,
 // not recovered Luna fields; diagnostic equality cannot establish their identity.
-export function syntheticEchoPair(group = 0) {
+export function syntheticEchoPair(group = 0, withSearch = true) {
     const r = {
         id: 'synthetic', object: 'response', model: 'gpt-6-luna', status: 'in_progress', created_at: 1700000000,
         error: null, usage: null, output: [], background: false, completed_at: null, incomplete_details: null,
@@ -9,8 +9,8 @@ export function syntheticEchoPair(group = 0) {
         prompt_cache_retention: 'in_memory', reasoning: { effort: 'high', summary: null, context: 'current_turn', mode: 'standard' },
         safety_identifier: 'synthetic', service_tier: 'default', store: false, temperature: 1,
         text: { format: { type: 'text' }, verbosity: 'medium' }, tool_choice: 'auto',
-        tools: [{ type: 'web_search', external_web_access: true, filters: {},
-            user_location: { type: 'approximate', country: 'US', city: null, region: null, timezone: null }, search_context_size: 'medium' }],
+        tools: withSearch ? [{ type: 'web_search', external_web_access: true, filters: {},
+            user_location: { type: 'approximate', country: 'US', city: null, region: null, timezone: null }, search_context_size: 'medium' }] : [],
         top_logprobs: 0, top_p: 1, truncation: 'disabled', user: null, access_programs: null, moderation: null,
         content_filters: null, frequency_penalty: 0, presence_penalty: 0,
         tool_usage: { image_gen: { input_tokens: 0, output_tokens: 0, total_tokens: 0,
@@ -28,21 +28,26 @@ export function syntheticEchoPair(group = 0) {
     return events.map((e, sequence_number) => ({ ...e, sequence_number }));
 }
 
+export const toolFreeEchoPair = group => syntheticEchoPair(group, false);
 const snapshots = e => e.filter(x => x.response).map(x => x.response);
 const every = fn => e => { snapshots(e).forEach(fn); return e; };
+const changeSearch = fn => every(r => {
+    const search = r.tools[0] ??= { type: 'web_search', external_web_access: true };
+    fn(search);
+});
 export const echoVariants = [
     ['positive-tool', every(r => { r.tool_usage.web_search.num_requests = 1; })],
     ['string-zero', every(r => { r.tool_usage.web_search.num_requests = '0'; })],
     ['unknown-counter', every(r => { r.tool_usage.web_search.discounted = 0; })],
     ['unknown-state', every(r => { r.unknown = { executed: true }; })],
     ['unknown-null', every(r => { r.unknown = null; })],
-    ['unknown-tool-field', every(r => { r.tools[0].executed = false; })],
+    ['unknown-tool-field', changeSearch(tool => { tool.executed = false; })],
     ['persistent', every(r => { r.reasoning.experimental = { persistent: false }; })],
     ['all-turns', every(r => { r.reasoning.context = 'all_turns'; })],
     ['pro', every(r => { r.reasoning.mode = 'pro'; })],
-    ['search-content-types', every(r => { r.tools[0].search_content_types = ['text', 'image']; })],
-    ['tool-renamed', every(r => { r.tools[0].type = 'web_search_2025_08_26'; })],
-    ['tool-offline', every(r => { r.tools[0].external_web_access = false; })],
+    ['search-content-types', changeSearch(tool => { tool.search_content_types = ['text', 'image']; })],
+    ['tool-renamed', changeSearch(tool => { tool.type = 'web_search_2025_08_26'; })],
+    ['tool-offline', changeSearch(tool => { tool.external_web_access = false; })],
     ['positive-model-usage', every(r => { r.usage = { input_tokens: 1, output_tokens: 0, total_tokens: 1 }; })],
     ['active-missing-output', e => { delete e[0].response.output; return e; }],
     ['active-missing-id', e => { delete e[0].response.id; return e; }],

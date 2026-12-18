@@ -22,7 +22,7 @@ jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicR
  executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>({handled:false}),
  executeHook:async(name,args)=>{mockHooks.push([name,args]);}})}));
 
-import { syntheticEchoPair, echoVariants } from './codex-overload-echo-fixture.js';
+import { toolFreeEchoPair as syntheticEchoPair, echoVariants } from './codex-overload-echo-fixture.js';
 
 const type='openai-codex-oauth',model='gpt-6-luna';
 const frame=event=>'event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n';

@@ -221,7 +221,7 @@ describe('Codex image generation tool options', () => {
         }
     });
 
-    test('does not inject hosted image_generation for ordinary requests but keeps default web_search', async () => {
+    test('does not add hosted tools to function-only requests', async () => {
         const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth' });
 
         try {
@@ -232,7 +232,7 @@ describe('Codex image generation tool options', () => {
             }, true);
 
             expect(body.tools.filter(tool => tool.type === 'image_generation')).toHaveLength(0);
-            expect(body.tools.filter(tool => tool.type === 'web_search')).toHaveLength(1);
+            expect(body.tools.map(tool => tool.name)).toEqual(['lookup_weather']);
         } finally {
             service.stopCacheCleanup();
         }
@@ -265,7 +265,7 @@ describe('Codex image generation tool options', () => {
                 input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }]
             }, true);
 
-            expect(body.tools.some(tool => tool.type === 'image_generation')).toBe(false);
+            expect(body.tools).toBeUndefined();
         } finally {
             service.stopCacheCleanup();
         }

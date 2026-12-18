@@ -138,6 +138,7 @@ describe('Codex proxy quality gates', () => {
         try {
             await service.generateContent('gpt-5.6-luna', makeRequest());
             for await (const _event of service.generateContentStream('gpt-5.6-luna', makeRequest({
+                tools: [{ type: 'function', name: 'lookup' }],
                 parallel_tool_calls: true,
                 reasoning: {
                     effort: 'high',
@@ -153,7 +154,7 @@ describe('Codex proxy quality gates', () => {
             expect(getHeader(nonStreamingConfig.headers, 'x-openai-internal-codex-responses-lite')).toBeUndefined();
             expect(getHeader(streamingConfig.headers, 'x-openai-internal-codex-responses-lite')).toBeUndefined();
             expect(nonStreamingConfig.data.reasoning.context).toBeUndefined();
-            expect(nonStreamingConfig.data.parallel_tool_calls).toBe(true);
+            expect(nonStreamingConfig.data.parallel_tool_calls).toBeUndefined();
             expect(streamingConfig.data.reasoning).toMatchObject({
                 effort: 'high',
                 summary: 'detailed',
@@ -172,6 +173,7 @@ describe('Codex proxy quality gates', () => {
         try {
             const prepared = await service.prepareRequestBody('gpt-5.6-luna', {
                 input: [{ role: 'user', content: 'hello' }],
+                tools: [{ type: 'function', name: 'lookup' }],
                 parallel_tool_calls: true,
                 reasoning: { effort: 'high', summary: 'detailed', context: 'current_turn' }
             }, true);

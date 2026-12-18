@@ -62,12 +62,50 @@ describe('Codex request body alignment with CLIProxyAPI', () => {
         }
     });
 
-    test('does not inject a hosted image_generation tool and keeps web_search declared', async () => {
+    test('ordinary text does not opt into hosted tools', async () => {
         const body = await prepare();
-
-        expect(body.tools.some(tool => tool.type === 'image_generation')).toBe(false);
-        expect(body.tools.filter(tool => tool.type === 'web_search')).toEqual([{ type: 'web_search', external_web_access: true }]);
+        expect(body.tools).toBeUndefined();
+        expect(body.parallel_tool_calls).toBeUndefined();
         expect(body.tool_choice).toBe('auto');
+    });
+
+    test('only real search history gets a compatibility declaration without mutating client tools', async () => {
+        const tools = [{ type: 'function', name: 'lookup' }];
+        const input = [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }];
+        const body = await prepare({ tools, input });
+        expect(body.tools).toEqual([...tools, { type: 'web_search', external_web_access: true }]);
+        expect(tools).toHaveLength(1);
+        expect((await prepare({ input })).tools).toEqual([{ type: 'web_search', external_web_access: true }]);
+        expect((await prepare({ input, tool_choice: 'none' })).tools).toBeUndefined();
+        expect((await prepare({ input: [{ role: 'user', content: 'web_search_call' }], tools: [] })).tools).toEqual([]);
+    });
+
+    test('respects additional tools and explicit parallel settings', async () => {
+        const input = [{ type: 'additional_tools', tools: [{ type: 'web_search', external_web_access: false }] },
+            { type: 'web_search_call', id: 'ws_1' }];
+        const body = await prepare({ input, parallel_tool_calls: false });
+        expect(body.tools).toBeUndefined();
+        expect(body.parallel_tool_calls).toBe(false);
+        const fn = await prepare({ input: [{ type: 'function_call_output', call_id: 'c', output: 'ok' }] });
+        expect(fn.tools).toBeUndefined();
+    });
+
+    test('Responses conversion preserves offline search declared in developer additional_tools', async () => {
+        const declaration = { type: 'additional_tools', role: 'developer',
+            tools: [{ type: 'web_search', external_web_access: false }] };
+        const converted = new CodexConverter().toOpenAIResponsesToCodexRequest({
+            model: 'gpt-5.5', instructions: 'synthetic',
+            input: [structuredClone(declaration), { type: 'web_search_call', id: 'ws_1', status: 'completed' }]
+        }, 'offline-search');
+        const body = await prepare(converted);
+        expect(body.input).toContainEqual(declaration);
+        expect(body.tools ?? []).toEqual([]);
+    });
+
+    test.each(['web_search', 'web_search_preview'])('keeps explicit %s settings even with history', async type => {
+        const tools = [{ type, external_web_access: false }];
+        const input = [{ type: 'web_search_call', id: 'ws_1' }];
+        expect((await prepare({ input, tools: structuredClone(tools) })).tools).toEqual(tools);
     });
 
     test('passes a client-supplied web_search or image_generation tool through unchanged', async () => {

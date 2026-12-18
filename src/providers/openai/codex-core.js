@@ -1752,18 +1752,16 @@ export class CodexApiService {
                 .join(', ');
             logger.info(`[Codex] Image model detected: ${upstreamModel} -> ${effectiveUpstreamModel} with image_generation tool${imageToolLogDetails ? `, ${imageToolLogDetails}` : ''}`);
         } else {
-            // 为普通 Codex 模型增加默认 web_search（原生 Codex 默认每个请求都声明，
-            // 且历史含 web_search_call 而缺少声明会触发上游 502）。
-            // 不再默认注入 image_generation：原生 Codex 0.145+ 已不发托管工具，客户端自带的原样透传。
-            if (!cleanedBody.tools) {
-                cleanedBody.tools = [];
-            }
-            if (Array.isArray(cleanedBody.tools)) {
-                const hasWebSearch = cleanedBody.tools.some(t => t.type === 'web_search');
-                if (!hasWebSearch) {
-                    // 形状对齐本机 Codex Desktop 抓包（web_search = "live"）。
-                    cleanedBody.tools.push({type: 'web_search', external_web_access: true});
-                }
+            // 历史搜索项缺少工具声明时上游可能返回 502。普通对话、函数历史均不启用搜索。
+            const input = Array.isArray(cleanedBody.input) ? cleanedBody.input : [];
+            const hasSearch = tools => Array.isArray(tools) && tools.some(tool =>
+                tool?.type === 'web_search' || tool?.type === 'web_search_preview');
+            if (cleanedBody.tool_choice !== 'none'
+                && input.some(item => item?.type === 'web_search_call')
+                && (cleanedBody.tools == null || Array.isArray(cleanedBody.tools))
+                && !hasSearch(cleanedBody.tools)
+                && !input.some(item => item?.type === 'additional_tools' && hasSearch(item.tools))) {
+                cleanedBody.tools = [...(cleanedBody.tools ?? []), { type: 'web_search', external_web_access: true }];
             }
             // 原生 Codex 每个请求都显式携带 tool_choice: "auto"。
             if (cleanedBody.tool_choice === undefined) {
@@ -1854,7 +1852,9 @@ export class CodexApiService {
         if (!result.instructions) {
             result.instructions = '';
         }
-        if (!Array.isArray(result.tools) || result.tools.length === 0) {
+        if ((!Array.isArray(result.tools) || result.tools.length === 0)
+            && !(Array.isArray(result.input) && result.input.some(item =>
+                item?.type === 'additional_tools' && Array.isArray(item.tools) && item.tools.length))) {
             delete result.parallel_tool_calls;
         }
 

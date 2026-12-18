@@ -21,7 +21,7 @@ jest.mock('../src/core/plugin-manager.js',()=>({getPluginManager:()=>({isPublicR
  executeRoutes:async()=>false,executeAuth:async()=>({authorized:true}),executeMiddleware:async()=>({handled:false}),
  executeHook:async(name,args)=>{mockHooks.push([name,args]);}})}));
 
-import { syntheticEchoPair, echoVariants } from './codex-overload-echo-fixture.js';
+import { toolFreeEchoPair as syntheticEchoPair, echoVariants } from './codex-overload-echo-fixture.js';
 
 const type='openai-codex-oauth',model='gpt-6-luna';
 const frame=event=>'event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n';
@@ -98,6 +98,7 @@ test.each(['/v1/chat/completions','/v1/responses'].flatMap(path=>[0,1,2].map(gro
   await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
   expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
   expect(f.wires.map(w=>w.body.model)).toEqual([model,model]);
+  expect(f.wires.map(w=>w.body.tools ?? [])).toEqual([[],[]]);
   expect(getCodexNoContentAlternative).toHaveBeenCalledTimes(1);
   expect(f.stores[0].requestAudit.attempts.map(a=>a.status)).toEqual(['error','success']);
  } finally {await f.close();}

@@ -413,7 +413,7 @@ test.each([
 });
 
 test.each([
- ['json_object',true],['json_schema',true],['search-declaration',true],['search-defaults',true],['search-default-location',true],['nullable',true],
+ ['json_object',true],['json_schema',true],['search-declaration',false],['search-defaults',false],['search-default-location',false],['nullable',true],
  ['schema-changed',false],['schema-extra',false],['search-call',false],['search-action',false],
  ['extra-tool',false],['changed-tool',false],['unknown-default',false],['search-location-extra',false],['active-program',false],
 ])('HTTP overload distinguishes echoed request configuration from output: %s',async(kind,allowed)=>{
@@ -429,7 +429,7 @@ test.each([
   if(kind.startsWith('json_')||kind.startsWith('schema-'))r.text={format:structuredClone(wire.body.text.format)};
   if(kind==='schema-changed')r.text.format.schema.properties.answer.type='number';
   if(kind==='schema-extra')r.text.format.item={type:'function_call'};
-  if(kind.includes('search')||kind.includes('tool')||kind==='unknown-default')r.tools=structuredClone(wire.body.tools);
+  if(kind.includes('search')||kind.includes('tool')||kind==='unknown-default')r.tools=[{type:'web_search',external_web_access:true}];
   if(kind==='search-defaults')Object.assign(r.tools[0],{search_context_size:'medium',filters:null,user_location:null});
   if(kind==='search-default-location'||kind==='search-location-extra'){
    r.tools[0].user_location={type:'approximate',country:'US',city:null,region:null,timezone:null};
@@ -446,7 +446,7 @@ test.each([
  try {
   const res=await post(f,path,source(path,{text:{format}}));await res.text();
   expect(f.wires[0].body.text.format).toEqual(format);
-  expect(f.wires[0].body.tools).toEqual([{type:'web_search',external_web_access:true}]);
+  expect(f.wires[0].body.tools ?? []).toEqual([]);
   expect(res.status).toBe(allowed?200:503);
   expect(f.wires.map(w=>w.account)).toEqual(allowed?['a','b']:['a']);
   expect(f.stores[0].requestAudit.attempts[0].replayDisabled).toBe(!allowed);

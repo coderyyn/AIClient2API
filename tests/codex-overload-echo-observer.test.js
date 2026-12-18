@@ -15,6 +15,17 @@ async function observe(events, { complete = true, request = wire(), plannedModel
     return { policy, attempt };
 }
 
+test.each([undefined, []])('tool-free wire %j requires an explicit empty echo', async tools => {
+    const request = { ...wire(), tools };
+    const empty = syntheticEchoPair(0, false);
+    expect((await observe(empty, { request })).policy.preOutputOverload).toBe(true);
+    for (const mismatch of [undefined, null, wire().tools]) {
+        const events = syntheticEchoPair(0, false);
+        for (const e of events) if (e.response) e.response.tools = mismatch;
+        expect((await observe(events, { request })).attempt.replayDisabled).toBe(true);
+    }
+});
+
 test.each([0, 1, 2])('complete public synthetic group %s passes the narrow observer subset', async group => {
     const { policy, attempt } = await observe(syntheticEchoPair(group));
     expect(policy.preOutputOverload).toBe(true);

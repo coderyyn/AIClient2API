@@ -344,7 +344,8 @@ export class CodexConverter extends BaseConverter {
         if (codexRequest.input && Array.isArray(codexRequest.input)) {
             codexRequest.input = codexRequest.input.filter(item => {
                 // 如果 instructions 已存在，过滤掉 input 中的 system/developer 消息以避免重复
-                if (codexRequest.instructions && (item.role === 'system' || item.role === 'developer')) {
+                if (codexRequest.instructions && item.type !== 'additional_tools'
+                    && (item.role === 'system' || item.role === 'developer')) {
                     return false;
                 }
                 return true;

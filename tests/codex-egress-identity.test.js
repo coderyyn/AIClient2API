@@ -166,7 +166,7 @@ test.each([undefined, 'legacy'])('normalized legacy outbound snapshot uses stabl
         const body = await service.prepareRequestBody('gpt-6-sol', request, true, state.ids);
         const headers = service.buildHeaders(body.prompt_cache_key, true, state, body.model);
         expect(JSON.parse(JSON.stringify(body))).toEqual({ input: [], model: 'gpt-6-sol', prompt_cache_key: 'synthetic-cache',
-            tools: [{ type: 'web_search', external_web_access: true }], tool_choice: 'auto', store: false, parallel_tool_calls: true,
+            tool_choice: 'auto', store: false,
             include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium', summary: 'auto' }, stream: true, instructions: '' });
         expect(JSON.parse(JSON.stringify(headers))).toEqual({ authorization: 'Bearer synthetic', 'chatgpt-account-id': null, 'content-type': 'application/json',
             'user-agent': 'codex-tui/0.177.3 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.177.3)', originator: 'codex-tui', version: '0.177.3',

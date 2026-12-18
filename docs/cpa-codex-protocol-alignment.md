@@ -39,7 +39,7 @@
 | `x-codex-routing-hint` | `model=<上游模型>[;tier=priority/ultrafast]` | 原生源码 + CPA |
 | 已移除 | `host`、`Connection`、`Conversation_id`、`x-oai-web-search-eligible`、`x-codex-installation-id` 头 | 本机抓包；installation id 只放在 `client_metadata` |
 | 托管 `image_generation` | 不再默认注入，客户端自带的原样透传 | 原生 0.145+ 已不发；CPA 仍默认注入 |
-| `web_search` | 非图像请求默认注入 `{"type":"web_search","external_web_access":true}`，客户端自带的保留 | 对齐本机；同时避免历史中有 `web_search_call` 但未声明工具时上游返回 502。CPA 不注入 |
+| `web_search` | 保留客户端声明。仅在输入历史含 `web_search_call`、未声明搜索且未指定 `tool_choice: none` 时补一次联网搜索声明 | 避免历史搜索缺声明引发 502。普通文本和函数工具不会自动开启搜索 |
 | `tool_choice` | 缺省补 `auto`（非图像请求） | 本机抓包 |
 | `service_tier` | 出站不发送 `default`；`priority`/`fast`/`ultrafast` 保留 | 本机抓包（配置为 default 时请求中无该字段）；计费只区分非 default 档位 |
 | 删除字段 | `truncation`、`user`、`max_output_tokens`、`max_completion_tokens`、`prompt_cache_breakpoint`、`generate`（另加原有的 `metadata`、`previous_response_id`、`prompt_cache_retention`、`safety_identifier`、`stream_options`） | CPA。`temperature`/`top_p` 按模型有条件保留；`prompt_cache_options` 由质量门禁要求原样透传 |

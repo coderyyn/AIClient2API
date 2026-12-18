@@ -47,7 +47,7 @@
 
 最小诊断保持现有 `noContentReplaySafety` 契约，终态拒绝仍为 `unknown_terminal_field`。服务端只额外输出固定原因，包括 `response_field`、`identity_conflict` 和细分的 `active_*` 类别，每进程每 10 秒最多一条，不输出任意上游键值、请求头、ID 或原文。
 
-失败响应可能回显输出格式和可用工具。结构化文本仅接受本次实际发送的 `json_object` 或相同的 `json_schema`。普通文本请求默认附带一个 `web_search` 声明。只有出站请求确实包含该默认声明、工具选择为自动、失败响应明确提供空输出数组且回显符合[官方声明及默认值](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L14224-L14251)时，才允许这个非空声明列表。任何实际 `web_search_call`、额外工具或未识别的工具配置均禁止重放。空值 `access_programs`、`moderation`、`prompt_cache_diagnostics` 可以保留。
+失败响应可能回显输出格式和可用工具。结构化文本仅接受本次实际发送的 `json_object` 或相同的 `json_schema`。普通文本请求默认不附带搜索工具。只有出站请求确实包含单个联网 `web_search` 声明、工具选择为自动、失败响应明确提供空输出数组且回显符合[官方声明及默认值](https://github.com/openai/openai-node/blob/befe4b346c34bdc4279259fc72861b79d01d5883/src/resources/responses/responses.ts#L14224-L14251)时，才允许这个非空声明列表。任何实际 `web_search_call`、额外工具或未识别的工具配置均禁止重放。空值 `access_programs`、`moderation`、`prompt_cache_diagnostics` 可以保留。
 
 `replayDisabled` 只表示协议重放边界，不能作为交付证据。只有实际观察到正文或输出项时才保留原 generated 处理；纯控制拒绝的失败经完成钩子释放，不能先结算成功。模拟回执不代表生产配额已释放。
 
@@ -57,7 +57,7 @@
 
 ## Luna 已知配置回显的窄协议子集
 
-新增兼容仅供既有普通文本 unary/pool 策略使用。可信 attempt 的 `plannedModel` 和实际出站 model 都必须为普通 `gpt-6-luna`，出站无 service_tier、store=false、无持久会话，且实际只发出 `{type:"web_search",external_web_access:true}` 与 `tool_choice:"auto"`。客户端自己声明工具的请求仍被既有入口资格检查拒绝。
+新增兼容仅供既有普通文本 unary/pool 策略使用。可信 attempt 的 `plannedModel` 和实际出站 model 都必须为普通 `gpt-6-luna`，出站无 service_tier、store=false、无持久会话，且 `tool_choice:"auto"`。无工具请求的扩展回显必须带空工具数组。若请求只声明了 `{type:"web_search",external_web_access:true}`，扩展回显须匹配该声明。客户端自己声明工具的请求仍被既有入口资格检查拒绝。
 
 扩展响应需要 `response.created → response.in_progress → 零或多个受限 metadata → error → response.failed`，所有事件都有严格递增的安全整数序号。两份 active 都有相同非空 id、相同实际模型、object=response、status=in_progress、usage=null、error=null、output=[]、store=false、background=false 和单个已知默认工具。第二 active 和 failed 的完整配置投影必须与第一份已独立校验的锚点相同；不逐字段拼合锚点。首错仅顶层 error，末错仅 response.error，code/type/message/param/headers 及两种数字字符串 retry hints 必须完整且深度严格相等。错误相等只是必要条件。
 
