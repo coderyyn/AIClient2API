@@ -700,6 +700,12 @@
     .time-presets .preset-btn.active { position: relative; z-index: 1; font-weight: 700; }
     .preset-btn { min-height: 42px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-lg); background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; }
     .preset-btn.active, .preset-btn:hover { color: var(--primary-color); border-color: var(--primary-30); background: var(--primary-10); }
+    .custom-range { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; margin-top: 12px; }
+    .custom-range label { display: grid; gap: 4px; flex: 0 1 220px; min-width: 0; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+    .custom-range .btn { min-height: 36px; }
+    .custom-range-error { flex: 1 1 100%; margin: 0; color: var(--danger-color); font-size: 12px; }
+    .custom-range-error:empty { display: none; }
+    @media (max-width: 860px) { .custom-range label, .custom-range .btn { flex: 1 1 100%; } }
     .advanced-filter-panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-color); }
     .advanced-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
     .manual-key-field { grid-column: span 2; }
@@ -935,10 +941,17 @@
         <div class="time-presets" id="timeHelp" aria-label="时间范围快捷选择">
           <button class="preset-btn active" type="button" data-range-minutes="20">20 分钟</button>
           <button class="preset-btn" type="button" data-range-minutes="60">最近 1 小时</button>
-          <button class="preset-btn" type="button" data-range-minutes="360">最近 6 小时</button><button class="preset-btn" type="button" data-range-minutes="1440">最近 24 小时</button><button class="preset-btn" type="button" data-range-today="true">今天</button>
+          <button class="preset-btn" type="button" data-range-minutes="360">最近 6 小时</button><button class="preset-btn" type="button" data-range-minutes="1440">最近 24 小时</button><button class="preset-btn" type="button" data-range-today="true">今天</button><button class="preset-btn" type="button" id="rangeCustom" aria-expanded="false" aria-controls="customRange">自定义</button>
         </div>
         <div class="filter-actions"><button id="resetFilters" class="btn btn-secondary" type="button">重置筛选</button><button id="load" class="btn btn-primary" type="button"><i class="fas fa-rotate"></i> 刷新数据</button></div>
           </div>
+          <form id="customRange" class="custom-range" novalidate hidden>
+            <label>开始时间<input id="customSince" step="1" type="datetime-local" autocomplete="off"></label>
+            <label>结束时间<input id="customUntil" step="1" type="datetime-local" autocomplete="off"></label>
+            <button class="btn btn-primary" type="submit">应用</button>
+            <p id="customRangeError" class="custom-range-error" role="alert"></p>
+            <input id="since" type="hidden"><input id="until" type="hidden">
+          </form>
           <div id="scopeTags" aria-live="polite"></div>
           <details id="advancedFilters" class="advanced-filter-panel">
             <summary>高级筛选</summary>
@@ -947,8 +960,6 @@
                 <input id="keyInput" autocomplete="off" spellcheck="false" placeholder="仅在浏览器本地计算 hash">
                 <span id="keyHelp" class="field-help">查询 API 不接收完整 Key。</span>
               </label>
-              <label>开始时间<input id="since" step="1" type="datetime-local" autocomplete="off"></label>
-              <label>结束时间<input id="until" step="1" type="datetime-local" autocomplete="off"></label>
               <label>Request ID<input id="requestId" autocomplete="off" placeholder="精确查询，不受时间窗限制"></label>
               <label>HTTP 状态<input id="httpStatus" type="number" min="100" max="599" placeholder="如 429"></label>
               <label>Error Class<input id="errorClass" autocomplete="off"></label>
@@ -970,7 +981,7 @@
           <div class="stat-card"><div class="label">输入 Tokens</div><div class="value" id="promptTokens">0.00M</div><small>当前筛选范围</small></div>
           <div class="stat-card"><div class="label">缓存 Tokens</div><div class="value" id="cachedTokens">0.00M</div><small id="cacheHitRatio">缓存率 0.00%</small></div>
           <div class="stat-card"><div class="label">输出 Tokens</div><div class="value" id="completionTokens">0.00M</div><small id="totalTokens">总计 0.00M</small></div>
-          <div class="stat-card"><div class="label">总成本</div><div class="value" id="totalCost">未记录</div><small>USD · 完整窗口</small></div>
+          <div class="stat-card"><div class="label">总成本</div><div class="value" id="totalCost">未记录</div><small>USD · 当前筛选范围</small></div>
           <div class="stat-card"><div class="label">平均延迟</div><div class="value" id="averageLatency">未记录</div><small id="p95Latency">P95 未记录</small></div>
         </section>
 
@@ -1966,7 +1977,7 @@
         window.auditDashboard?.render(data.dashboard);
         scope.update(data.dashboard);
         const meta = data.meta || {};
-        queryFeedback('summary', meta.historicalPartial ? '历史覆盖不完整，部分模型历史未收录；当前统计可能偏低。' : meta.partial ? '当前窗口部分记录未覆盖，统计可能偏低。' : meta.updating ? '数据更新中，自动重查汇总。' : '');
+        queryFeedback('summary', (meta.historicalPartial ? '历史覆盖不完整，部分模型历史未收录；当前统计可能偏低。' : meta.partial ? '当前窗口部分记录未覆盖，统计可能偏低。' : '') + (meta.updating ? '数据更新中，自动重查汇总。' : ''));
         listBusy = false;
         await loadPage(0);
         window.auditDashboard?.schedule(meta);
@@ -2002,7 +2013,7 @@
       }
       setStatus('正在查询审计数据…');
       try {
-        const preset = document.querySelector('.preset-btn.active');
+        const preset = document.querySelector('.preset-btn.active:not(#rangeCustom)');
         if (preset?.dataset.rangeToday) setTodayTimeRange();
         else if (preset?.dataset.rangeMinutes) setDefaultTimeRange(Number(preset.dataset.rangeMinutes));
         const params = await buildParams();
@@ -2035,7 +2046,7 @@
     const auditFilterLabels = {success:'成功',failed:'未成功',requests:'全部请求',rateLimited:'最终 429',admission429:'应用准入 429',key429:'Key 容量 429',pool429:'号池并发 429',cooldown429:'账号冷却 429',upstream429:'上游 429',other429:'其他 429',retried:'重试请求',recovered:'重试恢复',switched:'换号请求',serverErrors:'服务错误 5xx',cancelled:'已取消',streamErrors:'流错误',timeouts:'超时',admission_rejected:'边缘准入拒绝',upstream_error:'上游失败',stream_error:'流处理失败',http_error:'HTTP 错误',semantic_failure:'语义失败',geo_rejected:'地区拒绝',local_rate_limit:'本地限流',client_aborted:'客户端取消',deadline_exceeded:'超过截止时间',truncated:'输出截断',incomplete:'响应未完成',direct:'直接执行',granted:'已获准',timeout:'超时',queue_full:'队列已满',coordination_lost:'协调连接丢失'};
     function renderActiveFilters(params) {
       const names = {keyHash:'手动 Key',requestId:'Request ID',httpStatus:'HTTP',errorClass:'错误',queueOutcome:'排队',credential:'凭据',clientIp:'IP',path:'Path',modelMismatch:'模型不一致',category:'指标'};
-      document.getElementById('activeFilters').innerHTML = Object.entries(names).filter(([k]) => params.get(k) && (k !== 'keyHash' || document.getElementById('keyInput').value)).map(([k,label]) => `<span class="pill">${label}：${escapeHtml(params.get(k) === 'unknown' ? (k === 'provider' ? '未分配' : '未知') : (k === 'outcome' || k === 'category' || k === 'queueOutcome') ? auditFilterLabels[params.get(k)] || '其他' : params.get(k))}</span>`).join('') + (auditMinute ? `<button class="btn btn-secondary" id="clearMinute" type="button">明细分钟：${escapeHtml(shortTime(auditMinute))}${auditMinuteCategory === 'failed' ? ' · 未成功' : ''} ×</button>` : '');
+      document.getElementById('activeFilters').innerHTML = Object.entries(names).filter(([k]) => params.get(k) && (k !== 'keyHash' || document.getElementById('keyInput').value)).map(([k,label]) => `<span class="pill">${label}：${escapeHtml(params.get(k) === 'unknown' ? (k === 'provider' ? '未分配' : '未知') : (k === 'outcome' || k === 'category' || k === 'queueOutcome') ? auditFilterLabels[params.get(k)] || '其他' : params.get(k))}</span>`).join('') + (auditMinute ? `<button class="btn btn-secondary" id="clearMinute" type="button">明细时段：${escapeHtml(window.auditDashboard?.period(auditMinute) || shortTime(auditMinute))}${auditMinuteCategory === 'failed' ? ' · 未成功' : ''} ×</button>` : '');
       document.getElementById('clearMinute')?.addEventListener('click', () => window.auditUnified.minute('', ''));
     }
     window.auditUnified = {
@@ -2043,7 +2054,9 @@
       active: () => currentAuditView === 'audit' && !document.hidden && !!localStorage.getItem('authToken'),
       category: value => { auditCategory = value === 'requests' || !auditCategories.has(value) ? '' : value; auditMinute = ''; auditMinuteCategory = ''; loadAudit(); },
       currentCategory: () => auditCategory,
-      minute: (value, kind) => { auditMinute = value; auditMinuteCategory = kind === 'failed' ? 'failed' : ''; pageCursors = [null]; nextCursor = null; pageReady = false; renderActiveFilters(queryParams || new URLSearchParams()); loadPage(0); window.auditDashboard?.schedule(); },
+      currentMinute: () => auditMinute,
+      rolling: () => !!document.querySelector('.preset-btn.active:not(#rangeCustom)'),
+      minute: (value, kind) => { auditMinute = value; auditMinuteCategory = kind === 'failed' ? 'failed' : ''; pageCursors = [null]; nextCursor = null; pageReady = false; renderActiveFilters(queryParams || new URLSearchParams()); loadPage(0); window.auditDashboard?.paint(); window.auditDashboard?.schedule(); },
       paused: () => !!auditMinute || !!document.querySelector('.drawer.open')
     };
 
@@ -2085,13 +2098,32 @@
     document.getElementById('retryList').addEventListener('click', () => snapshotExpired ? loadAudit() : loadPage(failedPage));
     document.getElementById('retrySummary').addEventListener('click', () => loadAudit());
     document.getElementById('limit').addEventListener('change', loadAudit);
-    for (const id of ['since', 'until']) document.getElementById(id).addEventListener('change', () => {
-      document.querySelectorAll('.preset-btn').forEach(button => button.classList.remove('active'));
+    // Draft inputs stay separate from the applied window, so automatic refresh never overwrites typing.
+    const customRange = document.getElementById('customRange'), rangeCustom = document.getElementById('rangeCustom');
+    function showCustomRange(open) {
+      customRange.hidden = !open;
+      rangeCustom.setAttribute('aria-expanded', String(open));
+      document.getElementById('customRangeError').textContent = '';
+      if (open) for (const [draft, id] of [['customSince', 'since'], ['customUntil', 'until']]) document.getElementById(draft).value = document.getElementById(id).value;
+    }
+    rangeCustom.addEventListener('click', () => showCustomRange(customRange.hidden));
+    customRange.addEventListener('submit', event => {
+      event.preventDefault();
+      // Links and reloads keep whole seconds, so apply no finer precision.
+      const [since, until] = ['customSince', 'customUntil'].map(id => document.getElementById(id).value.slice(0, 19));
+      const span = Date.parse(until) - Date.parse(since);
+      const error = !since || !until ? '请选择开始时间和结束时间' : !(span > 0) ? '开始时间必须早于结束时间' : span > 31 * 86400000 ? '时间范围最多 31 天' : '';
+      document.getElementById('customRangeError').textContent = error;
+      if (error) return;
+      document.getElementById('since').value = since;
+      document.getElementById('until').value = until;
+      document.querySelectorAll('.preset-btn').forEach(button => button.classList.toggle('active', button === rangeCustom));
       loadAudit();
     });
     document.getElementById('captureForm').addEventListener('submit', saveRawCaptureSettings);
-    document.querySelectorAll('.preset-btn').forEach(button => {
+    document.querySelectorAll('.preset-btn:not(#rangeCustom)').forEach(button => {
       button.addEventListener('click', () => {
+        showCustomRange(false);
         document.querySelectorAll('.preset-btn').forEach(item => item.classList.toggle('active', item === button));
         if (button.dataset.rangeToday) {
           setTodayTimeRange();
@@ -2184,6 +2216,8 @@
     if (!initialFilters.get('since') && Number.isFinite(Date.parse(initialFilters.get('until')))) {
       document.getElementById('since').value = toDatetimeLocalValue(new Date(Date.parse(initialFilters.get('until')) - 20 * 60000));
     }
+    // A restored fixed window is a custom range: show the applied times.
+    if (!document.querySelector('.preset-btn.active')) { rangeCustom.classList.add('active'); showCustomRange(true); }
     auditCategory = auditCategories.has(initialFilters.get('category')) ? initialFilters.get('category') : '';
     document.getElementById('timezoneLabel').textContent = `时区：${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
     if (!localStorage.getItem('authToken')) {

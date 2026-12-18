@@ -72,9 +72,10 @@ The static report page is available at `request-audit.html` (single file, no fro
 
 ### 全模型看板
 
-请求审计页的时间、Key、模型、Provider、终态和高级条件作用于整页。点击指标切换全局分类，分钟柱只缩小明细。可从管理台或旧链接 `/request-audit.html#dashboard` 进入。
+请求审计页的时间、Key、模型、Provider、终态和高级条件作用于整页。点击指标切换全局分类，点击趋势图时段只缩小明细。可从管理台或旧链接 `/request-audit.html#dashboard` 进入。
 
-- 统一查询通过管理员接口 `GET /api/request-audit/summary?unified=1` 返回请求数、用量、费用、采集故障、分钟趋势与快照。列表向 `/api/request-audit/requests?unified=1` 传入同一组条件和 `snapshot`，可另传 `cursor`、`limit`、`minute` 和 `minuteCategory=failed`。旧接口不传 `unified` 时保留原查询路径。
+- 统一查询通过管理员接口 `GET /api/request-audit/summary?unified=1` 返回请求数、用量、费用、采集故障、请求趋势与快照。列表向 `/api/request-audit/requests?unified=1` 传入同一组条件和 `snapshot`，可另传 `cursor`、`limit`、`minute`（趋势时段起点）和 `minuteCategory=failed`。旧接口不传 `unified` 时保留原查询路径。
+- 趋势始终覆盖完整时间窗。`dashboard.bucketMinutes` 为每段分钟数：12 小时内 1，24 小时内 5，更长 60。`points[].minute` 为各段起点，首尾两段可能不完整。图中请求数与未成功共用刻度，可切换为单看未成功或失败率。单看失败时点击时段只列未成功请求。
 - 统一查询支持重复参数，例如 `provider=a&provider=b&outcome=success`。业务 Key（`keyHash`）、Provider（`provider`）、模型（`model`）和状态（`outcome`）同维取并集，跨维取交集。去重后模型最多 5 个，其他各 100 个，超限返回 400。旧单值链接仍有效。业务 Key 查询仅传哈希或 `unknown`。
 - `dashboard.options` 与 `dashboard.optionCounts` 按 `keys/providers/models/outcomes` 返回候选列表和各值请求数。每项统计保留时间窗、指标和其他筛选，忽略本维选择，排除采集失败。每维最多返回 1,000 项，超限时 `meta.optionsLimited` 为真。下拉另合并管理端 Key 目录，零请求的 Key 也能选择。
 - 生成请求包含图片、非 GPT 和未分配请求，排除模型列表、用量查询和内部诊断。应用外拒绝不可见。采集失败单列。Provider 未分配只表示缺少最终归属，不能据此推断请求未发送。
@@ -114,8 +115,8 @@ node tests/request-audit-dashboard.benchmark.mjs
 `since` 包含起点、`until` 不包含终点；输入框旁标明浏览器时区，API 使用 UTC ISO 时间。
 URL 只保存 Key hash，手动输入完整 Key 仅在浏览器计算 hash。
 保留管理台 `credential/provider/since/until` 四参数跳转及 `#audit`、`#capture` 视图。
-快捷时间窗为 20 分钟、1 小时、6 小时、24 小时和今天；重置恢复全部 Key、最近 20 分钟。
-模型、Provider、终态、时间和 Key 选定即生效，文本条件变更后统一查询。
+快捷时间窗为 20 分钟、1 小时、6 小时、24 小时和今天，另可用“自定义”填写起止时间，点应用后生效，最长 31 天；重置恢复全部 Key、最近 20 分钟。
+模型、Provider、终态、快捷时间和 Key 选定即生效，文本条件变更后统一查询。
 
 - `/api/request-audit/requests` 与 `/summary` 支持 `httpStatus`（SQLite `http_status` 列）、`errorClass`（`status.errorClass`）、`queueOutcome`（`routing.providerQueueOutcome` 或 `routing.keyQueueOutcome` 任一匹配），以及既有 Key、凭据、Provider、模型、时间等筛选。
 - `GET /api/request-audit/requests/:requestId` 精确查询单条；无时间条件的旧 Request ID 链接可独立读取详情，整页的 Request ID 条件仍与其他条件取交集。SQLite 和 JSONL fallback 均支持。
@@ -147,7 +148,7 @@ Luna 异常桶接口仍是时间窗口统计，不能解释为当前 Key 的异�
 
 可复现的合成查询基准：`node tests/request-audit-query.benchmark.mjs`。
 基准只在内存 SQLite 生成 300,000 行、跨 7 天数据；HTTP 状态索引仅在基准内存库实验，应用 schema 没有新增索引或迁移。
-无额外筛选的 7 天同步摘要查询超过 1 秒，已撤下 7 天快捷；保留自定义时间范围输入。
+无额外筛选的 7 天同步摘要查询超过 1 秒，已撤下 7 天快捷；保留自定义时间范围。
 
 测试需要现有项目依赖（含可加载的 better-sqlite3）以及 Playwright 驱动和 Chromium。
 可在项目之外准备 playwright-core；不修改项目依赖。`PLAYWRIGHT_MODULE` 为驱动 index.mjs 的 file URL，`CHROMIUM_EXECUTABLE` 为本机 Chromium 的绝对路径；若已安装 playwright，可省略前者。冒烟完全 mock 网络，不启动服务。

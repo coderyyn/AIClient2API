@@ -84,15 +84,40 @@ test('one cohort for generation requests, capture faults, unassigned, retry and 
 test('snapshot freezes same-time pagination, late arrivals and minute drill-down',async t=>{
     const store=await setup(t);
     store.appendBatch([event('a'),event('b'),event('c',{timestamp:iso(-90000)})]);
-    const {snapshot,dashboard}=await query('summary');
-    const first=await query('requests',{snapshot,limit:1});
+    const hour={since:iso(-3600000)};
+    const {snapshot,dashboard}=await query('summary',hour);
+    const first=await query('requests',{...hour,snapshot,limit:1});
     store.append(event('late'));
-    const next=await query('requests',{snapshot,cursor:first.nextCursor});
+    const next=await query('requests',{...hour,snapshot,cursor:first.nextCursor});
     assert.equal(new Set([...first.requests,...next.requests].map(e=>e.requestId)).size,3);
     const minute=dashboard.points.find(p=>p.requests===2).minute;
-    assert.equal((await query('requests',{snapshot,minute})).requests.length,2);
+    assert.equal((await query('requests',{...hour,snapshot,minute})).requests.length,2);
     store.append(event('a',{status:{outcome:'failed'}}));
-    await query('requests',{snapshot,minute},409);
+    await query('requests',{...hour,snapshot,minute},409);
+});
+
+test('trend buckets widen with the window, cover it exactly and drill down to their own requests',async t=>{
+    const store=await setup(t);
+    const hour=3600000;
+    // Offsets straddle 1, 5 and 60 minute boundaries; every third request failed.
+    store.appendBatch(Array.from({length:60},(_,i)=>event('r'+i,{timestamp:iso(-1000-i*11*60000),
+        status:i%3?{outcome:'success',httpStatus:200}:{outcome:'failed',httpStatus:500}})));
+    for(const [span,minutes] of [[hour,1],[12*hour,1],[12*hour+1,5],[24*hour,5],[24*hour+1,60],[31*24*hour,60]]) {
+        const filters={since:iso(-span),until:iso(0)};
+        const {snapshot,summary,dashboard}=await query('summary',filters);
+        const {points}=dashboard, size=minutes*60000, at=points.map(p=>Date.parse(p.minute));
+        assert.equal(dashboard.bucketMinutes,minutes);
+        assert.ok(points.length<=745);
+        assert.ok(at.every((value,i)=>value%size===0 && (!i || value-at[i-1]===size)));
+        assert.ok(at[0]<=now-span && at[0]>now-span-size && at.at(-1)<now && at.at(-1)>=now-size);
+        assert.equal(points.reduce((sum,p)=>sum+p.requests,0),summary.requestCount);
+        for(const point of points.filter(p=>p.requests).slice(-12)) {
+            const list=await query('requests',{...filters,snapshot,minute:point.minute});
+            assert.equal(list.total,point.requests);
+            assert.ok(list.requests.every(e=>Math.floor(Date.parse(e.timestamp)/size)*size===Date.parse(point.minute)));
+            assert.equal((await query('requests',{...filters,snapshot,minute:point.minute,minuteCategory:'failed'})).total,point.failed);
+        }
+    }
 });
 
 test('rollback writers, restart, cleanup and a failed batch cannot leave phantom metrics',async t=>{

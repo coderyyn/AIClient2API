@@ -70,11 +70,93 @@ try {
     await page.keyboard.press('Escape');
     await verify(2);
     assert.deepEqual(await page.evaluate(()=>window.__auditRequests.map(e=>e.requestId)),['sample-2','sample-3']);
-    await page.locator('[data-dash-category="failed"][title$=" 1"]').last().click();
+    await page.locator('#dashMinuteSummary [data-kind="failed"]').click();
     await verify(2,1);
+    assert.match(await page.locator('#clearMinute').innerText(),/\d\d:\d\d–\d\d:\d\d · 未成功/);
+    await page.locator('[data-clear-point]').click();
+    await verify(2);
+    // The whole 24h window fits the chart, and its last column is the latest period.
+    assert.match(await page.locator('#dashTrendTitle').innerText(),/每 5 分钟/);
+    const chart=page.locator('#dashChart'), size=await chart.boundingBox();
+    assert.ok(await chart.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    const bucket=await page.evaluate(()=>{const {points}=window.__auditDashboardData;return {index:points.findIndex(p=>p.requests),count:points.length};});
+    await chart.click({position:{x:54+(size.width-54)*(bucket.index+.5)/bucket.count,y:80}});
+    await verify(2,1);
+    assert.equal(await page.evaluate(()=>window.__auditRequests[0].requestId),'sample-3');
     await page.locator('#clearMinute').click();
     await verify(2);
+    for(const series of ['failed','rate','all']) {
+        await page.locator('[data-series="'+series+'"]').click();
+        assert.equal(await page.locator('#dashChart .dash-line').count(),series==='all'?1:0);
+    }
+    await chart.focus();
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await page.locator('#dashTip').isVisible(),true);
+    await page.keyboard.press('Enter');
+    await page.locator('#clearMinute').waitFor();
+    // Blur happens between press and click: one mouse click must still clear.
+    await page.locator('[data-clear-point]').click();
+    await verify(2);
+    assert.equal(await page.evaluate(()=>auditMinute),'');
+    // Custom range: drafts do not query until applied, invalid ranges explain themselves, reload keeps it.
+    const local=at=>page.evaluate(value=>toDatetimeLocalValue(new Date(value)),at);
+    const applied=page.url();
+    await page.locator('#rangeCustom').click();
+    await page.locator('#customSince').fill(await local(now+60000));
+    await page.locator('#customRange [type=submit]').click();
+    assert.match(await page.locator('#customRangeError').innerText(),/早于/);
+    await page.locator('#customSince').fill(await local(now-40*86400000));
+    await page.locator('#customRange [type=submit]').click();
+    assert.match(await page.locator('#customRangeError').innerText(),/31 天/);
+    assert.equal(page.url(),applied);
+    const second=(await local(now-7200000)).slice(0,17)+'10';
+    await page.evaluate(value=>{customSince.value=value+'.125';customUntil.value=value+'.875';},second);
+    await page.locator('#customRange [type=submit]').click();
+    assert.match(await page.locator('#customRangeError').innerText(),/早于/);
+    for(const [from,to,live] of [[86400000,2*86400000,false],[-7200000,-5000,false],[-7200000,7200000,true]]) {
+        await page.locator('#customSince').fill(await local(now+from));
+        await page.locator('#customUntil').fill(await local(now+to));
+        await page.locator('#customRange [type=submit]').click();
+        await page.waitForFunction(value=>window.__auditDashboardData.until===value,await page.evaluate(()=>new Date(customUntil.value).toISOString()));
+        await page.waitForFunction(()=>document.querySelector('.request-card').getAttribute('aria-busy')==='false');
+        assert.equal(/只统计到加载时/.test(await page.locator('#dashTrendHint').innerText()),live);
+    }
+    await page.locator('#customSince').fill(await local(now-3*86400000));
+    await page.locator('#customUntil').fill(await local(now-1800000));
+    await page.locator('#customRange [type=submit]').click();
+    await verify(1);
+    assert.match(await page.locator('#dashTrendTitle').innerText(),/每小时/);
+    assert.doesNotMatch(await page.locator('#dashTrendHint').innerText(),/只统计到加载时/);
+    await page.reload();
+    await verify(1);
+    assert.equal(await page.locator('#rangeCustom').evaluate(el=>el.classList.contains('active')),true);
+    assert.equal(Date.parse(await page.locator('#customSince').inputValue()),Math.floor((now-3*86400000)/1000)*1000);
+    await page.locator('[data-range-minutes="1440"]').click();
+    await verify(2);
+    assert.equal(await page.locator('#customRange').isVisible(),false);
+    // Subpixel periods on a phone: the click opens exactly the period shown in the tip.
     await page.setViewportSize({width:390,height:844});
+    await page.locator('#rangeCustom').click();
+    await page.locator('#customSince').fill(await local(now-30*86400000));
+    await page.locator('#customRange [type=submit]').click();
+    await page.waitForFunction(()=>window.__auditDashboardData.points.length>700 && document.querySelector('.request-card').getAttribute('aria-busy')==='false');
+    await page.locator('#dashChart').scrollIntoViewIfNeeded();
+    const narrow=await page.locator('#dashChart').boundingBox();
+    for(const [offset,key] of [[100.3],[151.7],[203.9],[260.5],[180.4,'ArrowRight'],[220.6,'ArrowLeft']]) {
+        await page.mouse.move(narrow.x+offset,narrow.y+80);
+        await page.mouse.down();
+        if(key) await page.keyboard.press(key);
+        const aimed=await page.locator('#dashTip strong').innerText();
+        const listed=page.waitForRequest(request=>new URL(request.url()).searchParams.has('minute'));
+        await page.mouse.up();
+        const minute=new URL((await listed).url()).searchParams.get('minute');
+        assert.equal(await page.evaluate(value=>window.auditDashboard.period(value),minute),aimed);
+        assert.equal(await page.locator('#dashMinuteSummary strong').innerText(),aimed);
+        await page.waitForFunction(()=>document.querySelector('.request-card').getAttribute('aria-busy')==='false');
+    }
+    await page.mouse.move(0,0);
+    await page.locator('[data-range-minutes="1440"]').click();
+    await verify(2);
     await page.locator('#providerFilter').click();
     await provider('gemini').check();
     await provider('unknown').uncheck();

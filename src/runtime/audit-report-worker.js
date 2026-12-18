@@ -10,7 +10,8 @@ const db = new Database(workerData.path,{readonly:true,fileMustExist:true});
 db.pragma('query_only = ON');
 const snapshots = new Map();
 const minuteMs = 60000;
-const floor = at => Math.floor(at/minuteMs)*minuteMs;
+// Long windows use wider trend buckets so the whole range fits one chart.
+const bucketFor = span => span<=12*3600000 ? 1 : span<=24*3600000 ? 5 : 60;
 const iso = at => new Date(at).toISOString();
 const fail = statusCode => { throw Object.assign(new Error(),{statusCode}); };
 const counters = [...metricNames,'retries','switches','upstream429Attempts'];
@@ -51,6 +52,8 @@ function select(filters, since, until) {
 function summary(filters) {
     const until = Date.parse(filters.until), since = Date.parse(filters.since);
     if (!Number.isFinite(since) || !Number.isFinite(until) || until<=since || until-since>31*86400000) fail(400);
+    const bucketMinutes = bucketFor(until-since), bucketMs = bucketMinutes*minuteMs;
+    const floor = at => Math.floor(at/bucketMs)*bucketMs;
     const progress = db.prepare('SELECT *, EXISTS(SELECT 1 FROM audit_dirty) dirty FROM audit_progress').get();
     const buckets = new Map(), ids = [], examples = [], outcomeCounts = Object.create(null);
     const dimensions = {models:'model',providers:'provider',outcomes:'outcome',keys:'keyHash'};
@@ -66,7 +69,7 @@ function summary(filters) {
         else if (optionSizes[name]<1000) { counts[value]=1; optionSizes[name]++; }
         else limited=true;
     }
-    for (let t=floor(since);t<until;t+=minuteMs) {
+    for (let t=floor(since);t<until;t+=bucketMs) {
         buckets.set(t,{counts:zeros(counters),durations:[],firsts:[],captureFailures:0,timestampFallbacks:0});
     }
     // Apply advanced filters in SQLite, then evaluate all facets in one scan.
@@ -92,7 +95,7 @@ function summary(filters) {
             continue;
         }
         if (ids.length>=3000000) fail(413);
-        // In descending time order each minute is a contiguous slice. Negative IDs
+        // In descending time order each bucket is a contiguous slice. Negative IDs
         // denote failed requests, so drill-down never rescans the database.
         bucket.start ??= ids.length;
         ids.push(outcome==='success' ? seq : -seq);
@@ -127,7 +130,7 @@ function summary(filters) {
     const options=Object.fromEntries(Object.entries(optionCounts).map(([key,counts])=>[key,Object.keys(counts).sort()]));
     return {snapshot,summary:{...usage,requestCount:counts.requests,cacheHitRatio:usage.promptTokens?usage.cachedTokens/usage.promptTokens:0},
         outcomeCounts,cost,timing:counts.duration,meta,captureFailureCount:captureFailures,captureFailures:{count:captureFailures,requests:examples},
-        dashboard:{since:iso(since),until:iso(until),summary:counts,points,meta,options,optionCounts}};
+        dashboard:{since:iso(since),until:iso(until),bucketMinutes,summary:counts,points,meta,options,optionCounts}};
 }
 
 function page(filters,{snapshot,minute,minuteCategory,limit,cursor}) {

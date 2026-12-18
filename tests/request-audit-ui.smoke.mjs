@@ -365,11 +365,15 @@ try {
   assert.equal(await page.locator('#detailDrawer').getAttribute('aria-hidden'),'true');
   assert.equal(await page.evaluate(() => localDatetimeToIso('')), '');
   pass('drawer identity filters apply and close drawer; empty date conversion stays empty');
-  // A custom open start is still supported after normalizing missing field labels.
-  await page.locator('#since').fill('');
-  await page.locator('#since').press('Tab');
-  await page.locator('#load').click(); await settled();
-  assert.equal(new URL(page.url()).searchParams.has('since'), true);
+  // A custom range needs both ends; an incomplete draft leaves the applied window alone.
+  if (!await page.locator('#customRange').isVisible()) await page.locator('#rangeCustom').click();
+  const keptUrl = page.url();
+  await page.locator('#customSince').fill('');
+  await page.locator('#customRange [type=submit]').click();
+  assert.match(await page.locator('#customRangeError').innerText(), /请选择/);
+  assert.equal(page.url(), keptUrl);
+  await page.evaluate(() => { const until = new Date(); customUntil.value = toDatetimeLocalValue(until); customSince.value = toDatetimeLocalValue(new Date(until - 20 * 60000)); });
+  await page.locator('#customRange [type=submit]').click(); await settled();
   const openUntil = new URL(page.url()).searchParams.get('until');
   const beforeReload = calls.length;
   await page.reload(); await settled();
@@ -379,7 +383,7 @@ try {
   await page.goto('http://audit.test/request-audit.html?until=2026-09-23T08:00:02Z'); await settled();
   assert.equal(new URL(page.url()).searchParams.get('since'),'2026-09-23T07:40:02.000Z');
   assert.equal(new URL(page.url()).searchParams.get('until'),'2026-09-23T08:00:02.000Z');
-  pass('cleared start reloads successfully and until-only historical URL uses preceding 20 minutes');
+  pass('incomplete custom range is rejected, applied range survives reload, and until-only historical URL uses preceding 20 minutes');
   assert.deepEqual(errors, []);
   if (output) await writeFile(path.join(output, 'browser-checks.json'), JSON.stringify({ checks, errors }, null, 2));
 } finally { await browser.close(); }
