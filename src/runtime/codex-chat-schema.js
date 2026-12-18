@@ -1,84 +1,54 @@
-import { Worker } from 'node:worker_threads';
 import requestContext from '../utils/context.js';
 import logger from '../utils/logger.js';
-import crypto from 'node:crypto';
 
-const CONTEXT = 'codexChatSchema';
-const disabled = value => value === false || value === 'false';
+export const INVALID_STRUCTURED_OUTPUT = 'invalid_structured_output';
+export const STRUCTURED_OUTPUT_MESSAGE = 'Upstream response did not contain a single complete JSON answer.';
 
-// Same representation as request-audit hashSecret; do not import that module
-// here because it depends on provider/converter modules.
-function listsCaller(hashes, config) {
-    const id = config.potluckKeyData?.id;
-    return Array.isArray(hashes) && hashes.length > 0
-        && hashes.every(hash => typeof hash === 'string' && hash.length === 23 && /^sha256:[a-f0-9]{16}$/.test(hash))
-        && typeof id === 'string' && id.length > 0
-        && hashes.includes(`sha256:${crypto.createHash('sha256').update(id).digest('hex').slice(0, 16)}`);
-}
+// Only the incoming non-stream Chat endpoint opts into final-answer selection.
+// Neither routing (including retries) nor client-supplied extensions can alter it.
+const CONTEXT = 'chatDelivery';
 
-// Only server-authenticated CONFIG data decides rollout. No request-body marker,
-// provider selection, response echo, or converter requestId participates.
-// Both switches default on; boolean false or string 'false' restores the old
-// behavior independently. KEY_HASHES is optional (absent = all callers); when
-// present it must be a nonempty array of audit-format hashes, otherwise both
-// features are off. Raw keys and environment-variable fallback are unsupported.
-// Schema mismatches are only logged by default, because the upstream already
-// enforces strict schemas. ENFORCE_KEY_HASHES lists the callers that get an error.
-export function prepareCodexChatSchema(config, body, { isChat, isStream }) {
-    const hashes = config.CODEX_CHAT_SCHEMA_KEY_HASHES;
-    const eligible = hashes === undefined || listsCaller(hashes, config);
-    const policy = {
-        clientIsChat: isChat === true,
-        clientIsStream: isStream !== false,
-        strictEnabled: eligible && !disabled(config.CODEX_CHAT_SCHEMA_STRICT_ENABLED),
-        phaseEnabled: eligible && !disabled(config.CODEX_CHAT_SCHEMA_PHASE_ENABLED),
-        enforced: listsCaller(config.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES, config),
-        active: isChat === true && isStream === false
-            && body?.response_format?.type === 'json_schema' && body.response_format.json_schema?.strict === true,
-        schema: body?.response_format?.json_schema?.schema,
-        declared: body?.tools?.length || body?.functions?.length || (body?.web_search_options ? 1 : 0),
-        history: hasToolHistory(body?.messages) || Boolean(body?.previous_response_id),
-        choice: body?.tool_choice ?? body?.function_call,
-        evidence: null
-    };
+export function prepareChatDelivery(body, { isChat, isStream }) {
+    if (isChat !== true || isStream !== false) {
+        requestContext.set(CONTEXT, null);
+        return;
+    }
+    const strict = body?.response_format?.type === 'json_schema'
+        && body.response_format.json_schema?.strict === true;
+    const policy = {strict};
+    if (strict) {
+        policy.declared = body.tools?.length || body.functions?.length || (body.web_search_options ? 1 : 0);
+        policy.history = hasToolHistory(body.messages) || Boolean(body.previous_response_id);
+        policy.choice = body.tool_choice ?? body.function_call;
+    }
     requestContext.set(CONTEXT, policy);
-    return policy;
 }
 
-function codexChatSchemaStrictEnabled() {
-    return requestContext.get(CONTEXT)?.strictEnabled !== false;
-}
-
-export function mapCodexChatJsonSchema(responseFormat) {
+export function mapChatJsonSchema(responseFormat) {
     const schema = responseFormat.json_schema;
     return {
         type: 'json_schema',
         name: schema?.name || 'response',
-        schema: schema?.schema || {},
-        ...(codexChatSchemaStrictEnabled() && typeof schema?.strict === 'boolean' ? {strict:schema.strict} : {})
+        schema: schema?.schema ?? {},
+        ...(typeof schema?.strict === 'boolean' ? {strict: schema.strict} : {})
     };
 }
 
-function isMixedKeyChat() {
+export function responsesChatFormat(responseFormat) {
+    if (!requestContext.get(CONTEXT) || responseFormat?.type !== 'json_schema') return null;
+    return mapChatJsonSchema(responseFormat);
+}
+
+// A native Responses body is itself the terminal. Do not reuse evidence from
+// another provider if the request moved between Codex and Responses.
+export function resolveResponsesChatOutput(response) {
     const policy = requestContext.get(CONTEXT);
-    return policy?.clientIsChat && !policy.clientIsStream
-        && requestContext.get('gptMixedState')?.selection?.providerType === 'openaiResponses-custom';
+    if (!policy) return {selectedText:null};
+    const type = response?.status === 'incomplete' ? 'response.incomplete' : 'response.completed';
+    return resolveChatOutput({strict:policy.strict}, {type, response}, {
+        terminal:response, added:[], done:[], unsafe:false
+    });
 }
-
-export function mixedKeyChatSchemaFormat(responseFormat) {
-    if (!isMixedKeyChat() || !codexChatSchemaStrictEnabled() || responseFormat?.type !== 'json_schema') return null;
-    return mapCodexChatJsonSchema(responseFormat);
-}
-
-export function selectMixedKeyChatSchemaFinal(response) {
-    if (!isMixedKeyChat()) return null;
-    // A native non-stream Responses body is the terminal itself. Only explicit
-    // completed status/output phases are evidence; there are no SSE fallbacks.
-    const root = {type:'response.completed', response};
-    recordCodexChatSchemaEvidence(root, {status:response?.status, output:response?.output}, [], false);
-    return selectCodexChatSchemaFinal(root);
-}
-
 
 function hasToolHistory(items) {
     return Array.isArray(items) && items.some(item => ['tool', 'function'].includes(item?.role)
@@ -87,7 +57,7 @@ function hasToolHistory(items) {
 }
 
 export function strictChatDelivery(policy = requestContext.get(CONTEXT)) {
-    return policy?.active && policy.phaseEnabled && policy.strictEnabled;
+    return policy?.strict === true;
 }
 
 // Only the original authenticated Chat context may suppress native defaults.
@@ -107,20 +77,20 @@ export function recordSchemaTools(body, injected, search) {
         search, strict: body.text?.format?.strict === true};
 }
 
-export function clearCodexChatSchemaEvidence() {
+export function beginChatEvidence() {
     const policy = requestContext.get(CONTEXT);
     if (policy) policy.evidence = null;
-    return Boolean(policy?.active && policy.phaseEnabled);
+    return Boolean(policy);
 }
 
-export function recordCodexChatSchemaEvidence(root, terminal, done, unsafe, added = []) {
+export function recordChatEvidence(root, terminal, done, unsafe, added = []) {
     const policy = requestContext.get(CONTEXT);
-    if (policy?.active && policy.phaseEnabled) policy.evidence = new WeakMap([[root, {terminal, done, unsafe, added}]]);
+    if (policy) policy.evidence = new WeakMap([[root, {terminal, done, unsafe, added}]]);
 }
 
 function failure() {
-    return Object.assign(new Error('Upstream response did not satisfy the requested JSON schema.'), {
-        code: 'invalid_structured_output', status:502, statusCode:502, skipRetry:true
+    return Object.assign(new Error(STRUCTURED_OUTPUT_MESSAGE), {
+        code: INVALID_STRUCTURED_OUTPUT, status:502, statusCode:502, skipRetry:true
     });
 }
 
@@ -152,64 +122,167 @@ function settled(item, done) {
         && ['failed','incomplete','cancelled'].includes(item.status);
 }
 
-function report(policy, outcome, validation) {
-    const fn = ['failed','unavailable','ignored'].includes(validation) ? 'warn' : 'info';
-    logger[fn]('[Codex Chat Schema] ' + JSON.stringify({outcome, validation, enforced:policy.enforced, wire:policy.wire,
-        count:policy.count, items:policy.items, calls:policy.calls, unknown:policy.unknown}));
-}
-
-function reject(policy, outcome) {
-    report(policy, outcome, 'failed');
-    throw failure();
-}
-
-// Resolve each output slot once. Never infer a final answer from delta fragments.
-export function selectCodexChatSchemaFinal(root) {
-    const policy = requestContext.get(CONTEXT);
-    if (!policy?.active || !policy.phaseEnabled) return null;
-    policy.pending = false;
-    const response = root?.response;
-    if (response?.status === 'incomplete' || root?.type === 'response.incomplete') return null;
-    const evidence = policy.evidence?.get(root);
-    const output = Array.isArray(response?.output) ? response.output : [];
-    policy.count = output.length;
-    policy.calls = {};
-    policy.items = output.slice(0, 32).map((item, index) => {
-        const type = known.has(item?.type) ? item.type : 'unknown';
-        return {index, type, phase:phases.includes(item?.phase) ? item.phase : null,
-            status:['completed','failed','incomplete','cancelled','in_progress'].includes(item?.status) ? item.status : null, length:Array.isArray(item?.content)
-                ? item.content.reduce((n,p) => n + (typeof p?.text === 'string' ? p.text.length : 0),0) : 0};
-    });
+// Diagnostics contain only protocol metadata, never the schema or the answer.
+function report(policy, output, outcome, validation) {
+    const calls = {};
     for (const item of output) {
-        if (known.has(item?.type) && item.type.endsWith('_call')) policy.calls[item.type] = (policy.calls[item.type] || 0) + 1;
+        if (known.has(item?.type) && item.type.endsWith('_call')) calls[item.type] = (calls[item.type] || 0) + 1;
     }
-    const unknown = new Set(output.filter(unfamiliar).map(i => /^[a-z0-9_]{1,40}$/.test(i.type) ? i.type : 'other'));
-    policy.unknown = unknown.size ? [...unknown].slice(0, 8) : undefined;
-    const fail = reason => policy.strictEnabled ? reject(policy, reason) : null;
+    const items = output.slice(0, 32).map((item, index) => ({
+        index,
+        type: known.has(item?.type) ? item.type : 'unknown',
+        phase: phases.includes(item?.phase) ? item.phase : null,
+        status: ['completed','failed','incomplete','cancelled','in_progress'].includes(item?.status) ? item.status : null,
+        length: Array.isArray(item?.content)
+            ? item.content.reduce((n,p) => n + (typeof p?.text === 'string' ? p.text.length : 0),0) : 0
+    }));
+    const unknown = [...new Set(output.filter(unfamiliar).map(i => /^[a-z0-9_]{1,40}$/.test(i.type) ? i.type : 'other'))];
+    const level = validation === 'failed' || unknown.length ? 'warn' : 'info';
+    logger[level]('[Codex Chat Schema] ' + JSON.stringify({outcome, validation, wire:policy.wire,
+        count:output.length, items, calls, unknown:unknown.length ? unknown : undefined}));
+}
+
+// Both unary Chat converters must agree on which bytes are deliverable.
+// Preserve legitimate empty replies. If malformed parts were discarded,
+// progress text alone cannot stand in for a missing answer.
+export function collectChatText(output, {selectedText, verifiedPhases}, hasOtherOutput) {
+    const text = [];
+    const refusals = [];
+    let malformed = output != null && !Array.isArray(output);
+    let answer = false;
+    for (const [index, item] of (Array.isArray(output) ? output : []).entries()) {
+        if (typeof item?.type !== 'string') {
+            malformed = true;
+            continue;
+        }
+        if (item.type !== 'message') continue;
+        if (!Array.isArray(item.content)) {
+            if (item.content != null) malformed = true;
+            continue;
+        }
+        const phase = item.phase ?? verifiedPhases?.get(index);
+        for (const part of item.content) {
+            if (part?.type === 'output_text') {
+                if (typeof part.text !== 'string') {
+                    malformed = true;
+                } else if (selectedText === null) {
+                    text.push(part.text);
+                    if (phase !== 'commentary' && part.text.trim()) answer = true;
+                }
+            } else if (part?.type === 'refusal') {
+                if (typeof part.refusal === 'string') refusals.push(part.refusal);
+                else malformed = true;
+            } else if (typeof part?.type !== 'string') {
+                malformed = true;
+            }
+        }
+    }
+    const refusal = refusals.join('');
+    if (malformed && !answer && !selectedText && !hasOtherOutput && !refusal.trim()) {
+        throw new TypeError('No usable Chat output after discarding malformed content');
+    }
+    return {content: selectedText ?? text.join(''), refusal:refusals.length ? refusal : null};
+}
+
+// A completed envelope can still carry evidence that the model stopped early.
+// Both Chat converters and the strict delivery guard must agree on that signal.
+export function chatCompletionIssue(response, event) {
+    const reasons = [event?.finish_reason, response?.finish_reason, response?.incomplete_details?.reason];
+    if (reasons.includes('length') || reasons.includes('max_output_tokens')) return 'length';
+    if (reasons.includes('content_filter')) return 'content_filter';
+    if (event?.error != null || response?.error != null || response?.incomplete_details != null) return 'unknown';
+    return null;
+}
+
+export function resolveCodexChatOutput(root) {
+    const policy = requestContext.get(CONTEXT);
+    return policy ? resolveChatOutput(policy, root, policy.evidence?.get(root)) : {selectedText:null};
+}
+
+// A damaged sibling can prevent selecting the whole answer. Keep independent,
+// verified phases for the fallback reader without modifying the native response.
+function resolveChatOutput(policy, root, evidence) {
+    const verifiedPhases = new Map();
+    const selectedText = selectChatText(policy, root, evidence, verifiedPhases);
+    return {selectedText, verifiedPhases};
+}
+
+function indexChatItems(output, evidence, verifiedPhases) {
+    const {terminal, added, done, unsafe} = evidence;
+    const slots = new Map();
+    let invalidDone = false;
+    for (const {index,item} of done) {
+        if (!Number.isSafeInteger(index) || index < 0) {
+            invalidDone = true;
+            continue;
+        }
+        const previous = slots.get(index);
+        if ((!item?.id && !ignorable(item)) || !settled(item, true)
+            || !safeItem(item) || (slots.has(index) && (!previous || !item.id || !sameItem(previous,item)))) {
+            invalidDone = true;
+            slots.set(index, null); // No later duplicate can repair a contradictory slot.
+        } else {
+            slots.set(index, item);
+        }
+    }
+    const items = terminal.output?.length && Array.isArray(terminal.output)
+        ? terminal.output : Array.from({length:slots.size}, (_,i) => slots.get(i));
+    const invalidAdded = new Set();
+    for (const {index,item} of added) {
+        const completed = Number.isSafeInteger(index) && index >= 0 ? items[index] : null;
+        if (!completed || !safeItem(item) || (!item.id && !ignorable(item)) || item.id !== completed.id || item.type !== completed.type
+            || (item.phase != null && item.phase !== (completed.phase ?? slots.get(index)?.phase))) invalidAdded.add(index);
+    }
+    if (!unsafe && (terminal.output == null || Array.isArray(terminal.output))) {
+        for (const [index,last] of slots) {
+            const item = items[index];
+            if (last?.type === 'message' && last.phase != null && item?.phase == null
+                && item?.role === 'assistant' && !invalidAdded.has(index) && settled(item,false)
+                && safeItem(item) && sameItem(item,output[index]) && sameItem(item,last,true)) {
+                verifiedPhases.set(index,last.phase);
+            }
+        }
+    }
+    return {slots, items, invalidDone, invalidAdded};
+}
+
+// null leaves ordinary conversion intact. A strict request must never convert
+// a partial, contradictory or ambiguous set of messages into a JSON answer.
+function selectChatText(policy, root, evidence, verifiedPhases) {
+    const response = root?.response;
+    if (root?.type === 'response.incomplete' && response?.status === 'incomplete') return null;
+    const output = Array.isArray(response?.output) ? response.output : [];
+    const strict = strictChatDelivery(policy);
+    if (!strict && !output.some(item => item?.phase === 'commentary')
+        && !evidence?.done.some(event => event.item?.phase === 'commentary')) return null;
+    const fail = reason => {
+        if (!strict) return null;
+        report(policy, output, reason, 'failed');
+        throw failure();
+    };
     if (!evidence?.terminal || root.type !== 'response.completed' || response?.status !== 'completed'
         || evidence.terminal.status !== 'completed') return fail('untrusted_terminal');
     const {terminal, added, done, unsafe} = evidence;
+    const {slots, items, invalidDone, invalidAdded} = indexChatItems(output, evidence, verifiedPhases);
+    // Tools and refusals have their own delivery shape. Invalid slots beside
+    // them still cannot bypass validation or throw inside a converter.
+    if (output.some(item => typeof item?.type !== 'string' || item.type === 'message'
+        && item.content != null && (!Array.isArray(item.content)
+            || item.content.some(part => typeof part?.type !== 'string')))) return fail('invalid_item');
     if (output.some(i => i?.type === 'image_generation_call')) return null;
-    if (output.some(i => i?.type === 'function_call' || i?.type === 'message' && Array.isArray(i.content)
-        && i.content.some(p => p?.type === 'refusal' && typeof p.refusal === 'string' && p.refusal.trim()))) {
-        report(policy, 'client_action_or_refusal', 'not_applicable');
+    const refusal = output.some(i => i.type === 'message' && Array.isArray(i.content)
+        && i.content.some(p => p.type === 'refusal' && typeof p.refusal === 'string' && p.refusal.trim()));
+    const issue = chatCompletionIssue(response, root);
+    if (issue && !(issue === 'content_filter' && refusal)) return fail('conflicting_terminal');
+    if (refusal || output.some(i => i.type === 'function_call')) {
+        if (!strict) return null;
+        report(policy, output, 'client_action_or_refusal', 'not_applicable');
         return '';
     }
     if (unsafe || (terminal.output != null && !Array.isArray(terminal.output))) return fail('invalid_events');
-    const explicit = terminal.output?.length > 0;
-    const slots = new Map();
-    for (const {index,item} of done) {
-        if (!Number.isSafeInteger(index) || index < 0 || (!item?.id && !ignorable(item)) || !settled(item, true)
-            || !safeItem(item) || (slots.has(index) && (!item.id || !sameItem(slots.get(index),item)))) return fail('invalid_done');
-        slots.set(index, item);
-    }
-    const items = explicit ? terminal.output : Array.from({length:slots.size}, (_,i) => slots.get(i));
+    if (invalidDone) return fail('invalid_done');
     if (!items.length || output.length !== items.length || done.some(e => e.index >= items.length)) return fail('incomplete_sequence');
-    for (const {index,item} of added) {
-        const completed = items[index];
-        if (!completed || !safeItem(item) || (!item.id && !ignorable(item)) || item.id !== completed.id || item.type !== completed.type
-            || (item.phase != null && item.phase !== (completed.phase ?? slots.get(index)?.phase))) return fail('invalid_added');
-    }
+    if (invalidAdded.size) return fail('invalid_added');
     const seen = new Set();
     const messages = [];
     for (const [index,item] of items.entries()) {
@@ -228,20 +301,24 @@ export function selectCodexChatSchemaFinal(root) {
         }
         if (item.type !== 'message') continue;
         if (item.role !== 'assistant' || !item.content?.length) return fail('invalid_message');
-        const phase = item.phase ?? last?.phase;
+        const phase = item.phase ?? verifiedPhases.get(index);
         if (phase != null && !phases.includes(phase)) return fail('unknown_phase');
         messages.push({phase, text:item.content.map(p => p.text).join(''), parts:item.content.length});
     }
     const answers = messages.filter(m => m.phase !== 'commentary');
+    // For free text only an explicitly marked, nonempty final can justify
+    // removing progress messages. Never guess which unlabelled text to drop.
+    if (!strict) {
+        if (!answers.some(m => m.phase === 'final_answer' && m.text.trim())) return null;
+        return answers.map(m => m.text).join('');
+    }
     if (answers.length !== 1 || (!answers[0].phase && messages.length !== 1)) return fail('ambiguous_answer');
     const {text,parts} = answers[0];
     let value;
     try { value = JSON.parse(text); } catch { return fail('invalid_json'); }
     if (parts > 1 && typeof value === 'number') return fail('ambiguous_number');
     const outcome = messages.length > 1 ? 'filtered' : 'single_final_json';
-    requestContext.set('codexChatSchemaDiagnostic', {outcome, messages:messages.length, finals:1});
-    if (policy.unknown) report(policy, 'unknown_items', 'ignored');
-    policy.pending = policy.strictEnabled;
+    report(policy, output, outcome, 'syntax_only');
     return text;
 }
 
@@ -252,99 +329,4 @@ function sameItem(a,b,done = false) {
         && (a?.content === b?.content || (!a?.content?.length && !b?.content?.length)
             || Array.isArray(a?.content) && a.content.length === b?.content?.length
             && a.content.every((p,i) => p?.type === b.content[i]?.type && p?.text === b.content[i]?.text));
-}
-
-// Compile and evaluate untrusted schemas off the event loop with bounded resources.
-let active = 0;
-const waiting = [];
-const compiled = new Set();
-
-// Observation never queues and leaves half of the slots to enforced callers.
-async function acquireSlot(observe) {
-    if (active < (observe ? 4 : 8)) { active++; return true; }
-    if (observe || waiting.length >= 64) return false;
-    return new Promise(resolve => {
-        const accept = () => { clearTimeout(timer); resolve(true); };
-        const timer = setTimeout(() => {
-            waiting.splice(waiting.indexOf(accept), 1);
-            resolve(false);
-        }, 2000);
-        waiting.push(accept);
-    });
-}
-
-// Exactly the meta-schemas registered by the Ajv builds in chat-schema-worker.cjs.
-const dialects = /^(http:\/\/json-schema\.org\/draft-07|https:\/\/json-schema\.org\/draft\/(2019-09|2020-12))\/schema#?$/;
-
-async function checkSchema(schema, text, observe = false) {
-    if (schema == null || !['undefined','string'].includes(typeof schema.$schema)) return 'invalid_schema';
-    if (schema.$schema && !dialects.test(schema.$schema)) return 'unsupported_dialect';
-    if (JSON.stringify(schema).length > 262144) return 'size_limit';
-    if (text !== undefined && (typeof text !== 'string' || text.length > 4194304)) return 'size_limit';
-    if (!await acquireSlot(observe)) return 'busy';
-    let worker;
-    try {
-        worker = new Worker(new URL('./chat-schema-worker.cjs', import.meta.url), {
-            workerData:{schema,text}, resourceLimits:{maxOldGenerationSizeMb:64,stackSizeMb:4}, execArgv:[]
-        });
-        return await new Promise(resolve => {
-            const timer = setTimeout(() => resolve('timeout'), 2000);
-            const finish = result => { clearTimeout(timer); resolve(result); };
-            worker.once('message', finish);
-            worker.once('error', () => finish('worker_error'));
-            worker.once('exit', () => finish('worker_exit'));
-        });
-    } catch { return 'worker_error'; }
-    finally {
-        try { await worker?.terminate(); }
-        finally { if (waiting.length) waiting.shift()(); else active--; }
-    }
-}
-
-// Cache only successful preflight digests, never the request, schema or result.
-// Anything this process cannot judge is left to the upstream.
-export async function preflightChatSchema(codex) {
-    const policy = requestContext.get(CONTEXT);
-    if (!strictChatDelivery(policy) || !policy.enforced || (!codex && !isMixedKeyChat())) return null;
-    const digest = crypto.createHash('sha256').update(JSON.stringify(policy.schema) ?? '').digest('hex');
-    if (compiled.has(digest)) return null;
-    const result = await checkSchema(policy.schema);
-    if (result === 'invalid_schema') {
-        report(policy, 'preflight_invalid_schema', 'failed');
-        return {status:400, code:'invalid_json_schema', message:'Invalid or unsupported JSON schema.'};
-    }
-    if (result !== 'passed') return null;
-    if (compiled.size >= 128) compiled.delete(compiled.values().next().value);
-    compiled.add(digest);
-    return null;
-}
-
-const observations = new Set();
-export const settleChatSchemaObservations = () => Promise.all(observations);
-
-export async function validateSelectedChatSchema(clientResponse) {
-    const policy = requestContext.get(CONTEXT);
-    if (!policy?.pending) return;
-    policy.pending = false;
-    const text = clientResponse?.choices?.[0]?.message?.content;
-    const {outcome} = requestContext.get('codexChatSchemaDiagnostic') || {};
-    const finish = result => {
-        if (result === 'passed') report(policy, outcome, 'passed');
-        else if (result === 'mismatch') report(policy, 'schema_invalid', 'failed');
-        else report(policy, 'validation_' + result, policy.enforced ? 'unavailable' : 'skipped');
-    };
-    const check = async observe => typeof text === 'string'
-        ? checkSchema(policy.schema, text, observe) : 'missing_answer';
-    if (!policy.enforced) {
-        // Never delay or change the delivery of an observed caller.
-        const observation = new Promise(resolve => setImmediate(resolve)).then(() => check(true))
-            .catch(() => 'worker_error').then(finish).catch(() => {})
-            .finally(() => observations.delete(observation));
-        observations.add(observation);
-        return;
-    }
-    // A validator that cannot decide must not discard a paid answer.
-    const result = await check(false).catch(() => 'worker_error');
-    finish(result);
-    if (result === 'mismatch') throw failure();
 }

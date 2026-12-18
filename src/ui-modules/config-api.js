@@ -3,7 +3,7 @@ import logger from '../utils/logger.js';
 import { promises as fs } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { CONFIG, copyCurrentChatSchemaRollout, ignoreRetiredRoutingConfig } from '../core/config-manager.js';
+import { CONFIG, ignoreRetiredRoutingConfig } from '../core/config-manager.js';
 import { serviceInstances } from '../providers/adapter.js';
 import { initApiService } from '../services/service-manager.js';
 import { getRequestBody } from '../utils/common.js';
@@ -263,8 +263,6 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
             ? normalizeLunaRetryConfig(newConfig.lunaRetry, {strict:true})
             : previousLunaRetry;
         ignoreRetiredRoutingConfig(currentConfig);
-        // A reload may have finished while the request body or file lock was pending.
-        copyCurrentChatSchemaRollout(currentConfig);
         const previousProxyRuntimeConfig = snapshotProxyRuntimeConfig(currentConfig);
         const previousCodexRuntimeConfig = snapshotCodexRuntimeConfig({...currentConfig,lunaRetry:previousLunaRetry});
         currentConfig.lunaRetry = nextLunaRetry;
@@ -552,12 +550,6 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                     GPT_MIXED_ROUTING_ENABLED: currentConfig.GPT_MIXED_ROUTING_ENABLED,
                     CODEX_CLOAKING_ENABLED: currentConfig.CODEX_CLOAKING_ENABLED,
                     CODEX_IMAGE_HELPER_MODEL: nextImageHelperModel,
-                    // Preserve file-managed rollout controls during unrelated
-                    // UI saves; these are intentionally absent from GET/updates.
-                    CODEX_CHAT_SCHEMA_STRICT_ENABLED: currentConfig.CODEX_CHAT_SCHEMA_STRICT_ENABLED,
-                    CODEX_CHAT_SCHEMA_PHASE_ENABLED: currentConfig.CODEX_CHAT_SCHEMA_PHASE_ENABLED,
-                    CODEX_CHAT_SCHEMA_KEY_HASHES: currentConfig.CODEX_CHAT_SCHEMA_KEY_HASHES,
-                    CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: currentConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES,
                     CODEX_POTLUCK_STICKY_PROVIDER_ENABLED: currentConfig.CODEX_POTLUCK_STICKY_PROVIDER_ENABLED,
                 CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
                 CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,

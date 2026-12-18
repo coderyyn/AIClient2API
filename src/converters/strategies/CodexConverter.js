@@ -1,7 +1,7 @@
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { assertGpt63Speed, isGpt63Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
-import { mapCodexChatJsonSchema, selectCodexChatSchemaFinal } from '../../runtime/codex-chat-schema.js';
+import { chatCompletionIssue, collectChatText, mapChatJsonSchema, resolveCodexChatOutput } from '../../runtime/codex-chat-schema.js';
 /**
  * Codex 转换器
  * 处理 OpenAI 协议与 Codex 协议之间的转换
@@ -248,7 +248,8 @@ export class CodexConverter extends BaseConverter {
         return data;
     }
 
-    getCachedInputTokens(usage = {}) {
+    getCachedInputTokens(usage) {
+        if (usage == null) return 0;
         return usage.input_tokens_details?.cached_tokens ??
             usage.prompt_tokens_details?.cached_tokens ??
             usage.cache_read_input_tokens ??
@@ -843,7 +844,7 @@ export class CodexConverter extends BaseConverter {
         }
 
         if (responseFormat.type === 'json_schema') {
-            return mapCodexChatJsonSchema(responseFormat);
+            return mapChatJsonSchema(responseFormat);
         } else if (responseFormat.type === 'json_object') {
             return null;
         }
@@ -894,31 +895,18 @@ export class CodexConverter extends BaseConverter {
             };
         }
 
-        const schemaFinalText = selectCodexChatSchemaFinal(root);
-        const output = response.output || [];
-        let contentText = schemaFinalText ?? '';
-        let refusalText = '';
+        const selection = resolveCodexChatOutput(root);
+        const output = Array.isArray(response.output) ? response.output : [];
         let reasoningText = '';
         const toolCalls = [];
         const imageMarkdownParts = [];
 
         for (const item of output) {
-            switch (item.type) {
+            switch (item?.type) {
                 case 'reasoning':
                     if (Array.isArray(item.summary)) {
-                        const summaryItem = item.summary.find(s => s.type === 'summary_text');
+                        const summaryItem = item.summary.find(s => s?.type === 'summary_text');
                         if (summaryItem) reasoningText = summaryItem.text;
-                    }
-                    break;
-                case 'message':
-                    if (Array.isArray(item.content)) {
-                        for (const part of item.content) {
-                            if (part?.type === 'output_text' && typeof part.text === 'string') {
-                                if (schemaFinalText === null) contentText += part.text;
-                            } else if (part?.type === 'refusal' && typeof part.refusal === 'string') {
-                                refusalText += part.refusal;
-                            }
-                        }
                     }
                     break;
                 case 'function_call':
@@ -940,16 +928,19 @@ export class CodexConverter extends BaseConverter {
             }
         }
 
-        if (imageMarkdownParts.length > 0) {
-            contentText = [contentText, ...imageMarkdownParts].filter(Boolean).join('\n\n');
-        }
-
+        const {content, refusal} = collectChatText(response.output, selection, toolCalls.length > 0 || imageMarkdownParts.length > 0);
+        const contentText = imageMarkdownParts.length ? [content, ...imageMarkdownParts].filter(Boolean).join('\n\n') : content;
         if (contentText) openaiResponse.choices[0].message.content = contentText;
-        if (refusalText) openaiResponse.choices[0].message.refusal = refusalText;
+        if (refusal) openaiResponse.choices[0].message.refusal = refusal;
         if (reasoningText) openaiResponse.choices[0].message.reasoning_content = reasoningText;
         if (toolCalls.length > 0) openaiResponse.choices[0].message.tool_calls = toolCalls;
 
-        if (response.status === 'completed') {
+        const issue = chatCompletionIssue(response, root);
+        if (root.type === 'response.completed' && issue) {
+            openaiResponse.choices[0].finish_reason = issue === 'unknown' ? null : issue;
+            openaiResponse.choices[0].native_finish_reason = response.incomplete_details?.reason
+                ?? response.finish_reason ?? root.finish_reason ?? null;
+        } else if (response.status === 'completed') {
             openaiResponse.choices[0].finish_reason = toolCalls.length > 0 ? 'tool_calls' : 'stop';
             openaiResponse.choices[0].native_finish_reason = 'stop';
         } else if (isTextIncompleteResponse(root)) {

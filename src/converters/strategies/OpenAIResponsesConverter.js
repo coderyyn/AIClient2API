@@ -6,7 +6,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { BaseConverter } from '../BaseConverter.js';
 import { CodexConverter } from './CodexConverter.js';
-import { selectMixedKeyChatSchemaFinal } from '../../runtime/codex-chat-schema.js';
+import { chatCompletionIssue, collectChatText, resolveResponsesChatOutput } from '../../runtime/codex-chat-schema.js';
 import { MODEL_PROTOCOL_PREFIX } from '../../utils/common.js';
 import {
     extractAndProcessSystemMessages as extractSystemMessages,
@@ -265,9 +265,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
      * 将 OpenAI Responses 响应转换为标准 OpenAI 响应
      */
     toOpenAIResponse(responsesResponse, model) {
-        const schemaFinal = selectMixedKeyChatSchemaFinal(responsesResponse);
-        const refusals = [];
-        const contentParts = [];
+        const selection = resolveResponsesChatOutput(responsesResponse);
         const toolCalls = [];
         let usage = {
             prompt_tokens: 0,
@@ -279,19 +277,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
 
         if (responsesResponse.output && Array.isArray(responsesResponse.output)) {
             responsesResponse.output.forEach((item) => {
-                if (item.type === 'message') {
-                    if (schemaFinal !== null) {
-                        for (const part of item.content || []) if (part?.type === 'refusal') refusals.push(part.refusal);
-                        return;
-                    }
-                    const content = item.content
-                        ?.filter(c => c.type === 'output_text')
-                        .map(c => c.text)
-                        .join('') || '';
-                    if (content) {
-                        contentParts.push(content);
-                    }
-                } else if (item.type === 'function_call') {
+                if (item?.type === 'function_call') {
                     toolCalls.push({
                         id: item.call_id || item.id,
                         type: 'function',
@@ -318,18 +304,21 @@ export class OpenAIResponsesConverter extends BaseConverter {
             };
         }
 
+        const {content, refusal} = collectChatText(responsesResponse.output, selection, toolCalls.length > 0);
         const message = {
             role: 'assistant',
-            content: contentParts.length > 0 ? contentParts.join('') : (toolCalls.length > 0 ? null : '')
+            content: content || (toolCalls.length || refusal !== null || selection.selectedText !== null ? null : '')
         };
-        if (schemaFinal !== null) message.content = schemaFinal || null;
-        if (refusals.length) message.refusal = refusals.join('');
+        if (refusal !== null) message.refusal = refusal;
         if (toolCalls.length > 0) {
             message.tool_calls = toolCalls;
         }
 
         let finishReason = null;
-        if (toolCalls.length > 0) {
+        const issue = chatCompletionIssue(responsesResponse);
+        if (issue) {
+            finishReason = issue === 'unknown' ? null : issue;
+        } else if (toolCalls.length > 0) {
             finishReason = 'tool_calls';
         } else if (!responsesResponse.status || responsesResponse.status === 'completed') {
             finishReason = 'stop';

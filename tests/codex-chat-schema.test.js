@@ -1,6 +1,5 @@
-import { hashSecret } from '../src/plugins/request-audit/audit-event.js';
 import requestContext from '../src/utils/context.js';
-import { settleChatSchemaObservations, preflightChatSchema, validateSelectedChatSchema, prepareCodexChatSchema, selectCodexChatSchemaFinal } from '../src/runtime/codex-chat-schema.js';
+import { prepareChatDelivery, resolveCodexChatOutput } from '../src/runtime/codex-chat-schema.js';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { CodexConverter } from '../src/converters/strategies/CodexConverter.js';
 import { mixedRetryBody } from '../src/utils/common.js';
@@ -26,6 +25,7 @@ jest.mock('../src/utils/system-prompt-persistence.js', () => ({
 }));
 
 const service = Object.create(CodexApiService.prototype);
+const selectCodexChatText = root => resolveCodexChatOutput(root).selectedText;
 const converter = new CodexConverter(); // Deliberately share the converter and its default requestId.
 const body = {
     response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema: { type: 'object' } } }
@@ -50,9 +50,9 @@ const done = (item, index) => ({ type: 'response.output_item.done', output_index
 const parse = events => service.parseNonStreamResponse(events.map(frame).join(''));
 const withoutPhase = items => items.map(({ phase, ...item }) => item);
 
-function scope(fn, config = {}, request = body, options = { isChat: true, isStream: false }) {
+function scope(fn, request = body, options = { isChat: true, isStream: false }) {
     return requestContext.run({}, () => {
-        prepareCodexChatSchema(config, request, options);
+        prepareChatDelivery(request, options);
         return fn();
     });
 }
@@ -61,45 +61,21 @@ function legacy(root) {
     return requestContext.run({}, () => converter.toOpenAIResponse(root, 'synthetic'));
 }
 
-const enforcedCaller = {CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:[hashSecret('key')], potluckKeyData:{id:'key'}};
-const matchingRollout = {CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key')], potluckKeyData:{id:'key'}};
-test.each([
- ['default', {}, true, true],
- ['both off', {CODEX_CHAT_SCHEMA_STRICT_ENABLED:false, CODEX_CHAT_SCHEMA_PHASE_ENABLED:false}, false, false],
- ['phase string off', {CODEX_CHAT_SCHEMA_PHASE_ENABLED:'false'}, true, false],
- ['strict independent', {CODEX_CHAT_SCHEMA_STRICT_ENABLED:'false'}, false, true],
- ['empty hashes', {CODEX_CHAT_SCHEMA_KEY_HASHES:[]}, false, false],
- ['matching hashes', matchingRollout, true, true],
- ['matching hashes with phase off', {...matchingRollout, CODEX_CHAT_SCHEMA_PHASE_ENABLED:false}, true, false],
- ['matching hashes with strict off', {...matchingRollout, CODEX_CHAT_SCHEMA_STRICT_ENABLED:false}, false, true],
- ['wrong hashes', {...matchingRollout, potluckKeyData:{id:'other'}}, false, false],
- ['no auth key', {CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key')]}, false, false],
- ['string hashes', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:'["key"]'}, false, false],
- ['null hashes', {CODEX_CHAT_SCHEMA_KEY_HASHES:null}, false, false],
- ['invalid hashes', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key'),2]}, false, false],
- ['blank hashes', {CODEX_CHAT_SCHEMA_KEY_HASHES:[' ']}, false, false],
- ['plaintext hash is invalid', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:['key']}, false, false],
- ['bare hash is invalid', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key').slice(7)]}, false, false],
- ['uppercase hash is invalid', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key').toUpperCase()]}, false, false],
- ['malformed alongside valid hash', {...matchingRollout, CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('key'),hashSecret('key')+'\n']}, false, false]
-])('rollout and independent switches: %s', (_name, config, strictSent, filtered) => scope(() => {
- const root = parse([terminal(output())]);
- expect(selectCodexChatSchemaFinal(root)).toBe(filtered ? '{"answer":true}' : null);
- const expected = {type:'json_schema', name:'answer', schema:{type:'object'}};
- if (strictSent) expected.strict = true;
- expect(converter.convertResponseFormat(body.response_format)).toEqual(expected);
-}, config));
+test('strict JSON is checked without field validation', () => scope(() => {
+    expect(converter.convertResponseFormat(body.response_format))
+        .toEqual({type:'json_schema', name:'answer', schema:{type:'object'}, strict:true});
+    expect(selectCodexChatText(parse([terminal(output())]))).toBe('{"answer":true}');
+    expect(() => selectCodexChatText(parse([splitFinal('not JSON')]))).toThrow(
+        expect.objectContaining({code:'invalid_structured_output'}));
+}));
 
 test.each([
- ['non-strict',{...body,response_format:{...body.response_format,json_schema:{...body.response_format.json_schema,strict:false}}},{isChat:true,isStream:false}],
- ['string strict',{response_format:{type:'json_schema',json_schema:{strict:'true'}}},{isChat:true,isStream:false}],
- ['plain',{}, {isChat:true,isStream:false}],['json object',{response_format:{type:'json_object'}},{isChat:true,isStream:false}],
- ['Responses',body,{isChat:false,isStream:false}],['stream',body,{isChat:true,isStream:true}],
- ['forged',{_codexChatSchema:{active:true},codexChatSchema:{active:true},potluckKeyData:{id:'key'}},{isChat:true,isStream:false}]
-])('original intent preserves legacy output: %s',(_name,request,options)=>scope(()=>{
- const root=parse([terminal(output())]);
- expect(converter.toOpenAIResponse(root,'synthetic')).toEqual(legacy(root));
-}, {},request,options));
+    ['original Responses', {isChat:false,isStream:false}],
+    ['streaming Chat', {isChat:true,isStream:true}]
+])('leave the source output alone for %s', (_label, options) => scope(() => {
+    const root = parse([terminal(output())]);
+    expect(converter.toOpenAIResponse(root,'synthetic')).toEqual(legacy(root));
+}, body, options));
 
 test('direct calls without trusted request context preserve legacy output',()=>{
  const root=parse([terminal(output())]);
@@ -117,7 +93,8 @@ test('phase filtering changes only content, preserves input, usage and finish fi
     expect(result).toEqual(expected);
     expect(root).toEqual(rootSnapshot);
     expect(events).toEqual(snapshot);
-    expect(requestContext.get('codexChatSchemaDiagnostic')).toEqual({ outcome: 'filtered', messages: 2, finals: 1 });
+    const log = require('../src/utils/logger.js').default;
+    expect(log.info).toHaveBeenLastCalledWith(expect.stringContaining('"outcome":"filtered","validation":"syntax_only"'));
 }));
 
 function splitFinal(...parts) {
@@ -136,7 +113,7 @@ test.each([
     ['matching done phases', [...output().map(done), terminal(withoutPhase(output()))], '{"answer":true}'],
     ['done-only output', [...output().map(done), terminal([])], '{"answer":true}']
 ])('reliable ordered evidence filters: %s', (_name, events, expected) => scope(() => {
-    expect(selectCodexChatSchemaFinal(parse(events))).toBe(expected);
+    expect(selectCodexChatText(parse(events))).toBe(expected);
 }));
 
 // Native Responses and Codex SSE share these terminal shapes.
@@ -225,7 +202,6 @@ test.each(['added', 'done', 'terminal', 'done-only'])('reasoning content preserv
     events.push(terminal(source === 'done-only' ? [] : items));
     const result = converter.toOpenAIResponse(parse(events), 'synthetic');
     expect(result.choices[0].message.content).toBe('{"answer":true}');
-    expect(requestContext.get('codexChatSchemaDiagnostic').outcome).toBe('filtered');
 }));
 
 test.each([
@@ -235,10 +211,10 @@ test.each([
     const item = { id: 'r', type, content: [{ type: partType, text: 'fixture' }] };
     for (const eventType of ['response.output_item.added', 'response.output_item.done']) {
         const root = parse([{ ...done(item, 2), type: eventType }, terminal(output())]);
-        expect(() => selectCodexChatSchemaFinal(root)).toThrow();
+        expect(() => selectCodexChatText(root)).toThrow();
     }
     if (type === 'reasoning') {
-        expect(() => selectCodexChatSchemaFinal(parse([terminal([item, ...output()])]))).toThrow();
+        expect(() => selectCodexChatText(parse([terminal([item, ...output()])]))).toThrow();
     }
 }));
 
@@ -246,23 +222,23 @@ test('a complete out-of-order done set includes reasoning in the output indexes'
  const [comment, final] = output();
  const reasoning = { id: 'r', type: 'reasoning', status: 'completed', summary: [] };
  const root = parse([done(final, 2), done(comment, 0), done(reasoning, 1), terminal([])]);
- expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+ expect(selectCodexChatText(root)).toBe('{"answer":true}');
 }));
 
 test('stale or cloned response identity cannot reuse request evidence',()=>scope(()=>{
  const first=parse([terminal(output())]);
- expect(()=>selectCodexChatSchemaFinal(structuredClone(first))).toThrow();
+ expect(()=>selectCodexChatText(structuredClone(first))).toThrow();
  parse([terminal([message('x',undefined,'plain')])]);
- expect(()=>selectCodexChatSchemaFinal(first)).toThrow();
+ expect(()=>selectCodexChatText(first)).toThrow();
 }));
 
 test('parallel contexts with the same default converter requestId keep independent intent',async()=>{
  let release; const gate=new Promise(resolve=>{release=resolve;});
  const strict=scope(async()=>{const root=parse([terminal(output())]);await gate;return converter.toOpenAIResponse(root,'synthetic');});
- const plain=scope(async()=>{const root=parse([terminal(output())]);release();await Promise.resolve();return converter.toOpenAIResponse(root,'synthetic');},{},{});
+ const plain=scope(async()=>{const root=parse([splitFinal('plain answer')]);release();await Promise.resolve();return converter.toOpenAIResponse(root,'synthetic');},{});
  const [a,b]=await Promise.all([strict,plain]);
  expect(a.choices[0].message.content).toBe('{"answer":true}');
- expect(b.choices[0].message.content).toBe('synthetic preface{"answer":true}');
+ expect(b.choices[0].message.content).toBe('plain answer');
 });
 
 test.each([true, false])('mixed retry keeps original Chat strict=%p across Key and Codex', async strict => {
@@ -281,7 +257,7 @@ test.each([true, false])('mixed retry keeps original Chat strict=%p across Key a
   expect(key.text.format).toEqual({type:'json_schema', name:'answer', strict, schema:{type:'object'}});
   const native = terminal(output()).response;
   const response = convertData(native, 'response', MIXED_KEY, 'openai', chat.model);
-  const expected = strict ? '{"answer":true}' : 'synthetic preface{"answer":true}';
+  const expected = '{"answer":true}';
   expect(response.choices[0].message.content).toBe(expected);
   requestContext.get('gptMixedState').selection.providerType = MIXED_CODEX;
   const codex = await mixedRetryBody(key, MIXED_KEY, MIXED_CODEX, retryContext);
@@ -290,26 +266,20 @@ test.each([true, false])('mixed retry keeps original Chat strict=%p across Key a
   const result = converter.toOpenAIResponse(root, chat.model);
   expect(result.choices[0].message.content).toBe(expected);
   expect(chat.response_format.json_schema.strict).toBe(strict);
- }, {}, chat);
+ }, chat);
 });
 
 test.each([
- ['disabled strict', {CODEX_CHAT_SCHEMA_STRICT_ENABLED:false}, {isChat:true,isStream:false}, MIXED_KEY, false, true],
- ['disabled phase', {CODEX_CHAT_SCHEMA_PHASE_ENABLED:false}, {isChat:true,isStream:false}, MIXED_KEY, true, false],
- ['unmatched gray', {CODEX_CHAT_SCHEMA_KEY_HASHES:[]}, {isChat:true,isStream:false}, MIXED_KEY, false, false],
- ['non-mixed', {}, {isChat:true,isStream:false}, null, false, false],
- ['original Responses', {}, {isChat:false,isStream:false}, MIXED_KEY, false, false],
- ['stream', {}, {isChat:true,isStream:true}, MIXED_KEY, false, false]
-])('mixed compatibility %s', (_name, config, options, providerType, formatSent, filtered) => scope(() => {
- if (providerType) requestContext.set('gptMixedState', {selection:{providerType}});
- const request = convertData({model:'gpt-6-luna', messages:[], ...body}, 'request', 'openai', MIXED_KEY);
- expect(Boolean(request.text?.format)).toBe(formatSent);
- const native = terminal(output()).response;
- const result = convertData(native, 'response', MIXED_KEY, 'openai', 'gpt-6-luna');
- const legacyResult = requestContext.run({}, () => convertData(native, 'response', MIXED_KEY, 'openai', 'gpt-6-luna'));
- if (filtered) legacyResult.choices[0].message.content = '{"answer":true}';
- expect(result).toEqual(legacyResult);
-}, config, body, options));
+    ['direct Responses', {isChat:true,isStream:false}, true],
+    ['native Responses', {isChat:false,isStream:false}, false],
+    ['streaming Chat', {isChat:true,isStream:true}, false]
+])('Responses mapping follows source protocol: %s', (_label, options, active) => scope(() => {
+    const request = convertData({model:'gpt-6-luna', messages:[], ...body}, 'request', 'openai', MIXED_KEY);
+    if (active) expect(request.text.format).toEqual({type:'json_schema', name:'answer', strict:true, schema:{type:'object'}});
+    else expect(request.text?.format).toBeUndefined();
+    const result = convertData(terminal(output()).response, 'response', MIXED_KEY, 'openai', 'gpt-6-luna');
+    expect(result.choices[0].message.content).toBe((active ? '' : 'synthetic preface') + '{"answer":true}');
+}, body, options));
 
 test.each(Object.entries(unsafeNativeCases))(
     'mixed Key response contract: %s', (name, events) => scope(() => {
@@ -333,20 +303,18 @@ test('single unphased non-JSON message fails closed', () => scope(() => {
 }));
 
 test.each([
-    [{type:'object'}, '{}', true],
-    [{type:'object',properties:{date:{type:'string',format:'date'}}}, '{"date":"invalid"}', false],
-    [{type:'object', required:['answer']}, '{}', false],
-    [{type:'object', additionalProperties:false}, '{"answer":true}', false],
-
-    [{type:'object',properties:{a:{$ref:'#/$defs/item'}},$defs:{item:{type:'integer'}}}, '{"a":1}', true]
-])('schema validation %j', (schema, text, valid) => scope(async () => {
-    const root = parse([terminal([message('x',undefined,text)])]);
-    const response = converter.toOpenAIResponse(root,'synthetic');
-    const check = validateSelectedChatSchema(response);
-    if (valid) await expect(check).resolves.toBeUndefined();
-    else await expect(check).rejects.toMatchObject({status:502,code:'invalid_structured_output'});
-    expect(response.choices[0].message.content).toBe(text);
-}, enforcedCaller, {response_format:{type:'json_schema',json_schema:{strict:true,schema}}}));
+    [{type:'object',properties:{date:{type:'string',format:'date'}}}, '{"date":"invalid"}'],
+    [{type:'object',required:['answer']}, '{}'],
+    [{type:'object',additionalProperties:false}, ' {"answer":true} '],
+    [{type:'object',properties:{a:{$ref:'#/$defs/item'}},$defs:{item:{type:'integer'}}}, '{"a":1}']
+])('pass schema through and preserve the exact JSON bytes without field validation: %j', (schema, text) => {
+    const request = {response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema}}};
+    scope(() => {
+        const root = parse([terminal([message('x',undefined,text)])]);
+        expect(converter.convertResponseFormat(request.response_format).schema).toEqual(schema);
+        expect(converter.toOpenAIResponse(root,'synthetic').choices[0].message.content).toBe(text);
+    }, request);
+});
 
 test.each([
     ['no implicit search',{},false],
@@ -365,8 +333,8 @@ test.each([
     if (extra.tool_choice?.function) expect(wire.tool_choice).toEqual({type:'function',name:'lookup'});
     else if (extra.tool_choice) expect(wire.tool_choice).toEqual(extra.tool_choice);
     else if (!extra.messages) expect(wire.tool_choice).toBeUndefined();
-    expect(requestContext.get('codexChatSchema').wire).toMatchObject({injected:false,search});
-}, {}, {...body,...extra}));
+    expect(requestContext.get('chatDelivery').wire).toMatchObject({injected:false,search});
+}, {...body,...extra}));
 
 test.each([
     ['missing declaration', {}, true],
@@ -382,8 +350,8 @@ test.each([
     expect(wire.tools ?? []).toEqual(injected ? [{type:'web_search',external_web_access:true}] : extra.tools ?? []);
     if (declaration) expect(wire.input).toContainEqual(declaration);
     expect(wire.tool_choice).toBe(extra.tool_choice ?? 'auto');
-    expect(requestContext.get('codexChatSchema').wire).toMatchObject({injected,search:extra.tool_choice !== 'none'});
-}, {}, {...body,...extra}));
+    expect(requestContext.get('chatDelivery').wire).toMatchObject({injected,search:extra.tool_choice !== 'none'});
+}, {...body,...extra}));
 
 test('logs only structural metadata for invalid final',()=>scope(()=>{
     const log = require('../src/utils/logger.js').default;
@@ -393,47 +361,36 @@ test('logs only structural metadata for invalid final',()=>scope(()=>{
     expect(JSON.stringify(log.warn.mock.calls)).not.toContain('CANARY');
 }));
 
-test('invalid remote ref fails before a paid call', () => scope(async()=>{
-    await expect(preflightChatSchema(true)).resolves.toMatchObject({status:400, code:'invalid_json_schema'});
-}, enforcedCaller, {response_format:{type:'json_schema',json_schema:{strict:true,schema:{$ref:'https://example.invalid/remote'}}}}));
-
-test('concurrent validation queues instead of rejecting a ninth valid answer',async()=>{
-    await Promise.all(Array.from({length:10},()=>scope(async()=>{
-        const result = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
-        await validateSelectedChatSchema(result);
-    }, enforcedCaller)));
-});
-
 test('reasoning with optional status and empty parts cannot veto an intact final',()=>scope(()=>{
     const item = {id:'r',type:'reasoning'};
     const root = parse([done({...item,content:[]},0),terminal([item,...output()])]);
-    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+    expect(selectCodexChatText(root)).toBe('{"answer":true}');
 }));
 
 test('empty terminal reconstructs statusless reasoning and completed message only',()=>scope(()=>{
     const items = [{id:'r',type:'reasoning'},output()[1]];
     const root = parse([...items.map(done).reverse(),terminal([])]);
-    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+    expect(selectCodexChatText(root)).toBe('{"answer":true}');
     items[0].status = 'in_progress';
-    expect(()=>selectCodexChatSchemaFinal(parse([...items.map(done),terminal([])]))).toThrow();
+    expect(()=>selectCodexChatText(parse([...items.map(done),terminal([])]))).toThrow();
 }));
 
 test.each([true,false])('hosted failure does not invalidate final, explicit=%p', explicit=>scope(()=>{
     const items = [output()[0],{type:'web_search_call', id:'w',status:'failed'},output()[1]];
     const root = parse([...items.map(done),terminal(explicit ? items : [])]);
-    expect(selectCodexChatSchemaFinal(root)).toBe('{"answer":true}');
+    expect(selectCodexChatText(root)).toBe('{"answer":true}');
 }));
 
 test('done-only reconstruction must not cross response identities',()=>scope(()=>{
     const answer = {...done(output()[1],0),response_id:'other'};
-    expect(()=>selectCodexChatSchemaFinal(parse([answer,terminal([])]))).toThrow();
+    expect(()=>selectCodexChatText(parse([answer,terminal([])]))).toThrow();
     const matching = {...answer,response_id:'synthetic'};
-    expect(selectCodexChatSchemaFinal(parse([matching,terminal([])]))).toBe('{"answer":true}');
-    expect(()=>selectCodexChatSchemaFinal(parse([{...matching,item_id:'other'},terminal([])]))).toThrow();
+    expect(selectCodexChatText(parse([matching,terminal([])]))).toBe('{"answer":true}');
+    expect(()=>selectCodexChatText(parse([{...matching,item_id:'other'},terminal([])]))).toThrow();
 }));
 test('refusal-shaped data outside a message must not bypass validation',()=>scope(()=>{
     const event = terminal([{type:'reasoning',content:[{type:'refusal',refusal:'x'}]}]);
-    expect(()=>selectCodexChatSchemaFinal(parse([event]))).toThrow();
+    expect(()=>selectCodexChatText(parse([event]))).toThrow();
 }));
 
 const unknownItem = {type:'future_item',id:'u',status:'in_progress',content:[{type:'future_part'}]};
@@ -459,7 +416,7 @@ test('unknown output item never supplies an answer or resolves an ambiguous one'
         [unknownItem,output()[1],{...output()[1],id:'f2'}],
         [unknownItem,...withoutPhase(output())],
         [unknownItem,message('f','final_answer','not json')]
-    ]) expect(()=>selectCodexChatSchemaFinal(parse([terminal(items)]))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
+    ]) expect(()=>selectCodexChatText(parse([terminal(items)]))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
 }));
 
 const bare = {type:'future_item'};
@@ -469,7 +426,7 @@ test.each([
     ['repeated with another phase', [done({...unknownItem,phase:'commentary'},0),done({...unknownItem,phase:'final_answer'},0),terminal([unknownItem,output()[1]])]],
     ['done phase against terminal', [done({...unknownItem,phase:'commentary'},0),terminal([{...unknownItem,phase:'final_answer'},output()[1]])]]
 ])('contradictory unknown item events stay rejected: %s', (_name, events) => scope(() => {
-    expect(()=>selectCodexChatSchemaFinal(parse(events))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
+    expect(()=>selectCodexChatText(parse(events))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
 }));
 
 const ran = {id:'x',type:'tool_search_call',execution:'server',call_id:'a',status:'completed'};
@@ -482,16 +439,16 @@ test.each([
     const other = {...item,call_id:'b'}, end = terminal([item,output()[1]]);
     const added = value => ({...done({...value,status:'in_progress'},0),type:'response.output_item.added'});
     for (const events of [[done(item,0),done(other,0),end],[done(other,0),end],[added(other),end],[added(other),done(item,0),end]])
-        expect(()=>selectCodexChatSchemaFinal(parse(events))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
+        expect(()=>selectCodexChatText(parse(events))).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
     for (const events of [[added(item),done(item,0),done(item,0),end],[added({...item,call_id:null}),done(item,0),end]])
-        expect(selectCodexChatSchemaFinal(parse(events))).toBe('{"answer":true}');
+        expect(selectCodexChatText(parse(events))).toBe('{"answer":true}');
 }));
 // Each order of added, repeated done and terminal call ids; null means not known yet.
 test.each(['tool_search_call','tool_search_output'])('%s: distinct call ids in any event order are rejected', type => scope(() => {
     const ids = [null,'a','b'];
     for (const first of ids) for (const second of ids) for (const third of ids) for (const last of ids) {
         const at = call_id => ({...ran,type,call_id});
-        const select = () => selectCodexChatSchemaFinal(parse([{...done({...at(first),status:'in_progress'},0),type:'response.output_item.added'},
+        const select = () => selectCodexChatText(parse([{...done({...at(first),status:'in_progress'},0),type:'response.output_item.added'},
             done(at(second),0),done(at(third),0),terminal([at(last),output()[1]])]));
         const all = [first,second,third,last];
         if (all.includes('a') && all.includes('b')) expect(select).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
@@ -500,7 +457,7 @@ test.each(['tool_search_call','tool_search_output'])('%s: distinct call ids in a
 }));
 test('an ignored receipt cannot change who executed it', () => scope(() => {
     const item = {...ran,type:'tool_search_output'};
-    expect(()=>selectCodexChatSchemaFinal(parse([done({...item,execution:'client'},0),terminal([item,output()[1]])])))
+    expect(()=>selectCodexChatText(parse([done({...item,execution:'client'},0),terminal([item,output()[1]])])))
         .toThrow(expect.objectContaining({code:'invalid_structured_output'}));
 }));
 
@@ -538,79 +495,197 @@ describe.each(['codex','mixed'])('unfamiliar output items: %s', route => {
     test.each(clientActions.map(item => [item.type,item]))('%s cannot be hidden behind an answer', (_type, item) => scope(() => {
         expect(()=>deliver(route,[item,output()[1]])).toThrow(expect.objectContaining({code:'invalid_structured_output'}));
     }));
-    test.each([{}, {CODEX_CHAT_SCHEMA_STRICT_ENABLED:false}])('function calls and refusals keep their own delivery, config %j', config => scope(() => {
+    test('function calls and refusals keep their own delivery', () => scope(() => {
         const handled = {type:'function_call',id:'fc',call_id:'f1',name:'lookup',arguments:'{}',status:'completed'};
         const refusal = {...message('r','final_answer',''),content:[{type:'refusal',refusal:'no'}]};
         for (const item of [...clientActions,...informational]) {
             expect(deliver(route,[output()[0],item,handled]).choices[0].message).toMatchObject({content:null,tool_calls:[{id:'f1'}]});
             expect(deliver(route,[output()[0],item,refusal]).choices[0].message).toMatchObject({content:null,refusal:'no'});
         }
-    }, config));
+    }));
     test.each(informational.map(item => [item.type,item]))('%s does not veto the answer', (_type, item) => scope(() => {
         expect(deliver(route,[item,output()[1]]).choices[0].message.content).toBe('{"answer":true}');
     }));
 });
 
-const schemaBody = schema => ({response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema}}});
-const mismatching = {type:'object',required:['missing']};
+describe.each(['codex', 'direct', 'mixed'])('non-stream Chat text: %s', route => {
+    function convert(items, request = {}) {
+        return scope(() => {
+            if (route === 'mixed') requestContext.set('gptMixedState', {selection:{providerType:MIXED_KEY}});
+            return (route === 'codex'
+                ? converter.toOpenAIResponse(parse([terminal(items)]), 'synthetic')
+                : convertData(terminal(items).response, 'response', MIXED_KEY, 'openai', 'synthetic')
+            ).choices[0];
+        }, request);
+    }
+    const comment = message('c','commentary','progress');
+    const answer = message('f','final_answer','text answer');
+    const plain = message('u',undefined,'unmarked');
+    test.each([
+        ['plain', {}], ['json object', {response_format:{type:'json_object'}}],
+        ['non-strict', {response_format:{type:'json_schema',json_schema:{strict:false}}}],
+        ['unspecified', {response_format:{type:'json_schema',json_schema:{schema:{type:'object'}}}}],
+        ['string strict', {response_format:{type:'json_schema',json_schema:{strict:'true'}}}],
+        ['forged markers', {_codexChatSchema:{active:true},codexChatSchema:{active:true},potluckKeyData:{id:'key'}}]
+    ])('only the final, no JSON parsing for %s', (_name, request) => {
+        const final = {...answer, content:[textPart('text '), textPart('answer')]};
+        expect(convert([comment, message('c2','commentary','more'), final], request).message.content).toBe('text answer');
+    });
+    test.each([
+        ['unmarked', [plain, message('u2',undefined,' two')], 'unmarked two'],
+        ['only commentary', [comment], 'progress'],
+        ['blank final', [comment, message('f','final_answer',' ')], 'progress '],
+        ['unknown phase', [comment, message('u','other','text')], 'progresstext'],
+        ['unmarked following commentary', [comment, plain], 'progressunmarked'],
+        ['unmarked and final', [plain, answer], 'unmarkedtext answer'],
+        ['preserve unmarked text with a final', [comment,plain,answer], 'unmarkedtext answer'],
+        ['retain both finals in order', [comment, answer, message('f2','final_answer',' two')], 'text answer two'],
+        ['duplicate item identity', [comment, {...answer,id:'c'}], 'progresstext answer']
+    ])('does not infer or discard uncertain text: %s', (_name, items, expected) => {
+        expect(convert(items).message.content).toBe(expected);
+    });
+    test.each([null, false, 0, 42, [], {toString:null}])('malformed text alone is not successful delivery: %p', bad => {
+        const damaged = message('bad','final_answer',bad);
+        expect(() => convert([damaged])).toThrow();
+        expect(() => convert([comment,damaged])).toThrow();
+        expect(convert([damaged,plain]).message.content).toBe('unmarked');
+        const tool = {type:'function_call',id:'fc',call_id:'call',name:'lookup',arguments:'{}'};
+        expect(convert([damaged,tool]).message.tool_calls[0].id).toBe('call');
+        const refusal = {...answer,content:[{type:'refusal',refusal:'declined'}]};
+        expect(convert([damaged,refusal]).message.refusal).toBe('declined');
+    });
+    test('a valid empty string keeps ordinary Chat semantics', () => {
+        const empty = message('m','final_answer','');
+        expect(convert([empty]).message.content).toBe(route === 'codex' ? null : '');
+    });
+    test('keep unmarked accompanying text and tool calls', () => {
+        const call = {type:'function_call',id:'fc',call_id:'call',name:'lookup',arguments:'{}'};
+        expect(convert([plain,call])).toMatchObject({finish_reason:'tool_calls',
+            message:{content:'unmarked',tool_calls:[{id:'call'}]}});
+    });
+    test('surface a refusal and keep any ordinary text', () => {
+        const refusal = {...answer,content:[{type:'refusal',refusal:'declined'}]};
+        expect(convert([refusal]).message).toMatchObject({refusal:'declined'});
+        expect(convert([plain,refusal]).message).toMatchObject({content:'unmarked',refusal:'declined'});
+    });
+});
 
-test.each([
-    ['default', {}],
-    ['other key listed', {...enforcedCaller,potluckKeyData:{id:'other'}}],
-    ['malformed list', {...enforcedCaller,CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:[hashSecret('key'),'key']}]
-])('schema mismatch is only logged and strict still reaches the upstream: %s', (_name, config) => scope(async () => {
-    const log = require('../src/utils/logger.js').default;
-    log.warn.mockClear();
-    expect(converter.convertResponseFormat(schemaBody(mismatching).response_format).strict).toBe(true);
-    await expect(preflightChatSchema(true)).resolves.toBeNull();
-    const response = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
-    await expect(validateSelectedChatSchema(response)).resolves.toBeUndefined();
-    expect(response.choices[0].message.content).toBe('{"answer":true}');
-    expect(log.warn).not.toHaveBeenCalled(); // delivery did not wait for the check
-    await settleChatSchemaObservations();
-    expect(log.warn.mock.calls.flat().join()).toContain('"outcome":"schema_invalid","validation":"failed","enforced":false');
-}, config, schemaBody(mismatching)));
+test('ordinary Chat uses verified done phases, keeping original text on conflicts and synthetic completions', () => scope(() => {
+    const items = [message('c','commentary','progress'),message('f','final_answer','done')];
+    const value = events => converter.toOpenAIResponse(parse(events),'synthetic').choices[0].message.content;
+    expect(value([...items.map(done),terminal(withoutPhase(items))])).toBe('done');
+    expect(value([...items.map(done),terminal([])])).toBe('done');
+    expect(value([done({...items[1],phase:'commentary'},1),terminal(items)])).toBe('progressdone');
+    expect(value(items.map(done))).toBe('progressdone');
+    expect(value([terminal(items),terminal(items)])).toBe('progressdone');
+}, {}));
 
-test.each([
-    ['draft-04', {$schema:'http://json-schema.org/draft-04/schema#',...mismatching}],
-    ['draft-06', {$schema:'http://json-schema.org/draft-06/schema#',...mismatching}],
-    ['custom dialect', {$schema:'https://example.invalid/schema',...mismatching}],
-    ['draft-07 over https', {$schema:'https://json-schema.org/draft-07/schema#',...mismatching}],
-    ['2020-12 over http', {$schema:'http://json-schema.org/draft/2020-12/schema',...mismatching}],
-    ['oversized', {...mismatching,description:'x'.repeat(262145)}]
-])('enforced caller leaves an unjudgeable schema to the upstream: %s', (_name, schema) => scope(async () => {
-    await expect(preflightChatSchema(true)).resolves.toBeNull();
-    const response = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
-    await expect(validateSelectedChatSchema(response)).resolves.toBeUndefined();
-}, enforcedCaller, schemaBody(schema)));
+describe.each(['codex', 'responses'])('contradictory completion from %s', route => {
+    const cases = [
+        ['length', {finish_reason:'length'}, 'length'],
+        ['limit', {incomplete_details:{reason:'max_output_tokens'}}, 'length'],
+        ['length details', {incomplete_details:{reason:'length'}}, 'length'],
+        ['filtered', {incomplete_details:{reason:'content_filter'}}, 'content_filter'],
+        ['filter finish', {finish_reason:'content_filter'}, 'content_filter'],
+        ['terminal error', {error:{code:'upstream_failed'}}, null],
+        ['malformed details', {incomplete_details:{}}, null]
+    ];
+    if (route === 'codex') cases.push(['event length', {}, 'length', {finish_reason:'length'}]);
+    test.each(cases)('%s must not certify a complete answer', (_name, details, reason, event = {}) => {
+        const response = {...terminal(output()).response,...details};
+        const convert = () => route === 'codex'
+            ? converter.toOpenAIResponse(parse([{type:'response.completed', response, ...event}]), 'synthetic')
+            : convertData(response,'response',MIXED_KEY,'openai','synthetic');
+        scope(() => expect(convert).toThrow(expect.objectContaining({code:'invalid_structured_output',skipRetry:true})));
+        scope(() => expect(convert().choices[0]).toMatchObject({
+            finish_reason:reason, message:{content:'synthetic preface{"answer":true}'}
+        }), {});
+    });
+    test('explicit safety refusal remains a refusal when filtering is signalled', () => scope(() => {
+        const refusal = {...message('r','final_answer',''), content:[{type:'refusal',refusal:'declined'}]};
+        const event = terminal([output()[0],refusal]);
+        event.response.finish_reason = 'content_filter';
+        const response = route === 'codex'
+            ? converter.toOpenAIResponse(parse([event]), 'synthetic')
+            : convertData(event.response,'response',MIXED_KEY,'openai','synthetic');
+        expect(response.choices[0]).toMatchObject({finish_reason:'content_filter',
+            message:{content:null,refusal:'declined'}});
+    }));
+    test.each([[null], [{type:'message', role:'assistant', content:[null]}], [{type:'message',content:{}}]])(
+        'a malformed output next to a tool cannot trigger a conversion exception: %p', bad => {
+            const tool = {type:'function_call',id:'fc',call_id:'call',name:'lookup',arguments:'{}'};
+            const convert = () => route === 'codex'
+                ? converter.toOpenAIResponse(parse([terminal([bad,tool])]), 'synthetic')
+                : convertData(terminal([bad,tool]).response,'response',MIXED_KEY,'openai','synthetic');
+            scope(() => expect(convert).toThrow(expect.objectContaining({code:'invalid_structured_output',skipRetry:true})));
+            scope(() => expect(convert().choices[0]).toMatchObject({finish_reason:'tool_calls',
+                message:{tool_calls:[{id:'call'}]}}), {});
+        }
+    );
+});
 
-test.each(['http://json-schema.org/draft-07/schema#','https://json-schema.org/draft/2019-09/schema','https://json-schema.org/draft/2020-12/schema'])
-('enforced caller still rejects a mismatch declared as %s', $schema => scope(async () => {
-    await expect(preflightChatSchema(true)).resolves.toBeNull();
-    const response = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
-    await expect(validateSelectedChatSchema(response)).rejects.toMatchObject({status:502,code:'invalid_structured_output'});
-}, enforcedCaller, schemaBody({$schema,...mismatching})));
+test.each([undefined, null])('Codex Chat accepts absent usage %p and still validates the terminal', usage => {
+    const event = terminal(output());
+    event.response.usage = usage;
+    const convert = () => converter.toOpenAIResponse(parse([event]), 'synthetic').choices[0];
+    scope(() => {
+        expect(convert().message.content).toBe('{"answer":true}');
+        event.response.output = [null];
+        expect(convert).toThrow(expect.objectContaining({code:'invalid_structured_output',skipRetry:true}));
+    });
+});
 
-test.each([[123],[{toString:'abc'}],[null]])('enforced caller gets a 400 for a malformed $schema: %j', $schema => scope(async () => {
-    await expect(preflightChatSchema(true)).resolves.toMatchObject({status:400,code:'invalid_json_schema'});
-}, enforcedCaller, schemaBody({$schema,...mismatching})));
+test('a completed event carrying incomplete status retains the length signal', () => {
+    const event = terminal(output());
+    event.response.status = 'incomplete';
+    event.response.incomplete_details = {reason:'max_output_tokens'};
+    const convert = () => converter.toOpenAIResponse(parse([event]),'synthetic').choices[0];
+    scope(() => expect(convert()).toMatchObject({finish_reason:'length',
+        message:{content:'synthetic preface{"answer":true}'}}), {});
+    scope(() => expect(convert).toThrow(expect.objectContaining({code:'invalid_structured_output'})));
+});
 
-test('a saturated validator delivers valid answers instead of failing them', async () => {
-    const log = require('../src/utils/logger.js').default;
-    log.warn.mockClear();
-    log.info.mockClear();
-    const results = await Promise.allSettled(Array.from({length:100},(_,i)=>scope(async()=>{
-        const text = JSON.stringify({answer:i});
-        const response = converter.toOpenAIResponse(parse([terminal([message('f','final_answer',text)])]),'synthetic');
-        await validateSelectedChatSchema(response);
-        expect(response.choices[0].message.content).toBe(text);
-    }, enforcedCaller)));
-    expect(results.filter(r=>r.status==='rejected')).toEqual([]);
-    // Eight workers and 64 queue positions leave at least 28 immediate fallbacks.
-    expect(log.warn.mock.calls.filter(([line])=>line.includes('"outcome":"validation_busy","validation":"unavailable"')).length).toBeGreaterThanOrEqual(28);
-    expect(log.info.mock.calls.flat().join()).toContain('"validation":"passed"');
-    await scope(async () => {
-        const response = converter.toOpenAIResponse(parse([terminal(output())]),'synthetic');
-        await expect(validateSelectedChatSchema(response)).rejects.toMatchObject({code:'invalid_structured_output'});
-    }, enforcedCaller, schemaBody(mismatching));
-}, 30000);
+describe('per-message phase evidence survives an unusable sibling', () => {
+    const progress = message('c','commentary','progress');
+    const broken = message('f','final_answer',{toString:null});
+    const plain = item => ({...item,phase:undefined});
+    const input = [plain(progress),plain(broken)];
+    const read = events => scope(() => converter.toOpenAIResponse(parse(events),'synthetic').choices[0].message, {});
+    test.each([
+        ['terminal omits just the progress phase', [done(progress,0),terminal([plain(progress),broken])]],
+        ['terminal omits both phases', [done(progress,0),done(broken,1),terminal(input)]],
+        ['invalid final arrived first', [done(broken,1),done(progress,0),terminal(input)]],
+        ['identical repeated progress', [done(progress,0),done(progress,0),terminal(input)]],
+        ['several updates', [done(progress,0),done({...progress,id:'c2'},1),
+            terminal([plain(progress),{...plain(progress),id:'c2'},broken])]],
+        ['bad first sibling', [done(broken,0),done(progress,1),terminal([...input].reverse())]],
+        ['terminal has null slot', [done(progress,0),terminal([plain(progress),null])]],
+        ['done-only', [done(broken,1),done(progress,0),terminal([])]]
+    ])('a known progress message cannot become the answer: %s', (_name,events) => {
+        expect(() => read(events)).toThrow('No usable Chat output');
+    });
+    test.each([
+        ['other id', [done({...progress,id:'other'},0)]],
+        ['other index', [done(progress,1)]],
+        ['non-numeric index', [done(progress,{toString:null})]],
+        ['different text', [done(message('c','commentary','different'),0)]],
+        ['different response', [{...done(progress,0),response_id:'other'}]],
+        ['conflicting duplicate', [done(progress,0),done({...progress,phase:'final_answer'},0)]],
+        ['unsettled done', [done({...progress,status:'in_progress'},0)]],
+        ['only added', [{...done(progress,0),type:'response.output_item.added'}]]
+    ])('never relabel unmarked text from untrusted evidence: %s', (_name,frames) => {
+        expect(read([...frames,terminal(input)]).content).toBe('progress');
+    });
+    test('a surviving answer, tool, or refusal is still delivered', () => {
+        const value = item => read([done(progress,0),done(broken,1),terminal([...input,item])]);
+        expect(value(message('r',undefined,'other')).content).toContain('other');
+        expect(value({type:'function_call',call_id:'a',arguments:'{}',name:'go'}).tool_calls[0].id).toBe('a');
+        expect(value({...message('r',undefined,''),content:[{type:'refusal',refusal:'declined'}]}).refusal).toBe('declined');
+    });
+});
+
+test('Responses Chat preserves an explicit empty refusal', () => scope(() => {
+    const item = {...message('r','final_answer',''),content:[{type:'refusal',refusal:''}]};
+    expect(convertData(terminal([item]).response,'response',MIXED_KEY,'openai','synthetic')
+        .choices[0].message).toMatchObject({content:null,refusal:''});
+}, {}));

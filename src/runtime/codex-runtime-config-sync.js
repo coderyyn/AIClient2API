@@ -10,10 +10,6 @@ export const CODEX_RUNTIME_CONFIG_SYNC_TYPE = 'codex_runtime_config_sync';
 export const CODEX_RUNTIME_CONFIG_KEYS = Object.freeze([
     'CODEX_CLOAKING_ENABLED',
     'CODEX_IMAGE_HELPER_MODEL',
-    'CODEX_CHAT_SCHEMA_STRICT_ENABLED',
-    'CODEX_CHAT_SCHEMA_PHASE_ENABLED',
-    'CODEX_CHAT_SCHEMA_KEY_HASHES',
-    'CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES',
     'GPT_MIXED_ROUTING_ENABLED',
     'CODEX_POTLUCK_STICKY_PROVIDER_ENABLED',
     'CREDENTIAL_SWITCH_MAX_RETRIES',
@@ -37,11 +33,6 @@ export function buildCodexRuntimeConfigEvent(config = {}) {
             ? normalizeLunaRetryConfig(config[key]) ?? null : config[key];
     }
     const event = { type: CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision: lastPublishedRevision, config: values };
-    // JSON IPC omits undefined. Only a full config with an explicit undefined
-    // field authorizes resetting the rollout; old/partial events do not.
-    if (Object.hasOwn(config, 'CODEX_CHAT_SCHEMA_KEY_HASHES') && config.CODEX_CHAT_SCHEMA_KEY_HASHES === undefined) {
-        event.resetChatSchemaKeyHashes = true;
-    }
     if (Object.hasOwn(config, 'lunaRetry') && config.lunaRetry === undefined) event.resetLunaRetry = true;
     return event;
 }
@@ -61,10 +52,6 @@ export function applyCodexRuntimeConfigEvent(event, config, serviceInstances = {
         if (key === 'lunaRetry' && !Object.hasOwn(event.config || {},key)) continue;
         if (event.config && event.config[key] !== undefined) config[key] = key === 'lunaRetry'
             ? normalizeLunaRetryConfig(event.config[key]) : event.config[key];
-    }
-    if (event.resetChatSchemaKeyHashes === true
-        && !Object.hasOwn(event.config || {}, 'CODEX_CHAT_SCHEMA_KEY_HASHES')) {
-        delete config.CODEX_CHAT_SCHEMA_KEY_HASHES;
     }
     if (event.resetLunaRetry === true && !Object.hasOwn(event.config || {}, 'lunaRetry')) delete config.lunaRetry;
     let invalidated = 0;

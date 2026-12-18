@@ -1,4 +1,3 @@
-import { settleChatSchemaObservations } from '../src/runtime/codex-chat-schema.js';
 import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
 import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
 import fs from 'node:fs';
@@ -54,7 +53,6 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-    await settleChatSchemaObservations();
     await (await import('../src/utils/provider-strategy.js')).flushSystemPromptPersistence();
     clearTimeout(manager?.saveTimer);
     manager?.pendingSaves?.clear();
@@ -208,27 +206,58 @@ test('HTTP Responses entry serves 6.2 Sol via the official adapter when all eigh
 });
 
 
-test.each([
-    ['strict', true, {}, true, true],
-    ['non-strict', false, {}, true, false],
-    ['strict switch off', true, {CODEX_CHAT_SCHEMA_STRICT_ENABLED:false}, false, true],
-    ['gray excludes caller', true, {CODEX_CHAT_SCHEMA_KEY_HASHES:[]}, false, false]
-])('HTTP Chat mixed official fallback preserves schema and phases: %s', async (_name, strict, settings, formatSent, filtered) => {
-    Object.assign(config, settings);
-    manager.providerStatus[MIXED_CODEX][0].config.isDisabled = true;
+const chatSchema = {
+    type: 'object', properties: { requiredField: { type: 'string' } },
+    required: ['requiredField'], additionalProperties: false
+};
+const legacyChatSettings = {
+    CODEX_CHAT_SCHEMA_STRICT_ENABLED: false,
+    CODEX_CHAT_SCHEMA_PHASE_ENABLED: false,
+    CODEX_CHAT_SCHEMA_KEY_HASHES: [],
+    CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: []
+};
+const chatCases = [
+    { name: 'strict true accepts valid JSON with schema mismatch', strict: true },
+    { name: 'strict false preserves schema and final phase', strict: false },
+    { name: 'strict omitted preserves schema and absence', strict: undefined },
+    { name: 'legacy switches cannot disable strict or phases', strict: true, settings: legacyChatSettings },
+    { name: 'legacy switches cannot disable non-strict schema', strict: false, settings: legacyChatSettings },
+    { name: 'legacy switches cannot change omitted strict', strict: undefined, settings: legacyChatSettings },
+    { name: 'plain text delivers only explicit final phase', plain: true, finalText: 'synthetic final text' },
+    { name: 'legacy switches cannot change plain text phases', plain: true, finalText: 'synthetic final text', settings: legacyChatSettings },
+    { name: 'null output cannot trigger replay', strict:true, invalidOutput: [null], status:502 },
+    { name: 'null text part cannot trigger replay', strict:true,
+      invalidOutput:[{type:'message',role:'assistant',content:[null]}], status:502 },
+    { name: 'completed with truncation is not a complete JSON answer', strict:true, truncated:true, status:502 },
+    { name: 'strict true rejects malformed JSON without replay', strict: true, finalText: '{"answer":', status: 502 },
+    { name: 'legacy switches cannot allow malformed JSON', strict: true, finalText: '{"answer":', status: 502, settings: legacyChatSettings }
+];
+
+test.each(['mixed fallback', 'direct Key'].flatMap(route => chatCases.map(testCase => [route, testCase.name, testCase])))(
+    'HTTP Chat %s: %s', async (route, _name, testCase) => {
+    Object.assign(config, testCase.settings);
+    if (route === 'direct Key') {
+        config.MODEL_PROVIDER = MIXED_KEY;
+        config.GPT_MIXED_ROUTING_ENABLED = false;
+    } else {
+        manager.providerStatus[MIXED_CODEX][0].config.isDisabled = true;
+    }
+    const finalText = testCase.finalText ?? '{"answer":true}';
     const output = [
         {id:'c', type:'message', role:'assistant', phase:'commentary', content:[{type:'output_text', text:'synthetic preface'}]},
-        {id:'f', type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:'{"answer":true}'}]}
+        {id:'f', type:'message', role:'assistant', phase:'final_answer', content:[{type:'output_text', text:finalText}]}
     ];
     const wires = [];
+    const mixedStates = [];
     const upstream = http.createServer(async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks).toString());
-        wires.push(body);
+        wires.push({ path: req.url, body });
         res.writeHead(200, {'content-type':'application/json'});
         res.end(JSON.stringify({object:'response', id:'synthetic', status:'completed', model,
-            output, usage:{input_tokens:10, output_tokens:5, total_tokens:15}}));
+            ...(testCase.truncated ? {incomplete_details:{reason:'max_output_tokens'}} : {}),
+            output: testCase.invalidOutput ?? output, usage:{input_tokens:10, output_tokens:5, total_tokens:15}}));
     });
     await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
     Object.assign(manager.providerStatus[MIXED_KEY][0].config, {
@@ -237,30 +266,45 @@ test.each([
     getServiceAdapter.mockImplementationOnce(cfg => new OpenAIResponsesApiService(cfg));
     const server = http.createServer((req, res) => requestContext.run({}, async () => {
         try {
+            mixedStates.push(requestContext.get('gptMixedState'));
             await handleAPIRequests(req.method, req.url, req, res, {...config}, null, manager, null);
         } catch (error) {
             res.writeHead(500);
             res.end(error.message);
         } finally {
+            mixedStates.push(requestContext.get('gptMixedState'));
             await closeProviderLeaseScope(requestContext.getStore());
         }
     }));
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     try {
+        const jsonSchema = {name:'answer', schema:chatSchema,
+            ...(testCase.strict === undefined ? {} : {strict:testCase.strict})};
         const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
             method:'POST', headers:{'content-type':'application/json'},
             body:JSON.stringify({model, stream:false, messages:[{role:'user', content:'synthetic'}],
-                response_format:{type:'json_schema', json_schema:{name:'answer', strict, schema:{type:'object'}}}})
+                ...(testCase.plain ? {} : {response_format:{type:'json_schema', json_schema:jsonSchema}})})
         });
-        expect(response.status).toBe(200);
         const result = await response.json();
-        expect(result.choices[0].message.content).toBe((filtered ? '' : 'synthetic preface') + '{"answer":true}');
-        expect(result.usage).toMatchObject({prompt_tokens:10, completion_tokens:5, total_tokens:15});
+        // Verify real dispatch and one upstream request even on delivery errors.
         expect(wires).toHaveLength(1);
-        const format = {type:'json_schema', name:'answer', strict, schema:{type:'object'}};
-        if (formatSent) expect(wires[0].text.format).toEqual(format);
-        else expect(wires[0].text).toBeUndefined();
+        expect(wires[0].path).toBe('/v1/responses');
+        expect(wires[0].body.model).toBe(model);
         expect(getServiceAdapter.mock.calls.at(-1)[0].MODEL_PROVIDER).toBe(MIXED_KEY);
+        if (route === 'direct Key') expect(mixedStates).toEqual([undefined, undefined]);
+        else expect(mixedStates[1]?.selection?.providerType).toBe(MIXED_KEY);
+        if (!testCase.plain) {
+            expect(wires[0].body.text?.format).toEqual({type:'json_schema', ...jsonSchema});
+            expect(Object.hasOwn(wires[0].body.text.format, 'strict')).toBe(testCase.strict !== undefined);
+        }
+        expect(response.status).toBe(testCase.status ?? 200);
+        if (testCase.status === 502) {
+            expect(result.error).toMatchObject({code:'invalid_structured_output'});
+            expect(result.choices).toBeUndefined();
+        } else {
+            expect(result.choices[0].message.content).toBe(finalText);
+            expect(result.usage).toMatchObject({prompt_tokens:10, completion_tokens:5, total_tokens:15});
+        }
     } finally {
         upstream.closeAllConnections();
         server.closeAllConnections();

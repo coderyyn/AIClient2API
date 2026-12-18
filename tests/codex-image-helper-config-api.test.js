@@ -187,154 +187,99 @@ test('an unrelated update retains the helper and adapter', async () => {
     expect(serviceInstances[`${providerType}a`]).toBe(adapter);
 });
 
-test.each([
-    [false, false, []],
-    ['false', 'false', ['sha256:0123456789abcdef']],
-    [true, false, null]
-])('unrelated UI save retains schema rollout settings %p / %p / %p', async (strict, phase, hashes) => {
-    const settings = {
-        CODEX_CHAT_SCHEMA_STRICT_ENABLED: strict,
-        CODEX_CHAT_SCHEMA_PHASE_ENABLED: phase,
-        CODEX_CHAT_SCHEMA_KEY_HASHES: hashes,
-        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: ['sha256:0123456789abcdef']
-    };
-    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...settings}));
+const retiredChatSchema = {
+    CODEX_CHAT_SCHEMA_STRICT_ENABLED: false,
+    CODEX_CHAT_SCHEMA_PHASE_ENABLED: 'false',
+    CODEX_CHAT_SCHEMA_KEY_HASHES: ['sha256:0123456789abcdef'],
+    CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: ['sha256:fedcba9876543210']
+};
+
+function expectNoRetiredChatSchema(config) {
+    for (const key of Object.keys(retiredChatSchema)) expect(config).not.toHaveProperty(key);
+}
+
+test.each([[], null, ['sha256:0123456789abcdef']])('legacy schema settings are ignored on load, GET and save: %p', async hashes => {
+    const retired = {...retiredChatSchema, CODEX_CHAT_SCHEMA_KEY_HASHES:hashes};
+    Object.assign(CONFIG, retired);
+    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-sol', ...retired}));
     const loaded = await reloadConfig(null);
-    const res = response();
-    await handleUpdateConfig(request({MAX_ERROR_COUNT:8,
-        CODEX_CHAT_SCHEMA_STRICT_ENABLED:true,
-        CODEX_CHAT_SCHEMA_PHASE_ENABLED:true,
-        CODEX_CHAT_SCHEMA_KEY_HASHES:['sha256:ffffffffffffffff'],
-        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:ffffffffffffffff']
-    }), res, loaded);
-    expect(res.writeHead.mock.calls[0][0]).toBe(200);
-    expect(JSON.parse(mockFiles.get(configPath))).toMatchObject({...settings, MAX_ERROR_COUNT:8});
-    expect(await reloadConfig(null)).toMatchObject(settings);
+    expectNoRetiredChatSchema(loaded);
+    expectNoRetiredChatSchema(CONFIG);
+    // An old request snapshot must also be scrubbed before saving.
+    Object.assign(loaded, retired);
     const getRes = response();
     await handleGetConfig({}, getRes, loaded);
-    for (const key of Object.keys(settings)) expect(result(getRes)).not.toHaveProperty(key);
+    expectNoRetiredChatSchema(result(getRes));
+    const res = response();
+    await handleUpdateConfig(request({MAX_ERROR_COUNT:8, ...retired}), res, loaded);
+    expect(res.writeHead.mock.calls[0][0]).toBe(200);
+    expectNoRetiredChatSchema(loaded);
+    expectNoRetiredChatSchema(CONFIG);
+    const disk = JSON.parse(mockFiles.get(configPath));
+    expectNoRetiredChatSchema(disk);
+    expect(disk).toMatchObject({MAX_ERROR_COUNT:8, CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-sol'});
+    expectNoRetiredChatSchema(await reloadConfig(null));
 });
 
-test.each([
-    [false, []],
-    ['false', null],
-    [false, ['sha256:0123456789abcdef']]
-])('control reload broadcasts exact schema settings through JSON IPC: %p / %p', async (disabled, hashes) => {
+test('control reload excludes retired schema settings from serialized IPC', async () => {
     process.env.RUNTIME_WORKER_ROLE = 'control';
     process.send = jest.fn();
-    const settings = {
-        CODEX_CHAT_SCHEMA_STRICT_ENABLED:disabled,
-        CODEX_CHAT_SCHEMA_PHASE_ENABLED:disabled,
-        CODEX_CHAT_SCHEMA_KEY_HASHES:hashes,
-        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:0123456789abcdef']
-    };
-    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...settings}));
-    const loaded = await reloadConfig(null);
-    expect(loaded).toMatchObject(settings);
+    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-sol', ...retiredChatSchema}));
+    expectNoRetiredChatSchema(await reloadConfig(null));
     const event = JSON.parse(JSON.stringify(process.send.mock.calls.at(-1)[0]));
-    expect(event.config).toMatchObject(settings);
+    expectNoRetiredChatSchema(event.config);
     expect(event).not.toHaveProperty('resetChatSchemaKeyHashes');
     const workerConfig = {};
     const instances = {[`${providerType}worker`]:{}};
     expect(applyCodexRuntimeConfigEvent(event, workerConfig, instances).invalidated).toBe(1);
-    expect(workerConfig).toMatchObject(settings);
-});
-
-test('malformed configuration on cold start disables schema rollout', async () => {
-    mockFiles.set(configPath, '{');
-    expect((await reloadConfig(null)).CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+    expectNoRetiredChatSchema(workerConfig);
+    expect(workerConfig.CODEX_IMAGE_HELPER_MODEL).toBe('gpt-6.1-sol');
 });
 
 test.each(['{', '[]', 'false', '"unexpected"', 'null', '7'])(
- 'a failed config read cannot widen a staged schema rollout on reload: %s', async invalid => {
+ 'invalid configuration on cold start or reload cannot restore retired schema settings: %s', async invalid => {
+    mockFiles.set(configPath, invalid);
+    expectNoRetiredChatSchema(await reloadConfig(null));
     process.env.RUNTIME_WORKER_ROLE = 'control';
     process.send = jest.fn();
-    const staged = {
-        CODEX_CHAT_SCHEMA_STRICT_ENABLED: false,
-        CODEX_CHAT_SCHEMA_PHASE_ENABLED: 'false',
-        CODEX_CHAT_SCHEMA_KEY_HASHES: ['sha256:0123456789abcdef']
-    };
-    mockFiles.set(configPath, JSON.stringify(staged));
+    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...retiredChatSchema}));
     await reloadConfig(null);
-
+    // Simulate stale exported state left by an old caller before the failed read.
+    Object.assign(CONFIG, retiredChatSchema);
     mockFiles.set(configPath, invalid);
-    expect(await reloadConfig(null)).toMatchObject(staged);
+    expectNoRetiredChatSchema(await reloadConfig(null));
+    expectNoRetiredChatSchema(CONFIG);
     const event = JSON.parse(JSON.stringify(process.send.mock.calls.at(-1)[0]));
+    expectNoRetiredChatSchema(event.config);
     expect(event).not.toHaveProperty('resetChatSchemaKeyHashes');
-    expect(event.config).toMatchObject(staged);
 });
 
-const restrictedSchemaRollout = {
-    CODEX_CHAT_SCHEMA_STRICT_ENABLED: false,
-    CODEX_CHAT_SCHEMA_PHASE_ENABLED: false,
-    CODEX_CHAT_SCHEMA_KEY_HASHES: []
-};
-
 test.each([
-    ['restrict', {}, restrictedSchemaRollout],
-    ['remove', restrictedSchemaRollout, {}]
-])('a delayed UI save respects a newer rollout reload: %s', async (_label, initial, latest) => {
+    ['add legacy fields', {}, retiredChatSchema],
+    ['remove legacy fields', retiredChatSchema, {}]
+])('a delayed UI save cannot resurrect schema settings after reload: %s', async (_label, initial, latest) => {
     process.env.RUNTIME_WORKER_ROLE = 'control';
     process.send = jest.fn();
-    mockFiles.set(configPath, JSON.stringify(initial));
-    const snapshot = { ...await reloadConfig(null) };
-    const pendingBody = new Readable({ read() {} });
+    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...initial}));
+    const snapshot = {...await reloadConfig(null), ...retiredChatSchema};
+    const pendingBody = new Readable({read() {}});
     const res = response();
     const pending = handleUpdateConfig(pendingBody, res, snapshot);
-    mockFiles.set(configPath, JSON.stringify(latest));
+    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...latest}));
     await reloadConfig(null);
     const worker = {};
     for (const [event] of process.send.mock.calls) {
         applyCodexRuntimeConfigEvent(JSON.parse(JSON.stringify(event)), worker);
     }
     process.send.mockClear();
-    pendingBody.push(Buffer.from('{"MAX_ERROR_COUNT":8}'));
+    pendingBody.push(Buffer.from(JSON.stringify({MAX_ERROR_COUNT:8, ...retiredChatSchema})));
     pendingBody.push(null);
     await pending;
-
     expect(res.writeHead.mock.calls[0][0]).toBe(200);
     const disk = JSON.parse(mockFiles.get(configPath));
     expect(disk.MAX_ERROR_COUNT).toBe(8);
-    for (const key of Object.keys(restrictedSchemaRollout)) {
-        expect(disk[key]).toEqual(worker[key]);
-        expect(CONFIG[key]).toEqual(worker[key]);
-    }
+    for (const config of [snapshot, disk, CONFIG, worker]) expectNoRetiredChatSchema(config);
     expect(process.send).not.toHaveBeenCalled();
-});
-
-test('removing schema settings on disk resets control and execution defaults after serialized reload', async () => {
-    process.env.RUNTIME_WORKER_ROLE = 'control';
-    process.send = jest.fn();
-    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false,
-        CODEX_CHAT_SCHEMA_STRICT_ENABLED:false,
-        CODEX_CHAT_SCHEMA_PHASE_ENABLED:'false',
-        CODEX_CHAT_SCHEMA_KEY_HASHES:[],
-        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:0123456789abcdef']
-    }));
-    await reloadConfig(null);
-    const initialEvent = JSON.parse(JSON.stringify(process.send.mock.calls.at(-1)[0]));
-    const workerConfig = {};
-    applyCodexRuntimeConfigEvent(initialEvent, workerConfig);
-    expect(workerConfig.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
-    expect(workerConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES).toHaveLength(1);
-
-    mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false}));
-    const loaded = await reloadConfig(null);
-    expect(loaded.CODEX_CHAT_SCHEMA_STRICT_ENABLED).toBe(true);
-    expect(loaded.CODEX_CHAT_SCHEMA_PHASE_ENABLED).toBe(true);
-    expect(Object.hasOwn(loaded, 'CODEX_CHAT_SCHEMA_KEY_HASHES')).toBe(true);
-    expect(loaded.CODEX_CHAT_SCHEMA_KEY_HASHES).toBeUndefined();
-    expect(CONFIG.CODEX_CHAT_SCHEMA_KEY_HASHES).toBeUndefined();
-    const resetEvent = JSON.parse(JSON.stringify(process.send.mock.calls.at(-1)[0]));
-    expect(resetEvent.resetChatSchemaKeyHashes).toBe(true);
-    expect(resetEvent.config).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
-    expect(applyCodexRuntimeConfigEvent(resetEvent, workerConfig).applied).toBe(true);
-    expect(workerConfig.CODEX_CHAT_SCHEMA_STRICT_ENABLED).toBe(true);
-    expect(workerConfig.CODEX_CHAT_SCHEMA_PHASE_ENABLED).toBe(true);
-    expect(workerConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES).toEqual([]);
-    expect(workerConfig).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
-    expect(applyCodexRuntimeConfigEvent(initialEvent, workerConfig).applied).toBe(false);
-    expect(workerConfig).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
 });
 
 test('control save publishes a revisioned event which updates execution config and invalidates its adapter', async () => {

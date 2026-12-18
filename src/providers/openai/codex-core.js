@@ -60,7 +60,7 @@ import { normalizeCodexImageHelperModel, resolveCodexImageHelperModel } from './
 import { CONFIG } from '../../core/config-manager.js';
 import { codexPromptCacheObservability } from './codex-prompt-cache-observability.js';
 import requestContext from '../../utils/context.js';
-import { clearCodexChatSchemaEvidence, recordCodexChatSchemaEvidence, omitImplicitToolChoice, recordSchemaTools, strictChatDelivery } from '../../runtime/codex-chat-schema.js';
+import { beginChatEvidence, recordChatEvidence, omitImplicitToolChoice, recordSchemaTools, strictChatDelivery } from '../../runtime/codex-chat-schema.js';
 import { performance } from 'node:perf_hooks';
 import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
@@ -2159,7 +2159,7 @@ export class CodexApiService {
      */
     parseNonStreamResponse(data, { redactError = false } = {}) {
         let upstreamTerminal = 'unknown';
-        const captureSchemaEvidence = clearCodexChatSchemaEvidence();
+        const captureSchemaEvidence = beginChatEvidence();
         let schemaTerminal = null;
         const schemaDone = [];
         const schemaAdded = [];
@@ -2383,7 +2383,7 @@ export class CodexApiService {
             completedEvent.response.output = entries.sort((a, b) => a.index - b.index || a.order - b.order).map(value => value.item);
         }
 
-        recordCodexChatSchemaEvidence(completedEvent, schemaTerminal, schemaDone, schemaUnsafe, schemaAdded);
+        recordChatEvidence(completedEvent, schemaTerminal, schemaDone, schemaUnsafe, schemaAdded);
         Object.defineProperty(completedEvent, UPSTREAM_TERMINAL, {value:upstreamTerminal});
         return completedEvent;
     }

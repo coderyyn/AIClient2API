@@ -35,7 +35,7 @@ import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../p
 import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, shareRetryAttempts, tieredCodexBillingModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
-import { prepareCodexChatSchema, preflightChatSchema, validateSelectedChatSchema } from '../runtime/codex-chat-schema.js';
+import { INVALID_STRUCTURED_OUTPUT, STRUCTURED_OUTPUT_MESSAGE, prepareChatDelivery, strictChatDelivery } from '../runtime/codex-chat-schema.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
 import {
     applyModelFallbackResponseHeaders,
@@ -57,21 +57,21 @@ import { REQUEST_ABORT_SIGNAL, REQUEST_ROUTING_MODE, REQUEST_POOL_WAIT_ENABLED, 
 
 const upstreamErrorLogSampler = new UpstreamErrorLogSampler();
 
-const INVALID_STRUCTURED_OUTPUT = 'invalid_structured_output';
-const STRUCTURED_OUTPUT_MESSAGE = 'Upstream response did not satisfy the requested JSON schema.';
-
-function structuredOutputErrorResponse() {
-    return { error: { type: 'upstream_output_error', code: INVALID_STRUCTURED_OUTPUT, message: STRUCTURED_OUTPUT_MESSAGE } };
+function outputErrorResponse(structured = true) {
+    const code = structured ? INVALID_STRUCTURED_OUTPUT : 'invalid_upstream_output';
+    const message = structured ? STRUCTURED_OUTPUT_MESSAGE : 'Unable to deliver the upstream Chat response.';
+    return { error: { type: 'upstream_output_error', code, message } };
 }
 
-// Keep invalid generated output separate from transport/account failures. Never
-// attach the response body or validator detail to public or audit errors.
-function normalizedStructuredOutputError() {
-    return Object.assign(new Error(STRUCTURED_OUTPUT_MESSAGE), {
-        code: INVALID_STRUCTURED_OUTPUT, status: 502, statusCode: 502,
+// Delivery can fail after a paid generation. Never treat that as a failed
+// credential or leak the upstream body / converter exception in the error.
+function normalizedOutputError(structured = true) {
+    const data = outputErrorResponse(structured);
+    return Object.assign(new Error(data.error.message), {
+        code: data.error.code, status: 502, statusCode: 502,
         origin: 'upstream_output', skipRetry: true, skipErrorCount: true,
         shouldSwitchCredential: false,
-        response: { status: 502, data: structuredOutputErrorResponse() }
+        response: { status: 502, data }
     });
 }
 
@@ -3135,11 +3135,14 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const cleanupStartedAt = performance.now();
     let genericAttempt = null;
     let nativeResponse;
+    let chatResultReceived = false;
     
     try{
         throwIfRequestAborted(abortSignal);
         // The service returns the response in its native format (toProvider).
-        const needsConversion = getProtocolPrefix(fromProvider) !== getProtocolPrefix(toProvider);
+        const clientProtocol = getProtocolPrefix(fromProvider);
+        const upstreamProtocol = getProtocolPrefix(toProvider);
+        const needsConversion = clientProtocol !== upstreamProtocol;
         requestBody.model = model;
         // fs.writeFile('oldRequest'+Date.now()+'.json', JSON.stringify(requestBody));
         assertCodexRoutingIntegrity(CONFIG || {}, pooluuid);
@@ -3150,19 +3153,6 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerType: toProvider,
             stream: false
         });
-        const schemaProblem = await preflightChatSchema(isCodexProvider(toProvider));
-        throwIfRequestAborted(abortSignal);
-        if (schemaProblem) {
-            const { status, code, message } = schemaProblem;
-            recordTerminalRequestFailure(Object.assign(new Error(message), {code, status, statusCode:status}));
-            if (retryContext[UNARY_DELIVERY_OUTCOME]) Object.assign(retryContext[UNARY_DELIVERY_OUTCOME], {
-                state:'failed', failureCode:code, schemaFailure:true
-            });
-            await handleUnifiedResponse(res, JSON.stringify({error:{
-                type:status === 400 ? 'invalid_request_error' : 'server_error', code, message
-            }}), false, status);
-            return;
-        }
         if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) recordUpstreamAttempt();
         if (isCodexProvider(toProvider) && requestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY]) {
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].downstreamCodexTurnState;
@@ -3198,6 +3188,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             }});
         }
         nativeResponse = await service.generateContent(model, requestBody);
+        // The adapter owns transport retries. Once it returns a result,
+        // translating that result to Chat must never dispatch another request.
+        chatResultReceived = clientProtocol === MODEL_PROTOCOL_PREFIX.OPENAI
+            && [MODEL_PROTOCOL_PREFIX.CODEX, MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES].includes(upstreamProtocol);
         assertLunaDeadline();
         observeOfficialDirectOutput(nativeResponse);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
@@ -3229,14 +3223,11 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             stream: false
         });
         
-        const responseText = extractResponseText(nativeResponse, toProvider);
-
         // Convert the response back to the client's format (fromProvider), if necessary.
         let clientResponse = nativeResponse;
         if (needsConversion) {
             logger.debug(`[Response Convert] Converting response from ${toProvider} to ${fromProvider}`);
             clientResponse = convertData(nativeResponse, 'response', toProvider, fromProvider, model);
-            await validateSelectedChatSchema(clientResponse);
         }
         clientResponse = preserveClientResponseModel(clientResponse, retryContext);
         if (isAntigravityProvider(toProvider)) {
@@ -3247,6 +3238,9 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             );
         }
 
+        // Finish conversion and serialization before announcing success to
+        // usage hooks. A serialization failure has the same owner as conversion.
+        const chatPayload = chatResultReceived ? JSON.stringify(clientResponse) : undefined;
         // Preserve known failed-attempt usage before the successful attempt selects billing.
         if (activeNoContentPolicy(requestBody)) await meterNoContentAttempts(requestBody, CONFIG, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
         // 监控钩子：非流式响应
@@ -3272,9 +3266,17 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
         //logger.info(`[Response] Sending response to client: ${JSON.stringify(clientResponse)}`);
         assertLunaDeadline();
-        await handleUnifiedResponse(res, JSON.stringify(clientResponse), false);
+        await handleUnifiedResponse(res, chatPayload ?? JSON.stringify(clientResponse), false);
         if (retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'delivered';
-        await logConversation('output', responseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+        // Logging must never turn a completed, billed response into a second
+        // upstream request. Validate and deliver first, then observe best-effort.
+        if (PROMPT_LOG_MODE === 'console' || PROMPT_LOG_MODE === 'file') {
+            try {
+                await logConversation('output', extractResponseText(nativeResponse, toProvider), PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+            } catch {
+                logger.warn('[Response] Skipped unreadable conversation output');
+            }
+        }
         // fs.writeFile('oldResponse'+Date.now()+'.json', JSON.stringify(clientResponse));
         
         // 一元请求成功完成，统计使用次数，错误次数重置为0
@@ -3285,19 +3287,26 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             recordSuccess.call(providerPoolManager, toProvider, capturedProviderUpdate);
         }
     } catch (error) {
-        if (error?.code === INVALID_STRUCTURED_OUTPUT) {
-            error = normalizedStructuredOutputError();
+        if (chatResultReceived && (res.headersSent || res.writableEnded)) return;
+        const deadlineExceeded = error?.code === 'LUNA_DEADLINE_EXCEEDED' || abortSignal.reason?.code === 'LUNA_DEADLINE_EXCEEDED';
+        if (error?.code === INVALID_STRUCTURED_OUTPUT || (chatResultReceived && !deadlineExceeded && !abortSignal.aborted)) {
+            error = normalizedOutputError(error?.code === INVALID_STRUCTURED_OUTPUT || strictChatDelivery());
             // Conversion can fail after the adapter recorded upstream success.
             // Preserve its usage, but do not classify failed delivery as success.
             const attempt = genericAttempt || getRequestAttempts(requestBody).at(-1);
             const usage = nativeResponse?.response?.usage ?? nativeResponse?.usage;
             const usageModel = getUsageTrackingModel(model, requestBody, toProvider);
+            let recoveredUsage;
+            if (!attempt?.usage && usage) {
+                try { recoveredUsage = normalizeUsageCandidate(usage); }
+                catch { logger.warn('[Response] Unable to recover malformed upstream usage'); }
+            }
             finishRequestAttempt(attempt, {
                 status: 'error', ...requestAttemptFailureFields(error),
-                ...(!attempt?.usage && usage ? {usage:normalizeUsageCandidate(usage)} : {})
+                ...(recoveredUsage ? {usage:recoveredUsage} : {})
             });
             if (retryContext[UNARY_DELIVERY_OUTCOME]) Object.assign(retryContext[UNARY_DELIVERY_OUTCOME], {
-                state: 'failed', failureCode:error.code, schemaFailure:true
+                state: 'failed', failureCode:error.code, outputFailure:true
             });
             const terminal = recordTerminalRequestFailure(error);
             if (terminal) terminal.errorClass = error.code;
@@ -3305,7 +3314,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 model: usageModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail
             });
             if (!res.headersSent) res.setHeader('x-should-retry', 'false');
-            if (!res.destroyed && !res.writableEnded) await handleUnifiedResponse(res, JSON.stringify(structuredOutputErrorResponse()), false, 502);
+            if (!res.destroyed && !res.writableEnded) await handleUnifiedResponse(res, JSON.stringify(error.response.data), false, 502);
             return;
         }
         finishRequestAttempt(genericAttempt, {
@@ -3313,6 +3322,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                 : error.code === 'OFFICIAL_OPENAI_ROUTE_CHANGED' ? 'not_sent' : 'error',
             ...requestAttemptFailureFields(error)
         });
+        // Client cancellation / deadline retain their own classification.
+        if (chatResultReceived) {
+            error.skipRetry = true;
+            error.skipErrorCount = true;
+            error.shouldSwitchCredential = false;
+        }
         const noContentPolicy = activeNoContentPolicy(requestBody);
         if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]?.state === 'delivered') return;
         if (noContentPolicy && retryContext[UNARY_DELIVERY_OUTCOME]) retryContext[UNARY_DELIVERY_OUTCOME].state = 'failed';
@@ -4002,7 +4017,7 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
     // 2. Extract model and determine if the request is for streaming.
     let { model, isStream } = _extractModelAndStreamInfo(req, originalRequestBody, fromProvider);
     activateLunaDeadline(originalRequestBody, CONFIG, {model, isStream});
-    prepareCodexChatSchema(CONFIG, originalRequestBody, { isChat: endpointType === ENDPOINT_TYPE.OPENAI_CHAT, isStream });
+    prepareChatDelivery(originalRequestBody, { isChat: endpointType === ENDPOINT_TYPE.OPENAI_CHAT, isStream });
     captureCodexClientIntent(originalRequestBody, { isStream, fromProvider,
         inboundHeaders: inboundCodexFingerprintContext.inboundCodexHeaders });
 
@@ -4265,7 +4280,7 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
     const undeliveredLuna = !isStream && unaryDeliveryOutcome.failureCode === 'LUNA_DEADLINE_EXCEEDED';
-    if (officialDirectFailureWithoutOutput() || undeliveredLuna || unaryDeliveryOutcome.schemaFailure || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
+    if (officialDirectFailureWithoutOutput() || undeliveredLuna || unaryDeliveryOutcome.outputFailure || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
         && unaryDeliveryOutcome.state === 'failed')) {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.
@@ -4391,10 +4406,10 @@ function _applyCustomModelParameters(requestBody, customConfig, provider) {
 
 export function handleError(res, error, provider = null, fromProvider = null, req = null) {
     if (error?.code === INVALID_STRUCTURED_OUTPUT) {
-        const terminal = recordTerminalRequestFailure(normalizedStructuredOutputError());
+        const terminal = recordTerminalRequestFailure(normalizedOutputError());
         if (terminal) terminal.errorClass = INVALID_STRUCTURED_OUTPUT;
         if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(structuredOutputErrorResponse()));
+        res.end(JSON.stringify(outputErrorResponse()));
         return;
     }
     normalizeAntigravityCapacityExhaustion(error, provider, error?.capacityKey);
@@ -4794,7 +4809,7 @@ function sanitizeCodexCapacityShedErrorCodeForClient(error, upstreamCode, fallba
 }
 
 export function createErrorResponse(error, fromProvider) {
-    if (error?.code === INVALID_STRUCTURED_OUTPUT) return structuredOutputErrorResponse();
+    if (error?.code === INVALID_STRUCTURED_OUTPUT) return outputErrorResponse();
     const protocolPrefix = getProtocolPrefix(fromProvider);
     const statusCode = getNumericHttpStatus(error) ?? 500;
     const errorMessage = getClientFacingErrorMessage(error, error.message || "An error occurred during processing.");

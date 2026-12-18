@@ -35,51 +35,42 @@ describe('Codex runtime config sync', () => {
         expect(second.revision).toBeGreaterThan(first.revision);
     });
 
-    test.each([false, 'false'])('serialized events preserve schema switch %p and every explicit allowlist state', disabled => {
-        for (const hashes of [[], null, ['sha256:0123456789abcdef']]) {
-            const settings = {
-                CODEX_CHAT_SCHEMA_STRICT_ENABLED:disabled,
-                CODEX_CHAT_SCHEMA_PHASE_ENABLED:disabled,
-                CODEX_CHAT_SCHEMA_KEY_HASHES:hashes
-            };
-            const event = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent(settings)));
-            const config = {CODEX_CHAT_SCHEMA_KEY_HASHES:['sha256:ffffffffffffffff']};
-            expect(applyCodexRuntimeConfigEvent(event, config).applied).toBe(true);
-            expect(config).toEqual(settings);
-        }
-    });
+    const retired = {
+        CODEX_CHAT_SCHEMA_STRICT_ENABLED: false,
+        CODEX_CHAT_SCHEMA_PHASE_ENABLED: 'false',
+        CODEX_CHAT_SCHEMA_KEY_HASHES: ['sha256:0123456789abcdef'],
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: ['sha256:fedcba9876543210']
+    };
 
-    test('only explicit undefined own allowlist authorizes reset; absent old or partial events preserve it', () => {
-        const config = {CODEX_CHAT_SCHEMA_KEY_HASHES:[]};
-        const partial = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent({CODEX_CLOAKING_ENABLED:false})));
-        expect(partial).not.toHaveProperty('resetChatSchemaKeyHashes');
-        applyCodexRuntimeConfigEvent(partial, config);
-        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
-        const inherited = Object.create({CODEX_CHAT_SCHEMA_KEY_HASHES:undefined});
-        expect(buildCodexRuntimeConfigEvent(inherited)).not.toHaveProperty('resetChatSchemaKeyHashes');
-        const reset = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent({
-            CODEX_CHAT_SCHEMA_STRICT_ENABLED:true,
-            CODEX_CHAT_SCHEMA_PHASE_ENABLED:true,
-            CODEX_CHAT_SCHEMA_KEY_HASHES:undefined
+    test.each([[], null, undefined, ['sha256:0123456789abcdef']])('events never publish retired switches, allowlists or resets: %p', hashes => {
+        const event = JSON.parse(JSON.stringify(buildCodexRuntimeConfigEvent({
+            ...retired, CODEX_CHAT_SCHEMA_KEY_HASHES:hashes, CODEX_CLOAKING_ENABLED:false
         })));
-        expect(reset.resetChatSchemaKeyHashes).toBe(true);
-        expect(applyCodexRuntimeConfigEvent(reset, config).applied).toBe(true);
-        expect(config).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
-        expect(config.CODEX_CHAT_SCHEMA_STRICT_ENABLED).toBe(true);
-        expect(config.CODEX_CHAT_SCHEMA_PHASE_ENABLED).toBe(true);
-        expect(applyCodexRuntimeConfigEvent(partial, config).applied).toBe(false);
+        expect(event.config).toEqual({CODEX_CLOAKING_ENABLED:false});
+        expect(event).not.toHaveProperty('resetChatSchemaKeyHashes');
     });
 
-    test('reset never overrides an explicit allowlist value and stale resets cannot widen rollout', () => {
-        const config = {};
-        const initial = buildCodexRuntimeConfigEvent({CODEX_CHAT_SCHEMA_KEY_HASHES:null});
-        applyCodexRuntimeConfigEvent(initial, config);
-        const event = {...buildCodexRuntimeConfigEvent({CODEX_CHAT_SCHEMA_KEY_HASHES:[]}), resetChatSchemaKeyHashes:true};
-        applyCodexRuntimeConfigEvent(JSON.parse(JSON.stringify(event)), config);
-        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
-        const staleReset = {type:CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision:initial.revision, config:{}, resetChatSchemaKeyHashes:true};
-        expect(applyCodexRuntimeConfigEvent(staleReset, config).applied).toBe(false);
-        expect(config.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+    test('old serialized events ignore all retired fields and retain active settings and revision protection', () => {
+        const config = {CODEX_IMAGE_HELPER_MODEL:'gpt-6-luna', MAX_ERROR_COUNT:8};
+        const oldEvent = {type:CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision:10,
+            config:{...retired, CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-sol'}, resetChatSchemaKeyHashes:true};
+        expect(applyCodexRuntimeConfigEvent(JSON.parse(JSON.stringify(oldEvent)), config).applied).toBe(true);
+        expect(config).toEqual({CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-sol', MAX_ERROR_COUNT:8});
+        const newer = {type:CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision:11, config:{CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-terra'}};
+        expect(applyCodexRuntimeConfigEvent(newer, config).applied).toBe(true);
+        expect(applyCodexRuntimeConfigEvent(oldEvent, config).applied).toBe(false);
+        expect(config).toEqual({CODEX_IMAGE_HELPER_MODEL:'gpt-6.1-terra', MAX_ERROR_COUNT:8});
+    });
+
+    test('legacy reset flags cannot delete state and retired-only events still obey revision ordering', () => {
+        const config = {CODEX_CLOAKING_ENABLED:false, CODEX_CHAT_SCHEMA_KEY_HASHES:['legacy-sentinel']};
+        const before = {...config};
+        const event = {type:CODEX_RUNTIME_CONFIG_SYNC_TYPE, revision:10, config:{}, resetChatSchemaKeyHashes:true};
+        expect(applyCodexRuntimeConfigEvent(event, config).applied).toBe(true);
+        expect(config).toEqual(before);
+        const retiredOnly = {...event, config:retired};
+        expect(applyCodexRuntimeConfigEvent(retiredOnly, config).applied).toBe(false);
+        expect(config).toEqual(before);
     });
 
     test('applies a newer event, updates config and invalidates only Codex adapters', () => {

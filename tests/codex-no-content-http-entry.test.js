@@ -260,14 +260,10 @@ test('HTTP strict Chat excludes reliable commentary and preserves all final text
 });
 
 test.each([
- ['strict off',{CODEX_CHAT_SCHEMA_STRICT_ENABLED:false},false,true],
- ['phase off',{CODEX_CHAT_SCHEMA_PHASE_ENABLED:'false'},true,false],
- ['both off',{CODEX_CHAT_SCHEMA_STRICT_ENABLED:'false',CODEX_CHAT_SCHEMA_PHASE_ENABLED:false},false,false],
- ['gray match',{CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('synthetic-key')]},true,true],
- ['gray mismatch',{CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('other')]},false,false],
- ['gray empty',{CODEX_CHAT_SCHEMA_KEY_HASHES:[]},false,false],
- ['gray invalid',{CODEX_CHAT_SCHEMA_KEY_HASHES:'synthetic-key'},false,false]
-])('HTTP schema rollout %s',async(_name,config,strictSent,filtered)=>{
+ ['retired switches', {CODEX_CHAT_SCHEMA_STRICT_ENABLED:'false',CODEX_CHAT_SCHEMA_PHASE_ENABLED:false}],
+ ['retired exclusion', {CODEX_CHAT_SCHEMA_KEY_HASHES:[hashSecret('other')]}],
+ ['retired field enforcement', {CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:[hashSecret('synthetic-key')]}]
+])('HTTP Chat ignores %s on input and output', async (_label, config) => {
  const path='/v1/chat/completions',terminal=completed();
  terminal.response.output=[
   {id:'c',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
@@ -276,11 +272,31 @@ test.each([
  const f=await fixture({timeout:1000,upstream:({res})=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(frame(terminal));}});
  Object.assign(f.config,config);
  try {
-  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}},
-   _codexChatSchema:{strictEnabled:true,phaseEnabled:true},potluckKeyData:{id:'synthetic-key'}}));
+  const schema={type:'object',required:['different']};
+  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema}},
+   _codexChatSchema:{strictEnabled:false,phaseEnabled:false},potluckKeyData:{id:'other'}}));
   expect(res.status).toBe(200);
-  expect((await res.json()).choices[0].message.content).toBe((filtered?'':'synthetic preface')+'{"answer":true}');
-  expect(f.wires[0].body.text.format.strict).toBe(strictSent?true:undefined);
+  expect((await res.json()).choices[0].message.content).toBe('{"answer":true}');
+  expect(f.wires).toHaveLength(1);
+  expect(f.wires[0].body.text.format).toEqual({type:'json_schema',name:'answer',strict:true,schema});
+ } finally {await f.close();}
+});
+
+test('the upstream owns schema support, and an upstream 400 is not replayed', async () => {
+ const path='/v1/chat/completions';
+ const f=await fixture({timeout:1000,upstream:({res})=>{
+  res.writeHead(400,{'content-type':'application/json'});
+  res.end(JSON.stringify({error:{type:'invalid_request_error',code:'invalid_json_schema',message:'Unsupported schema'}}));
+ }});
+ f.config.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES=[hashSecret('synthetic-key')];
+ try {
+  const schema={$ref:'https://example.invalid/unsupported'};
+  const res=await post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema}}}));
+  expect(res.status).toBe(400);
+  await res.text();
+  expect(f.wires).toHaveLength(1);
+  expect(f.wires[0].body.text.format.schema).toEqual(schema);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
  } finally {await f.close();}
 });
 
@@ -306,7 +322,12 @@ test('HTTP concurrent plain and strict Chat use independent request intent',asyn
   {id:'c',type:'message',role:'assistant',phase:'commentary',content:[{type:'output_text',text:'synthetic preface'}]},
   {id:'f',type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'{"answer":true}'}]}
  ];
- const f=await fixture({timeout:1000,upstream:async({res})=>{res.writeHead(200,{'content-type':'text/event-stream'});await sleep(10);res.end(frame(terminal));}});
+ const f=await fixture({timeout:1000,upstream:async({body,res})=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const event=structuredClone(terminal);
+  if(!body.text?.format?.strict) event.response.output[1].content[0].text='plain answer';
+  await sleep(10);res.end(frame(event));
+ }});
  try {
   const responses=await Promise.all([
    post(f,path,source(path,{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}})),
@@ -314,12 +335,14 @@ test('HTTP concurrent plain and strict Chat use independent request intent',asyn
   ]);
   const [strict,plain]=await Promise.all(responses.map(r=>r.json()));
   expect(strict.choices[0].message.content).toBe('{"answer":true}');
-  expect(plain.choices[0].message.content).toBe('synthetic preface{"answer":true}');
+  expect(plain.choices[0].message.content).toBe('plain answer');
+  expect(f.wires.find(w=>!w.body.text?.format?.strict).body.tool_choice).toBe('auto');
+  expect(f.wires.find(w=>w.body.text?.format?.strict).body.tool_choice).toBeUndefined();
   expect(f.wires).toHaveLength(2);
  } finally {await f.close();}
 });
 
-test.each(['non-strict', 'stream', 'Responses'])('HTTP schema compatibility retains phased output for %s', async kind => {
+test.each(['non-strict', 'stream', 'Responses'])('HTTP Chat and Responses respect output phases for %s', async kind => {
  const path = kind === 'Responses' ? '/v1/responses' : '/v1/chat/completions';
  const terminal = completed();
  terminal.response.output = [
@@ -356,7 +379,7 @@ test.each(['non-strict', 'stream', 'Responses'])('HTTP schema compatibility reta
   } else {
    const body = await res.json();
    if (kind === 'Responses') expect(body.output).toEqual(terminal.response.output);
-   else expect(body.choices[0].message.content).toBe('synthetic preface{"answer":true}');
+   else expect(body.choices[0].message.content).toBe('{"answer":true}');
   }
   expect(f.wires[0].body.text.format.strict).toBe(kind !== 'non-strict');
  } finally {await f.close();}
