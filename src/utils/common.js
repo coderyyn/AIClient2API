@@ -51,7 +51,7 @@ import { getCachedModelList } from '../services/model-list-cache.js';
 import { RPM_ERROR, CODEX_RPM_SEND_DENIAL, codexAlternativeFilter } from '../runtime/provider-rpm.js';
 import { getProviderLeaseScope } from '../runtime/provider-lease-scope.js';
 import { hasCodexRetryBudget, rememberCodexAvailabilityBody } from '../providers/openai/codex-retry-policy.js';
-import { rememberCodexHttpLimit, SHARING_LIMIT } from '../providers/openai/codex-limit.js';
+import { rememberCodexHttpLimit, SHARING_LIMIT, TOOL_LIMIT } from '../providers/openai/codex-limit.js';
 import { UpstreamErrorLogSampler } from './upstream-error-sampler.js';
 import { isTransientProviderJitterError } from './provider-error-classification.js';
 
@@ -1217,6 +1217,7 @@ export function getRetryAfterMs(error, now = Date.now()) {
 
 export function getHttpRetryAfterValue(error, statusCode, now = Date.now()) {
     if (Number(statusCode) !== 429) return null;
+    if (error?.codexLimit?.kind === 'tool' && error.codexLimit.delay == null) return null;
 
     if (codexPoolReason(error) && !error.nextRecoveryTime) return null;
     const explicitSeconds = Number(error?.retryAfterSeconds);
@@ -1573,6 +1574,7 @@ export function applyProviderRateLimitCooldown({
     if (error?.origin === 'local_provider_rpm') return false;
     // Transport diagnostics may expose an otherwise valid JSON prefix.
     // It is not an authoritative quota event until the response is complete.
+    if (error?.codexLimit?.kind === 'tool') return false;
     if ((error?.codexMethodFailure || error?.codexAvailabilityIncomplete) && isCodexProviderType(providerType)) return false;
     if (error?.openaiQuotaHandled) return true;
     // Configured monthly dates are the operator's explicit recovery policy.
@@ -4983,6 +4985,10 @@ export function formatToLocal(dateInput) {
  * @returns {Object} 格式化的错误响应对象
  */
 function getQuotaErrorMetadata(error) {
+    if (error?.codexLimit?.kind === 'tool') {
+        const delay = error.codexLimit.delay;
+        return { code: TOOL_LIMIT, status: 429, ...(delay == null ? {} : { retry_after_ms: delay }) };
+    }
     const metadata = {};
     const reason = codexPoolReason(error);
     if (reason) metadata.reason = reason;

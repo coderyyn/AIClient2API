@@ -2,6 +2,7 @@ import { codexRetryHintMs } from './codex-retry-hints.js';
 import { hasRetryVeto } from '../../runtime/codex-overload-echo.js';
 
 export const SHARING_LIMIT = 'subscription_sharing_usage_limit_exceeded';
+export const TOOL_LIMIT = 'tool_rate_limit_exceeded';
 const MAX_WAIT = 8 * 24 * 3600000;
 const httpLimits = new WeakMap();
 
@@ -20,17 +21,18 @@ export function codexLimitEvidence(payload, headers, now = Date.now()) {
         [503,529].includes(x?.status_code))) return null;
     const codes = [body.code,body.type].filter(x => typeof x === 'string').map(x => x.trim().toLowerCase());
     const shared = codes.includes(SHARING_LIMIT);
-    if (!shared && (codes.some(x => ['usage_limit_reached','insufficient_quota','server_is_overloaded'].includes(x))
+    const tool = body.code === TOOL_LIMIT;
+    if (!tool && !shared && (codes.some(x => ['usage_limit_reached','insufficient_quota','server_is_overloaded'].includes(x))
         || !codes.some(x => x === 'rate_limit_exceeded' || x === 'slow_down'))) return null;
 
     const at = positive(body.resets_at);
     const reset = Math.max(0, (at > 1e12 ? at : at * 1000) - now) || positive(body.resets_in_seconds) * 1000;
     const hint = codexRetryHintMs([headers,payload,payload.response,body], now) || 0;
-    const wait = shared ? (reset || hint || 3600000) : Math.max(reset, hint);
+    const wait = shared && !tool ? (reset || hint || 3600000) : Math.max(reset, hint);
     return {
-        kind: shared ? 'sharing' : 'rate',
+        kind: tool ? 'tool' : shared ? 'sharing' : 'rate',
         delay: wait ? Math.min(MAX_WAIT, Math.ceil(wait)) : null,
-        veto: hasRetryVeto(headers) || hasRetryVeto(payload)
+        veto: tool || hasRetryVeto(headers) || hasRetryVeto(payload)
     };
 }
 
@@ -70,7 +72,8 @@ export function rememberCodexHttpLimit(error, payload, complete = true) {
     const evidence = complete && error.response.request?.res?.complete !== false
         ? codexLimitEvidence(payload, error.response.headers) : null;
     // Plain HTTP 429 retains its existing operator-configured retry policy.
-    httpLimits.set(error, evidence?.kind === 'sharing' ? evidence : null);
+    const tool = evidence?.kind === 'tool' && Number(error.response.status) === 429;
+    httpLimits.set(error, tool || evidence?.kind === 'sharing' ? evidence : null);
 }
 
 // Only explicit transport status fields are authoritative, never diagnostic prose.

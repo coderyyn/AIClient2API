@@ -62,7 +62,7 @@ suite('core business HTTP / offline synthetic upstream',()=>{
     beforeEach(()=>{jest.clearAllMocks();mockHooks.length=0;});
     afterEach(async()=>{mockEntry=null;await f?.close();f=null;});
 
-    async function fixture({image=false,tool=false,events=null,httpError=null,retryPolicy='strict',cooldown=false}={}) {
+    async function fixture({image=false,tool=false,events=null,httpError=null,retryPolicy='strict',cooldown=false,maxAttempts=1}={}) {
         const wires=[],stores=[];
         // Generate a genuine, decodable synthetic PNG rather than an arbitrary
         // base64 marker. No source images or user content are read.
@@ -100,7 +100,7 @@ suite('core business HTTP / offline synthetic upstream',()=>{
         const config={MODEL_PROVIDER:TYPE,UI_ENABLED:false,PROMPT_LOG_MODE:'none',
             CODEX_IMAGE_HELPER_MODEL:'gpt-6-luna',CODEX_NO_CONTENT_TIMEOUT_MS:5000,CODEX_OVERLOAD_RETRY_MAX_ATTEMPTS:events||httpError?2:0,
             CODEX_OVERLOAD_RETRY_DELAY_MS:0,
-            ...(cooldown?{RATE_LIMIT_COOLDOWN_ENABLED:true,MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:1}:{}),
+            ...(cooldown?{RATE_LIMIT_COOLDOWN_ENABLED:true,MAX_UPSTREAM_ATTEMPTS_PER_REQUEST:maxAttempts}:{}),
             potluckKeyData:{id:'synthetic-core-key',routingMode:'pool'},providerPools:{[TYPE]:[{uuid:UUID}]}};
         const adapter=new CodexApiServiceAdapter({...config,uuid:UUID,identity:'fixed',retryPolicy,session:'off',timeContext:'native',
             CODEX_BASE_URL:`http://127.0.0.1:${upstream.address().port}`});
@@ -361,6 +361,27 @@ suite('core business HTTP / offline synthetic upstream',()=>{
     // The selector is synthetic and cannot model cooling/removing an account;
     // scheduling after cooldown is independently verified by the pool suites.
     const cooldownHints=[['milliseconds',{'retry-after-ms':'12000'}],['seconds',{'retry-after':'12'}]];
+    test.each(errorMatrix.flatMap(row=>['http','error','response.failed','flat',...(row[2]?['visible']:[])].map(type=>[...row,type])))
+    ('32 tool limit %s %s stream=%s %s stops without penalizing the account',async(policy,path,stream,type)=>{
+        const code='tool_rate_limit_exceeded', headers={'retry-after-ms':'1200'};
+        const error={code,type:'rate_limit_error',message:'synthetic tool limit'};
+        await fixture({retryPolicy:policy,cooldown:true,maxAttempts:3,...(type==='http'
+            ? {httpError:{status:429,headers,body:{error}}}
+            : {events:body=>type==='flat' ? [frame({type:'error',code,headers})] : type==='visible'
+                ? [frame({type:'response.output_text.delta',output_index:0,content_index:0,delta:'prefix'}),
+                    frame(cooldownEvent('response.failed',error,headers,body.model))]
+                : [frame(cooldownEvent(type,error,headers,body.model))]})});
+        const response=await f.post(path,errorRequest(path,stream)),wire=await response.text();
+        expect(f.wires).toHaveLength(1);
+        expect(f.manager.markCodexRateLimitCooldown).not.toHaveBeenCalled();
+        expect(f.manager.markCodexQuotaBucketUnhealthy).not.toHaveBeenCalled();
+        expect(response.status).toBe(stream?200:429);
+        if(type==='visible')expect(wire).toContain('prefix');
+        if(!stream)expect(response.headers.get('retry-after')).toBe('2');
+        expect(wire).toContain(code);
+        expect(wire).toMatch(/"retry_after_ms":\s*1200/);
+        await errorEvidence({stream,response,wire,code,upstreamStatus:429,notOverload:true});
+    });
     const cooldownEvent=(type,error,headers,model)=>type==='error'?{type,error,headers}:
         {type,headers,response:{id:'resp_synthetic_core',object:'response',model,status:'failed',output:[],usage,error}};
     async function cooldownEvidence({stream,response,wire,code,quota=false,before,upstreamStatus=429}) {

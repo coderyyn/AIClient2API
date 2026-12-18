@@ -73,6 +73,19 @@ test.each(['unary','stream'])('B4 actual Codex %s adapter retains known quota fa
  expect(requestContext.get('requestAudit').terminal.outcome).toBe('client_aborted');
 }));
 
+test.each(['text','edit-replay'])('tool throttle audit keeps structured code for %s',async mode=>requestContext.run({},async()=>{
+ const code='tool_rate_limit_exceeded',body={input:'offline'};
+ const error=Object.assign(new Error('synthetic'),{code:'ERR_BAD_REQUEST',response:{
+  status:429,headers:{'retry-after':'2'},data:JSON.stringify({error:{code}})}});
+ axios.request.mockRejectedValueOnce(error);
+ const edit=mode==='edit-replay'?{signal:new AbortController().signal,onSend:jest.fn(),isReplay:true,
+  hasSeen520:()=>true,responseStarted:()=>false,deadline:Date.now()+60000,minRemainingMs:500}:undefined;
+ await expect(service().generateContent('gpt-6-sol',body,edit)).rejects.toMatchObject({
+  skipRetry:true,shouldSwitchCredential:false,retryAfterMs:2000});
+ expect(getRequestAttempts(body)).toEqual([expect.objectContaining({status:'error',errorCode:code,httpStatus:429})]);
+ expect(axios.request).toHaveBeenCalledTimes(1);
+}));
+
 test('image edit abort finalizes its existing attempt',async()=>requestContext.run({},async()=>{
  const controller=new AbortController(),body={input:'offline'};
  axios.request.mockImplementation(async()=>{controller.abort();throw rateError();});

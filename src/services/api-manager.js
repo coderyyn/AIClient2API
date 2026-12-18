@@ -1,4 +1,5 @@
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../providers/openai/codex-fingerprint.js';
+import { TOOL_LIMIT } from '../providers/openai/codex-limit.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import requestContext from '../utils/context.js';
@@ -1292,6 +1293,7 @@ function recordImageEditFailure(error, audit) {
             source: upstreamStatus || error.imageEditDispatched ? 'upstream' : 'internal',
             upstreamHttpStatus: upstreamStatus ?? null,
             code: upstreamStatus === 520 ? 'upstream_http_520'
+                : error.codexLimit?.kind === 'tool' ? TOOL_LIMIT
                 : (upstreamStatus ? getSafeUpstreamErrorDiagnostic(error)?.code ?? null : null),
             requestId: error.imageEditAttempt?.upstreamRequestId ?? null
         }
@@ -1525,7 +1527,15 @@ async function handleImageEditsRequest(req, res, currentConfig, providerPoolMana
         }
         const errors = settled.filter(item => item.status === 'rejected').map(item => item.reason);
         authSlot.mixedFailure = isCodex && errors.length > 0 && errors.length < n;
+        // Credential revocation is independent of which child error is returned.
+        // Never let an ordinary 429 authorize replaying a throttled sibling.
+        const toolLimit = errors.find(error => error.codexLimit?.kind === 'tool');
+        if (toolLimit) {
+            const revoked = errors.find(rejectedImageCredential);
+            if (revoked) isolateRejectedImageCredential(providerPoolManager, authSlot, revoked);
+        }
         if (errors.length) throw errors.find(error => error.imageEditUpstreamStatus === 520)
+            ?? toolLimit
             ?? errors.find(error => error.response?.status === 401) ?? errors[0];
         const responses = settled.map(item => item.value);
         const data = [];

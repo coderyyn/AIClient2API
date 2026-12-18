@@ -152,6 +152,41 @@ describe('JSON edits through the public request handler and real Codex transport
         expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
     });
 
+    test.each(['gpt-image-2','gpt-image-2.6'].flatMap(model=>[false,true].flatMap(first=>
+        ['direct','replayed','incomplete','unknown'].map(mode=>[model,first,mode]))))
+    ('%s tool throttle and independent revocation (tool first=%s, %s)',async(model,first,mode)=>{
+        service.config.uuid='mock-provider';
+        const failure=(status,code)=>Object.assign(new Error('synthetic'),{response:{status,data:{error:{code}}}});
+        const tool=failure(429,'tool_rate_limit_exceeded'), revoked=failure(401,mode==='unknown'?'unknown':'token_revoked');
+        if(mode==='incomplete')revoked.response.request={res:{complete:false}};
+        const other=mode==='direct'?revoked:failure(520,'gateway_error');
+        transport.mockRejectedValueOnce(first?tool:other).mockRejectedValueOnce(first?other:tool);
+        if(mode!=='direct')transport.mockRejectedValueOnce(revoked);
+        const {res,pool}=await request({...body(model),n:2},{config:{potluckKeyData:{routingMode:'pool'},REQUEST_MAX_RETRIES:3}});
+        expect(res.statusCode).toBe(429);
+        expect(transport).toHaveBeenCalledTimes(mode==='direct'?2:3);
+        expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+        expect(pool.markProviderUnhealthyImmediately).toHaveBeenCalledTimes(['direct','replayed'].includes(mode)?1:0);
+    });
+    test.each(['gpt-image-2','gpt-image-2.6'].flatMap(model=>['520','ordinary','tool-first'].map(first=>[model,first])))
+    ('%s edit keeps tool throttle across %s failures',async(model,first)=>{
+        service.config.retryPolicy='strict';
+        const code='tool_rate_limit_exceeded';
+        const failure=(status,errorCode)=>Object.assign(new Error('synthetic'),{code:'ERR_BAD_REQUEST',
+            response:{status,headers:{'retry-after':'4'},data:JSON.stringify({error:{code:errorCode}})}});
+        const limited=failure(429,code);
+        const other=failure(first==='520'?520:429,'rate_limit_exceeded');
+        transport.mockRejectedValueOnce(first==='tool-first'?limited:other)
+            .mockRejectedValueOnce(first==='tool-first'?other:limited);
+        const {res,pool}=await request({...body(model),n:first==='520'?1:2});
+        expect(transport).toHaveBeenCalledTimes(2);
+        expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+        expect(pool.markProviderUnhealthy).not.toHaveBeenCalled();
+        expect(res.statusCode).toBe(429);
+        expect(res.getHeader('retry-after')).toBe('4');
+        expect(JSON.parse(res.body).error).toMatchObject({code,retry_after_ms:4000});
+        expect(limited).toMatchObject({skipRetry:true,shouldSwitchCredential:false});
+    });
     test.each(['gpt-image-2', 'gpt-image-2.6'])('strict keeps the single 520 replay for %s', async model => {
         service.config.retryPolicy = 'strict';
         succeed(model);

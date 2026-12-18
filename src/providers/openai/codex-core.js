@@ -4,7 +4,7 @@ import { hasRetryVeto } from '../../runtime/codex-overload-echo.js';
 import { codexRetryHintMs } from './codex-retry-hints.js';
 import { matchingFailure, reasoningUpdate, stripLiteMarker, terminalTier } from '../../utils/codex-wire-audit.js';
 import { normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
-import { modelRejectionFields, codexHttpLimit, codexLimitEvidence, isCodexMethodFailure, SHARING_LIMIT } from './codex-limit.js';
+import { modelRejectionFields, codexHttpLimit, codexLimitEvidence, isCodexMethodFailure, SHARING_LIMIT, TOOL_LIMIT } from './codex-limit.js';
 import { reserveLunaInternalRetry } from '../../runtime/luna-retry-guard.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline } from '../../runtime/luna-deadline.js';
 import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort, REQUEST_ROUTING_MODE, IMAGE_AUTH_RETRY } from '../../runtime/request-abort.js';
@@ -309,6 +309,7 @@ function createCodexTerminalError(parsed, responseHeaders) {
     }
     if (limit) {
         error.codexLimit = limit;
+        if (limit.kind === 'tool') error.response.data.error = { ...errorBody, code: TOOL_LIMIT };
         error.skipErrorCount = true;
         error.shouldSwitchCredential = !limit.veto;
         if (limit.delay !== null) error.retryAfterMs = limit.delay;
@@ -510,7 +511,8 @@ function requestAttemptErrorFields(error, diagnostic, attempt) {
         httpStatus: Number(diagnostic?.status || error?.response?.status || 0) || null,
         ...modelRejectionFields(error, attempt?.outboundModel),
         ...(error.upstreamServiceTier ? {upstreamServiceTier:error.upstreamServiceTier} : {}),
-        errorCode: limit?.kind === 'sharing' ? SHARING_LIMIT : diagnostic?.code || error?.code || null,
+        errorCode: limit?.kind === 'tool' ? TOOL_LIMIT
+            : limit?.kind === 'sharing' ? SHARING_LIMIT : diagnostic?.code || error?.code || null,
         errorType: diagnostic?.type || null,
         errorMessage: diagnostic?.message || null,
         upstreamRequestId: diagnostic?.requestId || null,
@@ -721,7 +723,13 @@ export class CodexApiService {
             error.response.status = 429;
             error.isCodexUsageLimit = limit.kind === 'sharing';
             error.codexErrorClass = error.isCodexUsageLimit ? 'quota_exhausted' : 'rate_limit';
-            error.retryAfterMs = limit.delay ?? (strict ? 30000 : 3000);
+            if (limit.kind === 'tool') {
+                // The tool, not the account, is throttled. Do not invent a reset.
+                if (limit.delay !== null) {
+                    error.retryAfterMs = limit.delay;
+                    error.retryAfterSeconds = Math.ceil(limit.delay / 1000);
+                }
+            } else error.retryAfterMs = limit.delay ?? (strict ? 30000 : 3000);
             error.skipErrorCount = true;
             error.shouldSwitchCredential = true;
             error.skipRetry = Boolean(error.skipRetry);
@@ -1104,12 +1112,22 @@ export class CodexApiService {
                         }
                         throw aborted;
                     }
-                    if (imageEdit) {
+                    if (imageEdit && (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520)) {
+                        // A replay is terminal. Retain the original transport evidence
+                        // for each child even when a sibling determines the client error.
+                        if (error.imageEditDispatched && error.imageEditUpstreamStatus) {
+                            error.origin ||= 'upstream_codex';
+                            if (error.imageEditUpstreamStatus === 429) {
+                                await captureSafeUpstreamErrorDiagnostic(error);
+                                if (codexHttpLimit(error)?.kind === 'tool') this.applyRequestRetryPolicy(error, fingerprintState.policy);
+                            }
+                        }
                         finishRequestAttempt(attempt, {
                             status: imageEdit.signal.aborted ? 'client_aborted' : 'error',
+                            ...(error.codexLimit?.kind === 'tool' ? { errorCode: TOOL_LIMIT } : {}),
                             httpStatus: error.imageEditUpstreamStatus
                         });
-                        if (imageEdit.signal.aborted || imageEdit.isReplay || error.imageEditUpstreamStatus === 520) throw error;
+                        throw error;
                     }
                     if (noContentPolicy && (noContentPolicy.hasContent || noContentPolicy.replayDisabled
                         || noContentPolicy.transportInterrupted || noContentPolicy.retryVeto || noContentPolicy.sends >= 2)) {

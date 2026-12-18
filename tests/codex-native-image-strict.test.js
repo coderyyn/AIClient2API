@@ -63,6 +63,25 @@ test.each(['data: ', ''])('multiline native error preserves rejection without au
         expect(axios.request).toHaveBeenCalledTimes(1);
     } finally { api.stopCacheCleanup(); }
 });
+test.each(['strict','legacy'].flatMap(policy=>[true,false].map(partial=>[policy,partial])))
+('native %s tool throttle after partial=%s never replays or cools an account',async(policy,partial)=>{
+    const api=service(policy,{RATE_LIMIT_COOLDOWN_ENABLED:true});
+    mockPool.markCodexRateLimitCooldown=jest.fn();
+    const chunks=partial?['data: {"type":"image_generation.partial_image","b64_json":"AA=="}\n\n']:[];
+    chunks.push('data: {"type":"error","error":{"code":"tool_rate_limit_exceeded","retry_after":2}}\n\n');
+    axios.request.mockResolvedValue({status:200,data:Readable.from(chunks)});
+    try {
+        let failure;
+        try { for await(const event of api.generateContentStream('gpt-image-2.6',{input:'synthetic'})) void event; }
+        catch(error){failure=error;}
+        expect(failure).toMatchObject({response:{status:429},skipRetry:true,shouldSwitchCredential:false,
+            skipErrorCount:true,retryAfterSeconds:2,codexLimit:{kind:'tool'}});
+        expect(mockPool.markCodexRateLimitCooldown).not.toHaveBeenCalled();
+        expect(mockPool.markCodexQuotaBucketUnhealthy).not.toHaveBeenCalled();
+        expect(axios.request).toHaveBeenCalledTimes(1);
+    } finally {api.stopCacheCleanup();}
+});
+
 test.each(strictCases)('native strict %s partial=%s newline=%s retains quota/reset and cools without replay', async (type, partial, newline) => {
     const api = service();
     const { payload, stream } = failedStream(type, partial, newline);

@@ -66,7 +66,7 @@ export function hasBlockedMetadata(value) {
 const diagnosticCodes = new Set([
     'server_is_overloaded', 'service_unavailable_error', 'server_error', 'invalid_api_key',
     'invalid_request_error', 'invalid_prompt', 'authentication_error', 'insufficient_quota',
-    'rate_limit_exceeded', 'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded',
+    'rate_limit_exceeded', 'tool_rate_limit_exceeded', 'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded',
     'account_deactivated', 'account_disabled', 'account_banned', 'content_policy_violation'
 ]);
 
