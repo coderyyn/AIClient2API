@@ -265,6 +265,8 @@ export class OpenAIResponsesConverter extends BaseConverter {
      * 将 OpenAI Responses 响应转换为标准 OpenAI 响应
      */
     toOpenAIResponse(responsesResponse, model) {
+        const schemaFinal = selectMixedKeyChatSchemaFinal(responsesResponse);
+        const refusals = [];
         const contentParts = [];
         const toolCalls = [];
         let usage = {
@@ -278,6 +280,10 @@ export class OpenAIResponsesConverter extends BaseConverter {
         if (responsesResponse.output && Array.isArray(responsesResponse.output)) {
             responsesResponse.output.forEach((item) => {
                 if (item.type === 'message') {
+                    if (schemaFinal !== null) {
+                        for (const part of item.content || []) if (part?.type === 'refusal') refusals.push(part.refusal);
+                        return;
+                    }
                     const content = item.content
                         ?.filter(c => c.type === 'output_text')
                         .map(c => c.text)
@@ -316,8 +322,8 @@ export class OpenAIResponsesConverter extends BaseConverter {
             role: 'assistant',
             content: contentParts.length > 0 ? contentParts.join('') : (toolCalls.length > 0 ? null : '')
         };
-        const schemaFinal = selectMixedKeyChatSchemaFinal(responsesResponse);
-        if (schemaFinal !== null) message.content = schemaFinal;
+        if (schemaFinal !== null) message.content = schemaFinal || null;
+        if (refusals.length) message.refusal = refusals.join('');
         if (toolCalls.length > 0) {
             message.tool_calls = toolCalls;
         }

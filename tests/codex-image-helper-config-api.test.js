@@ -195,7 +195,8 @@ test.each([
     const settings = {
         CODEX_CHAT_SCHEMA_STRICT_ENABLED: strict,
         CODEX_CHAT_SCHEMA_PHASE_ENABLED: phase,
-        CODEX_CHAT_SCHEMA_KEY_HASHES: hashes
+        CODEX_CHAT_SCHEMA_KEY_HASHES: hashes,
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: ['sha256:0123456789abcdef']
     };
     mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...settings}));
     const loaded = await reloadConfig(null);
@@ -203,7 +204,8 @@ test.each([
     await handleUpdateConfig(request({MAX_ERROR_COUNT:8,
         CODEX_CHAT_SCHEMA_STRICT_ENABLED:true,
         CODEX_CHAT_SCHEMA_PHASE_ENABLED:true,
-        CODEX_CHAT_SCHEMA_KEY_HASHES:['sha256:ffffffffffffffff']
+        CODEX_CHAT_SCHEMA_KEY_HASHES:['sha256:ffffffffffffffff'],
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:ffffffffffffffff']
     }), res, loaded);
     expect(res.writeHead.mock.calls[0][0]).toBe(200);
     expect(JSON.parse(mockFiles.get(configPath))).toMatchObject({...settings, MAX_ERROR_COUNT:8});
@@ -223,7 +225,8 @@ test.each([
     const settings = {
         CODEX_CHAT_SCHEMA_STRICT_ENABLED:disabled,
         CODEX_CHAT_SCHEMA_PHASE_ENABLED:disabled,
-        CODEX_CHAT_SCHEMA_KEY_HASHES:hashes
+        CODEX_CHAT_SCHEMA_KEY_HASHES:hashes,
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:0123456789abcdef']
     };
     mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false, ...settings}));
     const loaded = await reloadConfig(null);
@@ -305,13 +308,15 @@ test('removing schema settings on disk resets control and execution defaults aft
     mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false,
         CODEX_CHAT_SCHEMA_STRICT_ENABLED:false,
         CODEX_CHAT_SCHEMA_PHASE_ENABLED:'false',
-        CODEX_CHAT_SCHEMA_KEY_HASHES:[]
+        CODEX_CHAT_SCHEMA_KEY_HASHES:[],
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES:['sha256:0123456789abcdef']
     }));
     await reloadConfig(null);
     const initialEvent = JSON.parse(JSON.stringify(process.send.mock.calls.at(-1)[0]));
     const workerConfig = {};
     applyCodexRuntimeConfigEvent(initialEvent, workerConfig);
     expect(workerConfig.CODEX_CHAT_SCHEMA_KEY_HASHES).toEqual([]);
+    expect(workerConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES).toHaveLength(1);
 
     mockFiles.set(configPath, JSON.stringify({LOG_ENABLED:false}));
     const loaded = await reloadConfig(null);
@@ -326,6 +331,7 @@ test('removing schema settings on disk resets control and execution defaults aft
     expect(applyCodexRuntimeConfigEvent(resetEvent, workerConfig).applied).toBe(true);
     expect(workerConfig.CODEX_CHAT_SCHEMA_STRICT_ENABLED).toBe(true);
     expect(workerConfig.CODEX_CHAT_SCHEMA_PHASE_ENABLED).toBe(true);
+    expect(workerConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES).toEqual([]);
     expect(workerConfig).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');
     expect(applyCodexRuntimeConfigEvent(initialEvent, workerConfig).applied).toBe(false);
     expect(workerConfig).not.toHaveProperty('CODEX_CHAT_SCHEMA_KEY_HASHES');

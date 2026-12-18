@@ -557,6 +557,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                     CODEX_CHAT_SCHEMA_STRICT_ENABLED: currentConfig.CODEX_CHAT_SCHEMA_STRICT_ENABLED,
                     CODEX_CHAT_SCHEMA_PHASE_ENABLED: currentConfig.CODEX_CHAT_SCHEMA_PHASE_ENABLED,
                     CODEX_CHAT_SCHEMA_KEY_HASHES: currentConfig.CODEX_CHAT_SCHEMA_KEY_HASHES,
+                    CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: currentConfig.CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES,
                     CODEX_POTLUCK_STICKY_PROVIDER_ENABLED: currentConfig.CODEX_POTLUCK_STICKY_PROVIDER_ENABLED,
                 CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
                 CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,

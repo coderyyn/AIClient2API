@@ -894,8 +894,9 @@ export class CodexConverter extends BaseConverter {
             };
         }
 
+        const schemaFinalText = selectCodexChatSchemaFinal(root);
         const output = response.output || [];
-        let contentText = '';
+        let contentText = schemaFinalText ?? '';
         let refusalText = '';
         let reasoningText = '';
         const toolCalls = [];
@@ -913,7 +914,7 @@ export class CodexConverter extends BaseConverter {
                     if (Array.isArray(item.content)) {
                         for (const part of item.content) {
                             if (part?.type === 'output_text' && typeof part.text === 'string') {
-                                contentText += part.text;
+                                if (schemaFinalText === null) contentText += part.text;
                             } else if (part?.type === 'refusal' && typeof part.refusal === 'string') {
                                 refusalText += part.refusal;
                             }
@@ -943,8 +944,6 @@ export class CodexConverter extends BaseConverter {
             contentText = [contentText, ...imageMarkdownParts].filter(Boolean).join('\n\n');
         }
 
-        const schemaFinalText = selectCodexChatSchemaFinal(root, contentText);
-        if (schemaFinalText !== null) contentText = schemaFinalText;
         if (contentText) openaiResponse.choices[0].message.content = contentText;
         if (refusalText) openaiResponse.choices[0].message.refusal = refusalText;
         if (reasoningText) openaiResponse.choices[0].message.reasoning_content = reasoningText;

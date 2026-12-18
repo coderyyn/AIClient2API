@@ -6,6 +6,7 @@ import requestContext from '../src/utils/context.js';
 import { getProviderLeaseScope, registerProviderLease } from '../src/runtime/provider-lease-scope.js';
 import { getApiServiceWithFallback, getCodexNoContentAlternative } from '../src/services/service-manager.js';
 import { mergeAttemptUsage, extractUsage } from '../src/utils/usage-normalizer.js';
+import { getAccountKey } from '../src/plugins/model-usage-stats/stats-manager.js';
 import '../src/converters/register-converters.js';
 
 const mockHooks=[];
@@ -42,7 +43,7 @@ const overload=()=>({type:'response.failed',sequence_number:3,response:{id:'synt
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(predicate){for(let i=0;i<200;i++){if(predicate())return;await sleep(5);}throw new Error('condition did not settle');}
 
-async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
+async function fixture({timeout=60,retryPolicy='legacy',upstream,entry,accounts=[]}={}) {
  const wires=[],events=[],stores=[],adapters=[];
  const upstreamServer=http.createServer(async(req,res)=>{
   const chunks=[];for await(const c of req)chunks.push(c);
@@ -72,7 +73,7 @@ async function fixture({timeout=60,retryPolicy='legacy',upstream,entry}={}) {
   if(index===0){mockBeforeContent();}
   else {expect(store.potluckKeyConcurrencyLease).toBeDefined();expect(release).toHaveBeenCalledWith('a');}
   await registerProviderLease(getProviderLeaseScope(),{release},{leaseId:index?'b':'a',providerType:type,uuid:index?'b':'a'},model);
-  return {service:adapters[index],uuid:index?'b':'a',actualProviderType:type,serviceConfig:{codexAccountKey:index?'canonical-b':'canonical-a'}};
+  return {service:adapters[index],uuid:index?'b':'a',actualProviderType:type,serviceConfig:{codexAccountKey:index?'canonical-b':'canonical-a',...accounts[index]}};
  };
  getApiServiceWithFallback.mockImplementation(()=>select(0));
  getCodexNoContentAlternative.mockImplementation(async(_config,_model,options)=>{events.push('select-b');expect(options.providerType).toBe(type);return select(1);});
@@ -1072,5 +1073,67 @@ test.each(['/v1/chat/completions','/v1/responses'].flatMap(path=>['reset','timeo
   expect(f.wires.map(w=>w.account)).toEqual(['a']);
   await until(()=>mockHooks.some(([n])=>n==='onRequestCompleted'));
   expect(mockHooks.find(([n])=>n==='onRequestCompleted')[1].requestAttempts[0]).toMatchObject({status:'error',errorCode:'server_is_overloaded'});
+ }finally{clearTimeout(timer);await f.close();}
+});
+
+test.each([
+ [{},null],
+ [{customName:'named-b@example.invalid'},'named-b@example.invalid'],
+ [{codexEmail:'b@example.invalid'},'b@example.invalid']
+])('strict 502 after a quota switch meters only the selected account: %j',async(second,email)=>{
+ const f=await fixture({timeout:1500,accounts:[{codexEmail:'a@example.invalid',customName:'a@example.invalid'},second],upstream:({res},n)=>{
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  if(n>1)return res.end(frame(completed('invalid JSON',{input_tokens:5,output_tokens:2,total_tokens:7})));
+  const failed=overload();
+  failed.response.error={code:'insufficient_quota',type:'insufficient_quota',message:'synthetic quota',resets_in_seconds:3601};
+  failed.response.usage={input_tokens:3,output_tokens:0,total_tokens:3};
+  res.end(frame(failed));
+ }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/',{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  expect(response.status).toBe(502);
+  expect((await response.json()).error.code).toBe('invalid_structured_output');
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a','b']);
+  expect(f.stores[0].requestAudit.attempts.map(a=>a.httpStatus)).toEqual([429,502]);
+  const chunks=mockHooks.filter(([name])=>name==='onStreamChunk').map(([,args])=>args);
+  expect(chunks.map(c=>extractUsage(c.nativeChunk).totalTokens)).toEqual([3,7]);
+  const [a,b]=chunks.map(c=>c.usageAttempt);
+  expect(a).toMatchObject({providerUuid:'a',accountIdentity:'canonical-a',accountEmail:'a@example.invalid'});
+  expect(b).toMatchObject({providerUuid:'b',accountIdentity:'canonical-b',status:'error'});
+  expect(getAccountKey(type,b.providerUuid,b.accountIdentity,b.accountEmail,b.providerName)).toBe(email ? type+':'+email : null);
+  expect(b.accountEmail || null).toBe(second.codexEmail || null);
+  expect(b.providerName || null).toBe(second.customName || null);
+  expect(mockHooks.filter(([name])=>['onUnaryResponse','onContentGenerated'].includes(name))).toHaveLength(0);
+ }finally{await f.close();}
+});
+
+test.each(['empty','reasoning','conflict','idle','reset'])('strict completed turn is never replayed: %s',async kind=>{
+ let timer;
+ const f=await fixture({timeout:1500,upstream:({res})=>{
+  const event=completed('');
+  if(kind==='reasoning')event.response.output=[{type:'reasoning',id:'r',summary:[]}];
+  res.writeHead(200,{'content-type':'text/event-stream'});res.write(frame(event));
+  if(kind==='idle')return;
+  if(kind==='reset'){timer=setTimeout(()=>res.destroy(),35);return;}
+  if(kind==='conflict')res.write(frame(completed('{"answer":true}')));
+  res.end();
+ }});
+ try{
+  const response=await post(f,'/v1/chat/completions',source('/chat/',{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema:{type:'object'}}}}));
+  const result=await response.json();
+  await until(()=>mockHooks.some(([name])=>name==='onRequestCompleted'));
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  expect(f.wires[0].body.tools ?? []).toEqual([]);
+  expect(getCodexNoContentAlternative).not.toHaveBeenCalled();
+  expect(mockHooks.filter(([name])=>['onUnaryResponse','onContentGenerated'].includes(name))).toHaveLength(0);
+  expect(f.stores[0].requestAudit.attempts).toHaveLength(1);
+  if(kind==='reset'){expect(response.status).toBeGreaterThanOrEqual(500);return;}
+  expect(response.status).toBe(502);
+  expect(result.error.code).toBe('invalid_structured_output');
+  const metering=mockHooks.filter(([name])=>name==='onStreamChunk');
+  expect(metering).toHaveLength(1);
+  expect(metering[0][1].usageAttempt).toMatchObject({status:'error',usageKnown:true,isStream:false});
+  expect(extractUsage(metering[0][1].nativeChunk).totalTokens).toBe(15);
  }finally{clearTimeout(timer);await f.close();}
 });

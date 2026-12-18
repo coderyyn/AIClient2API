@@ -12,7 +12,7 @@ export let PROMPT_LOG_FILENAME = ''; // Make PROMPT_LOG_FILENAME exportable
 
 // File-managed settings must survive a failed read and an unrelated UI save.
 export function copyCurrentChatSchemaRollout(target) {
-    for (const key of ['CODEX_CHAT_SCHEMA_STRICT_ENABLED', 'CODEX_CHAT_SCHEMA_PHASE_ENABLED', 'CODEX_CHAT_SCHEMA_KEY_HASHES']) {
+    for (const key of ['CODEX_CHAT_SCHEMA_STRICT_ENABLED', 'CODEX_CHAT_SCHEMA_PHASE_ENABLED', 'CODEX_CHAT_SCHEMA_KEY_HASHES', 'CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES']) {
         if (Object.hasOwn(CONFIG, key)) target[key] = CONFIG[key];
     }
 }
@@ -228,6 +228,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         // Keep an own undefined value so full reload clears a removed allowlist
         // even when merging into the existing exported CONFIG object.
         CODEX_CHAT_SCHEMA_KEY_HASHES: undefined,
+        CODEX_CHAT_SCHEMA_ENFORCE_KEY_HASHES: [], // 格式不符时返回错误的业务 Key；其余 Key 只记日志
         IMAGE_SIZE_MAX_PIXELS: 8388608, // 后处理允许的最大目标总像素（约 4K UHD）
         CODEX_POTLUCK_STICKY_PROVIDER_ENABLED: false, // API Potluck 分发 Key 是否固定到同一个 Codex 账号
         CODEX_STICKY_HOT_SHARD_ENABLED: true, // Codex sticky 热 key 是否自动拆分到多个账号

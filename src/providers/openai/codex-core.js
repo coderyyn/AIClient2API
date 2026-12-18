@@ -60,7 +60,7 @@ import { normalizeCodexImageHelperModel, resolveCodexImageHelperModel } from './
 import { CONFIG } from '../../core/config-manager.js';
 import { codexPromptCacheObservability } from './codex-prompt-cache-observability.js';
 import requestContext from '../../utils/context.js';
-import { clearCodexChatSchemaEvidence, recordCodexChatSchemaEvidence, isSafeChatSchemaItem } from '../../runtime/codex-chat-schema.js';
+import { clearCodexChatSchemaEvidence, recordCodexChatSchemaEvidence, omitImplicitToolChoice, recordSchemaTools, strictChatDelivery } from '../../runtime/codex-chat-schema.js';
 import { performance } from 'node:perf_hooks';
 import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
@@ -921,7 +921,10 @@ export class CodexApiService {
                     if (noContentPolicy?.transportInterrupted && response.observedTransportError) {
                         throw response.observedTransportError;
                     }
-                    if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.outputObserved) throw noContentError('completed_empty');
+                    if (noContentPolicy && !noContentPolicy.hasContent && !noContentPolicy.outputObserved
+                        && !(strictChatDelivery() && parsed.type === 'response.completed' && parsed.response?.status === 'completed')) {
+                        throw noContentError('completed_empty');
+                    }
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     applyGpt63ResponseTier(attempt, parsed?.response || parsed, body.model);
                     const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
@@ -1756,17 +1759,20 @@ export class CodexApiService {
             const input = Array.isArray(cleanedBody.input) ? cleanedBody.input : [];
             const hasSearch = tools => Array.isArray(tools) && tools.some(tool =>
                 tool?.type === 'web_search' || tool?.type === 'web_search_preview');
-            if (cleanedBody.tool_choice !== 'none'
+            const searchDeclared = hasSearch(cleanedBody.tools)
+                || input.some(item => item?.type === 'additional_tools' && hasSearch(item.tools));
+            const injected = cleanedBody.tool_choice !== 'none'
+                && !searchDeclared
                 && input.some(item => item?.type === 'web_search_call')
-                && (cleanedBody.tools == null || Array.isArray(cleanedBody.tools))
-                && !hasSearch(cleanedBody.tools)
-                && !input.some(item => item?.type === 'additional_tools' && hasSearch(item.tools))) {
+                && (cleanedBody.tools == null || Array.isArray(cleanedBody.tools));
+            if (injected) {
                 cleanedBody.tools = [...(cleanedBody.tools ?? []), { type: 'web_search', external_web_access: true }];
             }
-            // 原生 Codex 每个请求都显式携带 tool_choice: "auto"。
-            if (cleanedBody.tool_choice === undefined) {
+            // 无工具的严格 JSON 请求无需补默认工具选择。
+            if (cleanedBody.tool_choice === undefined && !omitImplicitToolChoice(cleanedBody)) {
                 cleanedBody.tool_choice = 'auto';
             }
+            recordSchemaTools(cleanedBody, injected, searchDeclared || injected);
         }
 
         if (isSpeedModel) {
@@ -2156,7 +2162,9 @@ export class CodexApiService {
         const captureSchemaEvidence = clearCodexChatSchemaEvidence();
         let schemaTerminal = null;
         const schemaDone = [];
+        const schemaAdded = [];
         let schemaUnsafe = false;
+        let schemaResponseId;
         // 确保 data 是字符串
         const responseText = typeof data === 'string' ? data : String(data);
 
@@ -2211,9 +2219,18 @@ export class CodexApiService {
 
             try {
                 let parsed = JSON.parse(jsonData);
+                if (captureSchemaEvidence) {
+                    for (const id of [parsed.response_id, parsed.response?.id]) {
+                        if (id == null) continue;
+                        if (typeof id !== 'string' || !id || (schemaResponseId && schemaResponseId !== id)) schemaUnsafe = true;
+                        schemaResponseId = id;
+                    }
+                    if (parsed.item_id != null && parsed.item?.id != null && parsed.item_id !== parsed.item.id) schemaUnsafe = true;
+                }
                 // Keep the first response and its usage, but contradictory
                 // terminals cannot certify complete delivery, even without an observer.
                 if (completedTerminalSeen && ['response.completed', 'response.incomplete'].includes(parsed.type)) {
+                    schemaUnsafe = true;
                     upstreamTerminal = 'unknown';
                 }
                 // Freeze the material for delivery at the first terminal, but still surface later failures.
@@ -2234,7 +2251,7 @@ export class CodexApiService {
                         break;
                     }
                     case 'response.output_item.added':
-                        if (captureSchemaEvidence && parsed.item && !isSafeChatSchemaItem(parsed.item)) schemaUnsafe = true;
+                        if (captureSchemaEvidence) schemaAdded.push({index:parsed.output_index,item:parsed.item});
                         if (parsed.item) {
                             outputItems.set(parsed.item.id || `index:${parsed.output_index ?? outputItems.size}`, parsed.item);
                             activeItem = fragmentItem(parsed);
@@ -2243,7 +2260,6 @@ export class CodexApiService {
                     case 'response.output_item.done':
                         if (captureSchemaEvidence) {
                             schemaDone.push({ index: parsed.output_index, item: parsed.item });
-                            if (parsed.item && !isSafeChatSchemaItem(parsed.item)) schemaUnsafe = true;
                         }
                         this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
                         break;
@@ -2367,7 +2383,7 @@ export class CodexApiService {
             completedEvent.response.output = entries.sort((a, b) => a.index - b.index || a.order - b.order).map(value => value.item);
         }
 
-        recordCodexChatSchemaEvidence(completedEvent, schemaTerminal, schemaDone, schemaUnsafe);
+        recordCodexChatSchemaEvidence(completedEvent, schemaTerminal, schemaDone, schemaUnsafe, schemaAdded);
         Object.defineProperty(completedEvent, UPSTREAM_TERMINAL, {value:upstreamTerminal});
         return completedEvent;
     }

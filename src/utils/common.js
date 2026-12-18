@@ -1,7 +1,7 @@
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision } from '../runtime/luna-deadline.js';
-import { STREAM_USAGE_STATE, extractUsage, mergeUsage } from './usage-normalizer.js';
+import { STREAM_USAGE_STATE, extractUsage, mergeUsage, normalizeUsageCandidate } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
 import { getProvidedPromptCacheKey } from '../providers/openai/codex-session-utils.js';
@@ -35,7 +35,7 @@ import { resolveOriginalCodexRootTurnId, resolveOriginalCodexTurnId } from '../p
 import { beginRequestAttempt, finishRequestAttempt, getRequestAttempts, getSuccessfulOutboundModel, shareRetryAttempts, tieredCodexBillingModel } from './request-attempts.js';
 import { matchesModelFamily } from '../providers/openai/codex-model-routing.js';
 import requestContext from './context.js';
-import { prepareCodexChatSchema } from '../runtime/codex-chat-schema.js';
+import { prepareCodexChatSchema, preflightChatSchema, validateSelectedChatSchema } from '../runtime/codex-chat-schema.js';
 import { assertCodexRoutingIntegrity } from '../services/codex-routing-integrity.js';
 import {
     applyModelFallbackResponseHeaders,
@@ -56,6 +56,24 @@ import { isTransientProviderJitterError } from './provider-error-classification.
 import { REQUEST_ABORT_SIGNAL, REQUEST_ROUTING_MODE, REQUEST_POOL_WAIT_ENABLED, hasConfiguredCodexPoolWait, throwIfRequestAborted, waitWithAbort, requestAbortedError } from '../runtime/request-abort.js';
 
 const upstreamErrorLogSampler = new UpstreamErrorLogSampler();
+
+const INVALID_STRUCTURED_OUTPUT = 'invalid_structured_output';
+const STRUCTURED_OUTPUT_MESSAGE = 'Upstream response did not satisfy the requested JSON schema.';
+
+function structuredOutputErrorResponse() {
+    return { error: { type: 'upstream_output_error', code: INVALID_STRUCTURED_OUTPUT, message: STRUCTURED_OUTPUT_MESSAGE } };
+}
+
+// Keep invalid generated output separate from transport/account failures. Never
+// attach the response body or validator detail to public or audit errors.
+function normalizedStructuredOutputError() {
+    return Object.assign(new Error(STRUCTURED_OUTPUT_MESSAGE), {
+        code: INVALID_STRUCTURED_OUTPUT, status: 502, statusCode: 502,
+        origin: 'upstream_output', skipRetry: true, skipErrorCount: true,
+        shouldSwitchCredential: false,
+        response: { status: 502, data: structuredOutputErrorResponse() }
+    });
+}
 
 function isGeminiDiagnosticsProvider(providerType) {
     return providerType === MODEL_PROVIDER.GEMINI_CLI || providerType === MODEL_PROVIDER.ANTIGRAVITY;
@@ -231,6 +249,14 @@ export function resolveFinalUsageAccountContext(finalRouteResult = null, fallbac
         accountEmail: finalRouteResult?.accountEmail
             || (fallbackMatchesFinalProvider ? fallback.accountEmail : null)
     };
+}
+
+// A display name can also be an email-based metering key. Never fill missing
+// fields of a new credential from the previous account.
+function canReuseRetryAccount(result, provider, uuid) {
+    const nextProvider = result.actualProviderType || provider;
+    return Boolean(uuid && result.uuid === uuid && nextProvider === provider
+        && !hasMixedNativeAttempts(nextProvider));
 }
 
 function preserveClientResponseModel(value, retryContext) {
@@ -2873,6 +2899,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     }
                     
                     // 递归调用，使用新的服务
+                    const sameAccount = canReuseRetryAccount(result, toProvider, pooluuid)
+                        && !isGeminiDiagnosticsProvider(result.actualProviderType || toProvider);
                     return await handleStreamRequest(
                         res,
                         result.service,
@@ -2884,10 +2912,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         PROMPT_LOG_FILENAME,
                         providerPoolManager,
                         result.uuid,
-                        result.serviceConfig?.customName || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) ? null : customName),
+                        result.serviceConfig?.customName || (sameAccount ? customName : null),
                         newRetryContext,
-                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) || hasMixedNativeAttempts(result.actualProviderType) ? null : accountIdentity),
-                        result.serviceConfig?.codexEmail || result.serviceConfig?.accountEmail || (isGeminiDiagnosticsProvider(result.actualProviderType || toProvider) || hasMixedNativeAttempts(result.actualProviderType) ? null : accountEmail)
+                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (sameAccount ? accountIdentity : null),
+                        result.serviceConfig?.codexEmail || result.serviceConfig?.accountEmail || (sameAccount ? accountEmail : null)
                     );
                 } else {
                     logGeminiRetryDiagnostic({ mode: 'stream', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, nextEligibleCount: selectionDiagnostics.eligibleCandidateCount, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'exhausted' });
@@ -3106,6 +3134,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
     const releaseAccountSlotOnce = accountSlotRelease(providerPoolManager, toProvider, pooluuid);
     const cleanupStartedAt = performance.now();
     let genericAttempt = null;
+    let nativeResponse;
     
     try{
         throwIfRequestAborted(abortSignal);
@@ -3121,6 +3150,19 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             providerType: toProvider,
             stream: false
         });
+        const schemaProblem = await preflightChatSchema(isCodexProvider(toProvider));
+        throwIfRequestAborted(abortSignal);
+        if (schemaProblem) {
+            const { status, code, message } = schemaProblem;
+            recordTerminalRequestFailure(Object.assign(new Error(message), {code, status, statusCode:status}));
+            if (retryContext[UNARY_DELIVERY_OUTCOME]) Object.assign(retryContext[UNARY_DELIVERY_OUTCOME], {
+                state:'failed', failureCode:code, schemaFailure:true
+            });
+            await handleUnifiedResponse(res, JSON.stringify({error:{
+                type:status === 400 ? 'invalid_request_error' : 'server_error', code, message
+            }}), false, status);
+            return;
+        }
         if (!(isCodexProvider(toProvider) && (service?.codexApiService?.config?.retryPolicy || service?.config?.retryPolicy) === 'strict')) recordUpstreamAttempt();
         if (isCodexProvider(toProvider) && requestBody?.[CODEX_FINGERPRINT_CONTEXT_KEY]) {
             delete requestBody[CODEX_FINGERPRINT_CONTEXT_KEY].downstreamCodexTurnState;
@@ -3155,7 +3197,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     && !(Number(c.concurrencyLimit) > 0 && state?.activeCount >= Number(c.concurrencyLimit)));
             }});
         }
-        const nativeResponse = await service.generateContent(model, requestBody);
+        nativeResponse = await service.generateContent(model, requestBody);
         assertLunaDeadline();
         observeOfficialDirectOutput(nativeResponse);
         throwIfGeminiResponseFailed(nativeResponse, toProvider);
@@ -3194,6 +3236,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (needsConversion) {
             logger.debug(`[Response Convert] Converting response from ${toProvider} to ${fromProvider}`);
             clientResponse = convertData(nativeResponse, 'response', toProvider, fromProvider, model);
+            await validateSelectedChatSchema(clientResponse);
         }
         clientResponse = preserveClientResponseModel(clientResponse, retryContext);
         if (isAntigravityProvider(toProvider)) {
@@ -3242,6 +3285,29 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             recordSuccess.call(providerPoolManager, toProvider, capturedProviderUpdate);
         }
     } catch (error) {
+        if (error?.code === INVALID_STRUCTURED_OUTPUT) {
+            error = normalizedStructuredOutputError();
+            // Conversion can fail after the adapter recorded upstream success.
+            // Preserve its usage, but do not classify failed delivery as success.
+            const attempt = genericAttempt || getRequestAttempts(requestBody).at(-1);
+            const usage = nativeResponse?.response?.usage ?? nativeResponse?.usage;
+            const usageModel = getUsageTrackingModel(model, requestBody, toProvider);
+            finishRequestAttempt(attempt, {
+                status: 'error', ...requestAttemptFailureFields(error),
+                ...(!attempt?.usage && usage ? {usage:normalizeUsageCandidate(usage)} : {})
+            });
+            if (retryContext[UNARY_DELIVERY_OUTCOME]) Object.assign(retryContext[UNARY_DELIVERY_OUTCOME], {
+                state: 'failed', failureCode:error.code, schemaFailure:true
+            });
+            const terminal = recordTerminalRequestFailure(error);
+            if (terminal) terminal.errorClass = error.code;
+            await meterNoContentAttempts(requestBody, CONFIG, {
+                model: usageModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail
+            });
+            if (!res.headersSent) res.setHeader('x-should-retry', 'false');
+            if (!res.destroyed && !res.writableEnded) await handleUnifiedResponse(res, JSON.stringify(structuredOutputErrorResponse()), false, 502);
+            return;
+        }
         finishRequestAttempt(genericAttempt, {
             status: abortSignal.aborted ? 'client_aborted'
                 : error.code === 'OFFICIAL_OPENAI_ROUTE_CHANGED' ? 'not_sent' : 'error',
@@ -3577,6 +3643,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     }
                     
                     // 递归调用，使用新的服务
+                    const sameAccount = canReuseRetryAccount(result, toProvider, pooluuid);
                     return await handleUnaryRequest(
                         res,
                         result.service,
@@ -3588,10 +3655,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                         PROMPT_LOG_FILENAME,
                         providerPoolManager,
                         result.uuid,
-                        result.serviceConfig?.customName || customName,
+                        result.serviceConfig?.customName || (sameAccount ? customName : null),
                         newRetryContext,
-                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (hasMixedNativeAttempts(result.actualProviderType) ? null : accountIdentity),
-                        result.serviceConfig?.codexEmail || (hasMixedNativeAttempts(result.actualProviderType) ? null : accountEmail)
+                        result.serviceConfig?.codexAccountKey || result.serviceConfig?.codexAccountId || (sameAccount ? accountIdentity : null),
+                        result.serviceConfig?.codexEmail || (sameAccount ? accountEmail : null)
                     );
                 } else {
                     logGeminiRetryDiagnostic({ mode: 'unary', model, providerType: toProvider, providerUuid: pooluuid, attempt: currentRetry + 1, maxRetries, error, backoffMs: randomDelay, switchedProvider: false, nextEligibleCount: selectionDiagnostics.eligibleCandidateCount, fallbackCount: retryContext?.geminiFallbackCount || 0, outcome: 'exhausted' });
@@ -4198,7 +4265,7 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
     const undeliveredLuna = !isStream && unaryDeliveryOutcome.failureCode === 'LUNA_DEADLINE_EXCEEDED';
-    if (officialDirectFailureWithoutOutput() || undeliveredLuna || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
+    if (officialDirectFailureWithoutOutput() || undeliveredLuna || unaryDeliveryOutcome.schemaFailure || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
         && unaryDeliveryOutcome.state === 'failed')) {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.
@@ -4323,6 +4390,13 @@ function _applyCustomModelParameters(requestBody, customConfig, provider) {
 }
 
 export function handleError(res, error, provider = null, fromProvider = null, req = null) {
+    if (error?.code === INVALID_STRUCTURED_OUTPUT) {
+        const terminal = recordTerminalRequestFailure(normalizedStructuredOutputError());
+        if (terminal) terminal.errorClass = INVALID_STRUCTURED_OUTPUT;
+        if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(structuredOutputErrorResponse()));
+        return;
+    }
     normalizeAntigravityCapacityExhaustion(error, provider, error?.capacityKey);
     recordTerminalRequestFailure(error);
     const statusCode = getNumericHttpStatus(error) ?? 500;
@@ -4720,6 +4794,7 @@ function sanitizeCodexCapacityShedErrorCodeForClient(error, upstreamCode, fallba
 }
 
 export function createErrorResponse(error, fromProvider) {
+    if (error?.code === INVALID_STRUCTURED_OUTPUT) return structuredOutputErrorResponse();
     const protocolPrefix = getProtocolPrefix(fromProvider);
     const statusCode = getNumericHttpStatus(error) ?? 500;
     const errorMessage = getClientFacingErrorMessage(error, error.message || "An error occurred during processing.");

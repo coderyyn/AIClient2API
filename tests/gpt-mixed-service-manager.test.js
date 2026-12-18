@@ -1,3 +1,4 @@
+import { settleChatSchemaObservations } from '../src/runtime/codex-chat-schema.js';
 import { RedisRespClient } from '../src/runtime/redis-resp-client.js';
 import { RedisLeaseCoordinator } from '../src/runtime/redis-lease-coordinator.js';
 import fs from 'node:fs';
@@ -53,6 +54,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+    await settleChatSchemaObservations();
     await (await import('../src/utils/provider-strategy.js')).flushSystemPromptPersistence();
     clearTimeout(manager?.saveTimer);
     manager?.pendingSaves?.clear();

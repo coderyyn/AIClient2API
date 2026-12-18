@@ -1,3 +1,4 @@
+import { strictChatDelivery } from './codex-chat-schema.js';
 import { createOverloadEchoGuard, hasRetryVeto, hasModelHeaderConflict, knownEchoMetadata, hasBlockedMetadata, inspectCodexErrorBody } from './codex-overload-echo.js';
 import { StringDecoder } from 'node:string_decoder';
 import { isDeepStrictEqual } from 'node:util';
@@ -459,6 +460,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     let completedBoundary = false;
     let streamComplete = false, partialLine = false, httpInterrupted = false, deadlineReached = false;
     let outputObserved = false;
+    let structuredTerminal = false;
     let valid = false, unsafe = Boolean(policy.replayDisabled), terminal = false, failedTerminal = false;
     let metadataSeen = false, explicitOverload = false, unsafeReason = null;
     let firstFailure = null, failureCount = 0;
@@ -560,6 +562,13 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             if (type === 'response.completed') {
                 if (failedTerminal) terminalUnsafe('duplicate_conflict');
                 terminal = true;
+                // The structured delivery guard owns a completed turn, even if it
+                // has no answer. A second generation cannot repair this response.
+                if (strictChatDelivery() && event.response?.status === 'completed') {
+                    structuredTerminal = true;
+                    policy.retryVeto = true;
+                    disarm();
+                }
             }
             if (['response.failed','response.incomplete','error'].includes(type)) {
                 const checked = projection?.extended ? { ...event, response: projection.response } : event;
@@ -635,7 +644,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
             // Inspect every frame already received, including conflicting terminal
             // frames, before bounding a completed response's idle HTTP tail.
-            if (luna && valid && terminal && !failedTerminal && !pending.trim() && !decoder.lastNeed) {
+            if (luna && (valid || structuredTerminal) && terminal && !failedTerminal && !pending.trim() && !decoder.lastNeed) {
                 completionTimer = setTimeout(() => { completedBoundary = true; stream?.destroy?.(); },
                     Math.min(100, Math.max(0, remainingNoContentBudget(policy) - 5)));
             }
@@ -657,7 +666,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
             }
             else terminalUnsafe('response_field');
         }
-        if (!valid && !outputObserved && !failedTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
+        if (!valid && !outputObserved && !failedTerminal && !structuredTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
     } catch (error) {
         partialLine = !streamComplete && (pending.length > 0 || decoder?.lastNeed > 0);
