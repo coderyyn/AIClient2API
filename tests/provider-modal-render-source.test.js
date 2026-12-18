@@ -19,7 +19,7 @@ function loadImageHelperFormContext() {
     });
     for (const [source, names] of [
         [utils, ['escapeHtml', 'getFieldLabel', 'getProviderTypeFields']],
-        [modal, ['renderProviderQuotaChips', 'getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields', 'collectDraftProviderConfig']]
+        [modal, ['supportsNonLunaWeight', 'parseNonLunaWeight', 'renderProviderQuotaChips', 'getProviderBaseFields', 'getFieldOrder', 'isProviderConfigSelectOptionSelected', 'renderProviderConfig', 'addDynamicConfigFields', 'collectDraftProviderConfig']]
     ]) {
         for (const name of names) {
             const start = source.indexOf(`function ${name}(`);

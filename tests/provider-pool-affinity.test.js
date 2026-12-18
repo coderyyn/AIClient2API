@@ -32,8 +32,8 @@ function createCodexPoolManager() {
 function createWeightedCodexPoolManager() {
     return new ProviderPoolManager({
         'openai-codex-oauth': [
-            { uuid: 'codex-low', customName: 'Codex Low', providerWeight: 1, quotaAvailable: true, lastKnownCodexPlan: 'pro', supportedModels: ['gpt-5.5'] },
-            { uuid: 'codex-high', customName: 'Codex High', providerWeight: 3, quotaAvailable: true, lastKnownCodexPlan: 'pro', supportedModels: ['gpt-5.5'] }
+            { uuid: 'codex-low', customName: 'Codex Low', nonLunaWeight: 1, providerWeight: 3, quotaAvailable: true, lastKnownCodexPlan: 'pro', supportedModels: ['gpt-5.5'] },
+            { uuid: 'codex-high', customName: 'Codex High', nonLunaWeight: 3, providerWeight: 1, quotaAvailable: true, lastKnownCodexPlan: 'pro', supportedModels: ['gpt-5.5'] }
         ]
     }, {
         logLevel: 'error',
@@ -205,7 +205,7 @@ describe('provider pool sticky affinity', () => {
         expect(selected.uuid).toBe('codex-c');
     });
 
-    test('distributes different affinity keys by Codex provider weight while keeping each key sticky', async () => {
+    test('distributes different affinity keys by Codex non-Luna weight while keeping each key sticky', async () => {
         const manager = createWeightedCodexPoolManager();
         const firstSelections = new Map();
         const counts = { 'codex-low': 0, 'codex-high': 0 };

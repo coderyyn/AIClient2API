@@ -48,14 +48,29 @@ function usesManagedModelList(providerType = '') {
     );
 }
 
+function supportsNonLunaWeight(providerType) {
+    return /^openai-codex-oauth(?:-|$)/.test(providerType);
+}
+
 function getProviderBaseFields(providerType) {
     const baseFields = ['customName', 'checkModelName', 'checkHealth', 'concurrencyLimit', 'queueLimit', 'providerWeight'];
     if (providerType === 'openai-codex-oauth') baseFields.push('rpmLimit', 'codexAllowNonLuna');
+    if (supportsNonLunaWeight(providerType)) baseFields.push('nonLunaWeight');
     // API Key 型供应商：记录关联邮箱与每月额度重置日，号池按重置日优先使用最近重置的 key
     if (API_KEY_QUOTA_PROVIDERS.has(providerType)) {
         baseFields.push('accountEmail', 'quotaResetDay');
     }
     return baseFields;
+}
+
+function parseNonLunaWeight(value) {
+    const weight = Number(String(value ?? '').trim() || '1');
+    if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+        const error = new Error('非 Luna 文本新会话权重须为 1–100 的整数');
+        error.code = 'INVALID_NON_LUNA_WEIGHT';
+        throw error;
+    }
+    return weight;
 }
 
 function normalizeModelList(models = []) {
@@ -447,6 +462,8 @@ function collectDraftProviderConfig(providerDetail, providerType, uuid) {
             value = parseInt(value || '0', 10);
         } else if (key === 'rpmLimit') {
             value = value === '' ? 0 : Number(value);
+        } else if (supportsNonLunaWeight(providerType) && key === 'nonLunaWeight') {
+            value = parseNonLunaWeight(value);
         } else if (key === 'providerWeight') {
             value = Number(value || '1');
         } else if (key === 'quotaResetDay') {
@@ -1630,16 +1647,16 @@ function renderProviderConfig(provider) {
     const baseFields = getProviderBaseFields(currentProviderType);
     
     baseFields.forEach(fieldKey => {
-        const displayLabel = fieldKey === 'codexAllowNonLuna' ? '参与非 Luna GPT 分流' : fieldKey === 'rpmLimit' ? '每分钟上游请求上限' : getFieldLabel(fieldKey);
-        const value = provider[fieldKey];
+        const displayLabel = fieldKey === 'nonLunaWeight' ? '非 Luna 文本新会话权重' : (fieldKey === 'providerWeight' && supportsNonLunaWeight(currentProviderType)) ? 'Luna 与生图权重' : fieldKey === 'codexAllowNonLuna' ? '参与非 Luna GPT 分流' : fieldKey === 'rpmLimit' ? '每分钟上游请求上限' : getFieldLabel(fieldKey);
+        const value = fieldKey === 'nonLunaWeight' ? (provider.nonLunaWeight ?? 1) : provider[fieldKey];
         const displayValue = (value !== undefined && value !== null)
             ? (fieldKey === 'accountEmail' ? escapeHtml(String(value)) : value)
             : '';
         
         // 查找字段定义以获取 placeholder
         const fieldDef = fieldConfigs.find(f => f.id === fieldKey) || fieldConfigs.find(f => f.id.toUpperCase() === fieldKey.toUpperCase()) || {};
-        const placeholder = (fieldKey === 'rpmLimit' ? '包含重试；0 表示不限制；按滚动 60 秒统计' : '') || fieldDef.placeholder || (fieldKey === 'customName' ? '节点自定义名称' : (fieldKey === 'checkModelName' ? '例如: gpt-3.5-turbo' : (fieldKey === 'concurrencyLimit' ? '最大并发, 默认0不限制' : (fieldKey === 'queueLimit' ? '最大队列, 默认0不限制' : (fieldKey === 'providerWeight' ? '默认1，越大分配越多' : (fieldKey === 'accountEmail' ? 'name@example.com' : (fieldKey === 'quotaResetDay' ? t('modal.provider.quotaResetDayHint') : '')))))));
-        const inputType = fieldDef.type || ((fieldKey === 'rpmLimit' || fieldKey === 'providerWeight' || fieldKey === 'quotaResetDay') ? 'number' : 'text');
+        const placeholder = (fieldKey === 'nonLunaWeight' ? '默认1，独立于 Luna 与生图权重' : fieldKey === 'rpmLimit' ? '包含重试；0 表示不限制；按滚动 60 秒统计' : '') || fieldDef.placeholder || (fieldKey === 'customName' ? '节点自定义名称' : (fieldKey === 'checkModelName' ? '例如: gpt-3.5-turbo' : (fieldKey === 'concurrencyLimit' ? '最大并发, 默认0不限制' : (fieldKey === 'queueLimit' ? '最大队列, 默认0不限制' : (fieldKey === 'providerWeight' ? '默认1，越大分配越多' : (fieldKey === 'accountEmail' ? 'name@example.com' : (fieldKey === 'quotaResetDay' ? t('modal.provider.quotaResetDayHint') : '')))))));
+        const inputType = fieldDef.type || ((fieldKey === 'nonLunaWeight' || fieldKey === 'rpmLimit' || fieldKey === 'providerWeight' || fieldKey === 'quotaResetDay') ? 'number' : 'text');
         
         // 如果是 customName 字段，使用普通文本输入框
         if (fieldKey === 'customName') {
@@ -1682,8 +1699,9 @@ function renderProviderConfig(provider) {
                            readonly
                            data-config-key="${fieldKey}"
                            data-config-value="${(value !== undefined && value !== null) ? value : ''}"
-                           ${fieldKey === 'rpmLimit' ? 'min="0" step="1"' : ''}
+                           ${fieldKey === 'nonLunaWeight' ? 'min="1" max="100" step="1"' : fieldKey === 'rpmLimit' ? 'min="0" step="1"' : ''}
                            placeholder="${placeholder}">
+                    ${fieldKey === 'nonLunaWeight' ? '<small>整数 1–100，留空默认 1；独立设置，不继承 Luna 与生图权重，仅影响非 Luna 文本新会话</small>' : ''}
                     ${fieldKey === 'rpmLimit' ? '<small>包含重试；0 表示不限制；按滚动 60 秒统计</small>' : ''}
                 </div>
             `;
@@ -2160,7 +2178,7 @@ async function saveProvider(uuid, event) {
     
     let providerConfig;
     try { providerConfig = collectDraftProviderConfig(providerDetail, providerType, uuid); }
-    catch { showToast(t('common.error'), t('modal.provider.egress.invalidGroup'), 'error'); return; }
+    catch (error) { showToast(t('common.error'), error.code === 'INVALID_NON_LUNA_WEIGHT' ? error.message : t('modal.provider.egress.invalidGroup'), 'error'); return; }
     
     
     
@@ -2335,9 +2353,14 @@ function showAddProviderForm(providerType) {
                 <small>与 Luna 共用账号 RPM 和并发额度</small>
             </div>` : ''}
             <div class="form-group">
-                <label><span data-i18n="modal.provider.providerWeight">节点权重</span> <span class="optional-mark" data-i18n="config.optional">(选填)</span></label>
+                <label>${supportsNonLunaWeight(providerType) ? 'Luna 与生图权重' : '<span data-i18n="modal.provider.providerWeight">节点权重</span>'} <span class="optional-mark" data-i18n="config.optional">(选填)</span></label>
                 <input type="number" id="newProviderWeight" min="0.01" step="0.01" placeholder="默认1，越大分配越多">
             </div>
+            ${supportsNonLunaWeight(providerType) ? `<div class="form-group">
+                <label>非 Luna 文本新会话权重</label>
+                <input type="number" id="newNonLunaWeight" min="1" max="100" step="1" value="1" placeholder="默认1">
+                <small>整数 1–100，留空默认 1；独立设置，不继承 Luna 与生图权重，仅影响非 Luna 文本新会话</small>
+            </div>` : ''}
         </div>
         <div id="dynamicConfigFields">
             <!-- 动态配置字段将在这里显示 -->
@@ -2595,11 +2618,14 @@ async function addProvider(providerType) {
     // 根据提供商类型动态收集配置字段（自动匹配 utils.js 中的定义）
     const allFields = getProviderTypeFields(providerType);
     try {
+        if (supportsNonLunaWeight(providerType)) {
+            providerConfig.nonLunaWeight = parseNonLunaWeight(document.getElementById('newNonLunaWeight')?.value);
+        }
         for (const key of CODEX_GROUP_FIELDS) {
             const element = document.getElementById(`new${key}`);
             if (element) parseCodexPolicyValue(key, element.value);
         }
-    } catch { showToast(t('common.error'), t('modal.provider.egress.invalidGroup'), 'error'); return; }
+    } catch (error) { showToast(t('common.error'), error.code === 'INVALID_NON_LUNA_WEIGHT' ? error.message : t('modal.provider.egress.invalidGroup'), 'error'); return; }
     allFields.forEach(field => {
         const element = document.getElementById(`new${field.id}`);
         if (element) {

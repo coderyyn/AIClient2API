@@ -1,3 +1,4 @@
+import { nonLunaWeight } from '../providers/openai/non-luna-weight.js';
 import { CODEX_GROUP_LIMIT_FIELDS } from '../providers/openai/codex-egress-policy.js';
 import { createHash } from 'crypto';
 
@@ -32,6 +33,7 @@ export function createCredentialManifest(providerPools = {}) {
                 ...(providerType === 'openai-codex-oauth' ? { rpmLimit: provider?.rpmLimit ?? 0, codexAllowNonLuna: provider?.codexAllowNonLuna !== false,
                     ...Object.fromEntries(['identity', 'identityVersion', 'retryPolicy', 'session', 'timeContext', ...CODEX_GROUP_LIMIT_FIELDS]
                         .filter(key => provider?.[key] !== undefined).map(key => [key, provider[key]])) } : {}),
+                ...(/^openai-codex-oauth(?:-|$)/.test(providerType) ? { nonLunaWeight: nonLunaWeight(provider) } : {}),
                 weight: Number.isFinite(Number(provider?.providerWeight)) && Number(provider.providerWeight) > 0
                     ? Number(provider.providerWeight)
                     : 1

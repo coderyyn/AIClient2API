@@ -401,7 +401,7 @@ test('protected manual UUID change explains the conflict without opening a new s
 test('new verified Codex principal keeps the scheduling manifest and leaves the old health and cooldown behind',async()=>{
     const type='openai-codex-oauth',uuid='codex-account';
     const policy={identity:'legacy',identityVersion:'0.175.0',retryPolicy:'legacy',session:null,timeContext:'proxy',
-        providerWeight:2,concurrencyLimit:0,rpmLimit:180,codexAllowNonLuna:false,
+        providerWeight:2,nonLunaWeight:9,concurrencyLimit:0,rpmLimit:180,codexAllowNonLuna:false,
         nonLunaConcurrencyLimit:null,nonLunaRpmLimit:null,lunaConcurrencyLimit:5,lunaRpmLimit:55,
         notSupportedModels:['gpt-example']};
     const seed={uuid,...policy,codexAccountKey:'old-principal',usageCount:7,isHealthy:false,errorCount:1,

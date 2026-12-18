@@ -1,6 +1,7 @@
 import { isCurrentOpenAIQuotaTrial } from './openai-quota-recovery.js';
 import { bindCapturedRequestGuard } from '../utils/request-io-capture.js';
 import { catalogTextOnly, assertCatalogDeadline, prepareMixedCatalogCandidates, allowsMixedCatalogModel, mixedCatalogSelection, validateMixedCatalogSend } from './gpt-mixed-catalog.js';
+import { nonLunaWeight } from '../providers/openai/non-luna-weight.js';
 import { officialRoutingAuthorization, officialCredentialFingerprint, effectiveOfficialConfig, officialModelDenied, officialOpenAIConfig, captureMixedOfficialOutput } from './openai-official-direct.js';
 import { runtimeBinding } from '../runtime/provider-runtime-state.js';
 import { codexGroupLimits } from '../providers/openai/codex-group-limits.js';
@@ -71,6 +72,7 @@ function coordinationFailure() {
 // Called only from the model-request entrypoint. No prompt or credential is
 // retained in the routing state or response binding.
 export function prepareMixedRequest(config, model, body, path, isImageRequest = false) {
+    requestContext.set('gptImageRequest', Boolean(isImageRequest));
     assertGpt63Speed(model, body?.service_tier);
     if (isImageRequest || !/\/v1\/(?:responses|chat\/completions)$/.test(path || '')) {
         requestContext.set('gptRequestPolicy', null);
@@ -205,6 +207,7 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
                 uuid: provider.uuid,
                 concurrencyLimit: provider.concurrencyLimit || 0,
                 ...(type === MIXED_CODEX ? codexGroupLimits(model, provider, config) : {}),
+                ...(type === MIXED_CODEX && !codexFirst ? { nonLunaWeight: nonLunaWeight(provider) } : {}),
                 rpmLimit: type === MIXED_CODEX ? provider.rpmLimit || 0 : 0,
                 mixedResetAt: type === MIXED_KEY
                     ? getNextQuotaResetTime(provider.quotaResetDay, provider.quotaResetTimezone) || 0 : 0

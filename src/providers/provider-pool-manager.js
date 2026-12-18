@@ -10,6 +10,7 @@ import { codexGroupLimits, codexCapacityError, recordCodexGroupRejection } from 
 import { LocalProviderRpmLimiter, createProviderRpmError } from '../runtime/provider-rpm.js';
 import { codex63ConfigRejection, isGpt63Model, assertGpt63Speed, GPT62_MODELS, requiresCodex62Ultrafast, isGpt62Model, resolveCodexOutboundModel } from './openai/codex-model-capabilities.js';
 import { isLunaModel, isMixedTextModel } from '../services/gpt-mixed-routing.js';
+import { nonLunaWeight } from './openai/non-luna-weight.js';
 import * as fs from 'fs';
 import path from 'path';
 import { getServiceAdapter, getRegisteredProviders, invalidateServiceAdapter } from './adapter.js';
@@ -233,6 +234,20 @@ function getProviderWeight(config = {}) {
     return Number.isFinite(weight) && weight > 0 ? weight : 1;
 }
 
+function usesNonLunaWeight(providerType, requestedModel, options = {}) {
+    return isCodexProviderType(providerType)
+        && options.routingStrategy !== 'image-round-robin'
+        && options.isImageRequest !== true
+        && requestContext.get('gptImageRequest') !== true
+        && isMixedTextModel(requestedModel)
+        && !isLunaModel(requestedModel);
+}
+
+function getSelectionWeight(providerType, config, requestedModel, options = {}) {
+    return usesNonLunaWeight(providerType, requestedModel, options)
+        ? nonLunaWeight(config) : getProviderWeight(config);
+}
+
 function medianNumber(values = []) {
     const nums = values.filter(value => Number.isFinite(value)).sort((a, b) => a - b);
     if (nums.length === 0) return 0;
@@ -240,8 +255,8 @@ function medianNumber(values = []) {
     return nums.length % 2 === 0 ? (nums[mid - 1] + nums[mid]) / 2 : nums[mid];
 }
 
-function hasCustomProviderWeights(providers) {
-    return providers.some(provider => getProviderWeight(provider.config) !== 1);
+function hasCustomProviderWeights(providers, requestedModel, options = {}, providerType) {
+    return providers.some(provider => getSelectionWeight(provider.type || providerType, provider.config, requestedModel, options) !== 1);
 }
 
 function getProviderStableId(provider) {
@@ -260,12 +275,12 @@ function normalizeImageRoundRobinModel(model) {
         : normalized;
 }
 
-function selectWeightedStickyProvider(providers, affinityScope) {
+function selectWeightedStickyProvider(providers, affinityScope, requestedModel, options = {}, providerType) {
     if (!Array.isArray(providers) || providers.length === 0) return null;
 
     return providers
         .map(provider => {
-            const weight = getProviderWeight(provider.config);
+            const weight = getSelectionWeight(provider.type || providerType, provider.config, requestedModel, options);
             const unit = stableHashToUnitInterval(`${affinityScope}:${getProviderStableId(provider)}`);
             return {
                 provider,
@@ -864,8 +879,8 @@ export class ProviderPoolManager {
         return recentLoad > 0 ? recentLoad : (providerStatus.config.usageCount || 0);
     }
 
-    _getProviderWeightedBalanceScore(providerType, providerStatus, now = Date.now()) {
-        const weight = getProviderWeight(providerStatus.config);
+    _getProviderWeightedBalanceScore(providerType, providerStatus, now = Date.now(), requestedModel = null, options = {}) {
+        const weight = getSelectionWeight(providerType, providerStatus.config, requestedModel, options);
         return this._getProviderBalanceUnits(providerType, providerStatus, now) / weight;
     }
 
@@ -915,14 +930,14 @@ export class ProviderPoolManager {
         );
     }
 
-    _rankCodexShardProviders(providers, providerType, requestedModel, usageCache, now = Date.now()) {
+    _rankCodexShardProviders(providers, providerType, requestedModel, usageCache, now = Date.now(), options = {}) {
         const bucket = CODEX_QUOTA_BUCKET.GENERAL;
 
         return [...providers].sort((a, b) => {
             const rank = (provider) => {
                 const config = provider.config || {};
                 const uuid = config.uuid || provider.uuid;
-                const weight = getProviderWeight(config);
+                const weight = getSelectionWeight(providerType, config, requestedModel, options);
                 const quota = getCodexCachedQuotaPressure(providerType, uuid, usageCache, bucket);
                 const recent15m = this._getProviderSelectionLoad(providerType, provider, 15 * 60 * 1000, now);
                 const recent60m = this._getProviderSelectionLoad(providerType, provider, 60 * 60 * 1000, now);
@@ -962,7 +977,7 @@ export class ProviderPoolManager {
 
         const usageCache = readFreshUsageCacheSync();
         const shardProviders = this
-            ._rankCodexShardProviders(providers, providerType, requestedModel, usageCache, now)
+            ._rankCodexShardProviders(providers, providerType, requestedModel, usageCache, now, options)
             .slice(0, shardCount);
         if (shardProviders.length <= 1) {
             return null;
@@ -2126,8 +2141,8 @@ export class ProviderPoolManager {
         const weighted = rankOptions.weighted === true;
 
         if (weighted) {
-            const weightedUsageA = this._getProviderWeightedBalanceScore(a.type, a, now);
-            const weightedUsageB = this._getProviderWeightedBalanceScore(b.type, b, now);
+            const weightedUsageA = this._getProviderWeightedBalanceScore(a.type, a, now, requestedModel, options);
+            const weightedUsageB = this._getProviderWeightedBalanceScore(b.type, b, now, requestedModel, options);
             if (weightedUsageA !== weightedUsageB) return weightedUsageA - weightedUsageB;
 
             const loadA = a.state?.activeCount || 0;
@@ -2164,13 +2179,15 @@ export class ProviderPoolManager {
 
         const now = Date.now();
         const minSeq = Math.min(...candidates.map(p => p.config._lastSelectionSeq || 0));
-        const weighted = hasCustomProviderWeights(candidates);
+        const weighted = hasCustomProviderWeights(candidates, requestedModel, options);
 
         let selected;
         if (options.stickyProviderKey) {
             selected = selectWeightedStickyProvider(
                 candidates,
-                `mixed:${requestedModel || ''}:${options.stickyProviderKey}`
+                `mixed:${requestedModel || ''}:${options.stickyProviderKey}`,
+                requestedModel,
+                options
             );
         } else {
             selected = [...candidates].sort((a, b) => this._compareProviderCandidates(
@@ -3389,14 +3406,15 @@ export class ProviderPoolManager {
                 requestedModel
             );
         } else if (!selected && options.routingMode === 'pool' && options.poolKeyId) {
-            const schedulerKey = `${options.poolKeyId}:${providerType}:${requestedModel || ''}`;
+            const schedulerKey = `${options.poolKeyId}:${providerType}:${requestedModel || ''}`
+                + (usesNonLunaWeight(providerType, requestedModel, options) ? ':non-luna' : '');
             let scheduler = this._poolKeySchedulers.get(schedulerKey);
             if (!scheduler) {
                 scheduler = new SmoothWeightedRoundRobin();
                 this._poolKeySchedulers.set(schedulerKey, scheduler);
             }
             for (const provider of availableAndHealthyProviders) {
-                scheduler.setWeight(provider.uuid || provider.config?.uuid, getProviderWeight(provider.config));
+                scheduler.setWeight(provider.uuid || provider.config?.uuid, getSelectionWeight(providerType, provider.config, requestedModel, options));
             }
             scheduler.clearMissing(availableAndHealthyProviders.map(provider => provider.uuid || provider.config?.uuid));
             const selectedUuid = scheduler.select(availableAndHealthyProviders.map(provider => provider.uuid || provider.config?.uuid));
@@ -3411,13 +3429,16 @@ export class ProviderPoolManager {
                 now
             ) || selectWeightedStickyProvider(
                     availableAndHealthyProviders,
-                    `${providerType}:${requestedModel || ''}:${options.stickyProviderKey}`
+                    `${providerType}:${requestedModel || ''}:${options.stickyProviderKey}`,
+                    requestedModel,
+                    options,
+                    providerType
                 );
             this._log('debug', `Selected provider for ${providerType} by sticky affinity: ${this._getDisplayName(selected.config)}${requestedModel ? ` for model: ${requestedModel}` : ''}`);
-        } else if (!selected && hasCustomProviderWeights(availableAndHealthyProviders)) {
+        } else if (!selected && hasCustomProviderWeights(availableAndHealthyProviders, requestedModel, options, providerType)) {
             selected = [...availableAndHealthyProviders].sort((a, b) => {
-                const weightedUsageA = this._getProviderWeightedBalanceScore(providerType, a, now);
-                const weightedUsageB = this._getProviderWeightedBalanceScore(providerType, b, now);
+                const weightedUsageA = this._getProviderWeightedBalanceScore(providerType, a, now, requestedModel, options);
+                const weightedUsageB = this._getProviderWeightedBalanceScore(providerType, b, now, requestedModel, options);
                 if (weightedUsageA !== weightedUsageB) return weightedUsageA - weightedUsageB;
 
                 const loadA = a.state?.activeCount || 0;
@@ -3430,7 +3451,7 @@ export class ProviderPoolManager {
 
                 return (a.uuid || '').localeCompare(b.uuid || '');
             })[0];
-            this._log('debug', `Selected provider for ${providerType} by weight: ${this._getDisplayName(selected.config)} (weight=${getProviderWeight(selected.config)})${requestedModel ? ` for model: ${requestedModel}` : ''}`);
+            this._log('debug', `Selected provider for ${providerType} by weight: ${this._getDisplayName(selected.config)} (weight=${getSelectionWeight(providerType, selected.config, requestedModel, options)})${requestedModel ? ` for model: ${requestedModel}` : ''}`);
         } else if (!selected) {
             // 改进：使用统一的评分策略进行选择
             // 传入当前时间戳 now 确保一致性
@@ -5924,7 +5945,7 @@ export class ProviderPoolManager {
         }
         const now = Date.now();
         const minSeq = Math.min(...candidates.map(provider => provider.config?._lastSelectionSeq || 0));
-        const weighted = hasCustomProviderWeights(candidates);
+        const weighted = hasCustomProviderWeights(candidates, requestedModel, options, providerType);
         return [...candidates].sort((a, b) => this._compareProviderCandidates(
             a,
             b,

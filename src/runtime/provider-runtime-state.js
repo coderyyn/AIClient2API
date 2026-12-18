@@ -26,7 +26,7 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export const identityFields = config => Object.keys(config || {}).filter(key =>
     /(?:API_KEY|BASE_URL|CREDS_FILE_PATH|TOKEN_FILE_PATH|ACCESS_TOKEN|REFRESH_TOKEN)$/.test(key)
     || ['MODEL_PROVIDER', 'codexAccountKey', 'codexAccountId', 'codexEmail', 'CODEX_EMAIL', 'GROK_COOKIE_TOKEN', 'GEMINI_OAUTH_CREDS_BASE64', 'KIRO_OAUTH_CREDS_BASE64'].includes(key)).sort();
-const NEW_PRINCIPAL_POLICY = new Set(['uuid','customName','providerWeight','isDisabled','isArchived','archivedAt',
+const NEW_PRINCIPAL_POLICY = new Set(['uuid','customName','providerWeight','nonLunaWeight','isDisabled','isArchived','archivedAt',
     'supportedModels','notSupportedModels','checkModelName','checkHealth','concurrencyLimit','rpmLimit','queueLimit','queueTimeout',
     'identity','identityVersion','session','retryPolicy','timeContext',...CODEX_GROUP_LIMIT_FIELDS,'codexAllowNonLuna','quotaResetDay','quotaResetTimezone',
     'PROXY_ID','PROXY_POOLS_FILE_PATH','PROXY_URL','PROXY_ENABLED_PROVIDERS','TLS_SIDECAR_ENABLED','TLS_SIDECAR_ENABLED_PROVIDERS',

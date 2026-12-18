@@ -21,6 +21,39 @@ suite('GPT mixed routing with shared Redis', () => {
         await Promise.all(clients.map(c => c.close()));
     });
     const candidate = (uuid, extra = {}) => ({ providerType: 'openaiResponses-custom', uuid, ...extra });
+    const oauth = (uuid, nonLunaWeight, extra = {}) => ({
+        providerType: 'openai-codex-oauth', uuid, limitGroup: 'nonLuna', nonLunaWeight, ...extra
+    });
+    test('four workers share smooth 5:1:1 turns independently of legacy node weights', async () => {
+        const cs = [oauth('a', 5), oauth('b', 1, { providerWeight: 50 }), oauth('c', 1)];
+        const opts = { mixedScope: 'text', requestedModel: 'gpt-6.1-terra' };
+        const acquire = i => workers[i % 4].acquire(cs, opts);
+        const first = [];
+        for (let i = 0; i < 7; i++) first.push((await acquire(i)).uuid);
+        expect(first.join('')).toBe('aabacaa');
+        const leases = await Promise.all(Array.from({length: 70}, (_, i) => acquire(i)));
+        expect(cs.map(c => leases.filter(l => l.uuid === c.uuid).length)).toEqual([50,10,10]);
+        expect(leases.every(l => l.mixedReason === 'WEIGHTED_SHARE')).toBe(true);
+    });
+    test('affinity hits do not spend new turns, full accounts spill and weight edits reset scores', async () => {
+        const cs = [oauth('a', 3), oauth('b', 1)];
+        const opts = { mixedScope: 'sticky', requestedModel: 'gpt-6-sol' };
+        const sticky = { ...opts, affinityKey: 'session' };
+        const take = (options, pool = cs) => workers[0].acquire(pool, options);
+        expect((await take(sticky)).uuid).toBe('a');
+        for (let i = 0; i < 10; i++) expect((await take(sticky)).mixedReason).toBe('AFFINITY_HIT');
+        expect((await take(opts)).uuid).toBe('a');
+        expect((await take(opts)).uuid).toBe('b');
+        const moved = await take(sticky, [oauth('a',3,{groupConcurrencyLimit:1}),cs[1]]);
+        expect(moved).toMatchObject({uuid:'b',mixedReason:'AFFINITY_REASSIGNED'});
+        expect((await take(opts)).uuid).toBe('a');
+        cs[0].nonLunaWeight = 100;
+        for (let i=0;i<20;i++) await take(opts);
+        cs[0].nonLunaWeight = 1;
+        const equal = [];
+        for (let i=0;i<6;i++) equal.push((await take(opts)).uuid);
+        expect(equal.join('')).toBe('ababab');
+    });
     test('concurrent first requests share a binding, then capacity and eligibility changes rebind atomically', async () => {
         const cs = [candidate('a', {concurrencyLimit: 8}), candidate('b')];
         const options = {mixedScope: 'sessions', affinityKey: 'key-one:session', requestedModel: 'gpt-6-sol'};

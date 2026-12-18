@@ -1,4 +1,5 @@
 import { ProviderWeightedQueue } from './provider-weighted-queue.js';
+import { nonLunaWeight } from '../providers/openai/non-luna-weight.js';
 import { weightedQueueScript } from './provider-weighted-queue-lua.js';
 import { PROVIDER_RPM_SCRIPT } from './provider-rpm.js';
 import { recordCodexGroupRejection } from '../providers/openai/codex-group-limits.js';
@@ -60,6 +61,11 @@ if not boot_id or boot_id ~= ARGV[7] then
 end
 local mixed_scope = ARGV[14] or ''
 local mixed_key = KEYS[1] .. ':mixed-rr:' .. mixed_scope
+-- Only the non-Luna OAuth text pool supplies this field. Never interpret
+-- legacy rotation timestamps as scores, even during a rolling upgrade.
+local swrr = mixed_scope ~= '' and candidates[1] and candidates[1].nonLunaWeight ~= nil
+local scores, total_weight, top_score, unequal = {}, 0, -math.huge, false
+if swrr then mixed_key = KEYS[1] .. ':non-luna-swrr:' .. mixed_scope end
 local mixed_time = redis.call('TIME')
 local mixed_now = tonumber(mixed_time[1]) * 1000 + math.floor(tonumber(mixed_time[2]) / 1000)
 ARGV[6]=tostring(mixed_now)
@@ -178,7 +184,17 @@ for _, candidate in ipairs(candidates) do
     local priority = tonumber(candidate.priority or 0)
     local preferred = candidate.preferred == true
     local health_rank = tonumber(candidate.lunaHealthRank or 0)
-    if mixed_scope ~= '' then
+    if swrr then
+      local weight = candidate.nonLunaWeight
+      local score = tonumber(redis.call('HGET', mixed_key, candidate.key) or '0') + weight
+      scores[candidate.key] = score
+      total_weight = total_weight + weight
+      if weight ~= candidates[1].nonLunaWeight then unequal = true end
+      if score > top_score then
+        best = candidate
+        top_score = score
+      end
+    elseif mixed_scope ~= '' then
       local reset_at = tonumber(candidate.mixedResetAt or 0)
       local rank = 9007199254740991
       if reset_at > mixed_now and reset_at - mixed_now < 259200000 then rank = reset_at end
@@ -249,7 +265,7 @@ if best == nil then
   if probe_blocked then return cjson.encode({ probeRejected = true }) end
   return cjson.encode({ capacityExhausted = true, blockedGroups = blocked_groups })
 end
-if mixed_scope ~= '' then
+if mixed_scope ~= '' and not swrr then
   local seq = redis.call('HINCRBY', mixed_key, '_sequence', 1)
   redis.call('HSET', mixed_key, best.key, seq)
   redis.call('EXPIRE', mixed_key, 86400)
@@ -262,6 +278,12 @@ if best.probeHash and best.probeHash ~= '' then
   local probe_key = KEYS[1] .. ':model-probe:' .. best.probeHash
   local acquired_probe = redis.call('SET', probe_key, probe_owner, 'PX', probe_ttl_ms, 'NX')
   if not acquired_probe then return cjson.encode({ probeRejected = true }) end
+end
+-- Only new allocations consume a turn. Ineligible accounts accrue no credit.
+if swrr and best.key ~= affinity_provider_key and scores[best.key] then
+  scores[best.key] = scores[best.key] - total_weight
+  for key, score in pairs(scores) do redis.call('HSET', mixed_key, key, score) end
+  redis.call('EXPIRE', mixed_key, 86400)
 end
 local active_key = KEYS[1] .. ':active:' .. best.key
 redis.call('ZADD', active_key, tonumber(ARGV[6]) + ttl_ms, lease_id)
@@ -292,7 +314,9 @@ if affinity_key then
     redis.call('SET', affinity_key, affinity_provider_key, 'PX', tonumber(ARGV[9]))
   end
 end
-return cjson.encode({ leaseId = lease_id, providerType = best.providerType, uuid = best.uuid, mixedReason = mixed_scope ~= '' and (affinity_key and (affinity_provider_key == best.key and 'AFFINITY_HIT' or (affinity_provider_key and 'AFFINITY_REASSIGNED' or 'AFFINITY_ASSIGNED')) or (best_rank < 9007199254740991 and 'EXPIRING_KEY' or 'EQUAL_SHARE')) or nil, probe = best.probeHash and best.probeHash ~= '' })
+local share_reason = unequal and 'WEIGHTED_SHARE' or 'EQUAL_SHARE'
+if best_rank and best_rank < 9007199254740991 then share_reason = 'EXPIRING_KEY' end
+return cjson.encode({ leaseId = lease_id, providerType = best.providerType, uuid = best.uuid, mixedReason = mixed_scope ~= '' and (affinity_key and (affinity_provider_key == best.key and 'AFFINITY_HIT' or (affinity_provider_key and 'AFFINITY_REASSIGNED' or 'AFFINITY_ASSIGNED')) or share_reason) or nil, probe = best.probeHash and best.probeHash ~= '' })
 `;
 
 const RELEASE_SCRIPT = `
@@ -897,7 +921,9 @@ function normalizeCandidate(candidate, priority) {
         priority,
         ...(providerType === 'openai-codex-oauth' && Number.isInteger(candidate.lunaHealthRank)
             ? {lunaHealthRank:Math.max(-1,Math.min(3,candidate.lunaHealthRank))} : {}),
-        mixedResetAt: Number(candidate.mixedResetAt) || 0
+        mixedResetAt: Number(candidate.mixedResetAt) || 0,
+        ...(providerType === 'openai-codex-oauth' && candidate.limitGroup === 'nonLuna' && candidate.nonLunaWeight !== undefined
+            ? { nonLunaWeight: nonLunaWeight(candidate) } : {})
     };
 }
 
@@ -1075,6 +1101,11 @@ export class RedisLeaseCoordinator {
         if (!this.bootId || !this.ready || this.recovering) await this.synchronize();
         if (!this.ready || this.recovering) throw new CoordinationUnavailableError('Runtime coordination is recovering');
         let normalized = (candidates || []).map(normalizeCandidate).filter(item => item.providerType && item.uuid);
+        if (mixedScope && normalized.some(c => c.nonLunaWeight !== undefined)) {
+            if (!normalized.every(c => c.nonLunaWeight !== undefined)) throw new Error('Mixed non-Luna weight scope');
+            // Fingerprint before transient RPM filtering so capacity changes do not reset the rotation.
+            mixedScope += JSON.stringify(normalized.map(c => [c.key, c.nonLunaWeight]).sort());
+        }
         const rpmStates = await Promise.all(normalized.map(candidate =>
             providerRpmState(this, candidate.providerType, candidate.uuid, candidate.rpmLimit, false, { group: candidate.limitGroup, limit: candidate.groupRpmLimit })));
         const blocked = rpmStates.filter(state => !state.allowed);

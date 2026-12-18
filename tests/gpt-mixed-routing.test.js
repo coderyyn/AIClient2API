@@ -22,6 +22,28 @@ const config = () => ({ MODEL_PROVIDER: MIXED_CODEX, GPT_MIXED_ROUTING_ENABLED: 
 
 beforeEach(() => requestContext.getStore().gptMixedState = null);
 
+test.each(['gpt-6-sol','gpt-6.1-terra','gpt-6.3-astra'])('independent weights reach the lease for %s', async name => requestContext.run({}, async () => {
+    const m = manager([provider('old',{providerWeight:25}), provider('new',{nonLunaWeight:7}),
+        provider('off',{codexAllowNonLuna:false,nonLunaWeight:100})]);
+    const cfg = config();
+    prepareMixedRequest(cfg, name, {}, '/v1/responses');
+    await selectMixedRoute(m, cfg, name);
+    expect(m.coordination.acquire.mock.calls[0][0].map(c => [c.uuid,c.nonLunaWeight])).toEqual([['old',1],['new',7]]);
+}));
+
+test('weight edits are bounded and change worker identity independently of providerWeight', () => {
+    const manifest = extra => fingerprintCredentialManifest(createCredentialManifest({[MIXED_CODEX]:[provider('a',{providerWeight:25,...extra})]}));
+    expect(manifest({})).toBe(manifest({nonLunaWeight:1}));
+    expect(manifest({})).not.toBe(manifest({nonLunaWeight:2}));
+    const team = weight => fingerprintCredentialManifest(createCredentialManifest({
+        [MIXED_CODEX + '-team']:[provider('a',{nonLunaWeight:weight})]
+    }));
+    expect(team(1)).not.toBe(team(7));
+    for (const nonLunaWeight of [0,-1,101,1.2,'3',false,null]) {
+        expect(() => normalizeProviderConfigFields({nonLunaWeight})).toThrow(/nonLunaWeight/);
+    }
+});
+
 test('classifies Luna aliases and excludes images', () => {
     expect(normalizeMixedModel('openai-codex-oauth:gpt-5.3-codex-spark')).toBe('gpt-6-luna');
     expect(isLunaModel('gpt-6-luna-fast')).toBe(true);

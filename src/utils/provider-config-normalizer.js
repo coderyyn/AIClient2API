@@ -1,3 +1,4 @@
+import { nonLunaWeight } from '../providers/openai/non-luna-weight.js';
 import { normalizeRpmLimit } from '../runtime/provider-rpm.js';
 import { normalizeCodexImageHelperModel } from '../providers/openai/codex-image-helper.js';
 import { normalizeCodexPolicyFields } from '../providers/openai/codex-egress-policy.js';
@@ -136,6 +137,11 @@ export function normalizeProviderConfigFields(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
 
     const result = normalizeCodexPolicyFields(data);
+    if (Object.hasOwn(result, 'nonLunaWeight') && result.nonLunaWeight !== nonLunaWeight(result)) {
+        throw Object.assign(new Error('nonLunaWeight must be an integer from 1 to 100'), {
+            status: 400, code: 'INVALID_NON_LUNA_WEIGHT'
+        });
+    }
     if (Object.hasOwn(result, 'CODEX_IMAGE_HELPER_MODEL')) {
         result.CODEX_IMAGE_HELPER_MODEL = normalizeCodexImageHelperModel(result.CODEX_IMAGE_HELPER_MODEL);
     }

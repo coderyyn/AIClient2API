@@ -30,6 +30,8 @@ const render = loadFunction('static/app/modal.js', 'renderProviderQuotaChips', {
     escapeHtml, t: (_key, { day }) => `reset ${day}`
 });
 const collect = loadFunction('static/app/modal.js', 'collectDraftProviderConfig', {
+    supportsNonLunaWeight: loadFunction('static/app/modal.js', 'supportsNonLunaWeight'),
+    parseNonLunaWeight: loadFunction('static/app/modal.js', 'parseNonLunaWeight'),
     CODEX_QUOTA_PERCENT_FIELDS: new Set(), usesManagedModelList: () => false
 });
 

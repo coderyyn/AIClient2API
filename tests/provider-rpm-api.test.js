@@ -21,6 +21,25 @@ function response() {
     return { writeHead: jest.fn(), end: jest.fn() };
 }
 afterEach(() => jest.clearAllMocks());
+test.each(['add','update'])('%s validates independent Codex text weight before publishing', async action => {
+    const type = 'openai-codex-oauth';
+    const manager = { publishProviderConfig: jest.fn() };
+    const submit = async nonLunaWeight => {
+        const res = response();
+        const req = request({providerType:type,providerConfig:{
+            uuid:action === 'add' ? 'new' : 'a', providerWeight:25, nonLunaWeight
+        }});
+        if (action === 'add') await handleAddProvider(req,res,{},manager);
+        else await handleUpdateProvider(req,res,{},manager,type,'a');
+        return res.writeHead.mock.calls[0][0];
+    };
+    expect(await submit(0)).toBe(400);
+    expect(atomicWriteFile).not.toHaveBeenCalled();
+    expect(await submit(7)).toBe(200);
+    const fields = {providerWeight:25,nonLunaWeight:7};
+    expect(JSON.parse(atomicWriteFile.mock.calls[0][1])[type].at(-1)).toMatchObject(fields);
+    expect(manager.publishProviderConfig.mock.calls[0][1].at(-1)).toMatchObject(fields);
+});
 test.each([-1, 1.5, 'invalid', true])('create and edit reject invalid RPM %p before saving', async rpmLimit => {
     for (const action of ['add', 'update']) {
         const res = response();
