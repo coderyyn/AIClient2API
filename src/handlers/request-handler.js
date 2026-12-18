@@ -35,6 +35,7 @@ import { getProviderLeaseScope, closeProviderLeaseScope } from '../runtime/provi
 import { completeOpenAIQuotaBusiness } from '../services/openai-quota-recovery.js';
 import { readTrustedIngress } from '../edge-auth/ingress-context.js';
 import { observeStreamDelivery } from '../plugins/request-audit/stream-delivery.js';
+import { codexStreamSettlement, CODEX_STREAM_SETTLEMENT } from '../utils/codex-stream-settlement.js';
 import { safeLuna, safeLunaRouting } from '../plugins/request-audit/request-diagnostics.js';
 
 function logRequestCompletion(completion, config = {}) {
@@ -351,6 +352,8 @@ export function createRequestHandler(config, providerPoolManager) {
                     const serverStatus = deadline ? 504 : terminalCodes.includes('COORDINATION_UNAVAILABLE') ? 503 : null;
                     const observedResponse = { ...response, ...streamDelivery.snapshot(),
                         ...(serverStatus ? { serverHttpStatus: serverStatus, clientAborted: false } : {}) };
+                    const settlement = codexStreamSettlement(requestStore);
+                    if (settlement) observedResponse[CODEX_STREAM_SETTLEMENT] = settlement;
                     await pluginManager.executeHook('onRequestCompleted', {
                         ...currentConfig,
                         requestId,

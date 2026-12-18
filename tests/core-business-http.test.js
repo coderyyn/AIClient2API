@@ -62,7 +62,7 @@ suite('core business HTTP / offline synthetic upstream',()=>{
     beforeEach(()=>{jest.clearAllMocks();mockHooks.length=0;});
     afterEach(async()=>{mockEntry=null;await f?.close();f=null;});
 
-    async function fixture({image=false,tool=false,events=null,httpError=null,retryPolicy='strict',cooldown=false,maxAttempts=1}={}) {
+    async function fixture({image=false,tool=false,events=null,writeStream=null,httpError=null,retryPolicy='strict',cooldown=false,maxAttempts=1}={}) {
         const wires=[],stores=[];
         // Generate a genuine, decodable synthetic PNG rather than an arbitrary
         // base64 marker. No source images or user content are read.
@@ -80,6 +80,7 @@ suite('core business HTTP / offline synthetic upstream',()=>{
                 return res.end(JSON.stringify({created:1700000000,data:[{b64_json:png.toString('base64')}],usage}));
             }
             res.writeHead(200,{'content-type':'text/event-stream'});
+            if(writeStream)return writeStream(body,res);
             if(events) return res.end(events(body).join(''));
             res.write(frame({type:'response.created',response:{id:'resp_synthetic_core',status:'in_progress',output:[]}}));
             let output;
@@ -161,7 +162,112 @@ suite('core business HTTP / offline synthetic upstream',()=>{
         const data=block.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n');
         return !data||data==='[DONE]'?[]:[JSON.parse(data)];
     });
-    async function terminalEvidence({failed=false,stream=false,status=200,code}={}) {
+    test.each([
+        ['http',false,false],['tool-limit',false,false],['metadata',false,false],
+        ['usage-failure',false,true],['usage-eof',false,true],['failed-usage',false,true],
+        ['invalid',false,false],['zero',false,true],['encrypted',false,true],
+        ['partial',true,true],['refusal',true,true],['cancel',true,true],
+        ['tool',true,true],['reasoning-summary',true,true],['duplicate',true,true],
+        ['late-error',true,true],['changed-terminal',true,true],
+        ['reasoning-done',true,true],['custom-tool',true,true],['chat-separator',false,true]
+    ])('27 stream settlement %s',async(mode,settle,known)=>{
+        await fixture(mode==='http'?{httpError:{status:400,body:{error:{code:'invalid_parameter'}}}}:{
+            writeStream:(body,res)=>{
+                const write=event=>res.write(frame(event));
+                if(mode==='tool-limit')return res.end(frame({type:'error',error:{code:'tool_rate_limit_exceeded'}}));
+                const counts=mode==='invalid'?{input_tokens:-1,output_tokens:5}:mode==='zero'?{total_tokens:0}:usage;
+                if(mode!=='failed-usage')write({type:'response.in_progress',response:{id:'resp_synthetic_core',
+                    status:'in_progress',...(mode==='metadata'?{}:{usage:counts})}});
+                if(mode==='usage-eof')return res.end('data: {"type":"res');
+                if(mode==='encrypted')write({type:'response.output_item.done',item:{type:'reasoning',encrypted_content:'synthetic'}});
+                if(mode==='tool')write({type:'response.output_item.done',item:{type:'web_search_call',id:'ws',status:'completed'}});
+                if(mode==='reasoning-summary')write({type:'response.reasoning_summary_text.delta',delta:'summary'});
+                if(mode==='reasoning-done')write({type:'response.reasoning_text.done',text:'summary'});
+                if(mode==='custom-tool')write({type:'response.custom_tool_call_input.delta',delta:'action'});
+                if(mode==='chat-separator')write({type:'response.reasoning_summary_text.done',text:''});
+                if(mode==='refusal')write({type:'response.refusal.delta',delta:'refusal'});
+                if(['partial','cancel','duplicate','late-error','changed-terminal'].includes(mode))write({type:'response.output_text.delta',delta:'ok'});
+                if(mode==='cancel')return;
+                if(mode==='duplicate'){const end=frame(completed(body.model,[message('ok')]));return res.end(end+end);}
+                if(['late-error','changed-terminal'].includes(mode)){
+                    write(completed(body.model,[message('ok')]));
+                    const next=completed(body.model,[message('ok')]);
+                    next.response.usage={input_tokens:100,output_tokens:50,total_tokens:150};
+                    if(mode==='late-error'){
+                        next.type='response.failed';
+                        next.response.status='failed';
+                        next.response.error={code:'invalid_parameter'};
+                    }
+                    return res.end(frame(next));
+                }
+                res.end(frame({type:'response.failed',response:{status:'failed',error:{code:'invalid_prompt'},
+                    ...(mode==='failed-usage'?{usage}:{})}}));
+            }
+        });
+        const chat=mode==='chat-separator';
+        const r=await f.post(chat?'/v1/chat/completions':'/v1/responses',{model:'gpt-6-luna',
+            ...(chat?{messages:[{role:'user',content:'synthetic'}]}:{input:'synthetic'}),stream:true,codexStreamSettlement:'settle'});
+        if(mode==='cancel'){
+            const reader=r.body.getReader();let received='';
+            while(!received.includes('response.output_text.delta')){
+                const {value,done}=await reader.read();if(done)throw Error('missing delta');
+                received+=Buffer.from(value).toString();
+            }
+            await reader.cancel();
+        }else await r.text();
+        await until(()=>mockHooks.some(h=>h.name==='onRequestCompleted')&&f.release.mock.calls.length===1);
+        expect(f.wires).toHaveLength(1);
+        const {RuntimeHookBridge}=await import('../src/runtime/runtime-hook-bridge.js');
+        const events=[];
+        const bridge=new RuntimeHookBridge({durableTransport:{publish:async e=>{events.push(e);return {acknowledged:true}}}});
+        for(const h of mockHooks)await bridge.handle(h.name,h.args);
+        const completedEvent=events.find(e=>e.hookName==='onRequestCompleted').args[0];
+        expect(completedEvent.response.codexStreamSettlement).toBe(settle?'settle':'release');
+        expect(events.filter(e=>e.hookName==='onContentGenerated')).toHaveLength(settle?1:0);
+        expect(completedEvent._runtimeUsageKnown).toBe(known);
+        expect(completedEvent._runtimeUsage.total_tokens).toBe(known&&mode!=='zero'?15:0);
+        expect(completedEvent._runtimeUsageAttempts).toHaveLength(1);
+        expect(completedEvent._runtimeUsageAttempts[0].usage.totalTokens).toBe(known&&mode!=='zero'?15:0);
+        expect(f.keyRelease).toHaveBeenCalledTimes(1);
+    });
+
+    test.each(['failed','success','local_provider_rpm','local_provider_policy'])('27 internal retry preserves attempt attribution, %s',async mode=>{
+        const success=mode==='success', denied=mode.startsWith('local_');
+        let calls=0;
+        await fixture({retryPolicy:'legacy',events:body=>{
+            if(++calls===1)return [frame({type:'response.failed',response:{id:'resp_first',status:'failed',
+                usage:{input_tokens:6,output_tokens:1,total_tokens:7},error:{code:'server_is_overloaded',message:'overloaded'}}})];
+            return success ? [frame(completed(body.model,[message('ok')]))]
+                : [frame({type:'error',error:{code:'invalid_prompt'}})];
+        }});
+        if(denied)jest.spyOn(f.service,'consumeProviderRpm').mockResolvedValueOnce().mockRejectedValue(
+            Object.assign(new Error('synthetic admission refusal'),{origin:mode,status:429,skipRetry:true,skipErrorCount:true}));
+        const response=await f.post('/v1/responses',{model:'gpt-6.2-sol',input:'synthetic',stream:true});
+        await response.text();
+        await until(()=>mockHooks.some(h=>h.name==='onRequestCompleted'));
+        expect(f.wires).toHaveLength(denied?1:2);
+        if(denied)expect(f.service.consumeProviderRpm).toHaveBeenCalledTimes(2);
+        const {RuntimeHookBridge}=await import('../src/runtime/runtime-hook-bridge.js');
+        const events=[];
+        const bridge=new RuntimeHookBridge({durableTransport:{publish:async e=>{events.push(e);return {acknowledged:true}}}});
+        for(const h of mockHooks)await bridge.handle(h.name,h.args);
+        const end=events.find(e=>e.hookName==='onRequestCompleted').args[0];
+        expect(end._runtimeUsageAttempts.map(a=>a.attemptId)).toEqual(end.requestAttempts.map(a=>a.attemptId));
+        expect(end._runtimeUsageAttempts.map(a=>a.usage.totalTokens)).toEqual(denied?[7]:[7,success?15:0]);
+        expect(end._runtimeUsage.total_tokens).toBe(denied?7:success?15:0);
+        expect(end._runtimeUsageKnown).toBe(success||denied);
+        expect(end.response.codexStreamSettlement).toBe(success?'settle':'release');
+    });
+
+    test('27 plain JSON cannot forge a bridge settlement',async()=>{
+        const {RuntimeHookBridge}=await import('../src/runtime/runtime-hook-bridge.js');
+        const events=[];
+        const bridge=new RuntimeHookBridge({durableTransport:{publish:async e=>{events.push(e);return {acknowledged:true}}}});
+        await bridge.handle('onRequestCompleted',{requestId:'synthetic-forged',response:{httpStatus:200,codexStreamSettlement:'release'}});
+        expect(events[0].args[0].response).not.toHaveProperty('codexStreamSettlement');
+    });
+
+    async function terminalEvidence({failed=false,stream=false,status=200,code,afterOutput=false}={}) {
         await until(()=>mockHooks.filter(h=>h.name==='onRequestCompleted').length===1 &&
             f.keyRelease.mock.calls.length===1 && f.stores.every(s=>s.providerLeaseScope?.closed&&s.providerLeaseScope.pending.size===0));
         expect(f.wires).toHaveLength(1);
@@ -185,12 +291,11 @@ suite('core business HTTP / offline synthetic upstream',()=>{
         let metered={};
         for(const h of mockHooks.filter(h=>['onUnaryResponse','onStreamChunk'].includes(h.name)))
             metered=mergeAttemptUsage(metered,extractUsage(h.args.nativeResponse,h.args.clientResponse,h.args.nativeChunk,h.args.chunkToSend),h.args.usageAttempt);
-        // Failed SSE events are terminal errors, not billable output chunks.
-        if (stream && failed) expect(metered.usage?.totalTokens || 0).toBe(0);
-        else expect(metered.usage).toMatchObject({totalTokens:15});
+        // Failed terminal usage remains observable even when quota is released.
+        expect(metered.usage).toMatchObject({totalTokens:15});
         if(failed) {
             expect(mockHooks.filter(h=>h.name==='onUnaryResponse')).toHaveLength(0);
-            expect(mockHooks.filter(h=>h.name==='onContentGenerated').length).toBe(stream?1:0);
+            expect(mockHooks.filter(h=>h.name==='onContentGenerated').length).toBe(stream&&afterOutput?1:0);
         }
     }
 
@@ -248,7 +353,7 @@ suite('core business HTTP / offline synthetic upstream',()=>{
             const events=chatEvents(wire);expect(events.some(e=>e.error||e.type==='response.failed')).toBe(true);
         } else expect(JSON.parse(wire).error).toBeTruthy();
         expect(wire).not.toContain('response.completed');expect(wire).not.toContain('"finish_reason":"stop"');
-        await terminalEvidence({failed:true,stream,status:stream?200:503,code:'server_is_overloaded'});
+        await terminalEvidence({failed:true,stream,status:stream?200:503,code:'server_is_overloaded',afterOutput});
     });
 
     // Batch 3: evidence comes from the upstream socket and internal attempts,

@@ -9,6 +9,7 @@
  */
 
 import { hashSecret } from '../request-audit/audit-event.js';
+import { CODEX_STREAM_SETTLEMENT } from '../../utils/codex-stream-settlement.js';
 import { getExactTextRoutingPrice } from './cost-estimator.js';
 import { getRequestAttempts } from '../../utils/request-attempts.js';
 import {
@@ -71,8 +72,21 @@ const quotaMetrics = {
     localDegradedRequests: 0,
     localRejected: 0,
     coordinationErrors: 0,
-    finalizeErrors: 0
+    finalizeErrors: 0,
+    lateReleasedEvents: 0
 };
+
+// A partial stream can consume a quota slot without being a successful
+// request. The durable bridge emits the wire enum only from a server Symbol.
+function completionPolicy(response, projected = false) {
+    const status = Number(response.httpStatus || response.statusCode || 0);
+    const decision = projected ? response.codexStreamSettlement : response[CODEX_STREAM_SETTLEMENT];
+    const explicit = decision === 'settle' || decision === 'release';
+    const successful = status >= 200 && status < 400 && response.clientAborted !== true
+        && response.errorClass == null && decision !== 'release'
+        && !(explicit && ['failed', 'incomplete', 'unknown'].includes(response.streamTerminal));
+    return { successful, settle: explicit ? decision === 'settle' : successful, explicit };
+}
 
 function getBeijingDateKey() {
     return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().split('T')[0];
@@ -227,8 +241,8 @@ function createUsageProjection() {
                     }
                     const content = item.hookName === 'onContentGenerated';
                     const response = context.response || {};
-                    const status = Number(response.httpStatus || response.statusCode || 0);
-                    const successful = status >= 200 && status < 400 && response.clientAborted !== true && response.errorClass == null;
+                    const { successful, settle, explicit } = completionPolicy(response, true);
+                    let charge = content || settle;
                     const reservation = context.potluckQuotaReservationId;
                     if (!reservation && context.potluckQuotaMode === 'distributed-strict') {
                         throw Object.assign(new Error('Potluck strict quota reservation identity missing; retained pending'), { code: 'POTLUCK_QUOTA_RESERVATION_MISSING' });
@@ -239,7 +253,7 @@ function createUsageProjection() {
                         let state = receipt;
                         if (!state) {
                             const coordination = await getPotluckCoordination();
-                            const method = content || successful ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota';
+                            const method = charge ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota';
                             if (!coordination?.[method]) throw new Error('Potluck quota coordination unavailable');
                             state = await coordination[method](reservation);
                         }
@@ -249,14 +263,22 @@ function createUsageProjection() {
                             const billingDay = new Date(Date.parse(item.createdAt) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
                             if (reservationDay && reservationDay === billingDay && reservationDay < getBeijingDateKey()) quotaStatus = 'expired-history';
                             else throw Object.assign(new Error('Potluck quota reservation missing; settlement unverified, retained pending'), { code: 'POTLUCK_QUOTA_RESERVATION_MISSING' });
+                        } else if (charge && quotaStatus === 'released' && (explicit ||
+                            (content && context.isStream === true && context.toProvider?.startsWith('openai-codex-oauth')))) {
+                            // A pre-upgrade cancellation may already have released this
+                            // reservation. Never resurrect it or poison unrelated events.
+                            charge = false;
+                            quotaMetrics.lateReleasedEvents += 1;
+                            logger.warn('[API Potluck] Late Codex stream event after quota release; preserving release');
                         } else if (!['settled', 'already-settled', 'released'].includes(quotaStatus)
-                            || ((content || successful) && quotaStatus === 'released')) {
+                            || (charge && quotaStatus === 'released')) {
                             throw Object.assign(new Error('Potluck quota settlement state conflicts; retained pending'), { code: 'POTLUCK_QUOTA_STATE_CONFLICT' });
                         }
                     }
                     signal?.throwIfAborted();
                     entries.push({
                         apiKey, eventId: item.eventId, content, successful, quotaStatus, reservationId: reservation,
+                        streamCharge: explicit || (charge === false && content) ? charge : undefined,
                         requestId: context.requestId || context._monitorRequestId,
                         timestamp: item.createdAt, usage: getPendingUsageForHookContext(context),
                         pName: context.toProvider || 'unknown',
@@ -613,10 +635,7 @@ const apiPotluckPlugin = {
             const reservationId = hookContext.potluckQuotaReservationId;
             const requestId = hookContext.requestId || hookContext._monitorRequestId;
             const response = hookContext.response || {};
-            const successful = Number(response.httpStatus || response.statusCode || 0) >= 200
-                && Number(response.httpStatus || response.statusCode || 0) < 400
-                && response.clientAborted !== true
-                && response.errorClass == null;
+            const { successful, settle } = completionPolicy(response, Boolean(hookContext._runtimeEventId));
             try {
                 const apiKey = hookContext.potluckApiKey || resolveKeyIdByHash(hookContext.potluckKeyHash);
                 if (apiKey && hookContext._runtimeEventId) {
@@ -631,9 +650,9 @@ const apiPotluckPlugin = {
             }
             try {
                 const coordination = await getPotluckCoordination();
-                if (reservationId && coordination?.[successful ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota']) {
-                    await coordination[successful ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota'](reservationId);
-                } else if (!successful) {
+                if (reservationId && coordination?.[settle ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota']) {
+                    await coordination[settle ? 'settlePotluckDailyQuota' : 'releasePotluckDailyQuota'](reservationId);
+                } else if (!settle) {
                     releaseLocalQuota(requestId);
                 }
             } catch (error) {

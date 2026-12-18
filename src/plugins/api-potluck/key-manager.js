@@ -2789,11 +2789,15 @@ export function buildPotluckProjectionDraft(entries) {
             continue;
         }
         const change = { ...entry };
-        if (entry.content || ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cachedTokens'].some(field => toNumber(entry.usage?.[field]) > 0)) {
+        if (entry.streamCharge === false) {
+            draft.entries.push(change);
+            continue;
+        }
+        if (entry.streamCharge || entry.content || ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cachedTokens'].some(field => toNumber(entry.usage?.[field]) > 0)) {
             if (!entry.requestId) throw new Error('Potluck projection request identity missing');
             const watermarkKey = `${entry.apiKey}\0${entry.requestId}`;
             const previous = draft.watermarks.get(watermarkKey)?.usage || loadPotluckWatermark(entry.apiKey, entry.requestId);
-            if (!entry.content && !entry.successful && !previous) {
+            if (!entry.streamCharge && !entry.content && !entry.successful && !previous) {
                 draft.entries.push(change);
                 continue;
             }

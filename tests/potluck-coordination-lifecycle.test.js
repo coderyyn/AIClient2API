@@ -33,6 +33,19 @@ const completed = () => plugin.hooks.onRequestCompleted({
     response: { httpStatus: 200 }
 });
 
+test('local stream settlement trusts server evidence only and keeps cancellation separate from quota', async () => {
+    const { CODEX_STREAM_SETTLEMENT } = await import('../src/utils/codex-stream-settlement.js');
+    const settle = jest.fn(), release = jest.fn();
+    manager = { coordination: { settlePotluckDailyQuota: settle, releasePotluckDailyQuota: release } };
+    for (const [id,response] of [
+        ['synthetic-ignored',{httpStatus:200,codexStreamSettlement:'release'}],
+        ['synthetic-no-output',{httpStatus:200,[CODEX_STREAM_SETTLEMENT]:'release'}],
+        ['synthetic-partial',{httpStatus:499,clientAborted:true,[CODEX_STREAM_SETTLEMENT]:'settle'}]
+    ]) await plugin.hooks.onRequestCompleted({requestId:id,potluckQuotaReservationId:id,response});
+    expect(release.mock.calls).toEqual([['synthetic-no-output']]);
+    expect(settle.mock.calls).toEqual([['synthetic-ignored'],['synthetic-partial']]);
+});
+
 test('reads a late manager and each replacement instance through the cached module', async () => {
     await completed();
     const first = jest.fn().mockResolvedValue({ status: 'settled' });

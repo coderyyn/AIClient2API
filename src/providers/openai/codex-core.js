@@ -4,7 +4,8 @@ import { getNoContentPolicy, getLunaObservationPolicy, readObservedCodexResponse
 import { hasRetryVeto } from '../../runtime/codex-overload-echo.js';
 import { codexRetryHintMs } from './codex-retry-hints.js';
 import { matchingFailure, reasoningUpdate, stripLiteMarker, terminalTier } from '../../utils/codex-wire-audit.js';
-import { normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
+import { normalizeUsageCandidate, mergeUsage, STREAM_USAGE_STATE } from '../../utils/usage-normalizer.js';
+import { observeExecutedTool } from '../../utils/codex-stream-settlement.js';
 import { modelRejectionFields, codexHttpLimit, codexLimitEvidence, isCodexMethodFailure, SHARING_LIMIT, TOOL_LIMIT } from './codex-limit.js';
 import { reserveLunaInternalRetry } from '../../runtime/luna-retry-guard.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline } from '../../runtime/luna-deadline.js';
@@ -1324,6 +1325,8 @@ export class CodexApiService {
                     stream: true
                 });
                 const bufferedPrelude = [];
+                const meter = requestBody[STREAM_USAGE_STATE];
+                meter?.beginCodexAttempt?.(attempt);
                 let bufferedPreludeBytes = 0;
                 let responseId = null;
                 let responseSnapshot = null;
@@ -1352,7 +1355,7 @@ export class CodexApiService {
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', performance.now() - upstreamStartedAt);
 
-                    for await (const event of this.parseSSEStream(response.data, response.headers)) {
+                    for await (const event of this.parseSSEStream(response.data, response.headers, meter)) {
                         if (event?.response?.id) {
                             responseId = event.response.id;
                         }
@@ -2192,14 +2195,24 @@ export class CodexApiService {
     /**
      * 解析 SSE 流
      */
-    async* parseSSEStream(stream, responseHeaders) {
+    async* parseSSEStream(stream, responseHeaders, meter) {
         const doneItems = new CodexDoneItems();
+        let terminalSeen = false;
         let unsafe = false;
         for await (const frame of readCodexFrames(stream)) {
             if (frame.done) continue;
             unsafe ||= frame.multiline || frame.malformed;
             if (frame.malformed) { doneItems.ambiguous = true; continue; }
             const parsed = frame.event;
+            // Prelude and failure frames may never reach the client iterator.
+            // Capture validated counters before buffering/throwing, and freeze
+            // the first terminal so that a late error cannot rewrite usage.
+            if (meter && !terminalSeen) {
+                const usage = normalizeUsageCandidate({ usage: parsed.response?.usage ?? parsed.usage });
+                if (usage) meter.codexUsage = mergeUsage(meter.codexUsage, usage);
+                observeExecutedTool(meter.delivery, parsed);
+                terminalSeen = ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(parsed.type);
+            }
             const error = createCodexTerminalError(parsed, responseHeaders);
             if (error) throw unsafe ? preventFrameReplay(error) : error;
             // A later failure can still inform cooldown, never a new dispatch.

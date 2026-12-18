@@ -138,6 +138,77 @@ async function scenario(name, dir) {
                 }
                 report = { scenario: name, fatalCalls: fatals, pending: (await store.snapshot()).pending, tokens: await tokens(), quota: await quota() };
             } finally { await projector.close({ drain: false }); await store.close(); }
+        } else if (name === 'codex-stream-late') {
+            const first = await reserve('cancel');
+            const abort = makeEvent('cancel-end', 'cancel', 0, first.reservationId, 'onRequestCompleted');
+            abort.args[0].response.clientAborted = true;
+            assert.equal((await project([abort])).failed.length, 0);
+            const late = makeEvent('cancel-content', 'cancel', 15, first.reservationId);
+            late.args[0].isStream = true;
+            const next = await reserve('success');
+            const good = makeEvent('success-content','success',3,next.reservationId);
+            for (const batch of [[late,good],[good,late]]) {
+                assert.equal((await project(batch)).failed.length,0);
+                assert.equal(await tokens(),3);
+                assert.equal((await keys.getKey(id)).todayUsage,1);
+                assert.deepEqual(await quota(),{admitted:1,reserved:0});
+                assert.equal(db.prepare("SELECT count(*) AS n FROM potluck_quota_receipts WHERE status='released'").get().n,1);
+            }
+            report = { retainedRelease:true };
+        } else if (name.startsWith('codex-stream-')) {
+            const request = `synthetic-${name}`;
+            const { reservationId } = await reserve(request);
+            assert.ok(reservationId);
+            assert.deepEqual(await quota(), { admitted: 0, reserved: 1 });
+            const completed = makeEvent(`${request}-completed`, request, 15, reservationId, 'onRequestCompleted');
+            const releasing = name === 'codex-stream-release';
+            Object.assign(completed.args[0].response, {
+                codexStreamSettlement: releasing ? 'release' : 'settle',
+                ...(releasing ? {} : { clientAborted: true })
+            });
+            const assertState = async () => {
+                const expected = releasing ? 0 : 1;
+                assert.equal(await tokens(), expected * 15);
+                const key = await keys.getKey(id);
+                assert.equal(key.totalUsage, expected);
+                assert.equal(key.todayUsage, expected);
+                assert.equal(key.todayTotalTokens, expected * 15);
+                assert.deepEqual(await quota(), { admitted: expected, reserved: 0 });
+                const counters = JSON.parse(db.prepare('SELECT counters_json FROM potluck_usage_counters').get().counters_json);
+                assert.equal(counters.totalUsage, expected);
+                assert.equal(counters.totalTokens, expected * 15);
+                const watermarks = db.prepare('SELECT usage_json FROM potluck_request_watermarks').all();
+                assert.equal(watermarks.length, expected);
+                if (expected) assert.equal(JSON.parse(watermarks[0].usage_json).totalTokens, 15);
+                assert.equal(db.prepare('SELECT COALESCE(SUM(success_count), 0) AS n FROM potluck_request_rate_buckets').get().n, 0,
+                    'stream release and client cancellation must never count as successful requests');
+                const receipt = db.prepare('SELECT status FROM potluck_quota_receipts').get().status;
+                assert.ok((releasing ? ['released'] : ['settled', 'already-settled']).includes(receipt), receipt);
+            };
+            if (releasing) {
+                // HTTP 200 and observed tokens cannot turn a release into billable usage.
+                // No onContentGenerated event is emitted for this request.
+                assert.equal((await project([completed])).failed.length, 0);
+                await assertState();
+                assert.equal((await project([completed, completed])).failed.length, 0);
+            } else {
+                const content = makeEvent(`${request}-content`, request, 15, reservationId);
+                assert.equal(Object.hasOwn(content.args[0].response, 'codexStreamSettlement'), false);
+                const events = name.endsWith('content-first') ? [content, completed] : [completed, content];
+                if (name.includes('-batch-')) {
+                    assert.equal((await project([...events, ...events])).failed.length, 0);
+                } else {
+                    for (const event of events) {
+                        assert.equal((await project([event])).failed.length, 0);
+                        await assertState();
+                    }
+                }
+                await assertState();
+                // Replaying the exact event IDs in reverse order must remain idempotent.
+                assert.equal((await project([...events].reverse())).failed.length, 0);
+            }
+            await assertState();
+            report = { scenario: name, tokens: await tokens(), requests: (await keys.getKey(id)).totalUsage, quota: await quota() };
         } else if (name === 'channel-cache-rollover') {
             const { readSqliteRowsForDates } = await import('../src/plugins/api-potluck/ledger-range-stats.js');
             const midnight = Date.parse(day + 'T00:00:00+08:00');
@@ -499,7 +570,9 @@ if (process.argv[2] === '--scenario') {
         await third;
         assert.equal(thirdRan, true);
     });
-    for (const name of ['late-manager', 'missing-manager', 'channel-pricing', 'channel-correction', 'channel-cache-rollover', 'existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
+    for (const name of ['codex-stream-late','codex-stream-release', 'codex-stream-separate-completed-first', 'codex-stream-separate-content-first',
+        'codex-stream-batch-completed-first', 'codex-stream-batch-content-first',
+        'late-manager', 'missing-manager', 'channel-pricing', 'channel-correction', 'channel-cache-rollover', 'existing-baseline', 'fault-and-delta', 'reset-and-missing', 'fault-before-commit', 'fault-after-commit', 'fault-publish', 'fault-finalize', 'fault-ledger', 'quota-history', 'cancel-prepare']) {
         test(`real Potluck + SQLite + Redis: ${name}`, { skip: !available }, t => {
             const dir = mkdtempSync(path.join(tmpdir(), 'potluck-projection-'));
             t.after(() => rmSync(dir, { recursive: true }));

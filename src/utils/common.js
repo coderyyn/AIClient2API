@@ -1,4 +1,5 @@
 import { CoordinationUnavailableError } from '../runtime/redis-lease-coordinator.js';
+import { beginCodexStream, codexStreamSettlement, observeWrittenChunk } from './codex-stream-settlement.js';
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision, isLunaModel } from '../runtime/luna-deadline.js';
@@ -2503,7 +2504,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     // generateContentStream 初始化失败前 streamRequestId 仍为空，安全跳过清理。
     let needsConversion = false;
     let streamRequestId = null;
-    const streamUsageState = {};
+    const delivery = beginCodexStream(requestContext.getStore?.(), isCodexProvider(toProvider));
+    const streamUsageState = { delivery };
     const meteringAttempt = {
         attemptId: crypto.randomUUID(), sequence: ++usageAttemptSequence.value, status: 'started'
     };
@@ -2514,6 +2516,24 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         accountIdentity, accountEmail, model: getUsageTrackingModel(model, requestBody, toProvider),
         fromProvider, toProvider
     });
+    if (isCodexProvider(toProvider)) {
+        streamUsageState.beginCodexAttempt = attempt => {
+            // Same-credential retries happen inside the adapter, before any
+            // frame is yielded. Preserve each dispatch for audit/model usage.
+            if (streamUsageState.attempt) {
+                const previous = streamUsageState.attempt;
+                (streamUsageState.previous ??= []).push({
+                    usage: streamUsageState.codexUsage,
+                    attempt: { ...usageAttemptContext(), status: previous.status, isStream: true,
+                        usageKnown: Boolean(streamUsageState.codexUsage) }
+                });
+                meteringAttempt.sequence = ++usageAttemptSequence.value;
+            }
+            streamUsageState.attempt = attempt;
+            streamUsageState.codexUsage = null;
+            meteringAttempt.attemptId = attempt.attemptId;
+        };
+    }
 
     try {
         // fs.writeFile('request'+Date.now()+'.json', JSON.stringify(requestBody));
@@ -2574,15 +2594,20 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         }
         for await (const nativeChunk of clientFrames()) {
             observeOfficialDirectOutput(nativeChunk);
+            if (!delivery && clientDisconnected.value) break;
+            const late = streamUsageState.terminalSeen;
+            const snapshot = late ? null : extractUsage(nativeChunk);
+            if (delivery && ['response.completed','response.incomplete'].includes(nativeChunk?.type)) {
+                streamUsageState.terminalSeen = true;
+            }
+            if (usageKnown(snapshot) !== undefined) {
+                streamUsageState.known = streamUsageState.known || usageKnown(snapshot);
+                streamUsageState.usage = mergeUsage(streamUsageState.usage, snapshot);
+            }
             // 检查客户端是否已断开连接
             if (clientDisconnected.value) {
                 logger.info('[Stream] Stopping iteration due to client disconnect');
                 break;
-            }
-            const snapshot = extractUsage(nativeChunk);
-            if (usageKnown(snapshot) !== undefined) {
-                streamUsageState.known = streamUsageState.known || usageKnown(snapshot);
-                streamUsageState.usage = mergeUsage(streamUsageState.usage, snapshot);
             }
             if (nativeChunk) throwIfGeminiResponseFailed(nativeChunk, toProvider);
             if (includeAntigravityModelMetadata) {
@@ -2724,6 +2749,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         markClientFirstOutput();
                         await writeWithBackpressure(res, `data: ${JSON.stringify(chunk)}\n\n`);
                         anyDataSent = true;
+                        if (!late) observeWrittenChunk(delivery, chunk, nativeChunk);
                     } catch (writeErr) {
                         logger.error('[Stream] Failed to write data:', writeErr.message);
                         clientDisconnected.value = true;
@@ -2754,10 +2780,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         }
 
     }  catch (error) {
-        // Local admission failures did not make an upstream request. Keep their
-        // audit rejection details, but exclude them from billing selection.
-        meteringAttempt.status = ['local_provider_rpm', 'local_provider_policy'].includes(error.origin)
-            ? 'not_sent' : 'error';
+        // Codex admits each retry before beginning its native attempt. A local
+        // refusal has no attempt of its own and cannot erase the last dispatch.
+        const rejectedLocally = ['local_provider_rpm', 'local_provider_policy'].includes(error.origin);
+        const dispatched = streamUsageState.attempt;
+        meteringAttempt.status = rejectedLocally && !dispatched ? 'not_sent'
+            : dispatched?.status === 'client_aborted' ? 'client_aborted' : 'error';
         finishRequestAttempt(genericAttempt, {
             status: abortSignal.aborted ? 'client_aborted'
                 : error.code === 'OFFICIAL_OPENAI_ROUTE_CHANGED' ? 'not_sent' : 'error',
@@ -3138,11 +3166,21 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             else requestBody[STREAM_USAGE_STATE] = previousUsageState;
             const requestId = getPluginHookRequestId(CONFIG);
             const tail = extractUsage({ usageMetadata: streamUsageState.usageMetadata });
-            const usage = mergeUsage(streamUsageState.usage, tail);
+            const usage = mergeUsage(mergeUsage(streamUsageState.usage, tail), streamUsageState.codexUsage);
             meteringAttempt.isStream = true;
-            meteringAttempt.usageKnown = (streamUsageState.known ?? Boolean(streamUsageState.usage)) || usageKnown(tail) === true;
+            meteringAttempt.usageKnown = (streamUsageState.known ?? Boolean(streamUsageState.usage))
+                || usageKnown(tail) === true || Boolean(streamUsageState.codexUsage);
             if (genericAttempt && meteringAttempt.usageKnown) genericAttempt.usage = usage;
             if (requestId) {
+                for (const prior of streamUsageState.previous || []) {
+                    try {
+                        await getPluginManager().executeHook('onStreamChunk', {
+                            requestId, nativeChunk: { usage: prior.usage }, usageAttempt: prior.attempt,
+                            chunkToSend: null, fromProvider, toProvider, providerUuid: pooluuid,
+                            providerName: customName, accountIdentity, accountEmail, model: prior.attempt.model
+                        });
+                    } catch {}
+                }
                 try {
                     await getPluginManager().executeHook('onStreamChunk', {
                         requestId, nativeChunk: { usage }, usageAttempt: usageAttemptContext(),
@@ -4472,7 +4510,8 @@ async function handleContentGeneration(req, res, service, endpointType, CONFIG, 
     // existing semantics once content/tool effects were observed or delivered.
     const terminalNoContentPolicy = !isStream && activeNoContentPolicy(processedRequestBody);
     const undeliveredLuna = !isStream && unaryDeliveryOutcome.failureCode === 'LUNA_DEADLINE_EXCEEDED';
-    if (officialDirectFailureWithoutOutput() || undeliveredLuna || unaryDeliveryOutcome.outputFailure || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
+    if ((isStream && codexStreamSettlement(requestContext.getStore?.()) === 'release')
+        || officialDirectFailureWithoutOutput() || undeliveredLuna || unaryDeliveryOutcome.outputFailure || (terminalNoContentPolicy && (!terminalNoContentPolicy.hasContent && !terminalNoContentPolicy.outputObserved)
         && unaryDeliveryOutcome.state === 'failed')) {
         // Completion owns failed-request audit/quota release. Retain the same
         // trusted route metadata even when no usage chunk reached the bridge.

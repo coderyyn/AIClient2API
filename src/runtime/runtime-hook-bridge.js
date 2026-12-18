@@ -1,4 +1,5 @@
 import { OFFICIAL_DIRECT_NO_OUTPUT_FAILURE } from '../services/openai-official-direct.js';
+import { CODEX_STREAM_SETTLEMENT } from '../utils/codex-stream-settlement.js';
 import { extractUsage, mergeUsage, mergeAttemptUsage, billedAttemptMetadata, toWireUsage } from '../utils/usage-normalizer.js';
 import { createHash } from 'crypto';
 import { buildRequestFingerprint } from '../plugins/request-audit/fingerprint.js';
@@ -189,6 +190,8 @@ function compactMetadata(context = {}) {
             hasImageResult: context.response.hasImageResult,
             durationMs: Number.isFinite(Number(context.response.durationMs)) && Number(context.response.durationMs) >= 0 ? Number(context.response.durationMs) : undefined,
             errorCode: context.response.errorCode,
+            ...(['settle', 'release'].includes(context.response[CODEX_STREAM_SETTLEMENT])
+                ? { codexStreamSettlement: context.response[CODEX_STREAM_SETTLEMENT] } : {}),
             ...(context.response[OFFICIAL_DIRECT_NO_OUTPUT_FAILURE] === true
                 ? { errorClass: 'official_direct_no_output_failure' } : {})
         } : undefined,
