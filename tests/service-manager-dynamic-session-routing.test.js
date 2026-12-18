@@ -436,6 +436,43 @@ describe('pool retry end-to-end with local account slots',()=>{
 });
 
 describe('review regressions: pool recovery feasibility',()=>{
+ test.each(['eligible','runtime','unsupported'])('pool wait combines temporary health and pre-excluded sharing deadlines %s',async kind=>{
+  const config=createConfig({providers:[provider('codex-a'),provider('codex-b')],keyData:{queueTimeoutMs:40000}});
+  const pool=await initialize(config),now=Date.now(),early=new Date(now+300000).toISOString();
+  const a=pool.providerStatus[providerType][0].config;
+  Object.assign(a,{isHealthy:false,scheduledRecoveryTime:early});
+  if(kind==='runtime')pool.unprovenRuntimeProviders.add(providerType+'/'+a.uuid);
+  if(kind==='unsupported')a.notSupportedModels=[MODEL];
+  pool.markCodexQuotaBucketUnhealthy(providerType,{uuid:'codex-b'},'general','test',new Date(now+7200000),'subscription_sharing_usage_limit_exceeded');
+  await requestContext.run({},async()=>{
+   try{await expect(getApiServiceWithFallback(config,MODEL,{acquireSlot:true})).rejects.toMatchObject({status:429,nextRecoveryTime:kind==='eligible'?early:new Date(now+7200000).toISOString()});}
+   finally{
+    if(kind==='runtime')pool.unprovenRuntimeProviders.delete(providerType+'/'+a.uuid);
+    await closeProviderLeaseScope(requestContext.getStore());
+   }
+  });
+ });
+ test('pre-queue exclusion and filtered aliases count the same account once',async()=>{
+  const config=createConfig({providers:[provider('codex-a',{codexAccountKey:'one-account'}),provider('codex-b',{codexAccountKey:'one-account'})],keyData:{queueTimeoutMs:40000}});
+  const pool=await initialize(config),reset=new Date(Date.now()+60000);
+  pool.markCodexRateLimitCooldown(providerType,{uuid:'codex-b'},'general','private upstream',reset);
+  await requestContext.run({codexPoolRateLimitCooldowns:new Map([['codex-a',reset.getTime()]])},async()=>{
+   try{await expect(getApiServiceWithFallback(config,MODEL,{acquireSlot:true})).rejects.toMatchObject({status:429,code:429,nextRecoveryTime:reset.toISOString(),details:{reason:'CODEX_RATE_LIMITED',candidateProviderCount:1,unavailableProviderCount:1}});}
+   finally{await closeProviderLeaseScope(requestContext.getStore());}
+  });
+ });
+ test.each(['quota','rate','mixed'])('pre-queue exclusions preserve %s reason and counts',async kind=>{
+  const config=createConfig({providers:[provider('codex-a'),provider('codex-b')],keyData:{queueTimeoutMs:40000}});
+  const pool=await initialize(config),reset=new Date(Date.now()+60000);
+  if(kind!=='rate')pool.markCodexQuotaBucketUnhealthy(providerType,{uuid:'codex-a'},'general','private upstream',reset,'subscription_sharing_usage_limit_exceeded');
+  if(kind==='quota')pool.markCodexQuotaBucketUnhealthy(providerType,{uuid:'codex-b'},'general','private upstream',reset,'subscription_sharing_usage_limit_exceeded');
+  if(kind==='mixed')pool.markCodexRateLimitCooldown(providerType,{uuid:'codex-b'},'general','private upstream',reset);
+  await requestContext.run({codexPoolRateLimitCooldowns:kind==='rate'?new Map([['codex-a',reset.getTime()],['codex-b',reset.getTime()]]):new Map()},async()=>{
+   try{
+    await expect(getApiServiceWithFallback(config,MODEL,{acquireSlot:true})).rejects.toMatchObject({status:429,code:429,nextRecoveryTime:reset.toISOString(),details:{reason:kind==='quota'?'CODEX_QUOTA_EXHAUSTED':kind==='rate'?'CODEX_RATE_LIMITED':'CODEX_POOL_UNAVAILABLE',candidateProviderCount:2,unavailableProviderCount:2}});
+   }finally{await closeProviderLeaseScope(requestContext.getStore());}
+  });
+ });
  test('pool capacity diagnostics reset between wait turns',async()=>{
   jest.useFakeTimers();
   try{
@@ -472,7 +509,7 @@ describe('review regressions: pool recovery feasibility',()=>{
    try{
     expect(outcome).toBeDefined();
     expect(outcome.code).not.toBe('PROVIDER_CONCURRENCY_EXHAUSTED');
-    if(['long-cooldown','free','quota-during-wait'].includes(kind))expect(outcome).toMatchObject({status:429,code:429,details:{reason:'CODEX_QUOTA_EXHAUSTED'}});
+    if(['long-cooldown','free','quota-during-wait'].includes(kind))expect(outcome).toMatchObject({status:429,code:429,details:{reason:kind==='long-cooldown'?'CODEX_RATE_LIMITED':kind==='free'?'CODEX_POOL_UNAVAILABLE':'CODEX_QUOTA_EXHAUSTED'}});
     expect(requestContext.get('potluckKeyConcurrencyLease')).toBeFalsy();
    }finally{controller.abort();await pending;await closeProviderLeaseScope(requestContext.getStore());account.state.activeCount=0;}
   });}finally{jest.useRealTimers();}

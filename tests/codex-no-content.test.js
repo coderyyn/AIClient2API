@@ -50,6 +50,19 @@ test('Luna deadline after partial downstream headers never writes a second respo
  });}finally{jest.useRealTimers();}
 });
 
+test.each(['empty','mirror','conflicting','unrecognized'])('28 observes terminal tier before early exit: %s',async kind=>{
+ const policy={startedAt:performance.now(),timeoutMs:1000,sends:0},attempt={serviceTier:'priority'};
+ const end=kind==='empty'?completed([]):hintedFailure();
+ end.response.service_tier=kind==='unrecognized'?'private-marker':'default';
+ const events=kind==='empty'?[end]:[{type:'error',error:hintedError()},end];
+ if(kind==='conflicting')end.response.error.code='different_error';
+ const observed=readObservedCodexResponse(async()=>response(events),{},policy,attempt);
+ if(kind==='empty')await expect(observed).rejects.toMatchObject({isCodexNoContent:true});
+ else await observed;
+ expect(attempt.serviceTier).toBe('priority');
+ expect(attempt.upstreamServiceTier).toBe(['empty','mirror'].includes(kind)?'default':undefined);
+});
+
 const hintedError=()=>({code:'server_is_overloaded',type:'service_unavailable_error',param:null,message:'synthetic overload',headers:{'retry-after':'1','retry-after-ms':'1000'}});
 const hintedFailure=()=>({type:'response.failed',response:{id:'synthetic',model:'gpt-6-sol',status:'failed',output:[],usage:{output_tokens:0},error:hintedError()}});
 test.each(['single','error','mirror'])('numeric terminal retry hints permit only known %s overload shape',async kind=>{

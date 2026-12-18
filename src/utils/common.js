@@ -1,7 +1,7 @@
 import { prepareOfficialDirectRequest, revokeOfficialDirectRequest, getOfficialDirectModelList, stopOfficialDirectRetry, observeOfficialDirectOutput, officialDirectFailureWithoutOutput } from '../services/openai-official-direct.js';
 import { activeNoContentPolicy, captureCodexClientIntent, assertNoContentFallbackAllowed, hasNoContentRetryTime, noContentError, CAN_REPLACE_BUFFERED_TEXT } from '../runtime/codex-no-content.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline, recordLunaDecision } from '../runtime/luna-deadline.js';
-import { STREAM_USAGE_STATE, extractUsage, mergeUsage, normalizeUsageCandidate } from './usage-normalizer.js';
+import { STREAM_USAGE_STATE, extractUsage, mergeUsage, normalizeUsageCandidate, usageKnown } from './usage-normalizer.js';
 import { advanceCodexCredentialSwitches } from '../providers/openai/codex-retry-policy.js';
 import { resolveKeyRoutingAssignment } from '../services/codex-key-routing.js';
 import { getProvidedPromptCacheKey } from '../providers/openai/codex-session-utils.js';
@@ -49,7 +49,8 @@ import {
 import { getCachedModelList } from '../services/model-list-cache.js';
 import { RPM_ERROR } from '../runtime/provider-rpm.js';
 import { getProviderLeaseScope } from '../runtime/provider-lease-scope.js';
-import { hasCodexRetryBudget } from '../providers/openai/codex-retry-policy.js';
+import { hasCodexRetryBudget, rememberCodexAvailabilityBody } from '../providers/openai/codex-retry-policy.js';
+import { rememberCodexHttpLimit, SHARING_LIMIT } from '../providers/openai/codex-limit.js';
 import { UpstreamErrorLogSampler } from './upstream-error-sampler.js';
 import { isTransientProviderJitterError } from './provider-error-classification.js';
 
@@ -339,9 +340,10 @@ function looksLikeAntigravityCapacityError(error) {
 }
 
 function getNumericHttpStatus(error) {
+    if (error?.codexMethodFailure) return 405;
     // Capacity 503s often keep a gRPC `UNAVAILABLE` / axios 503 after normalize.
     // Client-facing exits must still emit 429 instead of 503 or the ?? 500 fallback.
-    if (looksLikeAntigravityCapacityError(error)) {
+    if (!error?.codexAvailabilityFailure && !error?.codexLimit && looksLikeAntigravityCapacityError(error)) {
         return 429;
     }
     const candidates = [
@@ -636,7 +638,19 @@ function getRetryAuditKind(error) {
     return 'rate_limit';
 }
 
+const codexPoolMessages = new Map([
+    ['CODEX_QUOTA_EXHAUSTED', '[上游 Codex] 可用账号额度已耗尽，请等待额度恢复'],
+    ['CODEX_RATE_LIMITED', '[上游 Codex] 可用账号均在限流冷却中，请稍后重试'],
+    ['CODEX_POOL_UNAVAILABLE', '[上游 Codex] 当前没有符合条件的可用账号']
+]);
+function codexPoolReason(error) {
+    const reason = error?.details?.reason;
+    return error?.status === 429 && error?.filterReasons && codexPoolMessages.has(reason) ? reason : null;
+}
+
 function getClientFacingErrorMessage(error, fallbackMessage) {
+    const poolReason = codexPoolReason(error);
+    if (poolReason) return codexPoolMessages.get(poolReason);
     if (error?.code === RPM_ERROR) return '本地账号请求频率达到上限，请按 Retry-After 重试';
     if (error?.origin === 'local_provider_rpm') return '账号请求频率协调暂不可用，请稍后重试';
     if (error?.code === 'MODEL_NOT_SUPPORTED') {
@@ -870,13 +884,20 @@ export async function captureSafeUpstreamErrorDiagnostic(error) {
         }
         if (readTruncated && typeof data.destroy === 'function') data.destroy();
     } catch (readError) {
+        readTruncated = true;
         logger.warn(`[Error Normalize] Failed to read error response stream: ${readError.message}`);
     }
 
     const rawText = Buffer.concat(chunks).toString('utf8');
     let payload = rawText;
     if (rawText) {
-        try { payload = JSON.parse(rawText); } catch { payload = extractPartialJsonError(rawText) || rawText; }
+        try {
+            payload = JSON.parse(rawText);
+            if (!readTruncated && error.response?.request?.res?.complete !== false) {
+                rememberCodexAvailabilityBody(error, payload);
+                rememberCodexHttpLimit(error, payload);
+            }
+        } catch { payload = extractPartialJsonError(rawText) || rawText; }
     }
     return defineSafeUpstreamDiagnostic(error, buildSafeUpstreamDiagnostic(error, { payload, rawText, readTruncated }));
 }
@@ -885,6 +906,9 @@ const HTML_CHALLENGE_MARKERS = ['<html', '<!doctype html', 'cf-ray', 'just a mom
 const DEACTIVATION_MARKERS = ['account_deactivated', 'deactivated_workspace'];
 
 export function isDefinitiveProviderAuthFailure(error) {
+    if (error?.codexMethodFailure) return false;
+    if (error?.codexLimit) return false;
+    if (error?.codexAvailabilityFailure) return error.codexExplicitAuthFailure === true;
     const status = Number(getErrorStatusCode(error));
     const responseText = extractReadableErrorText(error?.response?.data);
     const codeText = [
@@ -1152,6 +1176,7 @@ export function getAntigravityExplicitRecoveryTime(error, now = Date.now(), conf
 }
 
 export function getRetryAfterMs(error, now = Date.now()) {
+    if (error?.codexLimit && Number.isFinite(error.retryAfterMs)) return error.retryAfterMs;
     const headerDelay = parseRetryAfterMs(getHeaderValue(error?.response?.headers, 'retry-after'), now);
     if (headerDelay !== null) return headerDelay;
 
@@ -1170,6 +1195,7 @@ export function getRetryAfterMs(error, now = Date.now()) {
 export function getHttpRetryAfterValue(error, statusCode, now = Date.now()) {
     if (Number(statusCode) !== 429) return null;
 
+    if (codexPoolReason(error) && !error.nextRecoveryTime) return null;
     const explicitSeconds = Number(error?.retryAfterSeconds);
     if (Number.isFinite(explicitSeconds) && explicitSeconds >= 0) {
         return String(Math.max(1, Math.ceil(explicitSeconds)));
@@ -1189,6 +1215,7 @@ export function getHttpRetryAfterValue(error, statusCode, now = Date.now()) {
 
 function getErrorResponseHeaders(error, statusCode) {
     const headers = { 'Content-Type': 'application/json' };
+    if (error?.codexAfterTerminal) headers['x-should-retry'] = 'false';
     const retryAfter = getHttpRetryAfterValue(error, statusCode);
     if (retryAfter) headers['Retry-After'] = retryAfter;
     return headers;
@@ -1328,7 +1355,7 @@ async function handleLocalProviderRpmFailure(error, args) {
         false, status, getErrorResponseHeaders(error, status));
 }
 
-function recordTerminalRequestFailure(error) {
+export function recordTerminalRequestFailure(error) {
     const audit = requestContext.get('requestAudit');
     if (!audit || typeof audit !== 'object') return null;
     if (error?.code === 'REQUEST_ABORTED' || error?.status === 499) {
@@ -1340,16 +1367,18 @@ function recordTerminalRequestFailure(error) {
         || buildSafeUpstreamDiagnostic(error, { payload: error?.response?.data });
     const upstream = Boolean(error?.response || String(error?.origin || '').startsWith('upstream_'));
     const status = Number(diagnostic?.status || getErrorStatusCode(error) || 0) || null;
-    const errorClass = (error?.origin === 'local_provider_rpm' ? error.code : null) || diagnostic?.type || diagnostic?.code || (status ? `${upstream ? 'upstream' : 'stream'}_http_${status}` : 'stream_error');
+    const poolReason = codexPoolReason(error);
+    const errorClass = poolReason || (error?.origin === 'local_provider_rpm' ? error.code : null) || diagnostic?.type || diagnostic?.code || (status ? `${upstream ? 'upstream' : 'stream'}_http_${status}` : 'stream_error');
     audit.terminal = {
         outcome: error?.origin === 'local_provider_rpm' ? 'local_rate_limit' : (upstream ? 'upstream_error' : 'stream_error'),
         errorClass,
         failure: {
             source: upstream ? 'upstream' : 'internal',
             upstreamHttpStatus: upstream ? status : null,
-            code: diagnostic?.code || error?.code || null,
+            ...(Number.isFinite(Date.parse(error?.nextRecoveryTime)) ? {nextRecoveryTime:new Date(error.nextRecoveryTime).toISOString()} : {}),
+            code: poolReason || diagnostic?.code || error?.code || null,
             type: diagnostic?.type || null,
-            message: diagnostic?.message || normalizeUpstreamDiagnosticText(error?.message || ''),
+            message: poolReason ? codexPoolMessages.get(poolReason) : diagnostic?.message || normalizeUpstreamDiagnosticText(error?.message || ''),
             requestId: diagnostic?.requestId || null,
             truncated: diagnostic?.truncated === true
         }
@@ -1382,6 +1411,9 @@ function getCodexRateLimitCooldownRecoveryTime(error, config = {}, now = Date.no
         return null;
     }
 
+    if (error.codexLimit?.kind === 'rate' && error.codexLimit.delay > 0) {
+        return new Date(now + error.codexLimit.delay);
+    }
     if (isPoolRateLimit && !strict) {
         // Pool waits use the operator's existing cooldown and jitter policy.
         const retryAfterMs = getRetryAfterMs(error, now);
@@ -1411,6 +1443,7 @@ function isCodexProviderType(providerType) {
 }
 
 function isCodexUsageLimitReached(error) {
+    if (error?.codexLimit) return error.codexLimit.kind === 'sharing';
     const errorBody = error?.response?.data?.error;
     const code = String(errorBody?.code || '').toLowerCase();
     const type = String(errorBody?.type || '').toLowerCase();
@@ -1418,7 +1451,7 @@ function isCodexUsageLimitReached(error) {
     return error?.isCodexUsageLimit === true || type === 'usage_limit_reached' ||
         type === 'insufficient_quota' ||
         code === 'insufficient_quota' ||
-        message.includes('usage limit has been reached');
+        (!error?.codexAvailabilityFailure && message.includes('usage limit has been reached'));
 }
 
 function isInsufficientQuotaError(error) {
@@ -1444,6 +1477,9 @@ export function applyProviderRateLimitCooldown({
     loggerPrefix = '[Provider Pool]'
 }) {
     if (error?.origin === 'local_provider_rpm') return false;
+    // Transport diagnostics may expose an otherwise valid JSON prefix.
+    // It is not an authoritative quota event until the response is complete.
+    if ((error?.codexMethodFailure || error?.codexAvailabilityIncomplete) && isCodexProviderType(providerType)) return false;
     if (error?.openaiQuotaHandled) return true;
     // Configured monthly dates are the operator's explicit recovery policy.
     if (providerType === MODEL_PROVIDER.OPENAI_CUSTOM_RESPONSES && providerPoolManager && providerUuid
@@ -1498,6 +1534,13 @@ export function applyProviderRateLimitCooldown({
     }
 
     const isCodexProvider = isCodexProviderType(providerType);
+    if (isCodexProvider && error?.codexLimit?.kind === 'sharing' && providerUuid
+        && typeof providerPoolManager?.markCodexQuotaBucketUnhealthy === 'function') {
+        const recovery = new Date(Date.now() + error.codexLimit.delay);
+        providerPoolManager.markCodexQuotaBucketUnhealthy(providerType, providerConfig || {uuid:providerUuid},
+            CODEX_QUOTA_BUCKET.GENERAL, 'Codex shared quota exhausted until upstream reset', recovery, SHARING_LIMIT);
+        return true;
+    }
     const isCodexQuotaExhaustion = isCodexProvider && (isCodexUsageLimitReached(error)
         || (hasConfiguredCodexPoolWait(config)
             && String(error?.response?.data?.error?.code || '').toLowerCase() === 'usage_limit_reached'));
@@ -2440,7 +2483,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 logger.info('[Stream] Stopping iteration due to client disconnect');
                 break;
             }
-            if (streamUsageState) streamUsageState.usage = mergeUsage(streamUsageState.usage, extractUsage(nativeChunk));
+            const snapshot = extractUsage(nativeChunk);
+            if (usageKnown(snapshot) !== undefined) {
+                streamUsageState.known = streamUsageState.known || usageKnown(snapshot);
+                streamUsageState.usage = mergeUsage(streamUsageState.usage, snapshot);
+            }
             if (nativeChunk) throwIfGeminiResponseFailed(nativeChunk, toProvider);
             if (includeAntigravityModelMetadata) {
                 antigravityRequestModel = normalizeResponseModelValue(requestBody?.model)
@@ -2477,7 +2524,9 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         accountIdentity,
                         accountEmail,
                         model: usageTrackingModel,
-                        usageAttempt: usageAttemptContext(),
+                        // Client converters can emit placeholder counters (including
+                        // a synthetic EOF frame). Only native evidence is metered.
+                        usageAttempt: { ...usageAttemptContext(), isStream: true, usageKnown: usageKnown(snapshot) === true },
                         requestId: hookRequestId
                     });
                 } catch (e) {}
@@ -2636,9 +2685,9 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             providerUuid: pooluuid, providerConfig: capturedProviderUpdate, requestedModel: model
         })) error.credentialMarkedUnhealthy = true;
 
-        // Strict account cooldown is independent of whether a client can still
-        // receive/retry the response. Native images may have applied it already.
-        if (isCodexProviderType(toProvider) && error.codexRetryPolicy === 'strict' && !error.credentialMarkedUnhealthy
+        // An explicit stream limit survives partial delivery and cancellation.
+        // Native images may have applied the same signal already.
+        if (isCodexProviderType(toProvider) && (error.codexRetryPolicy === 'strict' || error.codexLimit) && !error.credentialMarkedUnhealthy
             && applyProviderRateLimitCooldown({ error, config: CONFIG, providerPoolManager,
                 providerType: toProvider, providerUuid: pooluuid, providerConfig: capturedProviderUpdate, requestedModel: model })) {
             error.credentialMarkedUnhealthy = true;
@@ -2992,8 +3041,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             if (previousUsageState === undefined) delete requestBody[STREAM_USAGE_STATE];
             else requestBody[STREAM_USAGE_STATE] = previousUsageState;
             const requestId = getPluginHookRequestId(CONFIG);
-            const usage = mergeUsage(streamUsageState.usage, extractUsage({ usageMetadata: streamUsageState.usageMetadata }));
-            if (genericAttempt) genericAttempt.usage = usage;
+            const tail = extractUsage({ usageMetadata: streamUsageState.usageMetadata });
+            const usage = mergeUsage(streamUsageState.usage, tail);
+            meteringAttempt.isStream = true;
+            meteringAttempt.usageKnown = (streamUsageState.known ?? Boolean(streamUsageState.usage)) || usageKnown(tail) === true;
+            if (genericAttempt && meteringAttempt.usageKnown) genericAttempt.usage = usage;
             if (requestId) {
                 try {
                     await getPluginManager().executeHook('onStreamChunk', {
@@ -3248,8 +3300,12 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (hookRequestId) {
             try {
                 const pluginManager = getPluginManager();
+                // A malformed final usage must not erase an earlier valid
+                // observation from this attempt, or change client delivery.
+                const observed = activeNoContentPolicy(requestBody) && getRequestAttempts(requestBody).at(-1)?.usage;
+                const fallback = observed && usageKnown(extractUsage(nativeResponse)) !== true;
                 await withLunaDeadline(() => pluginManager.executeHook('onUnaryResponse', {
-                    nativeResponse,
+                    nativeResponse: fallback ? { ...nativeResponse, usage: observed } : nativeResponse,
                     clientResponse,
                     ...(activeNoContentPolicy(requestBody) ? { usageAttempt: unaryNoContentUsageAttempt(requestBody, { model: usageTrackingModel, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail }) } : {}),
                     fromProvider,
@@ -3401,7 +3457,11 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             await handleUnifiedResponse(res, JSON.stringify(response), false, getNumericHttpStatus(error) ?? 504);
             return;
         }
-        if (noContentPolicy) await meterNoContentAttempts(requestBody, CONFIG, { model, fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
+        const afterTerminal = error.codexAfterTerminal || error.providerFailure?.codexAfterTerminal;
+        if (noContentPolicy || afterTerminal) {
+            await meterNoContentAttempts(requestBody, CONFIG, { model: afterTerminal ? getUsageTrackingModel(model, requestBody, toProvider) : model,
+                fromProvider, toProvider, pooluuid, customName, accountIdentity, accountEmail });
+        }
         // The Codex adapter still returns 499 to its caller; retain any known
         // upstream failure solely for the account-state updates below.
         error = error.providerFailure || error;
@@ -4434,6 +4494,13 @@ export function handleError(res, error, provider = null, fromProvider = null, re
         return;
     }
 
+    const poolReason = codexPoolReason(error);
+    if (poolReason) {
+        if (res.writableEnded || res.destroyed) return;
+        if (!res.headersSent) res.writeHead(statusCode, getErrorResponseHeaders(error, statusCode));
+        res.end(JSON.stringify({error:{message:codexPoolMessages.get(poolReason), code:statusCode, ...getQuotaErrorMetadata(error)}}));
+        return;
+    }
     const hasOriginalMessage = error.message && error.message.trim() !== '';
     let errorMessage = error.message;
     let suggestions = [];
@@ -4787,6 +4854,8 @@ export function formatToLocal(dateInput) {
  */
 function getQuotaErrorMetadata(error) {
     const metadata = {};
+    const reason = codexPoolReason(error);
+    if (reason) metadata.reason = reason;
     if (error?.quotaScope) metadata.quota_scope = error.quotaScope;
     if (error?.quotaKey) metadata.quota_key = error.quotaKey;
     if (error?.nextRecoveryTime) metadata.next_recovery_time = error.nextRecoveryTime;
@@ -4814,6 +4883,7 @@ export function createErrorResponse(error, fromProvider) {
     const statusCode = getNumericHttpStatus(error) ?? 500;
     const errorMessage = getClientFacingErrorMessage(error, error.message || "An error occurred during processing.");
     const quotaMetadata = getQuotaErrorMetadata(error);
+    if (error.codexMethodFailure) quotaMetadata.status = 405;
     
     // 根据 HTTP 状态码映射错误类型
     const getErrorType = (code) => {
@@ -4909,6 +4979,7 @@ export function createStreamErrorResponse(error, fromProvider) {
     const statusCode = getNumericHttpStatus(error) ?? 500;
     const errorMessage = getClientFacingErrorMessage(error, error.message || "An error occurred during streaming.");
     const quotaMetadata = getQuotaErrorMetadata(error);
+    if (error.codexMethodFailure) quotaMetadata.status = 405;
     
     // 根据 HTTP 状态码映射错误类型
     const getErrorType = (code) => {

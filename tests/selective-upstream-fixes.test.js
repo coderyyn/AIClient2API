@@ -2,6 +2,7 @@ import { describe, expect, jest, test } from '@jest/globals';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createCodexFrames } from '../src/utils/codex-sse.js';
 
 jest.mock('google-auth-library', () => ({
     OAuth2Client: jest.fn().mockImplementation(function OAuth2Client() {
@@ -64,11 +65,15 @@ describe('selective upstream compatibility fixes', () => {
 
     test('filters SSE comments and normalizes prefixes in Grok Web and Codex parsers', () => {
         const grokSource = readSource('src/providers/grok/grok-core.js');
-        const codexSource = readSource('src/providers/openai/codex-core.js');
+        const frames = createCodexFrames();
 
         expect(grokSource).toContain("if (!trimmed || trimmed.startsWith(':')) continue;");
         expect(grokSource).toContain("trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed");
-        expect(codexSource).toContain("trimmedLine.startsWith(':') || trimmedLine.startsWith('event:')");
+        const wire = ': keepalive\nevent: response.created\nid: 1\nretry: 1000\n'
+            + 'data:{"type":"response.created"}\n: ping\ndata: {"type":"response.completed"}';
+        expect([...frames.push(wire, true)].map(frame => frame.event)).toEqual([
+            { type:'response.created' }, { type:'response.completed' }
+        ]);
     });
 
     test('keeps Responses termination separate while always ending ordinary OpenAI streams', () => {

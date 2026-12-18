@@ -1,9 +1,9 @@
 import http from 'node:http';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import axios from 'axios';
 import { jest } from '@jest/globals';
 import { readObservedCodexResponse } from '../src/runtime/codex-no-content.js';
-import { captureSafeUpstreamErrorDiagnostic, getRetryAfterMs, isDefinitiveProviderAuthFailure } from '../src/utils/common.js';
+import { applyProviderRateLimitCooldown, captureSafeUpstreamErrorDiagnostic, getRetryAfterMs, isDefinitiveProviderAuthFailure } from '../src/utils/common.js';
 import { CodexApiService } from '../src/providers/openai/codex-core.js';
 import { REQUEST_ABORT_SIGNAL } from '../src/runtime/request-abort.js';
 import { getRequestAttempts } from '../src/utils/request-attempts.js';
@@ -49,6 +49,53 @@ async function observeError(url, { timeoutMs = 100, requestSignal, onHeaders, be
             elapsed: performance.now() - started, watchdogFired };
     } finally { clearTimeout(watchdog); }
 }
+
+test.each([503,529].flatMap(status=>['strict','legacy'].flatMap(policy=>
+    ['complete','broken','incomplete-http','limit','exact-limit'].map(kind=>[status,policy,kind]))))(
+    'pooled HTTP %i %s only trusts complete authentication evidence (%s)', async(status,retryPolicy,kind)=>{
+        const payload = JSON.stringify({response:{error:{code:'token_invalidated'}}});
+        const data = Readable.from((async function*(){
+            yield Buffer.from(kind.includes('limit') ? payload.padEnd(65536,' ') : payload);
+            if(kind==='limit') yield Buffer.from('not part of a JSON document');
+            if(kind==='broken') throw new Error('synthetic interruption');
+        })());
+        const original=Object.assign(new Error('upstream'),{response:{
+            status, data, headers:{},request:{res:{complete:kind!=='incomplete-http'}}
+        }});
+        const policy={startedAt:performance.now(),timeoutMs:500,sends:0};
+        const error=await readObservedCodexResponse(async()=>{throw original;},{},policy,{}).catch(e=>e);
+        expect(error).toBe(original);
+        await captureSafeUpstreamErrorDiagnostic(error);
+        const service=new CodexApiService({MODEL_PROVIDER:'openai-codex-oauth'});
+        try {
+            service.applyRequestRetryPolicy(error,{retryPolicy});
+            const complete=['complete','exact-limit'].includes(kind);
+            expect(isDefinitiveProviderAuthFailure(error)).toBe(complete);
+            if(!complete) {
+                expect(policy.transportInterrupted).toBe(true);
+                expect(error.skipRetry).toBe(true);
+            }
+        } finally {service.stopCacheCleanup();}
+    });
+
+test.each([503,529].flatMap(status=>['legacy','strict'].map(mode=>[status,mode])))(
+    'an interrupted %i %s quota-looking prefix never changes account availability',async(status,retryPolicy)=>{
+        const data=Readable.from((async function*(){
+            yield JSON.stringify({error:{type:'insufficient_quota',code:'insufficient_quota',resets_in_seconds:3600}});
+            throw new Error('synthetic interruption');
+        })());
+        const original=Object.assign(new Error('upstream'),{response:{status,data,headers:{}}});
+        const error=await readObservedCodexResponse(async()=>{throw original;},{},{startedAt:performance.now(),timeoutMs:500,sends:0},{}).catch(e=>e);
+        const service=new CodexApiService({MODEL_PROVIDER:'openai-codex-oauth'});
+        const pool={markCodexQuotaBucketUnhealthy:jest.fn()};
+        try {
+            service.applyRequestRetryPolicy(error,{retryPolicy});
+            expect(applyProviderRateLimitCooldown({error, providerPoolManager:pool,providerUuid:'fixture',
+                providerType:'openai-codex-oauth',requestedModel:'gpt-6-luna',
+                config:{potluckKeyData:{routingMode:'pool',queueTimeoutMs:2000}}})).toBe(false);
+            expect(pool.markCodexQuotaBucketUnhealthy).not.toHaveBeenCalled();
+        } finally {service.stopCacheCleanup();}
+    });
 
 test('synthetic rejected 503 stream is destroyed even when send ignores transport abort', async () => {
     const stream = new PassThrough();

@@ -7,6 +7,8 @@ import { getOfficialKeyTodaySummary } from '../src/plugins/request-audit/api-rou
 import { summarizeOfficialKeyRows, officialKeyDayWindow } from '../src/services/codex-official-key-summary.js';
 import { estimateUsageCost } from '../src/plugins/api-potluck/cost-estimator.js';
 import { buildRequestAuditEvent } from '../src/plugins/request-audit/audit-event.js';
+import auditPlugin from '../src/plugins/request-audit/index.js';
+import { RuntimeHookBridge } from '../src/runtime/runtime-hook-bridge.js';
 const now = Date.parse('2027-03-01T10:00:00Z');
 const event = (id, extra = {}) => ({ requestId: id, eventId: id, timestamp: new Date(now).toISOString(),
     request: { toProvider: 'openaiResponses-custom', model: 'gpt-6-sol', billingModel: 'gpt-6-sol' },
@@ -22,6 +24,43 @@ const summary = () => scanOfficialKeyDatabase(store.dbPath, now);
 const rejected = (id, extra = {}) => buildRequestAuditEvent({ requestId: id, eventId: id,
     timestamp: new Date(now).toISOString(), model: 'gpt-6-sol',
     outcome: 'admission_rejected', response: { httpStatus: 429, completed: true }, ...extra });
+
+test('an unmetered refusal before dispatch survives the runtime bridge without hiding official charges', async () => {
+    const records = [];
+    await auditPlugin.init({ _requestAuditExecutionLocalOnly: true,
+        _requestAuditStore: { append: async row => records.push(row) },
+        _requestAuditRawCaptureStore: {}, GPT_REQUEST_AUDIT_DB_PATH: path.join(directory, 'hook.sqlite') });
+    try {
+        const messages = [];
+        const bridge = new RuntimeHookBridge({ send: message => messages.push(JSON.parse(JSON.stringify(message))) });
+        const base = { model: 'gpt-6-sol', _requestAuditLifecycle: true };
+        const charged = { ...base, requestId: 'charged', toProvider: 'openaiResponses-custom',
+            response: { httpStatus: 200, completed: true } };
+        await bridge.handle('onUnaryResponse', { ...charged,
+            nativeResponse: { usage: { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 } } });
+        await bridge.handle('onContentGenerated', charged);
+        await bridge.handle('onRequestCompleted', charged);
+        await bridge.handle('onRequestCompleted', { ...base, requestId: 'refused', outcome: 'admission_rejected',
+            response: { httpStatus: 429, completed: true } });
+        for (const wire of messages) {
+            await auditPlugin.hooks[wire.hookName]({ ...wire.args[0], _runtimeEventId: wire.eventId });
+        }
+        expect(records).toHaveLength(2);
+        expect(records[0].usage).toMatchObject({ known: true, totalTokens: 1100 });
+        expect(records[1]).toMatchObject({ usage: { known: false, totalTokens: 0 },
+            account: { attribution: 'none-before-selection' }, attempts: [] });
+        const rows = records.map(record => ({ ...record, timestamp: new Date(now).toISOString() }));
+        store.appendBatch([rows[0]]);
+        const before = await summary();
+        expect(before).toMatchObject({ available: true, requestCount: 1, missingCostCount: 0 });
+        expect(before.estimatedUsd).toBeGreaterThan(0);
+        store.appendBatch([rows[1]]);
+        expect(await summary()).toMatchObject({ available: true, requestCount: 1,
+            estimatedUsd: before.estimatedUsd, missingCostCount: 0 });
+    } finally {
+        await auditPlugin.destroy();
+    }
+});
 
 test.each([{}, { _codexRouting: { selectedProviderUuid: 'synthetic-selected' } },
     { toProvider: 'openaiResponses-custom', requestAttempts: [{ status: 'not_sent', providerType: 'openaiResponses-custom', providerUuid: 'synthetic-selected' }] }
@@ -54,6 +93,10 @@ test.each([
     ['cost', e => { e.cost.actualUsd = 0.01; }],
     ['unrecognized metering field', e => { e.usage.input_tokens = 1; }],
     ['invalid metering field', e => { e.usage.totalTokens = '0'; }],
+    ['observed usage', e => { e.usage.known = true; }],
+    ['non-boolean known', e => { e.usage.known = 0; }],
+    ['unknown with real usage', e => { e.usage.known = false; e.usage.promptTokens = 1; }],
+    ['unknown with upstream evidence', e => { e.usage.known = false; e.response.upstreamTerminal = 'completed'; }],
     ['attempt usage', e => { e.attempts = [{ attemptId: 'blocked', sequence: 1, status: 'not_sent', usage: { totalTokens: 1 } }]; }],
     ['missing attribution', e => { delete e.account.attribution; }],
     ['missing usage', e => { delete e.usage; }],

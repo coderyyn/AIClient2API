@@ -1,4 +1,10 @@
-import { getNoContentPolicy, getLunaObservationPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime, UPSTREAM_TERMINAL_UNTRUSTED } from '../../runtime/codex-no-content.js';
+import { CODEX_OUTPUT_INDICES, createCodexFrames, readCodexFrames } from '../../utils/codex-sse.js';
+import { getNoContentPolicy, getLunaObservationPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime, remainingNoContentBudget, UPSTREAM_TERMINAL_UNTRUSTED } from '../../runtime/codex-no-content.js';
+import { hasRetryVeto } from '../../runtime/codex-overload-echo.js';
+import { codexRetryHintMs } from './codex-retry-hints.js';
+import { matchingFailure, reasoningUpdate, stripLiteMarker, terminalTier } from '../../utils/codex-wire-audit.js';
+import { normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
+import { modelRejectionFields, codexHttpLimit, codexLimitEvidence, isCodexMethodFailure, SHARING_LIMIT } from './codex-limit.js';
 import { reserveLunaInternalRetry } from '../../runtime/luna-retry-guard.js';
 import { activateLunaDeadline, assertLunaDeadline, withLunaDeadline } from '../../runtime/luna-deadline.js';
 import { getRequestAbortSignal, requestAbortedError, throwIfRequestAborted, isCodexPoolRequest, waitWithAbort, REQUEST_ROUTING_MODE, IMAGE_AUTH_RETRY } from '../../runtime/request-abort.js';
@@ -62,7 +68,7 @@ import { codexPromptCacheObservability } from './codex-prompt-cache-observabilit
 import requestContext from '../../utils/context.js';
 import { beginChatEvidence, recordChatEvidence, omitImplicitToolChoice, recordSchemaTools, strictChatDelivery } from '../../runtime/codex-chat-schema.js';
 import { performance } from 'node:perf_hooks';
-import { applyStrictCodexError, getCodexOverloadRetryDelayMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
+import { applyStrictCodexError, codexAvailabilityBody, planCodexOverloadDelay, remainingCodexRetryMs, getCodexOverloadRetryMaxAttempts, getCodexRetryDelayMs, shouldRetryCodex429 } from './codex-retry-policy.js';
 import { extractPersistedCodexSubscriptionWindow, mergeCodexSubscriptionWindow } from '../../utils/codex-utils.js';
 import { applyGpt63ResponseTier, isGpt63Model, assertGpt63Speed, normalizeGpt63Reasoning, codex63ConfigRejection, codex63OutboundRejection, codex63Error, CODEX_STABLE_VERSION, getCodexModelIds, sanitizeCodexModelParameters, normalizeCodexReasoningEffort, resolveCodexOutboundModel, resolveCodexModelRemap, isCodexGpt6OverrideApplied, isGpt61Model, isGpt62Model, CODEX_62_CATALOG_VERSION, codex62UltrafastUnavailable } from './codex-model-capabilities.js';
 import {
@@ -120,6 +126,8 @@ const CODEX_UNSUPPORTED_BODY_KEYS = [
     'prompt_cache_breakpoint', 'generate'
 ];
 
+const INCOMPLETE_REASONS = new Set(['interrupted', 'content_filter', 'max_output_tokens', 'length']);
+
 function normalizeCodexTerminalError(parsed) {
     if (!parsed || typeof parsed !== 'object') return null;
 
@@ -134,6 +142,10 @@ function normalizeCodexTerminalError(parsed) {
             errorBody = { message: parsed.message || 'Codex response failed' };
         }
     } else if (isEmptyIncompleteResponse(parsed)) {
+        const reason = parsed.response?.incomplete_details?.reason;
+        if (INCOMPLETE_REASONS.has(reason)) {
+            return { type: 'incomplete_response', code: reason, message: 'Codex response incomplete: ' + reason };
+        }
         errorBody = {
             type: 'service_unavailable_error',
             code: 'server_is_overloaded',
@@ -146,7 +158,7 @@ function normalizeCodexTerminalError(parsed) {
         errorBody = { message: String(errorBody) };
     }
     if (!errorBody.message) {
-        errorBody.message = errorBody.code || errorBody.type || 'Codex API error';
+        errorBody = { ...errorBody, message: errorBody.code || errorBody.type || 'Codex API error' };
     }
     return errorBody;
 }
@@ -229,17 +241,59 @@ function nativeTerminal(event) {
         && response.error == null && response.incomplete_details == null ? 'completed' : 'unknown';
 }
 
-function createCodexTerminalError(parsed) {
+function stopCodexReplay(error) {
+    error.skipRetry = true;
+    error.shouldSwitchCredential = false;
+    error.retrySameCredential = false;
+    return error;
+}
+
+function overloadDelay(error, state, count, maxAttempts, policy) {
+    if (!error.isCodexOverload || error.skipRetry) return null;
+    const delay = planCodexOverloadDelay(error, state, policy ? remainingNoContentBudget(policy) : Infinity);
+    // Do not let a fast-image retry or generic outer failover shorten a hint
+    // when the adapter itself cannot wait for it.
+    if (delay === null || (error.retryAfterMs > 0 && count >= maxAttempts)) {
+        stopCodexReplay(error);
+        return null;
+    }
+    return delay;
+}
+
+async function waitForOverload(error, delayMs, state, signal, policy) {
+    if (delayMs > 0) await waitWithAbort(delayMs, signal);
+    // Timers can wake late. Return the actual failure, not a fresh send.
+    if (remainingCodexRetryMs(state) <= 0 || (policy && !hasNoContentRetryTime(policy))) {
+        throw stopCodexReplay(error);
+    }
+}
+
+function rejectCodexMethod(error) {
+    error.codexMethodFailure = true;
+    error.skipErrorCount = true;
+    return stopCodexReplay(error);
+}
+
+function createCodexTerminalError(parsed, responseHeaders) {
     const errorBody = normalizeCodexTerminalError(parsed);
     if (!errorBody) return null;
 
-    const isRetryableLimit = isCodexUsageLimitError(errorBody) || isCodexModelCapacityError(errorBody);
-    const isOverload = isCodexOverloadErrorBody(errorBody);
+    const explicitIncomplete = parsed.type === 'response.incomplete' && errorBody.type === 'incomplete_response';
+    const serviceUnavailable = [errorBody, parsed, parsed.response].some(source =>
+        source?.status === 503 || source?.status_code === 503);
+    // A vendor-specific 503 is availability evidence, not permission to
+    // replay. A generic type or a retry suggestion in free text is weaker.
+    const limit = explicitIncomplete ? null : codexLimitEvidence(parsed, responseHeaders);
+    const isOverload = limit ? false : serviceUnavailable
+        ? String(errorBody.code || '').trim().toLowerCase() === 'server_is_overloaded'
+        : isCodexOverloadErrorBody(errorBody);
+    const isRetryableLimit = isCodexUsageLimitError(errorBody) || (!serviceUnavailable && isCodexModelCapacityError(errorBody));
     const error = new Error(`Codex API error: ${errorBody.message}`);
     error.upstreamTerminal = nativeTerminal(parsed);
+    Object.assign(error, terminalTier(parsed));
     error.origin = 'upstream_codex';
     error.response = {
-        status: isOverload ? 503 : (isRetryableLimit ? 429 : 400),
+        status: isOverload ? 503 : limit || isRetryableLimit ? 429 : serviceUnavailable ? 503 : 400,
         data: { error: errorBody }
     };
     if (parsed.response && typeof parsed.response === 'object') {
@@ -249,7 +303,27 @@ function createCodexTerminalError(parsed) {
         }
     }
 
+    if (isCodexMethodFailure(parsed)) {
+        error.response.status = 405;
+        return rejectCodexMethod(error);
+    }
+    if (limit) {
+        error.codexLimit = limit;
+        error.skipErrorCount = true;
+        error.shouldSwitchCredential = !limit.veto;
+        if (limit.delay !== null) error.retryAfterMs = limit.delay;
+        if (limit.veto) stopCodexReplay(error);
+        return error;
+    }
+    if (explicitIncomplete || (serviceUnavailable && !isOverload && !isRetryableLimit)) {
+        error.codexTerminalOnly = true;
+        error.skipErrorCount = true;
+        return stopCodexReplay(error);
+    }
     if (isOverload) {
+        const hint = codexRetryHintMs([responseHeaders, parsed, parsed.response, errorBody]);
+        if (hint !== null) error.retryAfterMs = hint;
+        error.codexRetryVeto = hasRetryVeto(responseHeaders) || hasRetryVeto(parsed);
         error.isCodexOverload = true;
         error.retrySameCredential = true;
         error.recordProviderForNextRequest = true;
@@ -275,15 +349,9 @@ function createCodexTerminalError(parsed) {
     return error;
 }
 
-function extractSSEData(line) {
-    const trimmedLine = String(line || '').trim();
-    if (!trimmedLine || trimmedLine.startsWith(':') || trimmedLine.startsWith('event:') || trimmedLine.startsWith('id:') || trimmedLine.startsWith('retry:')) {
-        return null;
-    }
-    if (trimmedLine.startsWith('data:')) {
-        return trimmedLine.slice(5).trim();
-    }
-    return trimmedLine;
+function preventFrameReplay(error) {
+    error.codexFrameUnsafe = true;
+    return stopCodexReplay(error);
 }
 
 function isCodexPreludeEvent(event) {
@@ -436,10 +504,13 @@ function applyNativeImageUpstreamCode(error, diagnostic) {
     if (code && code !== error.code && /^[a-z0-9_.-]{1,64}$/i.test(code)) error.responseFailureCode = code;
 }
 
-function requestAttemptErrorFields(error, diagnostic) {
+function requestAttemptErrorFields(error, diagnostic, attempt) {
+    const limit = codexHttpLimit(error);
     return {
         httpStatus: Number(diagnostic?.status || error?.response?.status || 0) || null,
-        errorCode: diagnostic?.code || error?.code || null,
+        ...modelRejectionFields(error, attempt?.outboundModel),
+        ...(error.upstreamServiceTier ? {upstreamServiceTier:error.upstreamServiceTier} : {}),
+        errorCode: limit?.kind === 'sharing' ? SHARING_LIMIT : diagnostic?.code || error?.code || null,
         errorType: diagnostic?.type || null,
         errorMessage: diagnostic?.message || null,
         upstreamRequestId: diagnostic?.requestId || null,
@@ -494,12 +565,21 @@ export class CodexApiService {
         this.timeContextProxyStates = new WeakMap();
     }
 
-    async consumeProviderRpm(model = '', policy = null) {
-        await validateMixedSend(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.config.uuid);
+    assertCodexDispatchAllowed() {
         const manager = getProviderPoolManager();
         const type = this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API;
-        // Read live config even for an in-flight retry using an older adapter.
         const live = manager?.providerStatus?.[type]?.find(p => p.config?.uuid === this.config.uuid)?.config;
+        const blocked = manager?.codexDispatchBlock?.(type, live);
+        if (blocked) throw Object.assign(blocked, {
+            origin:'local_provider_policy', skipRetry:true, skipErrorCount:true, shouldSwitchCredential:false
+        });
+        return {manager,type,live};
+    }
+
+    async consumeProviderRpm(model = '', policy = null) {
+        await validateMixedSend(this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API, this.config.uuid);
+        // Read live config even for an in-flight retry using an older adapter.
+        const {manager,type,live} = this.assertCodexDispatchAllowed();
         const config = policy?.config || live || this.config;
         const group = codexGroupLimits(model, config, CONFIG, { finalModel: true });
         const state = !manager?.coordination && manager?.getCodexLocalRpmState
@@ -518,6 +598,8 @@ export class CodexApiService {
             });
             throw createProviderRpmError(state);
         }
+        // A state event can arrive while Redis is deciding the RPM permit.
+        if (manager?.coordination) this.assertCodexDispatchAllowed();
     }
 
     _applySidecar(axiosConfig) {
@@ -617,17 +699,55 @@ export class CodexApiService {
         };
     }
 
-    strictOverloadHasBudget(error, state) {
-        if (state.policy.retryPolicy !== 'strict') return true;
-        const budget = Number(state.policy.config.CODEX_RETRY_MAX_DURATION_MS ?? 120000);
-        const delayMs = getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(state.policy.config) });
-        return budget === 0 || delayMs < Math.max(0, budget - (Date.now() - state.startedAt));
-    }
-
     applyRequestRetryPolicy(error, policy, hasVisibleOutput = false) {
-        if (policy?.retryPolicy !== 'strict') return;
         if (error.origin === 'local_provider_rpm' || error.origin === 'local_provider_policy') return;
-        const category = applyStrictCodexError(error, { hasVisibleOutput, diagnostic: getSafeUpstreamErrorDiagnostic(error) });
+        const strict = policy?.retryPolicy === 'strict';
+        const diagnostic = getSafeUpstreamErrorDiagnostic(error);
+        const status = Number(error.response?.status);
+        // A method mismatch belongs to the endpoint. Never infer a credential
+        // or quota failure from a proxy's error page.
+        if (status === 405) return rejectCodexMethod(error);
+        const limit = codexHttpLimit(error);
+        if (limit) {
+            // Preserve the transport status in diagnostics, while the client
+            // and pool receive the effective rate-limit classification.
+            error.codexLimit = limit;
+            error.response.status = 429;
+            error.isCodexUsageLimit = limit.kind === 'sharing';
+            error.codexErrorClass = error.isCodexUsageLimit ? 'quota_exhausted' : 'rate_limit';
+            error.retryAfterMs = limit.delay ?? (strict ? 30000 : 3000);
+            error.skipErrorCount = true;
+            error.shouldSwitchCredential = true;
+            error.skipRetry = Boolean(error.skipRetry);
+            if (strict) error.codexRetryPolicy = 'strict';
+            if (hasVisibleOutput || error.codexFrameUnsafe || error.skipRetry || limit.veto) stopCodexReplay(error);
+            requestContext.get('runtimeRequest')?.setMetadata?.({ codexErrorClass: error.codexErrorClass });
+            return;
+        }
+        // Freeze the original evidence before a quota decision can map the status to 429.
+        const availability = status === 503 || status === 529 ? codexAvailabilityBody(error) : null;
+        const category = strict ? applyStrictCodexError(error, { hasVisibleOutput, diagnostic }) : null;
+        if (error.codexTerminalOnly || (status === 529 && (!strict || category === 'other'))) {
+            // A bare 529 says nothing about the health of this credential.
+            error.skipErrorCount = true;
+            stopCodexReplay(error);
+        }
+        if (availability) {
+            // The generic HTTP layer must not infer a dead credential from
+            // free text returned by an overloaded upstream or gateway.
+            error.codexAvailabilityFailure = true;
+            error.codexAvailabilityIncomplete = availability.incomplete === true;
+            const detail = availability.fields;
+            error.codexExplicitAuthFailure = [detail.code, detail.type].some(value =>
+                typeof value === 'string' && ['account_deactivated', 'deactivated_workspace', 'token_invalidated', 'authentication_error']
+                    .includes(value.toLowerCase()));
+            const hint = codexRetryHintMs([error.response?.headers, detail, { retryAfterMs: error.retryAfterMs }]);
+            if (hint !== null && (!category || category === 'overload' || category === 'other')) error.retryAfterMs = hint;
+            if (error.codexRetryVeto || hasRetryVeto(error.response?.headers) || availability.veto
+                || (!error.isCodexOverload && hint > 0)) stopCodexReplay(error);
+        }
+        if (error.codexFrameUnsafe) preventFrameReplay(error);
+        if (!strict) return;
         requestContext.get('runtimeRequest')?.setMetadata?.({ codexErrorClass: category });
         if (['banned', 'verification_required'].includes(category)) {
             getProviderPoolManager()?.markProviderUnhealthyImmediately?.(
@@ -869,6 +989,7 @@ export class CodexApiService {
                     plannedModel: selectedModel,
                     outboundModel: body.model || selectedModel,
                     modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
+                    ...reasoningUpdate(body.input),
                     reasoningEffort: body.reasoning?.effort || null,
                     serviceTier: body.service_tier || null,
                     // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
@@ -917,7 +1038,7 @@ export class CodexApiService {
                     upstreamReceivedAt ??= performance.now();
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', upstreamReceivedAt - upstreamStartedAt);
-                    const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit) });
+                    const parsed = this.parseNonStreamResponse(response.data, { redactError: Boolean(imageEdit), responseHeaders: response.headers, attempt });
                     if (noContentPolicy?.transportInterrupted && response.observedTransportError) {
                         throw response.observedTransportError;
                     }
@@ -927,6 +1048,7 @@ export class CodexApiService {
                     }
                     // [turn-state-disabled 2026-09-23] this.captureObservedTurnState(fingerprintState, body.model || selectedModel);
                     applyGpt63ResponseTier(attempt, parsed?.response || parsed, body.model);
+                    Object.assign(attempt, terminalTier(parsed));
                     const upstreamResponseModel = parsed?.model || parsed?.response?.model || null;
                     if (upstreamResponseModel) {
                         requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel });
@@ -991,8 +1113,8 @@ export class CodexApiService {
                     const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                     finishRequestAttempt(attempt, {
                         status: 'error',
-                        upstreamTerminal: error.upstreamTerminal || 'unknown',
-                        ...requestAttemptErrorFields(error, diagnostic),
+                        upstreamTerminal: error.upstreamTerminal || (codexHttpLimit(error) || [503, 529].includes(error.response?.status) ? 'failed' : 'unknown'),
+                        ...requestAttemptErrorFields(error, diagnostic, attempt),
                         ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
                     });
                     error.origin = error.origin || 'upstream_codex';
@@ -1014,7 +1136,7 @@ export class CodexApiService {
                         httpStatus: error.response?.status,
                         errorClass: diagnostic?.type || diagnostic?.code
                     });
-                    if ((!noContentPolicy || !error.skipRetry) && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                    if (!error.codexFrameUnsafe && !error.codexTerminalOnly && (!noContentPolicy || !error.skipRetry) && !imageEdit?.hasSeen520() && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                         rejectedFieldRetryCount += 1;
                         internalRetryError = error;
                         logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying once with that field removed');
@@ -1024,6 +1146,7 @@ export class CodexApiService {
                         error.responseModel = selectedModel;
                     }
                     const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    const delayMs = overloadDelay(error, fingerprintState, overloadRetryCount, overloadRetryMaxAttempts, noContentPolicy);
                     // A mapped SSE error can also reach the generic credential switch.
                     // Close both paths together. Transport HTTP failures keep their own policy.
                     if (noContentPolicy && error.isCodexOverload && (overloadRetryMaxAttempts === 0 ||
@@ -1041,13 +1164,10 @@ export class CodexApiService {
                         throw error;
                     }
                     if (!error.skipRetry && !imageEdit?.hasSeen520() && error.isCodexOverload && overloadRetryCount < overloadRetryMaxAttempts
-                        && this.strictOverloadHasBudget(error, fingerprintState)) {
+                        && delayMs !== null) {
                         overloadRetryCount += 1;
-                        const delayMs = (fingerprintState.policy.retryPolicy === 'strict' ? getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(fingerprintState.policy.config) }) : getCodexOverloadRetryDelayMs(fingerprintState.policy.config));
                         logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
-                        if (delayMs > 0) {
-                            await waitWithAbort(delayMs, requestAbortSignal);
-                        }
+                        await waitForOverload(error, delayMs, fingerprintState, requestAbortSignal, noContentPolicy);
                         if (imageEdit?.hasSeen520()) throw error;
                         internalRetryError = error;
                         continue;
@@ -1162,6 +1282,7 @@ export class CodexApiService {
                     plannedModel: selectedModel,
                     outboundModel: body.model || selectedModel,
                     modelOverrideApplied: isCodexGpt6OverrideApplied(selectedModel, this.config),
+                    ...reasoningUpdate(body.input),
                     reasoningEffort: body.reasoning?.effort || null,
                     serviceTier: body.service_tier || null,
                     // [turn-state-disabled 2026-09-23] turnStateEnabled: fingerprintState.turnState?.enabled === true,
@@ -1199,7 +1320,7 @@ export class CodexApiService {
                     const runtimeRequest = requestContext.get('runtimeRequest');
                     runtimeRequest?.recordStage?.('upstreamFirstByteMs', performance.now() - upstreamStartedAt);
 
-                    for await (const event of this.parseSSEStream(response.data)) {
+                    for await (const event of this.parseSSEStream(response.data, response.headers)) {
                         if (event?.response?.id) {
                             responseId = event.response.id;
                         }
@@ -1209,6 +1330,9 @@ export class CodexApiService {
                                 requestContext.get('runtimeRequest')?.setMetadata?.({ upstreamResponseModel: event.response.model });
                                 fingerprintState.context.upstreamResponseModel = event.response.model;
                             }
+                        }
+                        if (event?.type === 'response.completed' || event?.type === 'response.incomplete') {
+                            Object.assign(attempt, terminalTier(event));
                         }
                         if (event?.type === 'response.completed') {
                             applyGpt63ResponseTier(attempt, event.response, body.model);
@@ -1270,7 +1394,8 @@ export class CodexApiService {
                     const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                     finishRequestAttempt(attempt, {
                         status: 'error',
-                        ...requestAttemptErrorFields(error, diagnostic),
+                        ...(error.upstreamTerminal ? { upstreamTerminal: error.upstreamTerminal } : {}),
+                        ...requestAttemptErrorFields(error, diagnostic, attempt),
                         upstreamResponseModel: responseSnapshot?.model || null
                     });
                     error.origin = error.origin || 'upstream_codex';
@@ -1281,7 +1406,7 @@ export class CodexApiService {
                         httpStatus: error.response?.status,
                         errorClass: diagnostic?.type || diagnostic?.code
                     });
-                    if (!hasVisibleOutput && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
+                    if (!error.codexFrameUnsafe && !error.codexTerminalOnly && !hasVisibleOutput && rejectedFieldRetryCount < 1 && removeRejectedResponsesField(body, error)) {
                         rejectedFieldRetryCount += 1;
                         logger.warn('[Codex] Upstream rejected an allowlisted Responses field; retrying stream once with that field removed');
                         continue;
@@ -1299,18 +1424,16 @@ export class CodexApiService {
                         error.responseModel = selectedModel;
                     }
                     const overloadRetryMaxAttempts = getCodexOverloadRetryMaxAttempts(fingerprintState.policy.config);
+                    const delayMs = overloadDelay(error, fingerprintState, overloadRetryCount, overloadRetryMaxAttempts);
                     if (!error.skipRetry && error.isCodexOverload && !hasVisibleOutput && overloadRetryCount < overloadRetryMaxAttempts
-                        && this.strictOverloadHasBudget(error, fingerprintState)) {
+                        && delayMs !== null) {
                         overloadRetryCount += 1;
-                        const delayMs = (fingerprintState.policy.retryPolicy === 'strict' ? getCodexRetryDelayMs(error, { fallbackMs: getCodexOverloadRetryDelayMs(fingerprintState.policy.config) }) : getCodexOverloadRetryDelayMs(fingerprintState.policy.config));
                         logger.warn(`[Codex] Upstream overloaded; retrying same credential ${overloadRetryCount}/${overloadRetryMaxAttempts} after ${delayMs}ms`);
-                        if (delayMs > 0) {
-                            await waitWithAbort(delayMs, requestAbortSignal);
-                        }
+                        await waitForOverload(error, delayMs, fingerprintState, requestAbortSignal);
                         continue;
                     }
 
-                    if (!hasVisibleOutput && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
+                    if (!error.skipRetry && !error.codexFrameUnsafe && !hasVisibleOutput && !isCodexPoolRequest(requestBody, this.config) && shouldRetryCodex429(error, { attempts: rateLimitRetryCount, maxAttempts: 1 })) {
                         rateLimitRetryCount += 1;
                         const delayMs = getCodexRetryDelayMs(error, {
                             fallbackMs: Number(this.config.CODEX_RATE_LIMIT_RETRY_DELAY_MS ?? 800),
@@ -1563,6 +1686,7 @@ export class CodexApiService {
             try {
                 reservation.commit();
                 for await (const event of streamNativeImages(axios, config, model, {
+                    codexLimits: true,
                     preserveStructuredErrors: fingerprintState.policy.retryPolicy === 'strict'
                 })) {
                     if (event.type === 'response.completed') {
@@ -1577,7 +1701,7 @@ export class CodexApiService {
                 this.applyRequestRetryPolicy(error, fingerprintState.policy, hasVisibleOutput);
                 // The outer stream handler exits early after visible output. Persist
                 // account cooldown here even when a partial image prevents replay.
-                if (fingerprintState.policy.retryPolicy === 'strict' && Number(error.response?.status) === 429
+                if ((fingerprintState.policy.retryPolicy === 'strict' || error.codexLimit) && Number(error.response?.status) === 429
                     && applyProviderRateLimitCooldown({ error, config: fingerprintState.policy.config,
                         providerPoolManager: getProviderPoolManager(), providerType: this.config.MODEL_PROVIDER || MODEL_PROVIDER.CODEX_API,
                         providerUuid: this.config.uuid, requestedModel: model })) error.credentialMarkedUnhealthy = true;
@@ -1586,7 +1710,7 @@ export class CodexApiService {
                 if (error.response?.status) {
                     error.origin = error.origin || 'upstream_codex';
                     const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
-                    outcome = { status: 'error', ...requestAttemptErrorFields(error, diagnostic) };
+                    outcome = { status: 'error', ...requestAttemptErrorFields(error, diagnostic, attempt) };
                     applyNativeImageUpstreamCode(error, diagnostic);
                     await normalizeProviderErrorMessage(error, { status: error.response.status, context: 'native-image-stream' });
                 }
@@ -1653,7 +1777,7 @@ export class CodexApiService {
                 const diagnostic = await captureSafeUpstreamErrorDiagnostic(error);
                 finishRequestAttempt(attempt, {
                     status: 'error',
-                    ...requestAttemptErrorFields(error, diagnostic),
+                    ...requestAttemptErrorFields(error, diagnostic, attempt),
                     ...(imageEdit ? { upstreamRequestId: attempt?.upstreamRequestId, errorMessage: null } : {})
                 });
                 applyNativeImageUpstreamCode(error, diagnostic);
@@ -1854,6 +1978,7 @@ export class CodexApiService {
             if (fingerprintIds.sessionId) result.prompt_cache_key = fingerprintIds.sessionId;
             applyCodexFingerprintClientMetadata(result, fingerprintIds);
         }
+        stripLiteMarker(result);
 
         if (!result.instructions) {
             result.instructions = '';
@@ -2068,6 +2193,7 @@ export class CodexApiService {
         }
         // 添加 fallback 项
         items.push(...outputItemsFallback);
+        Object.defineProperty(items, CODEX_OUTPUT_INDICES, { value: sortedIndexes });
 
         if (!eventData.response) {
             eventData.response = {};
@@ -2080,84 +2206,32 @@ export class CodexApiService {
     /**
      * 解析 SSE 流
      */
-    async* parseSSEStream(stream) {
-        let buffer = '';
+    async* parseSSEStream(stream, responseHeaders) {
         const outputItemsByIndex = new Map();
         const outputItemsFallback = [];
-
-        for await (const chunk of stream) {
-            buffer += chunk.toString();
-            const lines = buffer.split('\n');
-            buffer = lines.pop(); // 保留不完整的行
-
-            for (const line of lines) {
-                const trimmedLine = line.trim();
-                if (!trimmedLine) continue;
-                const dataStr = extractSSEData(trimmedLine);
-
-                if (dataStr && dataStr !== '[DONE]') {
-                    try {
-                        let parsed = JSON.parse(dataStr);
-
-                        const terminalError = createCodexTerminalError(parsed);
-                        if (terminalError) {
-                            logger.error('[Codex] API returned terminal error in stream:', parsed.error || parsed.response?.error || parsed);
-                            throw terminalError;
-                        }
-
-                        if (parsed.type === 'response.output_item.done') {
-                            this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
-                        } else if (parsed.type === 'response.completed') {
-                            parsed = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
-                        }
-
-                        yield parsed;
-                    } catch (e) {
-                        if (e.message.startsWith('Codex API error')) {
-                            throw e;
-                        }
-                        logger.error('[Codex] Failed to parse SSE data:', e.message);
-                    }
-                }
+        let unsafe = false;
+        for await (const frame of readCodexFrames(stream)) {
+            if (frame.done) continue;
+            unsafe ||= frame.multiline || frame.malformed;
+            if (frame.malformed) continue;
+            const parsed = frame.event;
+            const error = createCodexTerminalError(parsed, responseHeaders);
+            if (error) throw unsafe ? preventFrameReplay(error) : error;
+            // A later failure can still inform cooldown, never a new dispatch.
+            unsafe ||= parsed.type === 'response.completed' || parsed.type === 'response.incomplete';
+            if (parsed.type === 'response.output_item.done') {
+                this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
             }
-        }
-
-        // 处理剩余的 buffer
-        const finalTrimmed = buffer.trim();
-        if (finalTrimmed) {
-            const dataStr = extractSSEData(finalTrimmed);
-
-            if (dataStr && dataStr !== '[DONE]') {
-                try {
-                    let parsed = JSON.parse(dataStr);
-
-                    const terminalError = createCodexTerminalError(parsed);
-                    if (terminalError) {
-                        logger.error('[Codex] API returned terminal error in final stream buffer:', parsed.error || parsed.response?.error || parsed);
-                        throw terminalError;
-                    }
-
-                    if (parsed.type === 'response.output_item.done') {
-                        this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
-                    } else if (parsed.type === 'response.completed') {
-                        parsed = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
-                    }
-
-                    yield parsed;
-                } catch (e) {
-                    if (e.message.startsWith('Codex API error')) {
-                        throw e;
-                    }
-                    logger.error('[Codex] Failed to parse final SSE data:', e.message);
-                }
-            }
+            yield parsed.type === 'response.completed'
+                ? this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback)
+                : parsed;
         }
     }
 
     /**
      * 解析非流式响应
      */
-    parseNonStreamResponse(data, { redactError = false } = {}) {
+    parseNonStreamResponse(data, { redactError = false, responseHeaders, attempt } = {}) {
         let upstreamTerminal = 'unknown';
         const captureSchemaEvidence = beginChatEvidence();
         let schemaTerminal = null;
@@ -2169,7 +2243,8 @@ export class CodexApiService {
         const responseText = typeof data === 'string' ? data : String(data);
 
         // 从 SSE 流中提取所有事件，累积 output
-        const lines = responseText.split(/\r\n|\r|\n/);
+        const frames = createCodexFrames();
+        let unsafeFrame = false;
         const outputItems = new Map(); // id -> output item
         const fragmentItems = [];
         let activeItem = null;
@@ -2208,17 +2283,13 @@ export class CodexApiService {
         let completedTerminalSeen = false;
         let explicitFinalOutput = false;
 
-        for (const line of lines) {
-            const trimmedLine = line.trim();
-            if (!trimmedLine) continue;
-            const jsonData = extractSSEData(trimmedLine);
-
-            if (!jsonData || jsonData === '[DONE]') {
-                continue;
-            }
-
+        const bufferedFrames = frames.push(responseText, true);
+        for (const frame of bufferedFrames) {
+            if (frame.done) continue;
+            unsafeFrame ||= frame.multiline || frame.malformed;
+            if (frame.malformed) continue;
             try {
-                let parsed = JSON.parse(jsonData);
+                const parsed = frame.event;
                 if (captureSchemaEvidence) {
                     for (const id of [parsed.response_id, parsed.response?.id]) {
                         if (id == null) continue;
@@ -2240,10 +2311,33 @@ export class CodexApiService {
                     case 'response.failed':
                     case 'response.incomplete': {
                         if (!completedEvent || parsed.type !== 'response.incomplete') upstreamTerminal = nativeTerminal(parsed);
-                        const error = createCodexTerminalError(parsed);
+                        const error = createCodexTerminalError(parsed, responseHeaders);
                         if (error) {
+                            // Inspect only the next already-buffered event. Never wait
+                            // for another network read or change the first failure.
+                            if (parsed.type === 'error') {
+                                try {
+                                    const next = bufferedFrames.next().value?.event;
+                                    if (matchingFailure({ type: parsed.type, error: parsed.error, sequence: parsed.sequence_number }, next)) {
+                                        Object.assign(error, terminalTier(next));
+                                    }
+                                } catch {
+                                    // Diagnostic lookahead must never mask the original error.
+                                }
+                            }
                             if (!redactError) logger.error('[Codex] Non-stream terminal response rejected');
-                            throw error;
+                            if (completedEvent) {
+                                // Non-pool and tool requests may have no output observer.
+                                // Keep the first terminal's usage even if the late error
+                                // refers to another response or claims a different total.
+                                error.codexAfterTerminal = true;
+                                if (attempt) {
+                                    const usage = normalizeUsageCandidate(completedEvent.response?.usage);
+                                    if (usage) attempt.usage = usage;
+                                }
+                                throw preventFrameReplay(error);
+                            }
+                            throw unsafeFrame ? preventFrameReplay(error) : error;
                         }
                         if (!completedEvent && parsed.type === 'response.incomplete') {
                             completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);

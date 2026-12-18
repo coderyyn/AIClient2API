@@ -5,11 +5,17 @@ const usageFields = ['promptTokens', 'cachedTokens', 'completionTokens', 'reason
 const costFields = ['usd', 'actualUsd', 'estimatedUsd', 'estimatedPriceTokens', 'missingPriceTokens'];
 const preSendOutcomes = "('admission_rejected','http_error','stream_error','failed','deadline_exceeded','client_cancelled','client_aborted','geo_rejected','local_rate_limit')";
 function zeroRecord(payload, path, fields, metadata = []) {
+    // A pre-send refusal can have unobserved usage. Only the JSON boolean
+    // false is consistent with that marker. Keep every other evidence check.
+    const invalidCounter = "(meter.type NOT IN ('integer','real') OR meter.value <> 0)";
+    const invalid = path === '$.usage'
+        ? `CASE WHEN meter.key = 'known' THEN meter.type <> 'false' ELSE ${invalidCounter} END`
+        : invalidCounter;
     return `(json_type(${payload}, '${path}') = 'object'
         AND ${fields.map(key => `json_extract(${payload}, '${path}.${key}') = 0`).join(' AND ')}
         AND NOT EXISTS (SELECT 1 FROM json_each(${payload}, '${path}') meter
             WHERE ${metadata.length ? `meter.key NOT IN (${metadata.map(key => `'${key}'`).join(',')}) AND` : ''}
-                (meter.type NOT IN ('integer','real') OR meter.value <> 0)))`;
+                ${invalid}))`;
 }
 function preSendEmpty(alias) {
     const payload = `${alias}.payload_json`;

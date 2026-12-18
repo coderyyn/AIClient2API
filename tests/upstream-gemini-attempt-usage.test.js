@@ -368,3 +368,41 @@ test.each([['direct',15],['runtime',15],['direct',null],['runtime',null]])('Code
     expect(stats.accounts[`${provider}:a@example.invalid`].summary.totalTokens).toBe(9);
     expect(stats.accounts[`${provider}:b@example.invalid`].summary.totalTokens).toBe(lastTotal||0);
 });
+
+test.each(['direct', 'runtime'].flatMap(mode => ['invalid', 'zero', 'mixed'].map(kind => [mode, kind])))(
+    '%s billing, audit and statistics isolate %s usage', async (mode, kind) => {
+        resetStats();
+        incrementUsage.mockClear();
+        const requestId = 'integrity-' + mode + '-' + kind, provider = 'openai-codex-oauth';
+        const store = { append: jest.fn(), cleanup: jest.fn() };
+        await auditPlugin.init({ REQUEST_AUDIT_ENABLED: true, REQUEST_AUDIT_ANALYZER_ENABLED: false, _requestAuditStore: store });
+        const events = [], bridge = new RuntimeHookBridge({ send: event => events.push(event) });
+        const deliver = async (name, args) => {
+            for (const plugin of [potluckPlugin, auditPlugin, accountPlugin]) await plugin.hooks[name]?.(args);
+        };
+        const invoke = (name, args) => mode === 'runtime' ? bridge.handle(name, args) : deliver(name, args);
+        const context = { requestId, _monitorRequestId: requestId, _requestAuditLifecycle: true,
+            model: 'gpt-6-sol', toProvider: provider, providerUuid: 'fixture', accountIdentity: 'fixture',
+            potluckApiKey: 'test-fixture-key', isStream: true, response: { httpStatus: 200, completed: true } };
+        const valid = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+        const damaged = { input_tokens: 300000, output_tokens: 3.5, total_tokens: 12 };
+        const zero = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+        const frames = kind === 'mixed' ? [valid, damaged, valid, damaged] : [kind === 'zero' ? zero : damaged];
+        for (const usage of frames) {
+            await invoke('onStreamChunk', { requestId, nativeChunk: { response: { usage } },
+                chunkToSend: usage === damaged ? { usage: valid } : null,
+                usageAttempt: { ...context, attemptId: requestId, status: 'success', sequence: 1 } });
+        }
+        await invoke('onContentGenerated', context);
+        await invoke('onRequestCompleted', context);
+        for (const event of JSON.parse(JSON.stringify(events))) await deliver(event.hookName, event.args[0]);
+        await auditPlugin.destroy();
+        const total = kind === 'mixed' ? 15 : 0;
+        expect(incrementUsage).toHaveBeenCalledTimes(1);
+        expect(incrementUsage.mock.calls[0][3].totalTokens).toBe(total);
+        expect(store.append).toHaveBeenCalledTimes(1);
+        const audit = store.append.mock.calls[0][0];
+        expect(audit.usage).toMatchObject({ totalTokens: total, known: kind !== 'invalid' });
+        if (!total) expect(audit.cost.usd).toBe(0);
+        expect((await getStats()).summary).toMatchObject({ totalTokens: total, requestCount: 1 });
+    });

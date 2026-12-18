@@ -1,4 +1,6 @@
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
+import requestContext from '../../utils/context.js';
+import { CODEX_OUTPUT_INDICES } from '../../utils/codex-sse.js';
 import { assertGpt63Speed, isGpt63Model } from '../../providers/openai/codex-model-capabilities.js';
 import { isImage26 } from '../../providers/openai/native-image.js';
 import { chatCompletionIssue, collectChatText, mapChatJsonSchema, resolveCodexChatOutput } from '../../runtime/codex-chat-schema.js';
@@ -104,6 +106,84 @@ export class CodexConverter extends BaseConverter {
         super('codex');
         this.streamParams = new Map(); // 用于存储流式状态，key 为响应 ID 或临时标识
         this.requestStates = new Map(); // 用于存储请求特定的状态（如工具映射），key 为 requestId
+        this.chatStreams = new Map();
+        // Small terminal tombstones suppress repeated terminal events without retaining payloads.
+        this.chatStreamTerminals = new Set();
+    }
+
+    // Called by releaseStreamState in the HTTP finally path, including cancellation.
+    releaseOpenAIStreamState(requestId) {
+        this.clearChatStream(requestId);
+    }
+
+    clearChatStream(requestId) {
+        requestId = requestId || (this.chatStreams.size === 1
+            ? this.chatStreams.keys().next().value : 'openai_stream_current');
+        this.chatStreams.delete(requestId);
+        this.streamParams.delete(requestId);
+        this.requestStates.delete(requestId === 'openai_stream_current' ? 'default' : requestId);
+        this.chatStreamTerminals.delete(requestId);
+    }
+
+    _chatStreamKey(chunk, requestId) {
+        if (requestId) return requestId;
+        const responseId = chunk.response?.id || chunk.response_id;
+        if (responseId) {
+            if (chunk.type !== 'response.created' && !this.chatStreams.has(responseId)
+                && this.chatStreams.size === 1 && this.chatStreams.has('openai_stream_current')) {
+                return 'openai_stream_current';
+            }
+            return responseId;
+        }
+        const itemId = chunk.item_id || chunk.item?.id;
+        const matching = [...this.chatStreams].filter(([, state]) =>
+            itemId && state.refusalItems.some(item => item.id === itemId));
+        if (matching.length === 1) return matching[0][0];
+        if (this.chatStreams.size === 1) return this.chatStreams.keys().next().value;
+        // Without any correlation metadata concurrent streams cannot be safely merged.
+        return this.chatStreams.size > 1 ? null : 'openai_stream_current';
+    }
+
+    _chatRefusal(state, event, text, incremental = false, terminalSlot = null) {
+        const id = event.item_id || event.item?.id;
+        const index = event.output_index;
+        const partIndex = event.content_index ?? 0;
+        let item = terminalSlot || state.doneSlots.get(event.item)
+            || (id ? state.refusalItems.find(value => value.id === id) : null);
+        if (!item && index !== undefined) item = state.refusalItems.find(value =>
+            value.index === index && (!id || !value.id || value.id === id));
+        if (!item) {
+            let candidates = state.refusalItems.filter(value =>
+                (!id || !value.id) && (index === undefined || value.index === undefined));
+            // A previous done may have the same prefix as the current message.
+            // Prefer an open slot over extending an already completed item.
+            const open = candidates.filter(value => !value.closed);
+            if (open.length) candidates = open;
+            if (candidates.length === 1) item = candidates[0];
+            else if (candidates.length > 1 && !incremental && typeof text === 'string' && text) {
+                // A done snapshot may carry only the complementary alias.
+                // Do not invent a third message if two prefixes are plausible.
+                const matches = candidates.filter(value => value.parts.has(partIndex)
+                    && text.startsWith(value.parts.get(partIndex)));
+                if (matches.length !== 1) return '';
+                item = matches[0];
+            }
+        }
+        if (!item) {
+            item = { id, index, parts: new Map() };
+            state.refusalItems.push(item);
+        }
+        if (id) item.id = id;
+        if (index !== undefined) item.index = index;
+        if (!terminalSlot && event.type === 'response.output_item.done' && event.item?.type === 'message') {
+            state.doneSlots.set(event.item, item);
+            item.closed = true;
+        }
+        if (typeof text !== 'string' || !text) return '';
+        const previous = item.parts.get(partIndex) || '';
+        const suffix = incremental ? text : text.startsWith(previous) ? text.slice(previous.length) : '';
+        if (suffix) item.parts.set(partIndex, previous + suffix);
+        return suffix;
     }
 
     _getReqState(requestId) {
@@ -345,19 +425,19 @@ export class CodexConverter extends BaseConverter {
         if (codexRequest.input && Array.isArray(codexRequest.input)) {
             codexRequest.input = codexRequest.input.filter(item => {
                 // 如果 instructions 已存在，过滤掉 input 中的 system/developer 消息以避免重复
-                if (codexRequest.instructions && item.type !== 'additional_tools'
+                if (codexRequest.instructions && (!item.type || item.type === 'message')
                     && (item.role === 'system' || item.role === 'developer')) {
                     return false;
                 }
                 return true;
             }).map(item => {
-                // 如果没有 type 或者 type 不是 message，则添加 type: "message"
-                if (!item.type || item.type !== 'message') {
+                // 仅为省略 type 的消息补全类型，保留工具声明及搜索项。
+                if (!item.type) {
                     item = { type: "message", ...item };
                 }
                 
                 // 将系统角色转换为开发者角色
-                if (item.role === 'system') {
+                if (item.type === 'message' && item.role === 'system') {
                     item = { ...item, role: 'developer' };
                 }
 
@@ -637,13 +717,21 @@ export class CodexConverter extends BaseConverter {
         return [];
     }
 
-    /**
-     * 构建工具名称映射
-     */
+    // Chat declarations and forced selectors use the same name precedence.
+    resolveFunctionToolName(tool) {
+        const nested = tool.function?.name;
+        if (typeof nested === 'string' && nested.trim()) return nested;
+        return typeof tool.name === 'string' && tool.name.trim() ? tool.name : undefined;
+    }
+
+    /** 构建工具名称映射 */
     buildToolNameMap(tools, requestId) {
         const state = this._getReqState(requestId);
         state.toolNameMap.clear();
-        state.reverseToolNameMap.clear();
+        // The request and response factories own separate converter instances.
+        // Publish a fresh map per conversion so another request cannot clear it.
+        state.reverseToolNameMap = new Map();
+        requestContext.set('codexReverseToolNames', state.reverseToolNameMap);
 
         const names = [];
         for (const t of tools) {
@@ -653,11 +741,8 @@ export class CodexConverter extends BaseConverter {
             if (CODEX_PASSTHROUGH_TOOL_TYPES.has(t.type)) {
                 continue;
             }
-            if (t.type === 'function' && t.function?.name) {
-                names.push(t.function.name);
-            } else if (t.name) {
-                names.push(t.name);
-            }
+            const name = this.resolveFunctionToolName(t);
+            if (name) names.push(name);
         }
 
         if (names.length === 0) return;
@@ -725,7 +810,7 @@ export class CodexConverter extends BaseConverter {
             }
 
             const func = tool.function || tool;
-            const originalName = func.name;
+            const originalName = this.resolveFunctionToolName(tool);
             const shortName = state.toolNameMap.get(originalName) || this.shortenToolName(originalName);
 
             const result = {
@@ -751,8 +836,19 @@ export class CodexConverter extends BaseConverter {
 
         if (toolChoice.type === 'function') {
             const state = this._getReqState(requestId);
-            const name = toolChoice.function?.name;
-            const shortName = name ? (state.toolNameMap.get(name) || this.shortenToolName(name)) : '';
+            const name = this.resolveFunctionToolName(toolChoice);
+            if (!name) {
+                throw Object.assign(new Error('tool_choice.function requires a non-empty name'), {
+                    status: 400,
+                    statusCode: 400,
+                    code: 'INVALID_TOOL_CHOICE',
+                    origin: 'local_provider_policy',
+                    skipRetry: true,
+                    skipErrorCount: true,
+                    shouldSwitchCredential: false
+                });
+            }
+            const shortName = state.toolNameMap.get(name) || this.shortenToolName(name);
             return {
                 type: 'function',
                 name: shortName
@@ -792,6 +888,8 @@ export class CodexConverter extends BaseConverter {
      * 获取原始工具名称
      */
     getOriginalToolName(shortName, requestId) {
+        const names = requestContext.get('codexReverseToolNames');
+        if (names) return names.get(shortName) || shortName;
         const own = this.requestStates.get(requestId || 'default');
         return own?.reverseToolNameMap.get(shortName)
             || this.requestStates.get('default')?.reverseToolNameMap.get(shortName)
@@ -1130,19 +1228,38 @@ export class CodexConverter extends BaseConverter {
     toOpenAIStreamChunk(chunk, model, requestId) {
         const type = chunk.type;
         // 使用 requestId 作为 key，避免并发请求混淆
-        const stateKey = requestId || chunk.response?.id || 'openai_stream_current';
+        const stateKey = this._chatStreamKey(chunk, requestId);
+        if (stateKey === null) return null;
+        if (type === 'response.created') this.chatStreamTerminals.delete(stateKey);
+        if (this.chatStreamTerminals.has(stateKey)) {
+            if (stateKey !== 'openai_stream_current' || chunk.response?.id ||
+                ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(type)) return null;
+            // A new anonymous delta after a terminal starts a separate legacy stream.
+            this.chatStreamTerminals.delete(stateKey);
+        }
         
-        if (!this.streamParams.has(stateKey)) {
-            this.streamParams.set(stateKey, {
+        if (!this.chatStreams.has(stateKey)) {
+            this.chatStreams.set(stateKey, {
                 model: model,
                 createdAt: Math.floor(Date.now() / 1000),
                 responseID: chunk.response?.id || `chatcmpl-${Date.now()}`,
                 functionCallIndex: 0,  // 初始值为 0，第一个 function_call 的 index 为 0
                 isFirstChunk: true,  // 标记是否是第一个内容 chunk
-                emittedImageGenerationItems: new Set()
+                emittedImageGenerationItems: new Set(),
+                refusalItems: [],
+                doneSlots: new WeakMap()
             });
         }
-        const state = this.streamParams.get(stateKey);
+        const state = this.chatStreams.get(stateKey);
+        const close = () => {
+            this.clearChatStream(stateKey);
+            if (!requestId) this.requestStates.delete('default');
+            this.chatStreamTerminals.add(stateKey);
+            if (!requestId && chunk.response?.id) this.chatStreamTerminals.add(chunk.response.id);
+            while (this.chatStreamTerminals.size > 256) {
+                this.chatStreamTerminals.delete(this.chatStreamTerminals.values().next().value);
+            }
+        };
 
         // 构建模板时使用当前状态中的值
         const buildTemplate = () => ({
@@ -1163,6 +1280,82 @@ export class CodexConverter extends BaseConverter {
             }]
         });
 
+        if (Number.isInteger(chunk.output_index)) {
+            state.lastOutputIndex = Math.max(state.lastOutputIndex ?? -1, chunk.output_index);
+        }
+        const refusalChunks = [];
+        const emitRefusal = (event, text, incremental = false, terminalSlot = null) => {
+            const suffix = this._chatRefusal(state, event, text, incremental, terminalSlot);
+            if (!suffix) return;
+            const template = buildTemplate();
+            template.choices[0].delta.refusal = suffix;
+            state.isFirstChunk = false;
+            refusalChunks.push(template);
+        };
+        const emitItemRefusals = (item, outputIndex, slot) => {
+            if (item?.type !== 'message' || !Array.isArray(item.content)) return;
+            item.content.forEach((part, contentIndex) => {
+                if (part?.type === 'refusal') emitRefusal({ type, item, output_index: outputIndex, content_index: contentIndex }, part.refusal, false, slot);
+            });
+        };
+        const emitTerminalRefusals = output => {
+            if (!Array.isArray(output)) return;
+            // The terminal output may be a compacted array reconstructed from
+            // sparse output_index values. Reserve all exact IDs first. Then
+            // align the remaining messages in their original order, once each.
+            const original = output[CODEX_OUTPUT_INDICES];
+            const remaining = new Set(state.refusalItems.filter(slot => slot.parts.size).sort((a,b) =>
+                (a.index ?? Infinity) - (b.index ?? Infinity)));
+            const compacted = !original && state.lastOutputIndex >= output.length;
+            const messages = output.map((item, index) => ({item, index: original ? original[index] : index}))
+                .filter(({item}) => item?.type === 'message'
+                    && Array.isArray(item.content)
+                    && item.content.some(part => part?.type === 'refusal' && part.refusal));
+            for (const entry of messages) {
+                // Repaired outputs can contain the exact objects received by
+                // output_item.done. Reserve their slots even with no ID/index.
+                entry.slot = state.doneSlots.get(entry.item)
+                    || (entry.item.id && [...remaining].find(slot => slot.id === entry.item.id));
+                if (entry.slot) remaining.delete(entry.slot);
+            }
+            for (const {item, index, slot} of messages) {
+                const available = [...remaining].filter(value => !item.id || !value.id);
+                const compatible = value => compacted || index === undefined || value.index === undefined;
+                const match = slot || (!compacted && index !== undefined && available.find(value => value.index === index))
+                    || available.find(value => compatible(value) &&
+                        [...value.parts].some(([i,text]) => item.content?.[i]?.refusal?.startsWith?.(text)))
+                    || available.find(compatible);
+                if (match) remaining.delete(match);
+                emitItemRefusals(item, index, match || { id:item.id, index, parts:new Map() });
+            }
+        };
+        if (type === 'response.failed' || type === 'error') {
+            close();
+            return null;
+        }
+        if (type === 'response.refusal.delta' || type === 'response.refusal.done') {
+            emitRefusal(chunk, type.endsWith('.delta') ? chunk.delta : chunk.refusal, type.endsWith('.delta'));
+            return refusalChunks[0] || null;
+        }
+        if (type === 'response.output_item.added' && chunk.item?.type === 'message') {
+            this._chatRefusal(state, chunk, '');
+            return null;
+        }
+        if (type === 'response.content_part.done' && chunk.part?.type === 'refusal') {
+            emitRefusal(chunk, chunk.part.refusal);
+            return refusalChunks[0] || null;
+        }
+        if (type === 'response.output_item.done' && chunk.item?.type === 'message') {
+            emitItemRefusals(chunk.item, chunk.output_index);
+            return refusalChunks.length > 1 ? refusalChunks : refusalChunks[0] || null;
+        }
+        if (type === 'response.incomplete') {
+            emitTerminalRefusals(chunk.response?.output);
+            close();
+            // Keep the existing incomplete behavior: no fabricated successful finish/usage.
+            return refusalChunks.length > 1 ? refusalChunks : refusalChunks[0] || null;
+        }
+
         if (type === 'response.created') {
             // 更新状态中的 responseID
             state.responseID = chunk.response.id;
@@ -1172,6 +1365,9 @@ export class CodexConverter extends BaseConverter {
             state.functionCallIndex = 0;
             state.isFirstChunk = true;
             state.emittedImageGenerationItems = new Set();
+            state.refusalItems = [];
+            state.lastOutputIndex = -1;
+            state.doneSlots = new WeakMap();
             // response.created 不发送 chunk，等待第一个内容 chunk
             return null;
         }
@@ -1282,8 +1478,9 @@ export class CodexConverter extends BaseConverter {
         }
 
         if (type === 'response.completed') {
-            const results = [];
             const completedOutput = Array.isArray(chunk.response?.output) ? chunk.response.output : [];
+            emitTerminalRefusals(completedOutput);
+            const results = refusalChunks;
             for (const item of completedOutput) {
                 if (item.type !== 'image_generation_call' || (item.id && state.emittedImageGenerationItems.has(item.id))) {
                     continue;
@@ -1331,8 +1528,7 @@ export class CodexConverter extends BaseConverter {
                 };
             }
             // 完成后清理状态
-            this.streamParams.delete(stateKey);
-            this.requestStates.delete(stateKey);
+            close();
             results.push(template);
             return results.length === 1 ? results[0] : results;
         }

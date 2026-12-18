@@ -2,7 +2,7 @@ import { compactAuditRecord } from './compact-luna.js';
 import logger from '../../utils/logger.js';
 import { getRequestAttempts } from '../../utils/request-attempts.js';
 import { buildRequestAuditEvent, hashSecret, maskPotluckKey, normalizeUsage, resolveAuditAccountCandidate } from './audit-event.js';
-import { extractUsage as extractNormalizedUsage, mergeAttemptUsage, billedAttemptMetadata } from '../../utils/usage-normalizer.js';
+import { extractUsage as extractNormalizedUsage, mergeAttemptUsage, billedAttemptMetadata, fromWireUsage } from '../../utils/usage-normalizer.js';
 import { getAnalysisStore, getAuditStore, handleRequestAuditRoutes, persistRawCaptureConfig, setAnalysisStore, setAuditStore, setGptDiagnosticsRunner, setGptRequestStore, setRawCaptureController } from './api-routes.js';
 import { createRequestAuditAnalyzerRunner } from './analyzer-runner.js';
 import { buildBoundedRawCaptureEvent, RequestAuditRawCaptureStore, shouldCaptureRawRequest } from './raw-capture-store.js';
@@ -240,6 +240,7 @@ async function enqueueFinalAudit(context = {}) {
         requestId,
         response,
         usage: pending.usage || {},
+        usageKnown: pending.usageKnown ?? context._runtimeUsageKnown,
         timestamp: new Date().toISOString()
     });
     if (context._requestAuditLifecycle === true) {
@@ -856,7 +857,7 @@ const requestAuditPlugin = {
             if (!requestId || finalizedRequestIds.has(requestId)) return;
 
             try {
-                if (context._runtimeUsage) setPendingUsage(requestId, extractUsage(context._runtimeUsage));
+                if (context._runtimeUsage) setPendingUsage(requestId, fromWireUsage(context._runtimeUsage, context._runtimeUsageKnown));
                 if (context._runtimeHasImage === true) {
                     const entry = pendingUsage.get(requestId) || { usage: normalizeUsage({}), updatedAt: Date.now() };
                     entry.hasImageResult = true;
@@ -880,7 +881,7 @@ const requestAuditPlugin = {
             const requestId = getRequestId(context);
             if (!requestId || finalizedRequestIds.has(requestId)) return;
             try {
-                if (context._runtimeUsage) setPendingUsage(requestId, extractUsage(context._runtimeUsage));
+                if (context._runtimeUsage) setPendingUsage(requestId, fromWireUsage(context._runtimeUsage, context._runtimeUsageKnown));
                 const generatedContext = pendingAuditContexts.get(requestId) || {};
                 await enqueueFinalAudit({ ...generatedContext, ...context, requestId });
             } catch (error) {

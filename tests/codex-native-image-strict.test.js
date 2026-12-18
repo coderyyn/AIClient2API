@@ -33,6 +33,36 @@ function failedStream(type, partial, newline) {
 }
 
 const strictCases = ['error', 'response.failed'].flatMap(type => [false, true].flatMap(partial => [false, true].map(newline => [type, partial, newline])));
+test.each(['legacy','strict'].flatMap(policy=>[true,false].map(first=>[policy,first])))
+('native %s completion followed by failure cannot succeed or replay (multiline first=%s)', async (policy,first) => {
+    const api=service(policy);
+    const frame=(e,multi)=>JSON.stringify(e,null,multi?2:0).split('\n').map(s=>'data: '+s).join('\n')+'\n\n';
+    const frames=[frame({type:'image_generation.completed',b64_json:'AA=='},first),
+        frame({type:'response.failed',response:{error:{code:'usage_limit_reached',type:'usage_limit_reached',resets_in_seconds:20}}},!first)];
+    axios.request.mockResolvedValue({status:200,data:Readable.from(frames)});
+    try {
+        const seen=[];
+        const read=async()=>{for await(const e of api.generateContentStream('gpt-image-2.6',{input:'fixture'}))seen.push(e)};
+        await expect(read()).rejects.toMatchObject({skipRetry:true,shouldSwitchCredential:false});
+        expect(seen).toHaveLength(0);
+        expect(axios.request).toHaveBeenCalledTimes(1);
+    } finally {api.stopCacheCleanup();}
+});
+test.each(['data: ', ''])('multiline native error preserves rejection without authorizing another image send (%j)', async prefix => {
+    const api = service();
+    const event = { type:'response.failed', response:{ error:{
+        type:'usage_limit_reached', code:'usage_limit_reached', message:'synthetic', resets_in_seconds:7200
+    } } };
+    const data = 'data: ' + JSON.stringify(event, null, 2).split('\n').join('\r\n' + prefix);
+    axios.request.mockResolvedValue({status:200, data:Readable.from([data])});
+    try {
+        const read = async () => { for await (const chunk of api.generateContentStream('gpt-image-2.6', { input:'synthetic' })) void chunk; };
+        await expect(read()).rejects.toMatchObject({
+            codexErrorClass:'quota_exhausted', skipRetry:true, shouldSwitchCredential:false
+        });
+        expect(axios.request).toHaveBeenCalledTimes(1);
+    } finally { api.stopCacheCleanup(); }
+});
 test.each(strictCases)('native strict %s partial=%s newline=%s retains quota/reset and cools without replay', async (type, partial, newline) => {
     const api = service();
     const { payload, stream } = failedStream(type, partial, newline);
@@ -52,25 +82,17 @@ test.each(strictCases)('native strict %s partial=%s newline=%s retains quota/res
     } finally { api.stopCacheCleanup(); }
 });
 
-const legacyCases = [
-    ['error', true, 502, 'synthetic quota'],
-    ['error', false, undefined, 'incomplete terminal event'],
-    ['response.failed', true, undefined, 'ended before completion'],
-    ['response.failed', false, undefined, 'incomplete terminal event']
-].flatMap(args => [false, true].map(partial => [...args, partial]));
-test.each(legacyCases)('native legacy %s newline=%s retains old status=%s/message=%s partial=%s', async (type, newline, status, message, partial) => {
+test.each(strictCases)('native legacy %s partial=%s newline=%s keeps sharing reset without image replay', async (type, partial, newline) => {
     const api = service('legacy');
     failedStream(type, partial, newline);
     let failure;
     try {
         try { for await (const _event of api.generateContentStream('gpt-image-2.6', { input: 'synthetic' })) { /* consume */ } }
         catch (error) { failure = error; }
-        expect(failure.message).toContain(message);
-        expect(failure.status).toBe(status);
-        expect(failure.response).toBeUndefined();
-        expect(failure).toMatchObject({ skipRetry: true, shouldSwitchCredential: false });
-        expect(failure.codexErrorClass).toBeUndefined();
-        expect(mockPool.markCodexQuotaBucketUnhealthy).not.toHaveBeenCalled();
+        expect(failure).toMatchObject({response:{status:429},skipRetry:true,shouldSwitchCredential:false,isCodexUsageLimit:true});
+        expect(failure.retryAfterMs).toBeGreaterThan(7198000);
+        expect(mockPool.markCodexQuotaBucketUnhealthy).toHaveBeenCalledTimes(1);
+        expect(mockPool.markCodexQuotaBucketUnhealthy.mock.calls[0][5]).toBe('subscription_sharing_usage_limit_exceeded');
         expect(axios.request).toHaveBeenCalledTimes(1);
     } finally { api.stopCacheCleanup(); }
 });

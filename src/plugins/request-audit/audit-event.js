@@ -1,7 +1,8 @@
 import crypto from 'crypto';
-import { normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
+import { normalizeUsageCandidate, fromWireUsage } from '../../utils/usage-normalizer.js';
 import { compactAntigravitySourceAvailability } from '../../utils/gemini-diagnostics.js';
 import { getRequestAttempts, tieredCodexBillingModel } from '../../utils/request-attempts.js';
+import { wireAuditFields } from '../../utils/codex-wire-audit.js';
 import { CODEX_FINGERPRINT_CONTEXT_KEY } from '../../providers/openai/codex-fingerprint.js';
 import { estimateUsageCost } from '../api-potluck/cost-estimator.js';
 import { captureStatus } from './capture-status.js';
@@ -52,7 +53,8 @@ export function extractAccountEmail(...candidates) {
 }
 
 export function normalizeUsage(usage = {}) {
-    const normalized = normalizeUsageCandidate(usage) || {};
+    const normalized = usage?.cached_tokens != null && usage?.reasoning_tokens != null && usage?.prompt_tokens != null
+        ? fromWireUsage(usage) : normalizeUsageCandidate(usage) || {};
     const promptTokens = toNumber(normalized.promptTokens);
     const cachedTokens = toNumber(normalized.cachedTokens);
     const reasoningTokens = toNumber(normalized.reasoningTokens);
@@ -117,6 +119,7 @@ function normalizeFailure(context = {}) {
         type: sanitizeDiagnosticCode(source.type),
         message: message.value,
         requestId: sanitizeDiagnosticCode(source.requestId),
+        ...(Number.isFinite(Date.parse(source.nextRecoveryTime)) ? {nextRecoveryTime:new Date(source.nextRecoveryTime).toISOString()} : {}),
         truncated: source.truncated === true || message.truncated
     };
 }
@@ -139,7 +142,7 @@ function normalizeResponse(context = {}) {
     const upstreamOutcome = ['error', 'failed'].includes(last?.status) ? 'failed'
         : upstreamTerminal !== undefined ? upstreamTerminal === 'completed' ? 'success' : upstreamTerminal
         : last?.status === 'success' ? 'success' : 'unknown';
-    const deliveryOutcome = serverHttpStatus || streamTerminal === 'failed' || errorCode || upstreamTerminal === 'failed' ? 'failed'
+    const deliveryOutcome = (httpStatus >= 400 && upstreamOutcome === 'failed' && upstreamTerminal === 'unknown') || serverHttpStatus || streamTerminal === 'failed' || errorCode || upstreamTerminal === 'failed' ? 'failed'
         : source.clientAborted === true ? 'client_cancelled' : source.completed !== true ? 'incomplete'
         : streaming ? streamTerminal === 'completed' ? 'completed' : streamTerminal
         : upstreamTerminal !== undefined && upstreamTerminal !== 'completed' ? upstreamTerminal
@@ -232,7 +235,7 @@ function normalizeAttempts(context = {}) {
             upstreamResponseModel: attempt.upstreamResponseModel || null,
             reasoningEffort: attempt.reasoningEffort || null,
             serviceTier: attempt.serviceTier || null,
-            ...(attempt.upstreamServiceTier ? { upstreamServiceTier: attempt.upstreamServiceTier } : {}),
+            ...wireAuditFields(attempt),
             // [turn-state-disabled 2026-09-23] turnStateEnabled: attempt.turnStateEnabled === true,
             // turnStateSource: attempt.turnStateSource || null,
             // turnStateRequestLength: toNumber(attempt.turnStateRequestLength),
@@ -326,6 +329,7 @@ export function buildRequestAuditEvent(context = {}) {
     const date = new Date(timestamp);
     const beijing = getBeijingParts(date);
     const usage = normalizeUsage(context.usage);
+    if (typeof context.usageKnown === 'boolean') usage.known = context.usageKnown;
     const actualModel = context.model || context.processedRequestBody?.model || context.originalRequestBody?.model || 'unknown';
     const requestedModel = context.originalRequestBody?.model || actualModel;
     const cacheAffinityScope = context._codexCacheAffinityScope || {};
@@ -514,7 +518,8 @@ export function buildRequestAuditEvent(context = {}) {
             requestedReasoningEffort: context.originalRequestBody?.reasoning?.effort || context.originalRequestBody?.reasoning_effort || null,
             effectiveReasoningEffort: lastAttempt?.reasoningEffort || null,
             requestedServiceTier: context.originalRequestBody?.service_tier || null,
-            effectiveServiceTier: lastAttempt?.serviceTier || null
+            effectiveServiceTier: lastAttempt?.serviceTier || null,
+            ...wireAuditFields(lastAttempt)
         },
         cost: {
             usd: toNumber(estimatedCost.usd),

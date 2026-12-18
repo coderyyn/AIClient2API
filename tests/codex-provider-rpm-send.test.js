@@ -47,6 +47,18 @@ test.each([false, true])('overload retry consumes a new permit; local refusal is
     expect(coordination._eval).toHaveBeenCalledTimes(2);
     expect(getRequestAttempts(body)).toHaveLength(1);
 });
+test.each([false,true])('a limit received during the RPM check blocks the wire (stream=%s)',async stream=>{
+    const {service,coordination}=setup(10);
+    const manager=getProviderPoolManager();
+    let blocked=false;
+    manager.codexDispatchBlock=()=>blocked?Object.assign(new Error('shared cooldown'),{status:429}):null;
+    coordination._eval.mockImplementationOnce(async()=>{blocked=true;return {allowed:true,used:1,limit:10};});
+    const body={input:'fixture'};
+    await expect(consume(service,body,stream)).rejects.toMatchObject({status:429,skipRetry:true,origin:'local_provider_policy'});
+    expect(axios.request).not.toHaveBeenCalled();
+    expect(getRequestAttempts(body)).toHaveLength(0);
+});
+
 test.each([false, true])('initial refusal sends nothing; live updates override cached adapter (stream=%s)', async stream => {
     const { service, live, coordination } = setup(10);
     live.rpmLimit = 1;

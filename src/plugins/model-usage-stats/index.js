@@ -1,5 +1,5 @@
 import logger from '../../utils/logger.js';
-import { extractUsage, mergeAttemptUsage } from '../../utils/usage-normalizer.js';
+import { extractUsage, mergeAttemptUsage, fromWireUsage } from '../../utils/usage-normalizer.js';
 import { handleModelUsageStatsRoutes } from './api-routes.js';
 import {
     finalizeRequest,
@@ -140,7 +140,7 @@ function createUsageProjection() {
                             providerUuid: config.providerUuid, providerName: config.providerName,
                             accountIdentity: config.accountIdentity, accountEmail: config.accountEmail,
                             timestamp: item.createdAt
-                        }, config._runtimeUsage ? extractUsage(config._runtimeUsage) : null);
+                        }, config._runtimeUsage ? fromWireUsage(config._runtimeUsage) : null);
                         if (entry) entries.push(entry);
                     }
                 }
@@ -292,7 +292,7 @@ const modelUsageStatsPlugin = {
                     accountIdentity: config.accountIdentity,
                     accountEmail: config.accountEmail,
                     fromProvider: config.fromProvider,
-                    nativeResponse: { usage: config._runtimeUsage }
+                    nativeResponse: { usage: fromWireUsage(config._runtimeUsage) }
                 });
             }
             await finalizeRequest({

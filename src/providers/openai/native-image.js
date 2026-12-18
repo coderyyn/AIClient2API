@@ -1,5 +1,6 @@
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
-import { StringDecoder } from 'node:string_decoder';
+import { readCodexFrames } from '../../utils/codex-sse.js';
+import { codexLimitEvidence, isCodexMethodFailure } from './codex-limit.js';
 import crypto from 'node:crypto';
 
 export const isImage26 = model => /^gpt-image-2\.6(?:-(?:flare|sunburst))?$/.test(String(model));
@@ -81,59 +82,57 @@ function structuredNativeImageError(event) {
         response: { status: 502, data: { error } } });
 }
 
-export async function* streamNativeImages(client, config, model, { preserveStructuredErrors = false } = {}) {
+export async function* streamNativeImages(client, config, model, { preserveStructuredErrors = false, codexLimits = false } = {}) {
     const response = await sendCapturedRequest(client, { ...config, data: { ...config.data, stream: true }, responseType: 'stream' });
-    let buffer = '';
-    const decoder = new StringDecoder('utf8');
     const images = [];
     let usage;
     let upstreamModel = model;
     let completed = false;
-    const parse = line => {
-        if (!line.startsWith('data:')) return null;
-        const value = line.slice(5).trim();
-        return value && value !== '[DONE]' ? JSON.parse(value) : null;
-    };
+    let unsafe = false;
     try {
-        for await (const chunk of response.data) {
-            buffer += decoder.write(chunk);
-            if (buffer.length > 64 * 1024 * 1024) throw new Error('Native image SSE event exceeds limit');
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-            for (const line of lines) {
-                const event = parse(line.trim());
-                if (!event) continue;
-                if (preserveStructuredErrors) {
-                    const error = structuredNativeImageError(event);
-                    if (error) throw error;
-                }
-                if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502, origin: 'upstream_codex' });
-                if (event.type?.endsWith('.partial_image')) {
-                    yield { type: 'response.image_generation_call.partial_image', partial_image_b64: event.b64_json || event.partial_image_b64, partial_image_index: event.partial_image_index, output_index: event.output_index || 0 };
-                } else if (event.type?.endsWith('.completed')) {
-                    completed = true;
-                    if (event.b64_json || event.url) images.push(event);
-                    if (Array.isArray(event.data)) images.push(...event.data);
-                    usage = event.usage || usage;
-                    upstreamModel = event.model || upstreamModel;
-                }
+        for await (const frame of readCodexFrames(response.data, { dataOnly: true })) {
+            unsafe ||= Boolean(frame.multiline || frame.malformed);
+            if (frame.malformed) throw new Error('Invalid native image SSE event');
+            if (frame.done) continue;
+            const event = frame.event;
+            const limit = codexLimits && codexLimitEvidence(event, response.headers);
+            if (codexLimits && isCodexMethodFailure(event)) {
+                const failure = structuredNativeImageError(event);
+                failure.response.status = 405;
+                throw failure;
             }
-        }
-        if (buffer.trim()) {
-            const event = parse(buffer.trim());
-            if (preserveStructuredErrors) {
+            if (preserveStructuredErrors || limit) {
                 const error = structuredNativeImageError(event);
+                if (error && limit) {
+                    error.codexLimit = limit;
+                    error.response.status = 429;
+                }
                 if (error) throw error;
             }
-            if (event?.type?.endsWith('.completed')) {
+            if (frame.tail && !event.type?.endsWith('.completed')) throw new Error('Native image stream has an incomplete terminal event');
+            if (event.type === 'response.failed') throw new Error(completed
+                ? 'Native image stream failed after completion' : 'Native image stream ended before completion');
+            if (event.error || event.type === 'error') throw Object.assign(new Error(event.error?.message || event.message || 'Native image stream failed'), { status: 502, origin: 'upstream_codex' });
+            if (event.type?.endsWith('.partial_image')) {
+                yield { type: 'response.image_generation_call.partial_image', partial_image_b64: event.b64_json || event.partial_image_b64, partial_image_index: event.partial_image_index, output_index: event.output_index || 0 };
+            } else if (event.type?.endsWith('.completed')) {
                 completed = true;
                 if (event.b64_json || event.url) images.push(event);
                 if (Array.isArray(event.data)) images.push(...event.data);
                 usage = event.usage || usage;
                 upstreamModel = event.model || upstreamModel;
-            } else if (event) throw new Error('Native image stream has an incomplete terminal event');
+            }
         }
         if (!completed) throw new Error('Native image stream ended before completion');
         yield { type: 'response.completed', response: nativeImageResponse({ data: images, usage, model: upstreamModel }, model) };
+    } catch (error) {
+        // Images are buffered until EOF. An accepted completion already has
+        // side effects even if the downstream has not seen a single byte.
+        if (completed || unsafe) {
+            error.codexFrameUnsafe = true;
+            error.skipRetry = true;
+            error.shouldSwitchCredential = false;
+        }
+        throw error;
     } finally { response.data.destroy?.(); }
 }

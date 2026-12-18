@@ -1,6 +1,6 @@
 import { sendCapturedRequest } from '../../utils/request-io-capture.js';
 
-import { STREAM_USAGE_STATE } from '../../utils/usage-normalizer.js';
+import { STREAM_USAGE_STATE, normalizeUsageCandidate } from '../../utils/usage-normalizer.js';
 import { atomicWriteFile } from '../../utils/file-lock.js';
 import { OAuth2Client } from 'google-auth-library';
 import logger from '../../utils/logger.js';
@@ -616,6 +616,27 @@ function geminiToAntigravity(modelName, payload, projectId) {
     return template;
 }
 
+function mergeGeminiSnapshot(previous, next) {
+    if (!next || typeof next !== 'object' || Array.isArray(next)) return previous;
+    const partial = next.promptTokenCount == null && previous?.promptTokenCount != null
+        ? { ...next, promptTokenCount: previous.promptTokenCount } : next;
+    if (!normalizeUsageCandidate(partial)) return previous;
+    const merged = { ...previous };
+    for (const [key, value] of Object.entries(next)) {
+        if (value == null) continue;
+        merged[key] = typeof value === 'number' ? Math.max(previous?.[key] ?? 0, value) : value;
+    }
+    // A previous total is only a lower bound when this frame omits it.
+    // Advancing counters must not be rejected against that older snapshot.
+    // Explicit totals are still validated before merging above.
+    if (next.totalTokenCount == null && merged.totalTokenCount != null) {
+        merged.totalTokenCount = Math.max(merged.totalTokenCount,
+            (merged.promptTokenCount ?? 0) + (merged.candidatesTokenCount ?? 0));
+    }
+    // A partial frame can be valid alone but impossible for this prompt.
+    return normalizeUsageCandidate(merged) ? merged : previous;
+}
+
 /**
  * 将流式响应转换为非流式响应
  * 用于 Claude 模型的非流式请求（实际上是流式请求然后合并）
@@ -719,11 +740,7 @@ function convertStreamToNonStream(stream) {
             responseId = responseNode.responseId;
         }
         
-        if (responseNode.usageMetadata) {
-            usageRaw = responseNode.usageMetadata;
-        } else if (data.usageMetadata) {
-            usageRaw = data.usageMetadata;
-        }
+        usageRaw = mergeGeminiSnapshot(usageRaw, responseNode.usageMetadata ?? data.usageMetadata);
         
         const partsArray = responseNode.candidates?.[0]?.content?.parts;
         if (Array.isArray(partsArray)) {
@@ -792,16 +809,9 @@ function convertStreamToNonStream(stream) {
     if (responseId) {
         result.responseId = responseId;
     }
-    if (usageRaw) {
-        result.usageMetadata = usageRaw;
-    } else if (!result.usageMetadata) {
-        result.usageMetadata = {
-            promptTokenCount: 0,
-            candidatesTokenCount: 0,
-            totalTokenCount: 0
-        };
-    }
-    
+    if (usageRaw) result.usageMetadata = usageRaw;
+    else delete result.usageMetadata;
+
     // 包装为最终格式
     const output = {
         response: result,
@@ -894,12 +904,10 @@ async function* normalizeAntigravityContentStream(stream, usageState) {
         const response = toGeminiApiResponse(chunk);
         if (!response) continue;
         if (response.usageMetadata) {
-            const merged = { ...usageMetadata, ...response.usageMetadata };
-            for (const [key, value] of Object.entries(response.usageMetadata)) {
-                if (typeof value === 'number') merged[key] = Math.max(usageMetadata?.[key] || 0, value);
-            }
-            usageMetadata = merged;
+            usageMetadata = mergeGeminiSnapshot(usageMetadata, response.usageMetadata);
             if (usageState) usageState.usageMetadata = usageMetadata;
+            // Only publish validated cumulative usage, including on terminal fallback.
+            delete response.usageMetadata;
         }
         if (Array.isArray(response.candidates) && response.candidates.length > 0) {
             sawCandidate = true;

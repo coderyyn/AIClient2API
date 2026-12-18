@@ -13,6 +13,7 @@ import { assertCodexProxyBinding, assertVerifiedCodexProxy } from '../utils/prox
 import logger from '../utils/logger.js';
 import {
     ProviderPoolManager,
+    createCodexPoolUnavailableError,
     getCodexModelFallbackTarget
 } from '../providers/provider-pool-manager.js';
 import deepmerge from '../vendor/deepmerge/index.js';
@@ -333,6 +334,7 @@ function createProviderCooldownError(recoveryTime, route = {}, configRevision = 
     error.status = 429;
     error.statusCode = 429;
     error.retryAfter = recoveryTime || null;
+    if (Number.isFinite(Date.parse(recoveryTime))) error.nextRecoveryTime = new Date(recoveryTime).toISOString();
     error.details = {
         reason: 'FIXED_CREDENTIAL_COOLDOWN',
         routingMode: 'fixed',
@@ -507,21 +509,39 @@ async function selectCodexKeyRoutedProvider(config, providerType, requestedModel
         const waitState = () => providerPoolManager.getCodexPoolWaitState(providerType, requestedModel, poolOptions, deadlineAt);
         selectedResult = await selectWithCodexPoolWait(async selectionOptions => {
             const state = waitState();
-            const result = await selectFromPool({
-                ...selectionOptions,
-                excludeProviderUuids: [...new Set([
-                    ...(selectionOptions.excludeProviderUuids || []), ...state.excludedProviderUuids
-                ])]
-            });
-            // Quota exclusions must preserve the quota 429 semantics even if
-            // they remove every candidate before the normal quota filter runs.
-            if (!result && state.quotaBlockedProviderUuids?.length > 0) {
-                throw Object.assign(new Error('All Codex providers are waiting for quota recovery'), {
-                    status: 429, statusCode: 429, code: 429,
-                    details: { reason: 'CODEX_QUOTA_EXHAUSTED', candidateGroupId: null,
-                        candidateProviderCount: state.quotaBlockedProviderUuids.length,
-                        unavailableProviderCount: state.quotaBlockedProviderUuids.length }
+            let result;
+            try {
+                result = await selectFromPool({
+                    ...selectionOptions,
+                    excludeProviderUuids: [...new Set([
+                        ...(selectionOptions.excludeProviderUuids || []), ...state.excludedProviderUuids
+                    ])]
                 });
+            } catch (error) {
+                // Only combine two Codex filter results. Admission, queue,
+                // coordination and RPM failures retain their original semantics.
+                if (error.code !== 429 || !error.filterReasons || !Object.keys(state.excludedFilterReasons || {}).length) throw error;
+                const reasons = {};
+                if (error.accountFilterReasons) {
+                    const accounts = { ...error.accountFilterReasons, ...state.excludedAccountFilterReasons };
+                    for (const reason of Object.values(accounts)) reasons[reason] = (reasons[reason] || 0) + 1;
+                } else {
+                    Object.assign(reasons, error.filterReasons);
+                    for (const [reason, count] of Object.entries(state.excludedFilterReasons)) reasons[reason] = (reasons[reason] || 0) + count;
+                }
+                const combined = createCodexPoolUnavailableError(reasons, error.details?.candidateGroupId || null, null,
+                    Math.min(state.excludedRecoveryAt || 0, Date.parse(error.nextRecoveryTime || '')));
+                Object.assign(selectionDiagnostics, combined.details, { filterReasons: reasons });
+                throw combined;
+            }
+            // Preserve cooldown reasons when exclusions remove all candidates
+            // before the normal quota filter runs.
+            if (!result && Object.keys(state.excludedFilterReasons || {}).length > 0) {
+                const temporary = Date.parse(selectionDiagnostics.nextTemporaryRecoveryTime || '');
+                const recoveryAt = Number.isFinite(temporary) ? Math.min(temporary, state.excludedRecoveryAt || 0) : state.excludedRecoveryAt;
+                const error = createCodexPoolUnavailableError(state.excludedFilterReasons, null, null, recoveryAt);
+                Object.assign(selectionDiagnostics, error.details, { filterReasons: error.filterReasons });
+                throw error;
             }
             return result;
         }, {
@@ -651,6 +671,7 @@ export function createProviderSelectionError(providerType, model, selectionDiagn
     error.statusCode = status;
     error.code = code;
     if (retryAfter) error.retryAfter = retryAfter;
+    if (isCodexProviderType(providerType) && Number.isFinite(Date.parse(retryAfter))) error.nextRecoveryTime = new Date(retryAfter).toISOString();
     error.filterReasons = { ...reasons };
     return error;
 }

@@ -27,6 +27,25 @@ test.each([
     expect(event.usage).toMatchObject({ promptTokens: 10, completionTokens: 2, totalTokens: 12 });
 });
 
+test('wire audit takes the successful attempt without changing billing or inheriting failed evidence', () => {
+    const context = nativeContext('completed');
+    const success = context.requestAttempts[0];
+    Object.assign(success, {outboundModel:'gpt-6.2-sol',serviceTier:'priority',reasoningEffort:'medium'});
+    const baseline = buildRequestAuditEvent(context);
+    context.requestAttempts.unshift({...success, attemptId:'rejected', status:'error', httpStatus:400,
+        modelAccountMismatch:true, upstreamServiceTier:'fast',outboundReasoningUpdate:'low'});
+    const missing = buildRequestAuditEvent(context);
+    expect(missing.attempts[0].modelAccountMismatch).toBe(true);
+    expect(missing.parameters).not.toHaveProperty('modelAccountMismatch');
+    expect(missing.parameters).not.toHaveProperty('upstreamServiceTier');
+    expect(missing.parameters).not.toHaveProperty('outboundReasoningUpdate');
+    Object.assign(success,{upstreamServiceTier:'default',outboundReasoningUpdate:'high'});
+    const event = buildRequestAuditEvent(context);
+    expect(event.parameters).toMatchObject({effectiveReasoningEffort:'medium',outboundReasoningUpdate:'high',
+        effectiveServiceTier:'priority',upstreamServiceTier:'default'});
+    expect(event.cost).toEqual(baseline.cost);
+});
+
 test('a legacy attempt without the field preserves its original compatibility behavior', () => {
     const context = nativeContext('unknown'); delete context.requestAttempts[0].upstreamTerminal;
     const event = buildRequestAuditEvent(context);
@@ -113,6 +132,9 @@ test('native terminal survives the real hook/worker/audit/compact pipeline witho
         const bridge = new RuntimeHookBridge({ send: value => published.push(value) });
         for (const terminal of ['completed', 'incomplete', 'truncated', 'unknown', 'failed']) {
             const context = { ...nativeContext(terminal), requestId: `native-pipeline-${terminal}`, _requestAuditLifecycle: true };
+            Object.assign(context.requestAttempts[0], {reasoningEffort:'max', outboundReasoningUpdate:'max',
+                modelAccountMismatch: terminal === 'failed',
+                serviceTier:'priority', upstreamServiceTier:'default'});
             await bridge.handle('onUnaryResponse', { ...context, nativeResponse: { usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } });
             await bridge.handle('onContentGenerated', { ...context, outcome: 'success' });
             await bridge.handle('onRequestCompleted', context);
@@ -127,6 +149,9 @@ test('native terminal survives the real hook/worker/audit/compact pipeline witho
         expect(stored).toHaveLength(5);
         expect(stored.map(event => event.status.outcome)).toEqual(['success', 'incomplete', 'truncated', 'unknown', 'upstream_error']);
         expect(stored[0].detailLevel).toBe('luna-summary');
+        expect(stored[4].attempts[0].modelAccountMismatch).toBe(true);
+        expect(stored[0].attempts[0]).toMatchObject({reasoningEffort:'max', outboundReasoningUpdate:'max',
+            serviceTier:'priority',upstreamServiceTier:'default'});
         for (const event of stored) {
             expect(event.response.httpStatus).toBe(200);
             expect(event.usage).toMatchObject({ promptTokens: 10, completionTokens: 2, totalTokens: 12 });

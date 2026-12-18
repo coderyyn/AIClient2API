@@ -58,7 +58,7 @@ import {
 } from './middleware.js';
 
 import logger from '../../utils/logger.js';
-import { emptyUsage, extractUsage, mergeAttemptUsage, billedAttemptMetadata } from '../../utils/usage-normalizer.js';
+import { emptyUsage, extractUsage, mergeAttemptUsage, billedAttemptMetadata, fromWireUsage } from '../../utils/usage-normalizer.js';
 import requestContext from '../../utils/context.js';
 
 import { handlePotluckApiRoutes, handlePotluckUserApiRoutes } from './api-routes.js';
@@ -196,7 +196,7 @@ export function usageBillingModel(context) {
     return model;
 }
 function getPendingUsageForHookContext(hookContext = {}) {
-    if (hookContext._runtimeUsage) return extractUsage(hookContext._runtimeUsage);
+    if (hookContext._runtimeUsage) return fromWireUsage(hookContext._runtimeUsage);
     for (const requestId of getTrackedRequestIds(hookContext)) {
         const usage = pendingUsage.get(requestId);
         if (usage) {

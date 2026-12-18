@@ -15,7 +15,7 @@ import {
     extractCodexCacheAffinityScope,
     resolveImageProviderRoutingStrategy,
     extractInboundCodexFingerprintContext,
-    createErrorResponse,
+    createErrorResponse, getHttpRetryAfterValue, recordTerminalRequestFailure,
     getSafeUpstreamErrorDiagnostic
 } from '../utils/common.js';
 import { isImage26 } from '../providers/openai/native-image.js';
@@ -213,7 +213,11 @@ function writeImageRequestError(res, error) {
         } }));
         return;
     }
-    if (error?.retryAfterSeconds) headers['Retry-After'] = String(error.retryAfterSeconds);
+    if (status === 429 && error?.filterReasons) {
+        recordTerminalRequestFailure(error);
+        const retryAfter = getHttpRetryAfterValue(error, status);
+        if (retryAfter) headers['Retry-After'] = retryAfter;
+    } else if (error?.retryAfterSeconds) headers['Retry-After'] = String(error.retryAfterSeconds);
     res.writeHead(status, headers);
     if (['IMAGE_CAPACITY_EXCEEDED', 'image_capacity_exceeded'].includes(error?.code)) {
         res.end(JSON.stringify({

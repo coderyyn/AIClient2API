@@ -4,6 +4,7 @@ import {
     getCodexOverloadRetryMaxAttempts,
     getCodexRetryDelayMs,
     hasCodexRetryBudget,
+    planCodexOverloadDelay,
     shouldRetryCodex429
 } from '../src/providers/openai/codex-retry-policy.js';
 import { getCachedModelList, clearModelListCache } from '../src/services/model-list-cache.js';
@@ -11,6 +12,21 @@ import { getCachedModelList, clearModelListCache } from '../src/services/model-l
 afterEach(() => jest.restoreAllMocks());
 
 describe('Codex retry protection', () => {
+    test.each(['legacy','strict'])('%s treats upstream wait as a floor, without spending the remaining budget', retryPolicy => {
+        const config = { CODEX_RETRY_MAX_DURATION_MS: 3500 };
+        const state = {policy:{config, retryPolicy}, startedAt:1000};
+        const delay = (retryAfterMs, remaining=Infinity) =>
+            planCodexOverloadDelay({retryAfterMs},state,remaining,1500);
+        expect(delay(0)).toBe(800);
+        expect(delay(1350)).toBe(1350);
+        expect(delay(1350,1300)).toBeNull();
+        expect(delay(3000)).toBeNull();
+        config.CODEX_RETRY_MAX_DURATION_MS = 0;
+        expect(delay(5000)).toBe(5000);
+        expect(delay(5001)).toBeNull();
+        config.CODEX_OVERLOAD_RETRY_MAX_DELAY_MS = 1000;
+        expect(delay(1100)).toBeNull();
+    });
     test('retries upstream 429 using Retry-After instead of immediately surfacing it', () => {
         const error = { response: { status: 429, headers: { 'retry-after': '3' } } };
 

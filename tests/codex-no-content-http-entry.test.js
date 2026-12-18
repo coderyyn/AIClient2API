@@ -215,6 +215,70 @@ test('HTTP completed response closes an idle upstream tail without changing stru
  }finally{await f.close();}
 });
 
+test.each(['completed','incomplete'].flatMap(kind => ['same','different'].flatMap(id =>
+ ['absent','prior','invalid','valid'].map(meter => [kind,id,meter]))))(
+ 'HTTP observed Chat freezes first-terminal usage (%s, %s id, %s usage)', async (kind,id,meter) => {
+ const path='/v1/chat/completions';
+ const f=await fixture({timeout:2000,upstream:({res})=>{
+  const answer=completed('answer');
+  if (kind==='incomplete') {
+   answer.type='response.incomplete';
+   answer.response.status='incomplete';
+   answer.response.incomplete_details={reason:'max_output_tokens'};
+  }
+  if (meter!=='valid') answer.response.usage=meter==='invalid'?{input_tokens:-1}:null;
+  const prefix=meter==='prior'?frame({type:'response.in_progress',response:{id:'offline-response',model,
+   status:'in_progress',output:[],usage:{input_tokens:7,output_tokens:0,total_tokens:7}}}):'';
+  const late=overload();
+  late.response.id=id==='same'?'offline-response':'other';
+  late.response.usage={input_tokens:400,output_tokens:5,total_tokens:405};
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.end(prefix+frame(answer)+frame(late));
+ }});
+ try {
+  const reply=await post(f,path,source(path));
+  await reply.text();
+  expect(f.stores[0].codexNoContentPolicy).toBeDefined();
+  expect(f.wires).toHaveLength(1);
+  expect(reply.status).toBe(503);
+  const expected=meter==='prior'?7:meter==='valid'?15:null;
+  const usage=f.stores[0].requestAudit.attempts[0].usage;
+  const charges=mockHooks.filter(([name])=>name==='onStreamChunk');
+  if (expected===null) expect(usage).toBeUndefined();
+  else {
+   expect(extractUsage({usage}).totalTokens).toBe(expected);
+   expect(extractUsage(charges[0][1].nativeChunk).totalTokens).toBe(expected);
+  }
+  expect(charges).toHaveLength(expected===null?0:1);
+ } finally {await f.close();}
+});
+
+test.each(['legacy','strict'])('HTTP non-Luna Chat meters only the first terminal after a late failure (%s)', async retryPolicy => {
+ const path='/v1/chat/completions', selected='gpt-6-sol';
+ const f=await fixture({timeout:1000,retryPolicy,upstream:({res})=>{
+  const first=completed('{}');
+  first.response.model=selected;
+  const late={type:'error',error:{code:'rate_limit_exceeded',message:'limited'}};
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  res.end(frame(first)+frame(late));
+ }});
+ try {
+  const reply=await post(f,path,source(path,{model:selected,
+   tools:[{type:'function',function:{name:'offline',parameters:{type:'object',properties:{}}}}],
+   response_format:{type:'json_schema',json_schema:{name:'offline',strict:true,schema:{type:'object',properties:{},additionalProperties:false}}}}));
+  await reply.text();
+  expect(f.stores[0].codexNoContentPolicy).toBeUndefined();
+  expect(f.wires.map(w=>w.account)).toEqual(['a']);
+  expect(getApiServiceWithFallback).toHaveBeenCalledTimes(1);
+  expect(reply.status).toBe(429);
+  expect(reply.headers.get('x-should-retry')).toBe('false');
+  const charges=mockHooks.filter(([name])=>name==='onStreamChunk');
+  expect(charges).toHaveLength(1);
+  expect(charges[0][1]).toMatchObject({nativeChunk:{usage:{totalTokens:15}},
+   usageAttempt:{status:'error',usageKnown:true,providerUuid:'a'}});
+ } finally {await f.close();}
+});
+
 test.each([true, false, undefined])('HTTP Chat preserves the JSON schema strict option %p', async strict => {
  const path = '/v1/chat/completions';
  const schema = {type:'object', properties:{answer:{type:'string'}}, required:['answer'], additionalProperties:false};
@@ -1060,8 +1124,12 @@ test.each(['/v1/chat/completions','/v1/responses'].flatMap(path =>
   const attempt=hooks('onRequestCompleted')[0][1].requestAttempts[0];
   expect(hooks('onRequestCompleted')).toHaveLength(1);expect(f.keyRelease).toHaveBeenCalledTimes(1);
   if(kind==='reset'||kind==='empty'){
-   expect(response.status).toBe(kind==='reset'?500:503);expect(body).not.toBe('null');
-   expect(attempt).toMatchObject({status:'error',errorCode:kind==='reset'?'ECONNRESET':'server_is_overloaded'});
+   expect(response.status).toBe(kind==='reset'?500:400);expect(body).not.toBe('null');
+   expect(attempt).toMatchObject({status:'error',errorCode:kind==='reset'?'ECONNRESET':'max_output_tokens'});
+   if(kind==='empty') {
+    expect(attempt.upstreamTerminal).toBe('truncated');
+    expect(body).not.toContain('server_is_overloaded');
+   }
    expect(hooks('onUnaryResponse')).toHaveLength(0);
    expect(hooks('onStreamChunk')).toHaveLength(1);
    expect(hooks('onStreamChunk')[0][1]).toMatchObject({usageAttempt:{status:'error',usageKnown:true},nativeChunk:{usage:{total_tokens:kind==='empty'?10:15}}});

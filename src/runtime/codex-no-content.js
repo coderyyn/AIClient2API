@@ -1,4 +1,9 @@
 import { strictChatDelivery } from './codex-chat-schema.js';
+import { createCodexFrames } from '../utils/codex-sse.js';
+import { normalizeUsageCandidate } from '../utils/usage-normalizer.js';
+import { rememberCodexAvailabilityBody } from '../providers/openai/codex-retry-policy.js';
+import { terminalTier, matchingFailure } from '../utils/codex-wire-audit.js';
+import { rememberCodexHttpLimit, rememberModelRejection } from '../providers/openai/codex-limit.js';
 import { createOverloadEchoGuard, hasRetryVeto, hasModelHeaderConflict, knownEchoMetadata, hasBlockedMetadata, inspectCodexErrorBody } from './codex-overload-echo.js';
 import { StringDecoder } from 'node:string_decoder';
 import { isDeepStrictEqual } from 'node:util';
@@ -301,6 +306,7 @@ export function captureCodexClientIntent(body, { isStream, fromProvider, inbound
 async function readErrorBody(stream, signal) {
     const chunks = [];
     let bytes = 0;
+    let interrupted = false;
     const abort = () => stream.destroy();
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -310,9 +316,10 @@ async function readErrorBody(stream, signal) {
             const kept = buffer.subarray(0, ERROR_BODY_LIMIT_BYTES - bytes);
             chunks.push(kept);
             bytes += kept.length;
-            if (bytes >= ERROR_BODY_LIMIT_BYTES) break;
+            if (kept.length < buffer.length) { interrupted = true; break; }
         }
     } catch {
+        interrupted = true;
         // Abort/socket failures may leave a useful partial diagnostic. The
         // received status and headers still own auth/quota/retry classification.
     } finally {
@@ -320,7 +327,9 @@ async function readErrorBody(stream, signal) {
         if (!stream.readableEnded) stream.destroy();
     }
     const text = Buffer.concat(chunks, bytes).toString('utf8');
-    try { return JSON.parse(text); } catch { return text; }
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    return { data, interrupted: interrupted || signal.aborted || !stream.readableEnded };
 }
 
 // Fail closed: only self-contained text turns can be sent to another account.
@@ -456,7 +465,8 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const started = performance.now();
-    let timer, hardTimer, completionTimer, stream, response, decoder, timedOut = false, httpError = false, text = '', pending = '';
+    let timer, hardTimer, completionTimer, stream, response, decoder, timedOut = false, httpError = false, text = '';
+    const frames = createCodexFrames();
     let completedBoundary = false;
     let streamComplete = false, partialLine = false, httpInterrupted = false, deadlineReached = false;
     let outputObserved = false;
@@ -493,14 +503,13 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         else if (item.type === 'reasoning') attempt.reasoningProgress = true;
         else { outputObserved = true; disarm(); disableReplay(['function_call', 'image_generation_call', 'web_search_call', 'computer_call', 'file_search_call'].includes(item.type) ? 'side_effect' : 'unknown_item'); }
     };
-    const observe = line => {
-        const raw = line.trim().replace(/^data:\s?/, '');
-        if (!raw || line.startsWith(':') || /^(event|id|retry):/.test(line)) return;
-        if (raw === '[DONE]') { if (doneSeen) terminalUnsafe('duplicate_conflict'); doneSeen = true; return; }
+    const observe = ({ event, malformed, multiline, done }) => {
+        // Previously these lines were unparseable. Recognizing the terminal
+        // must not turn an ambiguous request into a replayable one.
+        if (malformed || multiline) disableReplay(malformed ? 'malformed_event' : 'multiline_event');
+        if (malformed) return;
+        if (done) { if (doneSeen) terminalUnsafe('duplicate_conflict'); doneSeen = true; return; }
         if (doneSeen) terminalUnsafe('duplicate_conflict');
-        let event;
-        try { event = JSON.parse(raw); } catch { disableReplay('malformed_event'); return; }
-        if (!event || typeof event !== 'object' || Array.isArray(event)) { disableReplay('malformed_event'); return; }
         const type = event.type || '';
         if (completion && /^(?:response\.(?:output_text\.(?:delta|done)|content_part\.(?:added|done)|output_item\.(?:added|done)))$/.test(type)
             && !knownBufferedText(event)) policy.retryVeto = true;
@@ -537,7 +546,11 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         }
         if (event.response_id !== undefined && identity.id === undefined) identity.id = event.response_id;
         const usage = event.response?.usage;
-        if (usage && ['input_tokens','output_tokens','total_tokens'].some(k => typeof usage[k] === 'number' && Number.isFinite(usage[k]) && usage[k] >= 0)) attempt.usage = usage;
+        // The first terminal owns both metering and tier. A bare error may
+        // carry these in its matching response.failed envelope, but a late
+        // failure cannot replace usage after a complete or partial answer.
+        const canAttribute = !terminal && (!failedTerminal || (failureCount === 1 && matchingFailure(firstFailure, event)));
+        if (canAttribute && normalizeUsageCandidate(usage)) attempt.usage = usage;
         if (METADATA_EVENTS.has(type)) {
             metadataSeen = true;
             if (!isBoundedMetadata(event) || (echoGuard.extended && !knownEchoMetadata(event, config.data?.model))) disableReplay('unknown_metadata_field');
@@ -558,6 +571,9 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
                     if (typeof value !== 'string' || (identity[key] !== undefined && identity[key] !== value)) terminalUnsafe('identity_conflict');
                     identity[key] = value;
                 }
+            }
+            if (canAttribute) {
+                Object.assign(attempt, terminalTier(event));
             }
             if (type === 'response.completed') {
                 if (failedTerminal) terminalUnsafe('duplicate_conflict');
@@ -605,10 +621,10 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         // thrown away just because the non-streaming caller is still waiting.
         if (valid && (terminal || doneSeen || failedTerminal || policy.retryVeto || strict
             || requestSignal?.aborted)) return;
-        if (valid && !hard && (pending.length || decoder?.lastNeed || policy.canReplaceBufferedText?.() === false)) {
+        if (valid && !hard && (frames.pending || decoder?.lastNeed || policy.canReplaceBufferedText?.() === false)) {
             // Never replay half a frame. If a boundary arrives, reconsider;
             // otherwise retain the absolute deadline even on a silent socket.
-            waitingForBoundary = Boolean(pending.length || decoder?.lastNeed);
+            waitingForBoundary = Boolean(frames.pending || decoder?.lastNeed);
             if (!waitingForBoundary) attempt.noContentRetryResult = 'no_eligible_alternative';
             disarm();
             timer = setTimeout(() => expire(true), Math.max(0,remainingNoContentBudget(policy)));
@@ -633,32 +649,26 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (hasModelHeaderConflict(response.headers, config.data?.model)) terminalUnsafe('headers');
         if (signal.aborted) { stream?.destroy?.(); throw signal.reason || noContentError('timeout'); }
         decoder = new StringDecoder('utf8');
-        const consume = chunk => {
+        const consume = (chunk, eof = false) => {
             clearTimeout(completionTimer);
-            text += chunk; pending += chunk;
-            let end;
-            while ((end = pending.search(/[\r\n]/)) >= 0) {
-                observe(pending.slice(0, end));
-                const width = pending[end] === '\r' && pending[end + 1] === '\n' ? 2 : 1;
-                pending = pending.slice(end + width);
-            }
+            text += chunk;
+            for (const frame of frames.push(chunk, eof)) observe(frame);
             // Inspect every frame already received, including conflicting terminal
             // frames, before bounding a completed response's idle HTTP tail.
-            if (luna && (valid || structuredTerminal) && terminal && !failedTerminal && !pending.trim() && !decoder.lastNeed) {
+            if (luna && (valid || structuredTerminal) && terminal && !failedTerminal && !frames.pending && !decoder.lastNeed) {
                 completionTimer = setTimeout(() => { completedBoundary = true; stream?.destroy?.(); },
                     Math.min(100, Math.max(0, remainingNoContentBudget(policy) - 5)));
             }
-            if (waitingForBoundary && !pending.length && !decoder.lastNeed) {
+            if (waitingForBoundary && !frames.pending && !decoder.lastNeed) {
                 waitingForBoundary = false;
                 expire();
             }
         };
         if (stream?.[Symbol.asyncIterator]) {
             for await (const chunk of stream) consume(typeof chunk === 'string' ? chunk : decoder.write(chunk));
-            consume(decoder.end());
-        } else consume(typeof stream === 'string' ? stream : String(stream));
+            consume(decoder.end(), true);
+        } else consume(typeof stream === 'string' ? stream : String(stream), true);
         streamComplete = true;
-        if (pending.trim()) observe(pending);
         if (echoGuard.extended && failedTerminal && firstFailure?.error?.code === 'server_is_overloaded') {
             if (echoGuard.allowed(response.request?.res?.complete === true) && !unsafe && !valid) {
                 explicitOverload = true;
@@ -669,7 +679,7 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
         if (!valid && !outputObserved && !failedTerminal && !structuredTerminal) throw noContentError(terminal ? 'completed_empty' : 'stream_empty');
         return { ...response, data: text };
     } catch (error) {
-        partialLine = !streamComplete && (pending.length > 0 || decoder?.lastNeed > 0);
+        partialLine = !streamComplete && (frames.pending || decoder?.lastNeed > 0);
         if (completedBoundary && !requestSignal?.aborted && !signal.aborted) {
             streamComplete = true;
             return {...response, data:text};
@@ -683,9 +693,17 @@ export async function readObservedCodexResponse(send, config, policy, attempt, r
                 // A known HTTP error is no longer waiting for model reasoning.
                 // Bound the diagnostic read even when first-token timing is off.
                 if (observedOnly) timer = setTimeout(() => controller.abort(), policy.errorBodyTimeoutMs);
-                error.response.data = await readErrorBody(stream, signal);
-                httpInterrupted = !stream.readableEnded || error.response.request?.res?.complete === false;
+                const body = await readErrorBody(stream, signal);
+                httpInterrupted = body.interrupted || error.response.request?.res?.complete === false;
+                error.response.data = body.data;
+                // A parseable prefix is not evidence about the account. Keep
+                // the read outcome even after replacing the stream with JSON.
+                if (httpInterrupted) {
+                    rememberCodexAvailabilityBody(error, null, false);
+                    rememberCodexHttpLimit(error, null, false);
+                }
             }
+            rememberModelRejection(error, error.response.data, !httpInterrupted);
             // A negative retry hint closes retries independently of output/billing safety.
             const inspected = inspectCodexErrorBody(error.response.data, error.response.headers?.['content-type']);
             policy.retryVeto ||= hasRetryVeto(error.response.headers) || inspected.veto;

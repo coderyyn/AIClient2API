@@ -61,7 +61,10 @@ async function runStream(policy, kind, mode) {
         },
         end(chunk = '') { this.body += chunk; this.writableEnded = true; }
     });
-    const payload = ['sharing', 'nativeSharing'].includes(kind)
+    const payload = ['slow_down','rate_limit_exceeded'].includes(kind)
+        ? {code:kind, type:'server_error',message:'synthetic safety usage limit has been reached; please retry',
+            headers:{'retry-after-ms':'12000'}}
+        : ['sharing', 'nativeSharing'].includes(kind)
         ? { code: 'subscription_sharing_usage_limit_exceeded', type: 'invalid_request_error', message: 'synthetic quota', resets_in_seconds: 7200 }
         : { code: 'usage_limit_reached', type: 'usage_limit_reached', message: 'synthetic quota', resets_in_seconds: 7200 };
     axios.request.mockImplementation(async () => {
@@ -82,7 +85,8 @@ async function runStream(policy, kind, mode) {
     });
     try {
         await requestContext.run({}, () => handleStreamRequest(res, adapter, nativeImage ? 'gpt-image-2.6' : 'gpt-6-sol', { input: 'synthetic' }, type, type,
-            'none', null, mockPool, 'Test-1', null, { CONFIG: { MODEL_PROVIDER: type }, maxRetries: mode === 'before-output' ? 0 : 2 }));
+            'none', null, mockPool, 'Test-1', null, { CONFIG: { MODEL_PROVIDER: type,
+                RATE_LIMIT_COOLDOWN_ENABLED:['slow_down','rate_limit_exceeded'].includes(kind) }, maxRetries: mode === 'before-output' ? 0 : 2 }));
         expect(axios.request).toHaveBeenCalledTimes(1);
         expect(getApiServiceWithFallback).not.toHaveBeenCalled();
         expect(partialSent).toBe(partial);
@@ -117,7 +121,7 @@ test.each(['sharing', 'usage', 'ordinary429'].flatMap(kind =>
 ('legacy 222 contract: %s on %s preserves upstream failure state without replay', async (kind, mode) => {
     const { error } = await runStream('legacy', kind, mode);
     expect(error.codexRetryPolicy).toBeUndefined();
-    if (kind === 'usage' && mode === 'close-after-output') {
+    if (kind === 'sharing' || (kind === 'usage' && mode === 'close-after-output')) {
         expect(mockPool.markCodexQuotaBucketUnhealthy).toHaveBeenCalledTimes(1);
         expect(mockPool.markCodexQuotaBucketUnhealthy.mock.calls[0][2]).toBe('general');
         expect(mockPool.markCodexQuotaBucketUnhealthy.mock.calls[0][4].getTime()).toBeGreaterThanOrEqual(Date.now() + 7199000);
@@ -126,6 +130,18 @@ test.each(['sharing', 'usage', 'ordinary429'].flatMap(kind =>
     }
     expect(mockPool.markCodexRateLimitCooldown).not.toHaveBeenCalled();
 });
+
+test.each(['strict','legacy'].flatMap(policy=>['slow_down','rate_limit_exceeded'].flatMap(code=>
+    ['partial','close-after-output','disconnected-before-output'].map(mode=>[policy,code,mode]))))(
+    '%s %s after %s applies one ordinary cooldown, never a quota penalty', async (policy,code,mode)=>{
+        const now=Date.now();
+        const {error}=await runStream(policy,code,mode);
+        expect(error.response.status).toBe(429);
+        expect(mockPool.markCodexRateLimitCooldown).toHaveBeenCalledTimes(1);
+        expect(mockPool.markCodexRateLimitCooldown.mock.calls[0][4].getTime()).toBeGreaterThanOrEqual(now+12000);
+        expect(mockPool.markCodexQuotaBucketUnhealthy).not.toHaveBeenCalled();
+        expect(mockPool.markProviderUnhealthyImmediately).not.toHaveBeenCalled();
+    });
 
 test.each(['legacy', 'strict'])('%s pure cancellation without a known upstream error does not cool or replay', async policy => {
     const { capturedError } = await runStream(policy, 'cancel', 'close-after-output');

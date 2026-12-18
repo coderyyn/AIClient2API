@@ -445,6 +445,57 @@ function getCodexQuotaState(config = {}, bucket = CODEX_QUOTA_BUCKET.GENERAL) {
     return config.codexQuotaHealth?.[bucket] || {};
 }
 
+// Runtime events merge buckets independently. Usage-cache observations
+// for general must never supersede an unrelated sharing rejection.
+function getCodexSharedQuotaRecovery(config = {}, now = Date.now()) {
+    const state = config.codexQuotaHealth?.sharing;
+    if (state?.isHealthy !== false) return null;
+    const reset = Date.parse(state.scheduledRecoveryTime || '');
+    return Number.isFinite(reset) && reset > now ? reset : null;
+}
+
+function quotaIdentity(provider) {
+    return provider.config?.codexAccountKey || provider.config?.uuid || provider.uuid;
+}
+
+function codexQuotaAccountKey(provider) {
+    return crypto.createHash('sha256').update(String(quotaIdentity(provider))).digest('hex');
+}
+
+// A candidate becomes eligible only after its last active restriction expires.
+function codexCandidateRecovery(config, sharing, now) {
+    let at = sharing?.get(config.codexAccountKey) || getCodexSharedQuotaRecovery(config, now) || 0;
+    if (config.isHealthy === false) at = Math.max(at, Date.parse(config.scheduledRecoveryTime || ''));
+    if (isCodexRateLimitCoolingDown(config)) {
+        at = Math.max(at, Date.parse(config.codexRateLimitCooldown.general.scheduledRecoveryTime || ''));
+    }
+    return Math.max(at, requestContext.get('codexPoolRateLimitCooldowns')?.get(config.uuid) || 0);
+}
+
+function earliestKnownRecovery(times, now) {
+    return times.length && times.every(t => Number.isFinite(t) && t > now) ? Math.min(...times) : null;
+}
+
+export function createCodexPoolUnavailableError(filterReasons = {}, candidateGroupId = null, accountFilterReasons = null, recoveryAt = null) {
+    const entries = Object.entries(filterReasons).filter(([, count]) => Number(count) > 0);
+    const quotaOnly = entries.length > 0 && entries.every(([reason]) => /^(?:general_quota_exceeded|shared_quota_exceeded)$/.test(reason));
+    const rateOnly = entries.length > 0 && entries.every(([reason]) => reason === 'rate_limit_cooldown');
+    const reason = quotaOnly ? 'CODEX_QUOTA_EXHAUSTED' : rateOnly ? 'CODEX_RATE_LIMITED' : 'CODEX_POOL_UNAVAILABLE';
+    const subject = candidateGroupId ? `All Codex providers in credential group ${candidateGroupId}` : 'All Codex providers';
+    const summary = entries.map(([key, count]) => `${key}=${count}`).join(', ');
+    const message = `${subject} ${quotaOnly ? 'exceeded configured usage quotas' : rateOnly ? 'are waiting for rate-limit recovery' : 'are unavailable'}${summary ? ` (${summary})` : ''}`;
+    const count = entries.reduce((sum, [, value]) => sum + Number(value), 0);
+    const error = Object.assign(new Error(message), {
+        status: 429, statusCode: 429, code: 429, filterReasons: { ...filterReasons },
+        details: { reason, candidateGroupId, candidateProviderCount: count, unavailableProviderCount: count }
+    });
+    if (Number.isFinite(recoveryAt) && recoveryAt > Date.now() && recoveryAt <= 8.64e15) {
+        error.nextRecoveryTime = new Date(recoveryAt).toISOString();
+    }
+    if (accountFilterReasons) Object.defineProperty(error, 'accountFilterReasons', { value: accountFilterReasons });
+    return error;
+}
+
 function isCodexQuotaBucketCoolingDown(config = {}, bucket = CODEX_QUOTA_BUCKET.GENERAL, now = Date.now()) {
     const quotaState = getCodexQuotaState(config, bucket);
     if (quotaState.isHealthy !== false) return false;
@@ -1895,6 +1946,63 @@ export class ProviderPoolManager {
         return providers.filter((_, index) => eligible[index]);
     }
 
+    _supportsSelectionModel(providerType, p, requestedModel, options) {
+        if (!requestedModel) return true;
+        const original = options.originalModel || (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true
+            ? requestContext.get('gptRequestPolicy')?.originalModel : null) || requestedModel;
+        if (p.config.notSupportedModels?.some(model => [requestedModel, original,
+            String(requestedModel).replace(/-(?:fast|ultrafast)$/i, ''), String(original).replace(/-(?:fast|ultrafast)$/i, '')].includes(model))) return false;
+        if (allowsMixedCatalogModel(providerType, p.config, requestedModel, options)) return true;
+        if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
+        if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
+        const supportedModels = getConfiguredSupportedModels(providerType, p.config);
+        if (supportedModels.length > 0) {
+            return supportedModels.includes(requestedModel);
+        }
+        if (!p.config.notSupportedModels || !Array.isArray(p.config.notSupportedModels)) {
+            return true;
+        }
+        return !p.config.notSupportedModels.includes(requestedModel) &&
+            (!isCodexProviderType(providerType) || !(isGpt62Model(requestedModel) || isGpt63Model(requestedModel)) ||
+                !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
+    }
+
+    _eligibleForRecovery(providerType, provider, requestedModel, options) {
+        const { config } = provider;
+        if (!this.isSelectableRuntime(providerType, provider.uuid || config.uuid)) return false;
+        if (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true && isMixedTextModel(requestedModel)
+            && !isLunaModel(requestedModel) && config.codexAllowNonLuna === false) return false;
+        return this._supportsSelectionModel(providerType, provider, requestedModel, options)
+            && (!requestedModel || !codex63ConfigRejection(requestedModel, config, this.globalConfig));
+    }
+
+    _recordTemporaryRecovery(providerType, requestedModel, options, selectionDiagnostics, now) {
+        const availableProviders = this.providerStatus[providerType] || [];
+        selectionDiagnostics.nextTemporaryRecoveryTime = null;
+        let sharing, usageCache;
+        const temporaryRecoveryTimes = availableProviders
+            .filter(provider => provider.config.isHealthy === false && !(provider.config.isArchived || provider.config.isDisabled))
+            .map(provider => {
+                const { config } = provider;
+                const recovery = Date.parse(config.scheduledRecoveryTime || '');
+                if (!isCodexProviderType(providerType) || !(recovery > now)) return recovery;
+                const uuid = config.uuid || provider.uuid;
+                if (config.needsRefresh || options.excludeProviderUuids?.includes(uuid)
+                    || (options.allowedProviderUuids && !options.allowedProviderUuids.includes(uuid))) return null;
+                if (!this._eligibleForRecovery(providerType, provider, requestedModel, options)) return null;
+                usageCache ??= readFreshUsageCacheSync();
+                if (!getCodexPlanStatusForProvider(providerType, uuid, usageCache, config).allowed
+                    || getCodexTokenQuotaStatus(providerType, provider, usageCache).exceeded) return null;
+                sharing ??= this._codexSharingDeadlines();
+                return codexCandidateRecovery(config, sharing, now);
+            })
+            .filter(recoveryTime => Number.isFinite(recoveryTime) && recoveryTime > now);
+        selectionDiagnostics.temporaryCooldownSkipped = temporaryRecoveryTimes.length;
+        if (temporaryRecoveryTimes.length > 0) {
+            selectionDiagnostics.nextTemporaryRecoveryTime = new Date(Math.min(...temporaryRecoveryTimes)).toISOString();
+        }
+    }
+
     async _getHealthyProvidersForType(providerType, requestedModel, options = {}) {
         const excludedProviderTypes = new Set(options.excludeProviderTypes || []);
         if (excludedProviderTypes.has(providerType)) {
@@ -1903,6 +2011,10 @@ export class ProviderPoolManager {
 
         this._checkAndRecoverScheduledProviders(providerType);
 
+        const diagnostics = options.selectionDiagnostics || {};
+        if (isCodexProviderType(providerType)) {
+            this._recordTemporaryRecovery(providerType, requestedModel, options, diagnostics, Date.now());
+        }
         let candidates;
         if (isAntigravityProviderType(providerType) && Array.isArray(options.antigravityBaseCandidates)) {
             candidates = options.antigravityBaseCandidates.filter(p =>
@@ -1937,30 +2049,12 @@ export class ProviderPoolManager {
             candidates = candidates.filter(p => p.config.codexAllowNonLuna !== false);
         }
         if (requestedModel) {
-            candidates = candidates.filter(p => {
-                const original = options.originalModel || (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true
-                    ? requestContext.get('gptRequestPolicy')?.originalModel : null) || requestedModel;
-                if (p.config.notSupportedModels?.some(model => [requestedModel, original,
-                    String(requestedModel).replace(/-(?:fast|ultrafast)$/i, ''), String(original).replace(/-(?:fast|ultrafast)$/i, '')].includes(model))) return false;
-                if (allowsMixedCatalogModel(providerType, p.config, requestedModel, options)) return true;
-                if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
-                if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
-                const supportedModels = getConfiguredSupportedModels(providerType, p.config);
-                if (supportedModels.length > 0) {
-                    return supportedModels.includes(requestedModel);
-                }
-                if (!p.config.notSupportedModels || !Array.isArray(p.config.notSupportedModels)) {
-                    return true;
-                }
-                return !p.config.notSupportedModels.includes(requestedModel) &&
-                    (!isCodexProviderType(providerType) || !(isGpt62Model(requestedModel) || isGpt63Model(requestedModel)) ||
-                        !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
-            });
+            candidates = candidates.filter(p => this._supportsSelectionModel(providerType, p, requestedModel, options));
         }
 
         candidates = await this.filterCodex62UltrafastProviders(providerType, candidates, requestedModel, options.serviceTier);
         if (isCodexProviderType(providerType) && candidates.length > 0) {
-            candidates = this._filterCodexProvidersByTokenQuota(providerType, candidates, requestedModel, options.selectionDiagnostics);
+            candidates = this._filterCodexProvidersByTokenQuota(providerType, candidates, requestedModel, diagnostics);
         }
         if (isAntigravityProviderType(providerType) && candidates.length > 0) {
             if (!Array.isArray(options.antigravityBaseCandidates)) {
@@ -2017,7 +2111,34 @@ export class ProviderPoolManager {
         return `codex-pool:${providerType}:${bucket}:${this.providerConfigRevision}:${candidateHash}`;
     }
 
-    _getCodexPoolStateFingerprint(providers, bucket) {
+    _codexSharingDeadlines(now = Date.now()) {
+        const byAccount = new Map();
+        for (const [type, providers] of Object.entries(this.providerStatus)) {
+            if (!isCodexProviderType(type)) continue;
+            for (const {config} of providers) {
+                const until = getCodexSharedQuotaRecovery(config, now);
+                if (until && config.codexAccountKey) {
+                    byAccount.set(config.codexAccountKey, Math.max(until, byAccount.get(config.codexAccountKey) || 0));
+                }
+            }
+        }
+        return byAccount;
+    }
+
+    // Recheck the live account after an asynchronous lease grant, and again
+    // before dispatch. A queued candidate can have become unavailable.
+    codexDispatchBlock(type, config) {
+        if (!config || !isCodexProviderType(type)) return null;
+        const sharing = config.codexAccountKey ? this._codexSharingDeadlines() : null;
+        const shared = getCodexSharedQuotaRecovery(config) || sharing?.has(config.codexAccountKey);
+        if (shared || isCodexRateLimitCoolingDown(config)) {
+            const reason = shared ? 'shared_quota_exceeded' : 'rate_limit_cooldown';
+            return createCodexPoolUnavailableError({ [reason]: 1 }, null, null, codexCandidateRecovery(config, sharing, Date.now()));
+        }
+        return null;
+    }
+
+    _getCodexPoolStateFingerprint(providers, bucket, sharing = this._codexSharingDeadlines()) {
         return providers.map(provider => {
             const config = provider.config || {};
             const quota = config.codexQuotaHealth?.[bucket] || {};
@@ -2031,7 +2152,9 @@ export class ProviderPoolManager {
                 config.codexGeneralMaxWeeklyPercent ?? '',
                 quota.isHealthy === false,
                 quota.scheduledRecoveryTime || '',
+                sharing.get(config.codexAccountKey) || getCodexSharedQuotaRecovery(config) || '',
                 cooldown.isCoolingDown === true,
+                isCodexRateLimitCoolingDown(config, bucket),
                 cooldown.scheduledRecoveryTime || ''
             ].join('|');
         }).sort().join('||');
@@ -2301,6 +2424,11 @@ export class ProviderPoolManager {
                 await this.coordination.release(lease.leaseId);
                 return null;
             }
+            const blocked = this.codexDispatchBlock(lease.providerType, selected.config);
+            if (blocked) {
+                await this.coordination.release(lease.leaseId);
+                throw blocked;
+            }
             await registerProviderLease(leaseScope, this.coordination, lease, requestedModel);
             selected.config.lastUsed = new Date().toISOString();
             return {
@@ -2372,8 +2500,7 @@ export class ProviderPoolManager {
             } finally {
                 state.waitingCount--;
             }
-            if (config.isArchived || config.isDisabled || runtimeBinding(config) !== runtimeBinding(this._findProvider(provider.type, config.uuid)?.config)) return null;
-            this._assertLocalCodexCapacity(provider, options.requestedModel);
+            if (!this._acceptLocalWakeup(provider, options.requestedModel)) return null;
             if (isCodexProviderType(provider.type)) {
                 const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
                 if (liveTotalLimit > 0 && state.activeCount >= liveTotalLimit) throw codexCapacityError();
@@ -2823,8 +2950,10 @@ export class ProviderPoolManager {
             { group: group.limitGroup, limit: group.groupRpmLimit }, consume);
     }
 
-    _assertLocalCodexCapacity(provider, model) {
+    _assertLocalCodexCapacity(provider, model, checkCooldown = true) {
         if (this.coordination || !isCodexProviderType(provider.type)) return;
+        const blocked = checkCooldown && this.codexDispatchBlock(provider.type, provider.config);
+        if (blocked) throw blocked;
         const group = codexGroupLimits(model, provider.config, this.globalConfig);
         if (group.groupConcurrencyLimit > 0 && (provider.state.groupActiveCounts?.[group.limitGroup] || 0) >= group.groupConcurrencyLimit) {
             recordCodexGroupRejection({ ...group, providerType: provider.type, uuid: provider.config.uuid }, 'concurrency');
@@ -2841,7 +2970,8 @@ export class ProviderPoolManager {
         if (this.coordination) return providers;
         let failure;
         const allowed = providers.filter(provider => {
-            try { this._assertLocalCodexCapacity(provider, model); return true; }
+            // Quota filtering already checked all aliases in one pass.
+            try { this._assertLocalCodexCapacity(provider, model, false); return true; }
             catch (error) { failure = error; return false; }
         });
         if (!allowed.length && failure) throw failure;
@@ -2941,6 +3071,11 @@ export class ProviderPoolManager {
                 await this.coordination.release(lease.leaseId);
                 return null;
             }
+            const blocked = this.codexDispatchBlock(lease.providerType, selected.config);
+            if (blocked) {
+                await this.coordination.release(lease.leaseId);
+                throw blocked;
+            }
             await registerProviderLease(leaseScope, this.coordination, lease, requestedModel);
             selected.config.lastUsed = new Date().toISOString();
             if (!options.skipUsageCount) {
@@ -3008,8 +3143,7 @@ export class ProviderPoolManager {
             } finally {
                 state.waitingCount--;
             }
-            if (config.isArchived || config.isDisabled || runtimeBinding(config) !== runtimeBinding(this._findProvider(providerType, config.uuid)?.config)) return null;
-            this._assertLocalCodexCapacity(provider, requestedModel);
+            if (!this._acceptLocalWakeup(provider, requestedModel)) return null;
             if (isCodexProviderType(provider.type)) {
                 const liveTotalLimit = Number(provider.config.concurrencyLimit) || 0;
                 if (liveTotalLimit > 0 && state.activeCount >= liveTotalLimit) throw codexCapacityError();
@@ -3057,6 +3191,23 @@ export class ProviderPoolManager {
             return releaseProviderLease(providerType, uuid);
         }
         return this._releaseLocalAccountSlot(providerType, uuid);
+    }
+
+    _acceptLocalWakeup(provider, model) {
+        const {config,state,type} = provider;
+        let accepted = false;
+        try {
+            const live = this._findProvider(type, config.uuid);
+            if (!live || live.config.isArchived || live.config.isDisabled ||
+                runtimeBinding(config) !== runtimeBinding(live.config)) return false;
+            this._assertLocalCodexCapacity(live, model);
+            accepted = true;
+            return true;
+        } finally {
+            // No slot was claimed. Pass on the wakeup without decrementing
+            // another request's active count or group counters.
+            if (!accepted && state.queue.length) setImmediate(state.queue.shift());
+        }
     }
 
     _releaseLocalAccountSlot(providerType, uuid, provider = this._findProvider(providerType, uuid)) {
@@ -3141,23 +3292,29 @@ export class ProviderPoolManager {
     // eligibility just because a request has time left in its queue deadline.
     getCodexPoolWaitState(providerType, requestedModel, options, deadlineAt) {
         const now = Date.now();
+        const sharing = this._codexSharingDeadlines(now);
         const usageCache = readFreshUsageCacheSync();
         const excluded = new Set((options.excludeProviderUuids || [])
             .filter(uuid => !(options.retryableProviderUuids || []).includes(uuid)));
         const blocked = [];
         const quotaBlocked = [];
+        const excludedFilterReasons = {};
+        const excludedAccountFilterReasons = {};
+        const excludedTimes = [];
         const recoveries = [];
+        const seen = new Set();
         for (const provider of this.providerStatus[providerType] || []) {
             const config = provider.config;
             const uuid = config.uuid || provider.uuid;
+            if (seen.has(uuid)) continue;
+            seen.add(uuid);
             if (excluded.has(uuid) || config.isDisabled || config.isArchived || config.needsRefresh) continue;
             if (options.allowedProviderUuids && !options.allowedProviderUuids.includes(uuid)) continue;
-            if (requestedModel && codex63ConfigRejection(requestedModel, config, this.globalConfig)) continue;
-            const supported = getConfiguredSupportedModels(providerType, config);
-            if (requestedModel && (supported.length ? !supported.includes(requestedModel) : config.notSupportedModels?.includes(requestedModel))) continue;
+            if (!this._eligibleForRecovery(providerType, provider, requestedModel, options)) continue;
             if (!getCodexPlanStatusForProvider(providerType, uuid, usageCache, config).allowed) continue;
             if (getCodexTokenQuotaStatus(providerType, provider, usageCache).exceeded) continue;
-            let recoveryAt = now;
+            const sharedUntil = sharing.get(config.codexAccountKey) || getCodexSharedQuotaRecovery(config, now);
+            let recoveryAt = sharedUntil || now;
             const states = [
                 config.isHealthy === false ? config : null,
                 config.codexQuotaHealth?.general?.isHealthy === false
@@ -3172,15 +3329,23 @@ export class ProviderPoolManager {
             recoveryAt = Math.max(recoveryAt, requestContext.get('codexPoolRateLimitCooldowns')?.get(uuid) || 0);
             const quota = config.codexQuotaHealth?.general;
             const quotaResetAt = Date.parse(quota?.scheduledRecoveryTime || '');
-            if (quota?.isHealthy === false && Number.isFinite(quotaResetAt) && quotaResetAt > now) {
+            const quotaActive = sharedUntil || (quota?.isHealthy === false && Number.isFinite(quotaResetAt) && quotaResetAt > now);
+            if (quotaActive || (requestContext.get('codexPoolRateLimitCooldowns')?.get(uuid) || 0) > now) {
                 blocked.push(uuid);
-                quotaBlocked.push(uuid);
-            } else if ((requestContext.get('codexPoolRateLimitCooldowns')?.get(uuid) || 0) > now) blocked.push(uuid);
+                excludedTimes.push(recoveryAt);
+                if (quotaActive) quotaBlocked.push(uuid);
+                const reason = sharedUntil ? 'shared_quota_exceeded' : quotaActive ? 'general_quota_exceeded' : 'rate_limit_cooldown';
+                const key = codexQuotaAccountKey(provider);
+                if (!Object.hasOwn(excludedAccountFilterReasons, key)) {
+                    excludedAccountFilterReasons[key] = reason;
+                    excludedFilterReasons[reason] = (excludedFilterReasons[reason] || 0) + 1;
+                }
+            }
             // Eligible but full accounts may free a slot at any point. Keep
             // their weighted waiter until the original deadline.
             if (recoveryAt < deadlineAt) recoveries.push(recoveryAt > now ? recoveryAt : deadlineAt);
         }
-        return { recoveryAt: Math.min(Infinity, ...recoveries), excludedProviderUuids: blocked, quotaBlockedProviderUuids: quotaBlocked };
+        return { excludedRecoveryAt: earliestKnownRecovery(excludedTimes, now), recoveryAt: Math.min(Infinity, ...recoveries), excludedProviderUuids: blocked, quotaBlockedProviderUuids: quotaBlocked, excludedFilterReasons, excludedAccountFilterReasons };
     }
 
     _getProviderSelectionSlowWarnMs() {
@@ -3228,16 +3393,7 @@ export class ProviderPoolManager {
         // 获取固定时间戳，确保排序过程中一致
         const now = Date.now();
 
-        if (selectionDiagnostics) {
-            const temporaryRecoveryTimes = availableProviders
-                .filter(provider => provider.config.isHealthy === false && !(provider.config.isArchived || provider.config.isDisabled))
-                .map(provider => Date.parse(provider.config.scheduledRecoveryTime || ''))
-                .filter(recoveryTime => Number.isFinite(recoveryTime) && recoveryTime > now);
-            selectionDiagnostics.temporaryCooldownSkipped = temporaryRecoveryTimes.length;
-            if (temporaryRecoveryTimes.length > 0) {
-                selectionDiagnostics.nextTemporaryRecoveryTime = new Date(Math.min(...temporaryRecoveryTimes)).toISOString();
-            }
-        }
+        if (selectionDiagnostics) this._recordTemporaryRecovery(providerType, requestedModel, options, selectionDiagnostics, now);
         
         // 提前计算池中最小序列号，避免在排序算法中重复 O(N) 计算
         const minSeq = Math.min(...availableProviders.map(p => p.config._lastSelectionSeq || 0));
@@ -3278,27 +3434,7 @@ export class ProviderPoolManager {
         // 如果指定了模型，则排除不支持该模型的提供商
         availableAndHealthyProviders = availableAndHealthyProviders.filter(p => this.isSelectableRuntime(providerType, p.uuid));
         if (requestedModel) {
-            const modelFilteredProviders = availableAndHealthyProviders.filter(p => {
-                const original = options.originalModel || (this.globalConfig.GPT_MIXED_ROUTING_ENABLED === true
-                    ? requestContext.get('gptRequestPolicy')?.originalModel : null) || requestedModel;
-                if (p.config.notSupportedModels?.some(model => [requestedModel, original,
-                    String(requestedModel).replace(/-(?:fast|ultrafast)$/i, ''), String(original).replace(/-(?:fast|ultrafast)$/i, '')].includes(model))) return false;
-                if (allowsMixedCatalogModel(providerType, p.config, requestedModel, options)) return true;
-                if (deniesOfficialDirectModel(providerType, p.config, requestedModel, this.globalConfig)) return false;
-                if (allowsOfficialDirectModel(providerType, p.config, requestedModel, options, this.globalConfig)) return true;
-                const supportedModels = getConfiguredSupportedModels(providerType, p.config);
-                if (supportedModels.length > 0) {
-                    return supportedModels.includes(requestedModel);
-                }
-                // 如果提供商没有配置 notSupportedModels，则认为它支持所有模型
-                if (!p.config.notSupportedModels || !Array.isArray(p.config.notSupportedModels)) {
-                    return true;
-                }
-                // 检查 notSupportedModels 数组中是否包含请求的模型，如果包含则排除
-                return !p.config.notSupportedModels.includes(requestedModel) &&
-                    (!isCodexProviderType(providerType) || !(isGpt62Model(requestedModel) || isGpt63Model(requestedModel)) ||
-                        !p.config.notSupportedModels.includes(requestedModel.replace(/-(?:fast|ultrafast)$/i, '')));
-            });
+            const modelFilteredProviders = availableAndHealthyProviders.filter(p => this._supportsSelectionModel(providerType, p, requestedModel, options));
 
             if (modelFilteredProviders.length === 0) {
                 if (selectionDiagnostics && availableAndHealthyProviders.length > 0) {
@@ -3489,16 +3625,30 @@ export class ProviderPoolManager {
     }
 
     _filterCodexProvidersByTokenQuota(providerType, providers, requestedModel = null, selectionDiagnostics = null) {
+        const candidateAccountCount = new Set(providers.map(quotaIdentity)).size;
         if (selectionDiagnostics) {
-            selectionDiagnostics.candidateProviderCount = providers.length;
+            selectionDiagnostics.candidateProviderCount = candidateAccountCount;
             selectionDiagnostics.unavailableProviderCount = 0;
         }
         const bucket = CODEX_QUOTA_BUCKET.GENERAL;
         const snapshotKey = this._getCodexQuotaSnapshotKey(providerType, bucket, providers);
-        const getStateFingerprint = () => this._getCodexPoolStateFingerprint(providers, bucket);
+        const sharing = this._codexSharingDeadlines();
+        const getStateFingerprint = () => this._getCodexPoolStateFingerprint(providers, bucket, sharing);
         const stateFingerprint = getStateFingerprint();
         const usageCache = readFreshUsageCacheSync();
         const usageCacheVersion = getCodexUsageCacheVersion(usageCache);
+        // Exhaustion snapshots store reasons only. Recompute against this request's subset and clock.
+        const poolRecovery = () => {
+            const clock = Date.now();
+            const times = providers.map(provider => {
+                const { config } = provider;
+                if (!getCodexPlanStatusForProvider(providerType, config.uuid || provider.uuid, usageCache, config).allowed
+                    || getCodexTokenQuotaStatus(providerType, provider, usageCache, bucket).exceeded) return null;
+                return codexCandidateRecovery(config, sharing, clock);
+            });
+            if (selectionDiagnostics?.nextTemporaryRecoveryTime) times.push(Date.parse(selectionDiagnostics.nextTemporaryRecoveryTime));
+            return earliestKnownRecovery(times, clock);
+        };
         const cachedExhaustion = this._codexPoolExhaustedSnapshots.get(snapshotKey);
         const snapshotTtlMs = Math.min(Math.max(500, Number(this.globalConfig?.CODEX_POOL_SNAPSHOT_TTL_MS ?? 3000) || 3000), 15000);
         if (cachedExhaustion
@@ -3507,22 +3657,14 @@ export class ProviderPoolManager {
             && (!cachedExhaustion.stateFingerprint || cachedExhaustion.stateFingerprint === stateFingerprint)
             && (cachedExhaustion.usageCacheVersion || 'none') === usageCacheVersion
             ) {
-            const error = new Error(cachedExhaustion.message);
-            error.status = 429;
-            error.code = 429;
-            error.filterReasons = { ...cachedExhaustion.filterReasons };
-            error.details = {
-                reason: 'CODEX_QUOTA_EXHAUSTED',
-                candidateGroupId: selectionDiagnostics?.candidateGroupId || null,
-                candidateProviderCount: providers.length,
-                unavailableProviderCount: Number(Object.values(cachedExhaustion.filterReasons || {}).reduce((sum, value) => sum + Number(value || 0), 0))
-            };
+            const error = createCodexPoolUnavailableError(cachedExhaustion.filterReasons, selectionDiagnostics?.candidateGroupId || null, cachedExhaustion.accountFilterReasons, poolRecovery());
+            error.details.candidateProviderCount = candidateAccountCount;
             if (selectionDiagnostics) {
                 selectionDiagnostics.filterReasons = {
                     ...(selectionDiagnostics.filterReasons || {}),
                     ...cachedExhaustion.filterReasons
                 };
-                selectionDiagnostics.candidateProviderCount = providers.length;
+                selectionDiagnostics.candidateProviderCount = candidateAccountCount;
                 selectionDiagnostics.unavailableProviderCount = error.details.unavailableProviderCount;
             }
             throw error;
@@ -3532,7 +3674,13 @@ export class ProviderPoolManager {
         let unavailableCount = 0;
         const allowed = [];
         const filterReasons = {};
-        const recordFilterReason = (reason) => {
+        const countedAccounts = new Set();
+        const accountFilterReasons = {};
+        const recordFilterReason = (reason, provider) => {
+            const identity = codexQuotaAccountKey(provider);
+            if (countedAccounts.has(identity)) return;
+            countedAccounts.add(identity);
+            accountFilterReasons[identity] = reason;
             filterReasons[reason] = (filterReasons[reason] || 0) + 1;
         };
         let updatedLastKnownPlan = false;
@@ -3543,14 +3691,8 @@ export class ProviderPoolManager {
         const localCachedFilter = this._codexQuotaFilterSnapshots.get(filterCacheKey);
         const sharedCachedFilter = this._codexQuotaFilterSnapshots.get(`${providerType}:${bucket}:*`);
         const cachedFilter = localCachedFilter || sharedCachedFilter;
-        const cachedStateMatches = cachedFilter && (
-            cachedFilter.stateFingerprint === stateFingerprintBefore
-            || (cachedFilter.shared === true
-                && cachedFilter.stateFingerprint === this._getCodexPoolStateFingerprint(
-                    this.providerStatus[providerType] || providers,
-                    bucket
-                ))
-        );
+        // Full-pool counts and eligible UUIDs cannot classify a restricted subset.
+        const cachedStateMatches = cachedFilter && cachedFilter.stateFingerprint === stateFingerprintBefore;
         this._codexQuotaFilterMetrics.calls += 1;
         if (cachedFilter
             && cachedFilter.expiresAt > now
@@ -3586,7 +3728,7 @@ export class ProviderPoolManager {
             const planStatus = getCodexPlanStatusForProvider(providerType, uuid, usageCache, provider.config);
             if (!planStatus.allowed) {
                 limitedCount += 1;
-                recordFilterReason(planStatus.plan === 'unknown' ? 'plan_unknown' : `plan_${planStatus.plan}`);
+                recordFilterReason(planStatus.plan === 'unknown' ? 'plan_unknown' : `plan_${planStatus.plan}`, provider);
                 this._log('info', `Skipping Codex provider ${this._getDisplayName(provider.config)}: plan ${planStatus.plan} is not eligible for routing`);
                 continue;
             }
@@ -3596,6 +3738,12 @@ export class ProviderPoolManager {
                 updatedLastKnownPlan = true;
             }
 
+            if (sharing.has(provider.config.codexAccountKey) || getCodexSharedQuotaRecovery(provider.config, now)) {
+                limitedCount += 1;
+                recordFilterReason('shared_quota_exceeded', provider);
+                continue;
+            }
+
             const quotaStatus = getCodexTokenQuotaStatus(providerType, provider, usageCache, bucket);
             if (quotaStatus.configured === false) {
                 // No local quota limit is configured; leave any diagnostic state untouched.
@@ -3603,7 +3751,7 @@ export class ProviderPoolManager {
                 this.markCodexQuotaBucketHealthy(providerType, provider.config, bucket);
             } else if (quotaStatus.exceeded) {
                 limitedCount += 1;
-                recordFilterReason(`${bucket}_quota_exceeded`);
+                recordFilterReason(`${bucket}_quota_exceeded`, provider);
                 this._log('info', `Skipping Codex provider ${this._getDisplayName(provider.config)}: ${quotaStatus.reason}`);
                 this.markCodexQuotaBucketUnhealthy(providerType, provider.config, bucket, quotaStatus.reason);
                 continue;
@@ -3617,7 +3765,7 @@ export class ProviderPoolManager {
 
             if (isCodexRateLimitCoolingDown(provider.config, bucket, now)) {
                 limitedCount += 1;
-                recordFilterReason('rate_limit_cooldown');
+                recordFilterReason('rate_limit_cooldown', provider);
                 const recoveryMs = Date.parse(getCodexRateLimitCooldownState(provider.config, bucket).scheduledRecoveryTime || '');
                 this._log('info', `Skipping Codex provider ${this._getDisplayName(provider.config)}: ${bucket} rate-limit cooldown is active until ${new Date(recoveryMs).toISOString()}`);
                 continue;
@@ -3638,23 +3786,12 @@ export class ProviderPoolManager {
             if (updatedLastKnownPlan) {
                 this._debouncedSave(providerType);
             }
-            const reasonSummary = Object.entries(filterReasons)
-                .map(([reason, count]) => `${reason}=${count}`)
-                .join(', ');
-            const message = reasonSummary
-                ? `${selectionDiagnostics?.candidateGroupId ? `All Codex providers in credential group ${selectionDiagnostics.candidateGroupId}` : 'All Codex providers'} exceeded configured usage quotas (${reasonSummary})`
-                : `${selectionDiagnostics?.candidateGroupId ? `All Codex providers in credential group ${selectionDiagnostics.candidateGroupId}` : 'All Codex providers'} exceeded configured usage quotas`;
-            const error = new Error(message);
-            error.status = 429;
-            error.code = 429;
-            error.filterReasons = filterReasons;
-            error.details = {
-                reason: 'CODEX_QUOTA_EXHAUSTED',
-                candidateGroupId: selectionDiagnostics?.candidateGroupId || null,
-                candidateProviderCount: providers.length,
-                unavailableProviderCount: limitedCount
-            };
-            if (selectionDiagnostics) selectionDiagnostics.unavailableProviderCount = limitedCount;
+            const error = createCodexPoolUnavailableError(filterReasons, selectionDiagnostics?.candidateGroupId || null, accountFilterReasons, poolRecovery());
+            const message = error.message;
+            if (selectionDiagnostics) {
+                selectionDiagnostics.filterReasons = { ...selectionDiagnostics.filterReasons, ...filterReasons };
+                selectionDiagnostics.unavailableProviderCount = countedAccounts.size;
+            }
             this._codexPoolExhaustedSnapshots.set(snapshotKey, {
                 exhausted: true,
                 expiresAt: Date.now() + snapshotTtlMs,
@@ -3662,6 +3799,7 @@ export class ProviderPoolManager {
                 stateFingerprint: getStateFingerprint(),
                 message,
                 filterReasons: { ...filterReasons },
+                accountFilterReasons,
                 usageCacheVersion
             });
             const lock = this._codexPoolSnapshotLocks.get(snapshotKey);
@@ -3671,6 +3809,7 @@ export class ProviderPoolManager {
                     stateFingerprint: getStateFingerprint(),
                     message,
                     filterReasons: { ...filterReasons },
+                    accountFilterReasons,
                     exhausted: true,
                     ttlMs: snapshotTtlMs,
                     usageCacheVersion
@@ -6153,7 +6292,7 @@ export class ProviderPoolManager {
         return provider.config.antigravityQuotaHealth.models[task.model]?.version === next.version;
     }
 
-    markCodexQuotaBucketUnhealthy(providerType, providerConfig, bucket, errorMessage = null, recoveryTime = null) {
+    markCodexQuotaBucketUnhealthy(providerType, providerConfig, bucket, errorMessage = null, recoveryTime = null, upstreamReason = null) {
         if (!providerConfig?.uuid || !isCodexProviderType(providerType)) {
             return;
         }
@@ -6176,10 +6315,18 @@ export class ProviderPoolManager {
         }
         const recoveryIso = recoveryTime ? new Date(recoveryTime).toISOString() : null;
         const existingBucket = provider.config.codexQuotaHealth[bucket];
-        if (existingBucket?.isHealthy === false
+        const shared = upstreamReason === 'subscription_sharing_usage_limit_exceeded' && recoveryIso;
+        if (shared && getCodexSharedQuotaRecovery(provider.config) >= Date.parse(recoveryIso)) return;
+        if (!shared && existingBucket?.isHealthy === false
             && (existingBucket.lastErrorMessage || null) === (errorMessage || null)
             && (existingBucket.scheduledRecoveryTime || null) === recoveryIso) {
             return;
+        }
+        if (shared) {
+            provider.config.codexQuotaHealth.sharing = {
+                isHealthy: false, scheduledRecoveryTime: recoveryIso,
+                reasonCode: upstreamReason, updatedAt: new Date().toISOString()
+            };
         }
         provider.config.codexQuotaHealth[bucket] = {
             ...(provider.config.codexQuotaHealth[bucket] || {}),
@@ -6271,6 +6418,8 @@ export class ProviderPoolManager {
             general: quotaHealth.general ? { ...quotaHealth.general } : quotaHealth.general
         };
         const currentQuotaHealth = provider.config.codexQuotaHealth || {};
+        if (currentQuotaHealth.sharing) nextQuotaHealth.sharing = currentQuotaHealth.sharing;
+        else delete nextQuotaHealth.sharing;
         const updatedAt = new Date().toISOString();
         if (nextQuotaHealth.general && JSON.stringify(currentQuotaHealth.general || null) !== JSON.stringify(nextQuotaHealth.general)) {
             nextQuotaHealth.general.updatedAt = updatedAt;

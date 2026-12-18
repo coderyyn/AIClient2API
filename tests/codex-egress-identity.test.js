@@ -190,10 +190,10 @@ test.each(['off', 'session'])('legacy native images retain their original header
     } finally { service.stopCacheCleanup(); }
 });
 
-test.each([400, 429].flatMap(status => [false, true].map(stream => [status, stream])))(
-    'strict sharing HTTP %s (stream=%s) retains the full reset and sends once', async (status, stream) => {
+test.each(['legacy','strict'].flatMap(policy=>[400, 429].flatMap(status => [false, true].map(stream => [policy,status,stream]))))(
+    '%s sharing HTTP %s (stream=%s) retains the full reset and sends once', async (policy,status,stream) => {
         axios.request.mockReset();
-        const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', retryPolicy: 'strict' });
+        const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', retryPolicy: policy, CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS:0 });
         service.isInitialized = true;
         const payload = { error: { code: 'subscription_sharing_usage_limit_exceeded', resets_in_seconds: 7200 } };
         axios.request.mockRejectedValue(Object.assign(new Error('synthetic quota'), { response: {
@@ -224,10 +224,10 @@ test('strict same-account overload attempts obey the total outbound cap', async 
     } finally { service.stopCacheCleanup(); }
 });
 
-test.each(['error', 'response.failed'].flatMap(type => [false, true].map(stream => [type, stream])))(
-    'strict sharing quota in SSE %s (stream=%s) becomes account 429 without same-account replay', async (type, stream) => {
+test.each(['legacy','strict'].flatMap(policy=>['error', 'response.failed'].flatMap(type => [false, true].map(stream => [policy,type,stream]))))(
+    '%s sharing quota in SSE %s (stream=%s) becomes account 429 without same-account replay', async (policy,type,stream) => {
         axios.request.mockReset();
-        const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', retryPolicy: 'strict' });
+        const service = new CodexApiService({ MODEL_PROVIDER: 'openai-codex-oauth', retryPolicy: policy, CODEX_RATE_LIMIT_RETRY_MAX_DELAY_MS:0 });
         service.isInitialized = true;
         const error = { code: 'subscription_sharing_usage_limit_exceeded', resets_in_seconds: 7200, message: 'synthetic quota' };
         const event = type === 'error' ? { type, error } : { type, response: { error } };

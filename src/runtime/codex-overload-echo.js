@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { normalizeUsageCandidate } from '../utils/usage-normalizer.js';
 
 const own = (v, k) => Object.prototype.hasOwnProperty.call(v, k);
 const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -108,7 +109,7 @@ export function inspectCodexErrorBody(data, contentType) {
             firstError ??= failure;
             if (firstError.code !== failure.code || firstError.type !== failure.type) return;
             const observed = event.response?.usage;
-            if (record(observed) && ['input_tokens','output_tokens','total_tokens'].some(k => Number.isSafeInteger(observed[k]) && observed[k] >= 0)) usage = observed;
+            if (record(observed) && normalizeUsageCandidate(observed)) usage = observed;
             ended = true;
         } catch { /* Invalid frames provide no diagnostic fields. Retry remains closed. */ }
     };

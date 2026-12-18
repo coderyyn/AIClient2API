@@ -255,6 +255,8 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
         || captured?.generation !== runtimeBinding(provider)
         || lease.providerType === MIXED_KEY && captured?.fingerprint !== officialCredentialFingerprint(MIXED_KEY, effectiveOfficialConfig(config, provider))
         || authorize && !await authorize()) throw unavailable(MIXED_POLICY_ERROR);
+        const blocked = manager.codexDispatchBlock?.(lease.providerType, provider);
+        if (blocked) throw blocked;
         if (paidGrant) assertCatalogDeadline();
     } catch (error) {
         await manager.coordination.release(lease.leaseId);

@@ -202,6 +202,7 @@ function compactMetadata(context = {}) {
             type: context.failure.type ? String(context.failure.type).slice(0, 128) : null,
             message: context.failure.message ? String(context.failure.message).slice(0, 2048) : null,
             requestId: context.failure.requestId ? String(context.failure.requestId).slice(0, 128) : null,
+            ...(Number.isFinite(Date.parse(context.failure.nextRecoveryTime)) ? {nextRecoveryTime:new Date(context.failure.nextRecoveryTime).toISOString()} : {}),
             truncated: context.failure.truncated === true
         } : undefined,
         errorClass: context.errorClass || null
@@ -372,6 +373,7 @@ export class RuntimeHookBridge {
                 ...compactMetadata(context),
                 ...billedAttemptMetadata(pending),
                 _runtimeUsage: toWireUsage(pending.usage),
+                _runtimeUsageKnown: pending.usageKnown === true,
                 ...(pending.usageAttempts ? { _runtimeUsageAttempts: pending.usageAttempts } : {}),
                 _runtimeHasImage: pending.hasImage
             };
@@ -391,6 +393,7 @@ export class RuntimeHookBridge {
                 ...(pending?.metadata || {}),
                 ...compactMetadata(context),
                 ...billedAttemptMetadata(pending),
+                _runtimeUsageKnown: pending?.usageKnown === true,
                 ...(pending ? {
                     _runtimeUsage: toWireUsage(pending.usage),
                     ...(pending.usageAttempts ? { _runtimeUsageAttempts: pending.usageAttempts } : {}),

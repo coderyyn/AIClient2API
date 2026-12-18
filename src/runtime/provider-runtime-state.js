@@ -116,8 +116,17 @@ function applyQuotaChanges(target, meta, changes) {
         try { path = JSON.parse(key); } catch { continue; }
         if (!Array.isArray(path) || ![2, 3].includes(path.length) || !QUOTA_FIELDS.has(path[0])
             || path.some(segment => typeof segment !== 'string' || ['__proto__', 'constructor', 'prototype'].includes(segment))
-            || !Array.isArray(entry?.stamp) || !Number.isSafeInteger(entry.stamp[0]) || entry.stamp[0] < 1 || !validSource(entry.stamp[1])
-            || !newer(entry.stamp, meta.quotaChanges[key]?.stamp)) continue;
+            || !Array.isArray(entry?.stamp) || !Number.isSafeInteger(entry.stamp[0]) || entry.stamp[0] < 1 || !validSource(entry.stamp[1])) continue;
+        // Independent workers can receive overlapping sharing rejections.
+        // Their logical clocks do not order the upstream reset deadlines.
+        if (path.length === 2 && path[0] === 'codexQuotaHealth' && path[1] === 'sharing') {
+            const current = target.codexQuotaHealth?.sharing;
+            const before = current?.isHealthy === false ? Date.parse(current.scheduledRecoveryTime) : NaN;
+            const after = !entry.deleted && entry.value?.isHealthy === false ? Date.parse(entry.value.scheduledRecoveryTime) : NaN;
+            const now = Date.now();
+            if (before > now && !(after >= before)) continue;
+            if (!(after > now && !(before >= after)) && !newer(entry.stamp, meta.quotaChanges[key]?.stamp)) continue;
+        } else if (!newer(entry.stamp, meta.quotaChanges[key]?.stamp)) continue;
         let parent = target;
         for (const segment of path.slice(0, -1)) {
             if (!parent[segment] || typeof parent[segment] !== 'object') parent[segment] = {};

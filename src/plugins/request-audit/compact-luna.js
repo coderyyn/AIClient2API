@@ -1,3 +1,4 @@
+import { compactWireFields } from '../../utils/codex-wire-audit.js';
 import { isLunaModel } from '../../services/gpt-mixed-routing.js';
 import { compactLocalRejection } from './compact-local-rejection.js';
 import { captureStatus } from './capture-status.js';
@@ -36,8 +37,10 @@ export function compactAuditRecord(event, local429, luna) {
             'providerType', 'providerUuidHash', 'plannedModel', 'outboundModel', 'upstreamResponseModel',
             'status', 'httpStatus', 'stream', 'upstreamTerminal', 'ttftMs', 'reasoningProgress', 'noContentReason',
             'noContentRetryResult', 'replayDisabled', 'noContentReplaySafety', 'protectionSkipped', 'protocolGuard'];
-        const attempts = event.attempts.map(attempt => Object.fromEntries(attemptFields
-            .filter(key => Object.hasOwn(attempt, key)).map(key => [key, attempt[key]])));
+        const attempts = event.attempts.map(attempt => ({
+            ...Object.fromEntries(attemptFields.filter(key => Object.hasOwn(attempt, key)).map(key => [key, attempt[key]])),
+            ...compactWireFields(attempt)
+        }));
         const queue = Object.fromEntries(['routingMode', 'providerQueueWaitMs', 'providerQueueOutcome', 'keyQueueWaitMs', 'keyQueueOutcome']
             .filter(key => event.routing?.[key] != null).map(key => [key, event.routing[key]]));
         return { schemaVersion, detailLevel: 'luna-summary', eventId, requestId, timestamp, beijingDate,
