@@ -65,132 +65,127 @@ export class RedisRespClient {
         this.useTls = options.tls === true;
         this.connectTimeoutMs = Number(options.connectTimeoutMs || 2000);
         this.commandTimeoutMs = Number(options.commandTimeoutMs || 5000);
-        this.socket = null;
-        this.buffer = Buffer.alloc(0);
-        this.pending = [];
-        this.connecting = null;
+        this.connection = null;
         this.scriptHashes = new Map();
     }
 
     async connect() {
-        if (this.socket && !this.socket.destroyed) return;
-        if (this.connecting) return this.connecting;
-        this.connecting = new Promise((resolve, reject) => {
-            const socket = this.useTls
-                ? tls.connect({ host: this.host, port: this.port })
-                : net.createConnection({ host: this.host, port: this.port });
-            let settled = false;
-            const rejectConnection = error => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timeout);
-                if (this.socket === socket) this.socket = null;
-                reject(redisUnavailable(error));
-            };
-            const timeout = setTimeout(() => {
-                const error = new Error('Redis connection timeout');
-                rejectConnection(error);
-                socket.destroy(error);
+        const current = this.connection;
+        if (current && !current.socket.destroyed && !current.socket.readableEnded && !current.socket.writableEnded) {
+            // Do not expose the socket before AUTH and SELECT have both completed.
+            return current.ready;
+        }
+        if (current) this._disconnect(current, new Error('Redis connection ended'));
+        const socket = this.useTls
+            ? tls.connect({ host: this.host, port: this.port })
+            : net.createConnection({ host: this.host, port: this.port });
+        const connection = { socket, pending: [], buffer: Buffer.alloc(0) };
+        this.connection = connection;
+        connection.ready = new Promise((resolve, reject) => {
+            connection.rejectReady = reject;
+            connection.timer = setTimeout(() => {
+                this._disconnect(connection, new Error('Redis connection timeout'));
             }, this.connectTimeoutMs);
             socket.setNoDelay(true);
-            socket.on('data', chunk => this._onData(chunk));
-            socket.on('error', error => {
-                this._failPending(redisUnavailable(error));
-                rejectConnection(error);
-            });
-            socket.on('close', () => {
-                if (this.socket === socket) this.socket = null;
-                rejectConnection(new Error('Redis connection closed before ready'));
-            });
+            socket.on('data', chunk => this._onData(connection, chunk));
+            socket.on('error', error => this._disconnect(connection, error));
+            socket.on('end', () => this._disconnect(connection, new Error('Redis connection ended')));
+            socket.on('close', () => this._disconnect(connection, new Error('Redis connection closed')));
             socket.once(this.useTls ? 'secureConnect' : 'connect', async () => {
-                clearTimeout(timeout);
-                this.socket = socket;
+                if (connection.closed) return;
+                clearTimeout(connection.timer);
                 try {
-                    if (this.password) await this.command(['AUTH', this.password], { skipConnect: true });
-                    if (this.database) await this.command(['SELECT', this.database], { skipConnect: true });
-                    settled = true;
-                    resolve();
+                    if (this.password) await this._send(connection, ['AUTH', this.password], this.commandTimeoutMs);
+                    if (this.database) await this._send(connection, ['SELECT', this.database], this.commandTimeoutMs);
+                    resolve(connection);
                 } catch (error) {
-                    rejectConnection(error);
-                    socket.destroy();
+                    this._disconnect(connection, error);
                 }
             });
-        }).finally(() => { this.connecting = null; });
-        return this.connecting;
+        });
+        return connection.ready;
     }
 
-    _onData(chunk) {
-        this.buffer = Buffer.concat([this.buffer, chunk]);
-        while (this.pending.length > 0) {
+    // RESP replies have no command identifier. Once a connection ends or a
+    // write has an uncertain outcome, its unread bytes and remaining commands
+    // retire together. Late callbacks only refer to their own socket.
+    _disconnect(connection, error) {
+        if (connection.closed) return;
+        connection.closed = true;
+        if (this.connection === connection) this.connection = null;
+        clearTimeout(connection.timer);
+        const failure = redisUnavailable(error);
+        connection.rejectReady(failure);
+        connection.buffer = Buffer.alloc(0);
+        for (const pending of connection.pending.splice(0)) pending.reject(failure);
+        if (!connection.socket.destroyed) connection.socket.destroy();
+    }
+
+    _onData(connection, chunk) {
+        if (connection.closed) return;
+        connection.buffer = Buffer.concat([connection.buffer, chunk]);
+        while (connection.pending.length > 0) {
             let parsed;
-            try { parsed = parseResp(this.buffer); } catch (error) {
-                const pending = this.pending.shift();
-                pending.reject(error);
-                this.buffer = Buffer.alloc(0);
-                continue;
+            try { parsed = parseResp(connection.buffer); } catch (error) {
+                this._disconnect(connection, error);
+                return;
             }
             if (!parsed) break;
-            this.buffer = this.buffer.subarray(parsed.next);
-            const pending = this.pending.shift();
+            connection.buffer = connection.buffer.subarray(parsed.next);
+            const pending = connection.pending.shift();
             if (parsed.error) pending.reject(parsed.error);
             else pending.resolve(parsed.value);
         }
-    }
-
-    _failPending(error) {
-        while (this.pending.length) this.pending.shift().reject(error);
+        if (!connection.pending.length && connection.buffer.length) {
+            this._disconnect(connection, new Error('Unexpected Redis response without a command'));
+        }
     }
 
     async command(parts, options = {}) {
         const started = Date.now();
         const budget = Math.max(1, Number(options.timeoutMs ?? this.commandTimeoutMs) || this.commandTimeoutMs);
-        if (!options.skipConnect) {
-            let timer;
-            try {
-                await Promise.race([this.connect(), new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(redisUnavailable(new Error('Redis connection budget exhausted'))), budget);
-                })]);
-            } finally { clearTimeout(timer); }
-        }
-        if (!this.socket || this.socket.destroyed) throw redisUnavailable(new Error('Redis socket is unavailable'));
+        let connection, timer;
+        try {
+            connection = await Promise.race([this.connect(), new Promise((_, reject) => {
+                timer = setTimeout(() => reject(redisUnavailable(new Error('Redis connection budget exhausted'))), budget);
+            })]);
+        } finally { clearTimeout(timer); }
         const remaining = budget - (Date.now() - started);
         if (remaining <= 0) throw redisUnavailable(new Error('Redis command budget exhausted'));
+        return this._send(connection, parts, remaining);
+    }
+
+    _send(connection, parts, timeoutMs) {
+        if (connection.closed || connection.socket.destroyed || connection !== this.connection) {
+            throw redisUnavailable(new Error('Redis socket is unavailable'));
+        }
+        const bytes = encodeCommand(parts);
         return new Promise((resolve, reject) => {
-            const timeoutMs = remaining;
-            let timer = null;
-            let settled = false;
-            const pending = {
-                resolve: value => {
-                    if (settled) return;
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    resolve(value);
-                },
-                reject: error => {
-                    if (settled) return;
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    reject(error);
-                }
-            };
-            this.pending.push(pending);
-            timer = setTimeout(() => {
-                const error = redisUnavailable(new Error(`Redis command timeout after ${timeoutMs}ms`));
-                this._failPending(error);
-                this.socket?.destroy(error);
+            const timer = setTimeout(() => {
+                this._disconnect(connection, new Error(`Redis command timeout after ${timeoutMs}ms`));
             }, timeoutMs);
-            this.socket.write(encodeCommand(parts), error => {
-                if (!error) return;
-                const index = this.pending.indexOf(pending);
-                if (index >= 0) this.pending.splice(index, 1);
-                pending.reject(redisUnavailable(error));
+            connection.pending.push({
+                resolve(value) { clearTimeout(timer); resolve(value); },
+                reject(error) { clearTimeout(timer); reject(error); }
             });
+            try {
+                connection.socket.write(bytes, error => {
+                    if (error) this._disconnect(connection, error);
+                });
+            } catch (error) {
+                this._disconnect(connection, error);
+            }
         });
     }
 
     async commandPipeline(commands, options = {}) {
         if (!Array.isArray(commands) || commands.length === 0) return [];
-        return Promise.all(commands.map(parts => this.command(parts, options)));
+        // Stream producers need a receipt for every XADD even if a sibling
+        // failed. Preserve fail-fast semantics for all other callers.
+        return Promise.all(commands.map(parts => {
+            const reply = this.command(parts, options);
+            return options.returnErrors ? reply.catch(error => error) : reply;
+        }));
     }
 
     async evalScript(name, script, keys = [], args = [], options = {}) {
@@ -208,12 +203,11 @@ export class RedisRespClient {
     }
 
     async close() {
-        const socket = this.socket;
-        this.socket = null;
-        if (!socket || socket.destroyed) return;
-        await new Promise(resolve => {
-            socket.once('close', resolve);
-            socket.end();
-        });
+        const connection = this.connection;
+        if (!connection) return;
+        const closed = connection.socket.destroyed ? null :
+            new Promise(resolve => connection.socket.once('close', resolve));
+        this._disconnect(connection, new Error('Redis connection closed by client'));
+        await closed;
     }
 }

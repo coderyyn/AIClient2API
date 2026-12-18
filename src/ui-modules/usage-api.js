@@ -1,4 +1,5 @@
 import { OPENAI_QUOTA_PROVIDER, probeOpenAIKey } from '../services/openai-quota-recovery.js';
+import { getOfficialKeyTodaySnapshot, getOfficialKeyTodaySummary } from '../services/codex-official-key-scan.js';
 import { getOpenAIKeyUsage } from '../services/openai-key-usage.js';
 import { CONFIG } from '../core/config-manager.js';
 import logger from '../utils/logger.js';
@@ -1181,9 +1182,8 @@ export async function handleGetUsage(req, res, currentConfig, providerPoolManage
         const codex = finalResults.providers?.[MODEL_PROVIDER.CODEX_API];
         if (codex) {
             enrichCodexDepletionForecasts(codex, { timestamp: finalResults.timestamp, stale: finalResults.stale === true });
-            const { getOfficialKeyTodaySummary } = await import('../plugins/request-audit/api-routes.js');
             finalResults.providers = { ...finalResults.providers, [MODEL_PROVIDER.CODEX_API]: {
-                ...codex, officialKeyToday: await getOfficialKeyTodaySummary(currentConfig)
+                ...codex, officialKeyToday: getOfficialKeyTodaySnapshot(currentConfig)
             } };
         }
         sendUsageResponse(res, finalResults, timings, requestStartedAt);
@@ -1203,6 +1203,15 @@ export async function handleGetUsage(req, res, currentConfig, providerPoolManage
 /**
  * 获取特定提供商实例的用量限制
  */
+export async function handleGetOfficialKeyToday(req, res, currentConfig) {
+    // A separate local-only read may wait for the bounded worker. Main usage
+    // responses never wait and no quota refresh or account-card rebuild occurs.
+    await getOfficialKeyTodaySummary(currentConfig);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ officialKeyToday: getOfficialKeyTodaySnapshot(currentConfig) }));
+    return true;
+}
+
 export async function handleGetSingleInstanceUsage(req, res, currentConfig, providerPoolManager, providerType, uuid) {
     try {
         let instanceResult = null;
@@ -1518,8 +1527,7 @@ export async function handleGetProviderUsage(req, res, currentConfig, providerPo
         
         if (providerType === MODEL_PROVIDER.CODEX_API) {
             enrichCodexDepletionForecasts(finalResults);
-            const { getOfficialKeyTodaySummary } = await import('../plugins/request-audit/api-routes.js');
-            finalResults.officialKeyToday = await getOfficialKeyTodaySummary(currentConfig);
+            finalResults.officialKeyToday = getOfficialKeyTodaySnapshot(currentConfig);
         }
         res.writeHead(200, { 
             'Content-Type': 'application/json',

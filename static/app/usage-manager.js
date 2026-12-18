@@ -1,5 +1,6 @@
 import { formatCodexDateTime, chooseCodexDepletionLabel, formatOfficialKeySummary, codexQuotaPace, formatCodexCountdown } from './codex-egress-ui.js';
 import { mountNativeQuality } from './native-quality-monitor.js';
+import { mountOfficialKeyToday } from './official-key-today.js';
 // 用量管理模块
 
 import { showToast, escapeHtml, getBaseProviderConfigs, copyToClipboard } from './utils.js';
@@ -9,6 +10,7 @@ import { t, getCurrentLanguage } from './i18n.js';
 // 提供商配置缓存
 let currentProviderConfigs = null;
 let usagePageDataPromise = null;
+let officialKeyTodayView = null;
 let accountUsageSummaryByKey = new Map();
 let accountUsageSummaryMeta = null;
 let accountUsageSummaryStale = false;
@@ -108,6 +110,8 @@ export function initUsageManager() {
  * 加载页面数据
  */
 export function loadUsagePageData() {
+    // A suspended tab may resume before its midnight timer runs.
+    officialKeyTodayView?.checkDate();
     if (usagePageDataPromise) {
         return usagePageDataPromise;
     }
@@ -163,6 +167,7 @@ async function loadSupportedProviders() {
  * 加载用量数据
  */
 export async function loadUsage() {
+    officialKeyTodayView?.checkDate();
     const loadingEl = document.getElementById('usageLoading');
     const errorEl = document.getElementById('usageError');
     const contentEl = document.getElementById('usageContent');
@@ -183,6 +188,7 @@ export async function loadUsage() {
         renderUsageData(data, contentEl);
         updateTimeInfo(data);
     } catch (error) {
+        officialKeyTodayView?.checkDate();
         console.error('获取用量数据失败:', error);
         if (loadingEl) loadingEl.style.display = 'none';
         if (errorEl) {
@@ -1006,6 +1012,7 @@ async function resetCodexRateLimit(providerType, uuid, displayName, button, avai
 function updateSingleProviderGroup(providerType, providerData) {
     const container = document.getElementById('usageContent');
     if (!container) return;
+    if (providerType === 'openai-codex-oauth') officialKeyTodayView?.dispose();
 
     const existingGroup = container.querySelector(`.usage-provider-group[data-provider="${providerType}"]`);
     const instances = (providerData.instances || []).filter(i => !i.isDisabled && !i.error?.includes('not initialized'));
@@ -1029,6 +1036,26 @@ function updateSingleProviderGroup(providerType, providerData) {
         // 这里简化处理，实际可能需要根据 displayOrder 重新排序
     }
     mountNativeQuality(container, getAuthHeaders);
+    if (providerType === 'openai-codex-oauth') connectOfficialKeyToday(container, providerData.officialKeyToday);
+}
+
+function connectOfficialKeyToday(container, summary) {
+    officialKeyTodayView?.dispose();
+    const element = container.querySelector('.codex-official-key-summary');
+    if (!element) return;
+    const section = document.getElementById('usage');
+    officialKeyTodayView = mountOfficialKeyToday(element, summary, {
+        container, section,
+        isCurrent: () => (!section || section.classList.contains('active'))
+            && container === document.getElementById('usageContent')
+            && element === container.querySelector('.codex-official-key-summary'),
+        format: value => formatOfficialKeySummary(value, t),
+        fetchSummary: async signal => {
+            const response = await fetch('/api/usage/official-key-today', { method: 'GET', headers: getAuthHeaders(), signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return (await response.json()).officialKeyToday;
+        }
+    });
 }
 
 /**
@@ -1046,6 +1073,7 @@ function updateTimeInfo(data) {
  */
 function renderUsageData(data, container) {
     if (!container) return;
+    officialKeyTodayView?.dispose();
     container.innerHTML = '';
     container.classList.add('usage-provider-groups');
     scheduleAntigravityRecoveryRefresh(data);
@@ -1069,6 +1097,7 @@ function renderUsageData(data, container) {
         if (groupedProviders[type]) container.appendChild(createProviderGroup(type, groupedProviders[type]));
     });
     mountNativeQuality(container, getAuthHeaders);
+    connectOfficialKeyToday(container, groupedProviders['openai-codex-oauth']?.officialKeyToday);
 }
 
 /**

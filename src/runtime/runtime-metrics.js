@@ -47,19 +47,19 @@ const REQUIRED_STAGE_NAMES = [
     'responseFinalizeMs'
 ];
 
-function percentile(values, percentage) {
-    if (values.length === 0) return 0;
-    const sorted = [...values].sort((a, b) => a - b);
+function percentile(sorted, percentage) {
+    if (sorted.length === 0) return 0;
     const index = Math.max(0, Math.ceil(sorted.length * percentage / 100) - 1);
     return sorted[index];
 }
 
 function summarize(values) {
+    const sorted = values.length ? [...values].sort((a, b) => a - b) : [];
     return {
         count: values.length,
-        p50: percentile(values, 50),
-        p95: percentile(values, 95),
-        p99: percentile(values, 99),
+        p50: percentile(sorted, 50),
+        p95: percentile(sorted, 95),
+        p99: percentile(sorted, 99),
         max: values.length ? Math.max(...values) : 0
     };
 }
@@ -178,7 +178,9 @@ export class RuntimeMetrics {
     snapshot() {
         const stages = {};
         for (const name of REQUIRED_STAGE_NAMES) stages[name] = summarize(this.stageSamples.get(name) || []);
-        for (const [name, samples] of this.stageSamples.entries()) stages[name] = summarize(samples);
+        for (const [name, samples] of this.stageSamples.entries()) {
+            if (!REQUIRED_STAGE_NAMES.includes(name)) stages[name] = summarize(samples);
+        }
         const eventLoopDelay = {
             p95: Number(this.eventLoopDelay.percentile?.(95) || 0) / 1e6,
             p99: Number(this.eventLoopDelay.percentile?.(99) || 0) / 1e6,

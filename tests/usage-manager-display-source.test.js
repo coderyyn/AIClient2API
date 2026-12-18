@@ -42,13 +42,19 @@ describe('usage manager display source regressions', () => {
                 const existingGroup = makeGroup(collapsed ? 'collapsed' : '');
                 const newGroup = makeGroup(classesFor(providerType));
                 const container = { querySelector: () => existingGroup, replaceChild: jest.fn() };
+                const dispose = jest.fn(), connect = jest.fn();
                 const refresh = new Function('document', 'createProviderGroup', 'mountNativeQuality', 'getAuthHeaders',
+                    'officialKeyTodayView', 'connectOfficialKeyToday',
                     `${refreshFunction}; return updateSingleProviderGroup;`)(
-                    { getElementById: () => container }, () => newGroup, jest.fn(), () => ({})
+                    { getElementById: () => container }, () => newGroup, jest.fn(), () => ({}), { dispose }, connect
                 );
-                refresh(providerType, { instances: [{ uuid: 'synthetic' }] });
+                const summary = { pending: true };
+                refresh(providerType, { instances: [{ uuid: 'synthetic' }], officialKeyToday: summary });
                 expect(container.replaceChild).toHaveBeenCalledWith(newGroup, existingGroup);
                 expect(newGroup.classList.contains('collapsed')).toBe(collapsed);
+                expect(dispose).toHaveBeenCalledTimes(providerType === 'openai-codex-oauth' ? 1 : 0);
+                expect(connect).toHaveBeenCalledTimes(providerType === 'openai-codex-oauth' ? 1 : 0);
+                if (providerType === 'openai-codex-oauth') expect(connect).toHaveBeenCalledWith(container, summary);
             }
         }
     });

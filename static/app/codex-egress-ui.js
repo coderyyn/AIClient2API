@@ -63,8 +63,9 @@ export function formatCodexCountdown(resetAt, t, now = Date.now()) {
     return hours ? t('usage.codex.hours', { hours }) : t('usage.codex.minutes', { minutes: Math.max(1, Math.floor(left / 60000)) });
 }
 export function formatOfficialKeySummary(summary, t) {
-    return t('usage.codex.officialKey', { count: summary?.available && Number.isSafeInteger(summary.requestCount) ? summary.requestCount : '—',
+    const label = t('usage.codex.officialKey', { count: summary?.available && Number.isSafeInteger(summary.requestCount) ? summary.requestCount : '—',
         amount: summary?.available && typeof summary.estimatedUsd === 'number' && Number.isFinite(summary.estimatedUsd) ? summary.estimatedUsd.toFixed(2) : '—' });
+    return summary?.stale ? `${label} · ${t('usage.codex.officialKeyStale')}` : label;
 }
 export function renderCodexPolicyFields(provider, t, escape) {
     return `<div class="form-grid full-width codex-egress-settings"><div class="config-item full-width"><strong>${escape(t('modal.provider.egress.title'))}</strong></div>`

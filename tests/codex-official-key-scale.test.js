@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { getOfficialKeyTodaySummary } from '../src/plugins/request-audit/api-routes.js';
+import { getOfficialKeyTodaySnapshot, setOfficialKeyRequestStore, shutdownOfficialKeyScans } from '../src/services/codex-official-key-scan.js';
 jest.mock('node:worker_threads', () => ({ Worker: jest.fn() }));
 jest.mock('node:fs/promises', () => ({ ...jest.requireActual('node:fs/promises'), stat: jest.fn(async () => ({ isFile: () => true })) }));
 const now = Date.parse('2026-12-10T06:00:00Z');
@@ -62,4 +63,81 @@ test('without SQLite or with workers unavailable returns unknown without JSONL o
     const sqlite = source();
     expect(await getOfficialKeyTodaySummary({ _gptRequestStore: sqlite }, now)).toMatchObject({ available: false });
     expect(sqlite.queryFinalOfficialKeyEvents).not.toHaveBeenCalled();
+});
+
+test('cold snapshots return immediately, share the waiting flight, and retain stale values only on scan errors', async () => {
+    let clock = now, thread;
+    jest.spyOn(Date, 'now').mockImplementation(() => clock);
+    worker(value => { thread = value; });
+    const config = { _gptRequestStore: source() };
+    const cold = getOfficialKeyTodaySnapshot(config, clock);
+    expect(cold).toMatchObject({ available: false, requestCount: null, pending: true, stale: false });
+    const waiting = getOfficialKeyTodaySummary(config, clock);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(Worker).toHaveBeenCalledTimes(1);
+    thread.emit('message', data()); thread.emit('exit', 0);
+    expect(await waiting).toMatchObject(data());
+    expect(getOfficialKeyTodaySnapshot(config, clock)).toMatchObject({ ...data(), pending: false, stale: false });
+    clock += 60000;
+    expect(getOfficialKeyTodaySnapshot(config, clock)).toMatchObject({ ...data(), pending: true, stale: true });
+    const failed = getOfficialKeyTodaySummary(config, clock);
+    await new Promise(resolve => setImmediate(resolve));
+    thread.emit('error', new Error('synthetic error'));
+    expect(await failed).toMatchObject({ available: false });
+    expect(getOfficialKeyTodaySnapshot(config, clock)).toMatchObject({ ...data(), pending: false, stale: true });
+    clock += 10000;
+    const incomplete = getOfficialKeyTodaySummary(config, clock);
+    await new Promise(resolve => setImmediate(resolve));
+    thread.emit('message', { available: false, requestCount: null, estimatedUsd: null }); thread.emit('exit', 0);
+    await incomplete;
+    expect(getOfficialKeyTodaySnapshot(config, clock)).toMatchObject({ available: false, requestCount: null, stale: false });
+});
+
+test('source changes, audit disable, Shanghai rollover and awaitable shutdown invalidate delayed scans', async () => {
+    let thread;
+    worker(value => { thread = value; });
+    const first = source(), second = source();
+    await setOfficialKeyRequestStore(first);
+    const initial = getOfficialKeyTodaySnapshot({}, now);
+    const waiting = getOfficialKeyTodaySummary({}, now);
+    await new Promise(resolve => setImmediate(resolve));
+    const old = thread;
+    await setOfficialKeyRequestStore(second);
+    expect(old.terminate).toHaveBeenCalledTimes(1);
+    expect(await waiting).toMatchObject({ available: false });
+    expect(getOfficialKeyTodaySnapshot({}, now)).toMatchObject({ available: false, pending: true });
+    expect(getOfficialKeyTodaySnapshot({}, now).snapshotKey).not.toBe(initial.snapshotKey);
+    await shutdownOfficialKeyScans();
+    const count = Worker.mock.calls.length;
+    expect(getOfficialKeyTodaySnapshot({}, now)).toMatchObject({ available: false, pending: false });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(Worker).toHaveBeenCalledTimes(count);
+    await setOfficialKeyRequestStore(second);
+    const summary = getOfficialKeyTodaySummary({}, now);
+    await new Promise(resolve => setImmediate(resolve));
+    thread.emit('message', data()); thread.emit('exit', 0); await summary;
+    expect(getOfficialKeyTodaySnapshot({ REQUEST_AUDIT_ENABLED: false }, now)).toMatchObject({ available: false, requestCount: null });
+    expect(getOfficialKeyTodaySnapshot({}, now)).toMatchObject({ available: false, pending: true });
+    expect(getOfficialKeyTodaySnapshot({}, Date.parse('2026-12-10T16:00:00Z'))).toMatchObject({ available: false, requestCount: null });
+    await setOfficialKeyRequestStore(null);
+});
+
+test('repeated disable awaits actual worker termination even when registration ignored its first Promise', async () => {
+    let thread, terminate;
+    await setOfficialKeyRequestStore(source());
+    worker(value => {
+        thread = value;
+        thread.terminate.mockImplementation(() => new Promise(resolve => { terminate = () => { thread.emit('exit', 1); resolve(1); }; }));
+    });
+    getOfficialKeyTodaySnapshot({}, now);
+    await new Promise(resolve => setImmediate(resolve));
+    const first = setOfficialKeyRequestStore(null);
+    let stopped = false;
+    const second = setOfficialKeyRequestStore(null).then(() => { stopped = true; });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    expect(thread.terminate).toHaveBeenCalledTimes(1);
+    terminate();
+    await Promise.all([first, second]);
+    expect(stopped).toBe(true);
 });

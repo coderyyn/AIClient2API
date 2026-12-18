@@ -703,7 +703,7 @@ const requestAuditPlugin = {
                 logger.warn(`[Request Audit] SQLite GPT projection unavailable; JSONL fallback remains active (${error.code || error.name})`);
             }
         }
-        setGptRequestStore(gptRequestStore);
+        await setGptRequestStore(gptRequestStore);
         gptDiagnosticsRunner = config._gptDiagnosticsRunner || await new GptDiagnosticsRunner({
             dir: config.GPT_DIAGNOSTICS_DIR,
             retentionDays: config.GPT_DIAGNOSTICS_RETENTION_DAYS || 35,
@@ -774,9 +774,11 @@ const requestAuditPlugin = {
         analyzerRunner = null;
         const cleanupDrain = cleanupPromise || Promise.resolve();
         gptRequestStore?.cancelCleanup?.();
+        const officialKeyDrain = setGptRequestStore(null);
 
         destroyPromise = (async () => {
-            const [analyzerResult] = await Promise.all([analyzerDrain, cleanupDrain, drainAuditQueue(), drainExecutionRawCaptureQueue()]);
+            const [analyzerResult] = await Promise.all([analyzerDrain, cleanupDrain, drainAuditQueue(),
+                drainExecutionRawCaptureQueue(), officialKeyDrain]);
             if (analyzerResult?.failureCount > 0) {
                 recordAuditLoss('analyzer failure', analyzerResult.failureCount);
             }
@@ -790,7 +792,6 @@ const requestAuditPlugin = {
             executionRawCaptureFlushPromise = null;
             await gptRequestStore?.close?.();
             gptRequestStore = null;
-            setGptRequestStore(null);
             gptDiagnosticsRunner = null;
             setGptDiagnosticsRunner(null);
             store = null;

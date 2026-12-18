@@ -58,6 +58,8 @@ function fieldsToObject(fields = []) {
 
 const REDIS_MEMORY_SNAPSHOT_TTL_MS = 5000;
 const REDIS_MEMORY_FORCE_TTL_MS = 1000;
+const REPLAY_MAX_EVENTS = 128;
+const REPLAY_MAX_BYTES = 1024 * 1024;
 
 function isMissingConsumerGroup(error) {
     return /NOGROUP/i.test(error?.message || '');
@@ -129,7 +131,10 @@ export class RuntimeHookStream {
         this.inFlightStreamIds = new Set();
         this.groupReady = false;
         this.closed = false;
-        this.inFlight = 0;
+        this.publications = new Map();
+        this.flushPromise = null;
+        this.closePromise = null;
+        this.transportClosed = false;
         this.lastPublishedAt = null;
         this.lastCommittedAt = null;
         this.lastError = null;
@@ -139,6 +144,7 @@ export class RuntimeHookStream {
         this.spoolEntries = null;
         this.spoolBytes = 0;
         this.spoolMutationTail = Promise.resolve();
+        this.cleanupFailed = false;
     }
 
     _initializeSpoolIndex() {
@@ -156,12 +162,17 @@ export class RuntimeHookStream {
                 // Keep the file indexed so a later flush/ack can drop or repair it.
             }
             if (streamId) {
-                try { fs.rmSync(file, { force: true }); } catch {
-                    // Best-effort reclaim of a previous process's published WAL.
+                try {
+                    fs.rmSync(file, { force: true });
+                    continue;
+                } catch {
+                    // A published record still occupies disk when unlink fails.
+                    // Account for it until cleanup succeeds, without replaying
+                    // the XADD or inferring a control ACK from its stream ID.
+                    this.cleanupFailed = true;
                 }
-                continue;
             }
-            this.spoolEntries.set(name, { size: stat.size, mtimeMs: stat.mtimeMs, streamId: null });
+            this.spoolEntries.set(name, { size: stat.size, mtimeMs: stat.mtimeMs, streamId, reclaim: Boolean(streamId) });
             this.spoolBytes += stat.size;
         }
     }
@@ -219,50 +230,154 @@ export class RuntimeHookStream {
 
     async publishBatch(events = []) {
         if (!Array.isArray(events) || events.length === 0) return [];
-        const prepared = [];
-        for (const event of events) {
-            await this._writeSpool(event);
-            prepared.push({
-                event,
-                payload: JSON.stringify(event),
-                createdAt: event.createdAt || new Date().toISOString()
-            });
+        if (this.closed) throw new Error('Runtime hook stream is closed');
+        const owned = new Map();
+        const items = events.map(event => {
+            const name = safeFileName(event.eventId);
+            const existing = this.publications.get(name) || owned.get(name);
+            if (existing) return existing;
+            const item = { name, event, acked: this.spoolEntries?.get(name)?.acked === true };
+            owned.set(name, item);
+            return item;
+        });
+        if (owned.size) this._startPublications([...owned.values()], false);
+        return Promise.all(items.map(item => item.operation.then(results => {
+            // A control ACK can precede the XADD reply (or its loss). Every
+            // caller sharing this reservation must observe that real ACK,
+            // including a duplicate that re-registered bridge outbound state.
+            // Only an explicit ACK is evidence. Never infer it from an XADD
+            // ID or the absence of a WAL file.
+            return item.acked
+                ? { ...results[item.index], spooled: false, acknowledged: true }
+                : results[item.index];
+        })));
+    }
+
+    // Reserve before the first asynchronous write/read, and release only after
+    // the Redis reply AND its WAL marker have settled. A different event can
+    // still be published while an older replay is waiting on the network.
+    _startPublications(items, replay) {
+        const operation = Promise.resolve().then(() => this._publishItems(items, replay)).finally(() => {
+            for (const item of items) {
+                // A write or marker can replace the indexed entry while the
+                // publication is active. Retain its ACK until the unlink ends.
+                const meta = this.spoolEntries?.get(item.name);
+                if (item.acked && meta) meta.acked = true;
+                this.publications.delete(item.name);
+            }
+        });
+        items.forEach((item, index) => {
+            item.operation = operation;
+            item.index = index;
+            this.publications.set(item.name, item);
+        });
+        return operation;
+    }
+
+    async _preparePublication(item, replay) {
+        const { name } = item;
+        if (item.acked) return;
+        this._initializeSpoolIndex();
+        if (replay) {
+            if (this.spoolEntries.get(name) !== item.meta) return;
+            const file = path.join(this.spoolDir, name);
+            const record = decodeSpoolRecord(await fsp.readFile(file, 'utf8'));
+            if (this.spoolEntries.get(name) !== item.meta) return;
+            if (record.streamId) {
+                item.meta.streamId = record.streamId;
+                return;
+            }
+            if (!record.event?.eventId || safeFileName(record.event.eventId) !== name) {
+                throw new Error('Invalid runtime hook spool event');
+            }
+            item.event = record.event;
+        } else {
+            // An ID left by a previous process cannot acknowledge a new
+            // bridge waiter. Finish reclaiming it before a fresh live write.
+            const previous = this.spoolEntries.get(name);
+            if (previous?.reclaim) {
+                await this._enqueueSpoolMutation(async () => {
+                    if (this.spoolEntries.get(name) === previous && !item.acked) {
+                        await this._removeSpoolEntry(name);
+                    }
+                });
+                if (item.acked) return;
+            }
+            if (!this.spoolEntries.get(name)?.streamId) await this._writeSpool(item.event);
+            item.meta = this.spoolEntries.get(name);
+        }
+    }
+
+    _recordPublishError(error) {
+        if (/\bOOM\b|maxmemory/i.test(error.message || '')) this.oomCommandErrors++;
+        this.lastError = error.message;
+    }
+
+    async _publishItems(items, replay) {
+        const results = items.map(() => ({ persisted: true, spooled: true, streamId: null }));
+        for (const item of items) {
+            try {
+                await this._preparePublication(item, replay);
+            } catch (error) {
+                // Live callers must see a failed disk write. Earlier files
+                // remain durable and will be eligible on the next pass.
+                if (!replay) throw error;
+                if (error.code === 'ENOENT') {
+                    if (this.spoolEntries.get(item.name) === item.meta) this._forgetSpoolEntry(item.name);
+                } else {
+                    this._recordPublishError(error);
+                    item.readFailed = true;
+                }
+            }
         }
         try {
-            const memory = await this._getRedisMemorySnapshot();
-            if (memory.critical) {
-                const error = new Error(`Redis memory pressure is critical (${Math.round(memory.ratio * 100)}%)`);
-                error.code = 'REDIS_MEMORY_CRITICAL';
-                throw error;
+            if (items.every(item => item.acked)) {
+                return results.map(result => ({ ...result, spooled: false, acknowledged: true }));
             }
-            const commands = prepared.map(item => ([
-                'XADD', this.streamKey, '*',
-                'eventId', item.event.eventId,
-                'sourceWorkerId', item.event.sourceWorkerId || this.workerId,
-                'createdAt', item.createdAt,
-                'payload', item.payload
+            if (this.transportClosed) return results;
+            const memory = await this._getRedisMemorySnapshot();
+            if (memory.critical) throw new Error(`Redis memory pressure is critical (${Math.round(memory.ratio * 100)}%)`);
+            if (this.transportClosed) return results;
+            // An ACK may have removed a file during disk I/O or INFO MEMORY.
+            const ready = items.filter(item => {
+                if (item.readFailed) return false;
+                const meta = this.spoolEntries.get(item.name);
+                if (!item.acked && meta && meta === item.meta && !meta.streamId) return true;
+                results[item.index] = { persisted: true, spooled: false, streamId: meta?.streamId || null };
+                return false;
+            });
+            if (!ready.length) return results;
+            const commands = ready.map(({ event }) => ([
+                'XADD', this.streamKey, '*', 'eventId', event.eventId,
+                'sourceWorkerId', event.sourceWorkerId || this.workerId,
+                'createdAt', event.createdAt || new Date().toISOString(),
+                'payload', JSON.stringify(event)
             ]));
-            const streamIds = typeof this.redis.commandPipeline === 'function'
-                ? await this.redis.commandPipeline(commands, { timeoutMs: this.redisCommandTimeoutMs })
-                : await Promise.all(commands.map(parts => this.redis.command(parts, { timeoutMs: this.redisCommandTimeoutMs })));
-            this.lastPublishedAt = new Date().toISOString();
-            this.lastError = null;
-            const publishedAt = this.lastPublishedAt;
-            await Promise.all(prepared.map((item, index) => (
-                streamIds[index]
-                    ? this._markPublished(item.event.eventId, streamIds[index], publishedAt)
-                    : Promise.resolve()
-            )));
-            return prepared.map((item, index) => ({
-                persisted: true,
-                spooled: false,
-                streamId: streamIds[index]
+            const options = { timeoutMs: this.redisCommandTimeoutMs, returnErrors: true };
+            const replies = typeof this.redis.commandPipeline === 'function'
+                ? await this.redis.commandPipeline(commands, options)
+                : await Promise.all(commands.map(async command => {
+                    try { return await this.redis.command(command, options); }
+                    catch (error) { return error; }
+                }));
+            const publishedAt = new Date().toISOString();
+            await Promise.all(ready.map(async (item, i) => {
+                try {
+                    const streamId = replies[i];
+                    if (streamId instanceof Error) throw streamId;
+                    if (!streamId || typeof streamId !== 'string') throw new Error('Missing runtime hook XADD receipt');
+                    await this._markPublished(item.event.eventId, streamId, publishedAt);
+                    this.lastPublishedAt = publishedAt;
+                    results[item.index] = { persisted: true, spooled: false, streamId };
+                } catch (error) {
+                    this._recordPublishError(error);
+                }
             }));
+            if (results.every(result => !result.spooled)) this.lastError = null;
         } catch (error) {
-            if (/\bOOM\b|maxmemory/i.test(error.message || '')) this.oomCommandErrors++;
-            this.lastError = error.message;
-            return prepared.map(() => ({ persisted: true, spooled: true, streamId: null }));
+            this._recordPublishError(error);
         }
+        return results;
     }
 
     async _markPublished(eventId, streamId, publishedAt) {
@@ -301,85 +416,70 @@ export class RuntimeHookStream {
 
     async acknowledge(eventId) {
         if (!eventId) return;
+        const name = safeFileName(eventId);
+        const item = this.publications.get(name);
+        if (item) item.acked = true;
+        // Publish the receipt synchronously, before queueing the disk mutation.
+        // A duplicate after XADD can otherwise reuse the old stream ID after
+        // the bridge has already removed its only pending ACK.
+        this._initializeSpoolIndex();
+        const meta = this.spoolEntries.get(name);
+        if (meta) meta.acked = true;
         await this._enqueueSpoolMutation(async () => {
-            this._initializeSpoolIndex();
-            await this._removeSpoolEntry(safeFileName(eventId));
+            const current = this.spoolEntries.get(name);
+            if (current) current.acked = true;
+            await this._removeSpoolEntry(name);
         });
     }
 
-    async flushSpool() {
+    flushSpool() {
+        if (!this.flushPromise) {
+            this.flushPromise = this._flushSpool().finally(() => { this.flushPromise = null; });
+        }
+        return this.flushPromise;
+    }
+
+    async _flushSpool() {
         this._initializeSpoolIndex();
-        await this._enqueueSpoolMutation(async () => {
-            const now = Date.now();
-            for (const [name, meta] of [...this.spoolEntries.entries()]) {
-                if (meta?.streamId && now - Number(meta.mtimeMs || 0) >= this.publishedSpoolTtlMs) {
-                    await this._removeSpoolEntry(name);
+        await this.spoolMutationTail;
+        const now = Date.now();
+        const candidates = [];
+        let cleanupFailed = false;
+        for (const [name, meta] of [...this.spoolEntries]) {
+            if (this.publications.has(name)) continue;
+            if (meta.acked || meta.reclaim || (meta.streamId && now - meta.mtimeMs >= this.publishedSpoolTtlMs)) {
+                try {
+                    await this._enqueueSpoolMutation(async () => {
+                        if (this.spoolEntries.get(name) === meta) await this._removeSpoolEntry(name);
+                    });
+                } catch {
+                    // Keep the failed row in the drain count. A blocked unlink
+                    // must not prevent independent, unsent events from replaying.
+                    cleanupFailed = true;
                 }
-            }
-        });
-        const unpublished = [...this.spoolEntries.entries()]
-            .filter(([, meta]) => !meta?.streamId)
-            .map(([name]) => name);
-        if (unpublished.length === 0) return 0;
-        const prepared = [];
-        for (const name of unpublished) {
-            const file = path.join(this.spoolDir, name);
-            try {
-                const record = decodeSpoolRecord(await fsp.readFile(file, 'utf8'));
-                if (record.streamId) {
-                    const existing = this.spoolEntries.get(name);
-                    if (existing) this.spoolEntries.set(name, { ...existing, streamId: record.streamId });
-                    continue;
-                }
-                prepared.push({
-                    name,
-                    event: record.event,
-                    payload: JSON.stringify(record.event),
-                    createdAt: record.event?.createdAt || new Date().toISOString()
-                });
-            } catch (error) {
-                if (error?.code === 'ENOENT') {
-                    const existing = this.spoolEntries.get(name);
-                    this.spoolEntries.delete(name);
-                    if (existing) this.spoolBytes = Math.max(0, this.spoolBytes - existing.size);
-                    continue;
-                }
-                this.lastError = error.message;
-                break;
-            }
+            } else if (!meta.streamId) candidates.push({ name, meta });
         }
-        if (prepared.length === 0) return 0;
-        try {
-            const memory = await this._getRedisMemorySnapshot();
-            if (memory.critical) {
-                const error = new Error(`Redis memory pressure is critical (${Math.round(memory.ratio * 100)}%)`);
-                error.code = 'REDIS_MEMORY_CRITICAL';
-                throw error;
+        this.cleanupFailed = cleanupFailed;
+        // Startup recovery relies on the *total* number replayed. Bound each
+        // pipeline, not the whole pass. An oversized event travels on its own.
+        let sent = 0;
+        for (let cursor = 0; cursor < candidates.length && !this.transportClosed;) {
+            const batch = [];
+            let bytes = 0;
+            while (cursor < candidates.length && batch.length < REPLAY_MAX_EVENTS) {
+                const item = candidates[cursor];
+                if (batch.length && bytes + item.meta.size > REPLAY_MAX_BYTES) break;
+                cursor++;
+                if (item.meta.acked || this.publications.has(item.name) || this.spoolEntries.get(item.name) !== item.meta) continue;
+                batch.push(item);
+                bytes += item.meta.size;
             }
-            const commands = prepared.map(item => ([
-                'XADD', this.streamKey, '*',
-                'eventId', item.event.eventId,
-                'sourceWorkerId', item.event.sourceWorkerId || this.workerId,
-                'createdAt', item.createdAt,
-                'payload', item.payload
-            ]));
-            const streamIds = typeof this.redis.commandPipeline === 'function'
-                ? await this.redis.commandPipeline(commands, { timeoutMs: this.redisCommandTimeoutMs })
-                : await Promise.all(commands.map(parts => this.redis.command(parts, { timeoutMs: this.redisCommandTimeoutMs })));
-            this.lastPublishedAt = new Date().toISOString();
-            this.lastError = null;
-            const publishedAt = this.lastPublishedAt;
-            await Promise.all(prepared.map((item, index) => (
-                streamIds[index]
-                    ? this._markPublished(item.event.eventId, streamIds[index], publishedAt)
-                    : Promise.resolve()
-            )));
-            return prepared.filter((_, index) => streamIds[index]).length;
-        } catch (error) {
-            if (/\bOOM\b|maxmemory/i.test(error.message || '')) this.oomCommandErrors++;
-            this.lastError = error.message;
-            return 0;
+            if (!batch.length) continue;
+            const results = await this._startPublications(batch, true);
+            sent += results.filter(result => result.streamId).length;
+            if (results.some((result, index) => result.spooled && !batch[index].acked)) break;
         }
+        return sent;
     }
 
     async ensureGroup() {
@@ -584,18 +684,41 @@ export class RuntimeHookStream {
             oldestPendingAgeMs,
             lastPublishedAt: this.lastPublishedAt,
             lastCommittedAt: this.lastCommittedAt,
-            lastError: this.lastError,
+            lastError: this.lastError || (this.cleanupFailed ? 'Runtime hook spool cleanup pending' : null),
             spoolMaxBytes: this.spoolMaxBytes,
             spoolFull: this.spoolFull
             ,oomCommandErrors: this.oomCommandErrors
         };
     }
 
-    async close() {
+    close() {
         this.closed = true;
-        await this.flushSpool().catch(() => {});
-        await this.redis.close?.();
-        if (this.blockingRedis !== this.redis) await this.blockingRedis.close?.();
+        this.closePromise ||= this._close();
+        return this.closePromise;
+    }
+
+    async _close() {
+        const active = new Set([...this.publications.values()].map(item => item.operation));
+        if (this.flushPromise) active.add(this.flushPromise);
+        let timer;
+        try {
+            await Promise.race([
+                (async () => {
+                    await Promise.allSettled(active);
+                    await this.spoolMutationTail;
+                    if (!this.transportClosed) await this.flushSpool();
+                })(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('Runtime hook stream close timed out')),
+                        Math.max(1000, 2 * this.redisCommandTimeoutMs));
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+            this.transportClosed = true;
+            await this.redis.close?.();
+            if (this.blockingRedis !== this.redis) await this.blockingRedis.close?.();
+        }
     }
 }
 

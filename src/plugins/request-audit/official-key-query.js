@@ -56,15 +56,43 @@ function preSendEmpty(alias) {
 export function queryFinalOfficialKeyEvents(database, { since, until }) {
     if (!database) return { hasData: false, rows: [] };
     const params = { since, until };
-    const final = `WITH final AS (
-        SELECT current.provider, current.timestamp, current.payload_json FROM gpt_requests current
-        WHERE current.timestamp >= @since AND current.timestamp <= @until
-        AND NOT ${preSendEmpty('current')}
+    const hasData = Boolean(database.prepare('SELECT 1 FROM gpt_requests WHERE timestamp >= @since AND timestamp <= @until LIMIT 1').get(params));
+    if (!hasData) return { hasData, incomplete: false, rows: [] };
+    const providerIndex = database.prepare(`SELECT 1 FROM pragma_index_info('idx_gpt_requests_provider_time')
+        WHERE seqno = 0 AND name = 'provider'`).get();
+    // Seek once per distinct suffix, rather than GLOB-scanning every retained
+    // event in a provider prefix. Each provider then gets its own time range.
+    // The exclusive '.' bound is the binary successor of the required '-'.
+    const candidates = providerIndex ? `WITH RECURSIVE
+        provider_ranges(lo,hi) AS (VALUES ('openai-custom-','openai-custom.'),
+            ('openaiResponses-custom-','openaiResponses-custom.')),
+        suffixes(provider,hi) AS (
+            SELECT (SELECT provider FROM gpt_requests WHERE provider >= lo AND provider < hi
+                ORDER BY provider LIMIT 1), hi FROM provider_ranges
+            UNION ALL
+            SELECT (SELECT provider FROM gpt_requests WHERE provider > suffixes.provider AND provider < suffixes.hi
+                ORDER BY provider LIMIT 1), hi FROM suffixes WHERE provider IS NOT NULL),
+        providers(provider) AS (VALUES ('openai-custom'),('openaiResponses-custom'),(''),(NULL)
+            UNION ALL SELECT provider FROM suffixes WHERE provider IS NOT NULL),
+        candidates AS MATERIALIZED (
+            SELECT current.rowid AS rid FROM providers CROSS JOIN gpt_requests current
+            ON current.provider IS providers.provider
+            WHERE current.timestamp >= @since AND current.timestamp <= @until)`
+        // Old/imported fixtures may have no provider index. Keep them readable;
+        // unary + prevents an unbounded prefix-index choice if only other
+        // indexes exist, allowing the timestamp range to lead instead.
+        : `WITH candidates AS MATERIALIZED (
+            SELECT rowid AS rid FROM gpt_requests WHERE timestamp >= @since AND timestamp <= @until
+            AND (provider IS NULL OR provider IN ('','openai-custom','openaiResponses-custom')
+                OR +provider GLOB 'openai-custom-*' OR +provider GLOB 'openaiResponses-custom-*'))`;
+    const final = `${candidates}, final AS (
+        SELECT current.provider, current.timestamp, current.payload_json
+        FROM candidates CROSS JOIN gpt_requests current ON current.rowid = candidates.rid
+        WHERE NOT ${preSendEmpty('current')}
         AND NOT EXISTS (SELECT 1 FROM gpt_requests later WHERE later.request_id = current.request_id
             AND later.timestamp >= @since AND later.timestamp <= @until
             AND (later.timestamp > current.timestamp OR (later.timestamp = current.timestamp AND later.rowid > current.rowid))
             AND NOT ${preSendEmpty('later')}))`;
-    const hasData = Boolean(database.prepare('SELECT 1 FROM gpt_requests WHERE timestamp >= @since AND timestamp <= @until LIMIT 1').get(params));
     const incomplete = Boolean(database.prepare(`${final} SELECT 1 FROM final WHERE provider IS NULL OR provider = ''
         OR ((provider = 'openaiResponses-custom' OR provider GLOB 'openaiResponses-custom-*'
             OR provider = 'openai-custom' OR provider GLOB 'openai-custom-*')

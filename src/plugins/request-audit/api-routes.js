@@ -89,7 +89,7 @@ export function setRawCaptureController(controller) {
 
 export function setGptRequestStore(store) {
     gptRequestStore = store;
-    setOfficialKeyRequestStore(store);
+    return setOfficialKeyRequestStore(store);
 }
 
 export function setGptDiagnosticsRunner(runner) {

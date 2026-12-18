@@ -52,6 +52,7 @@ test('unknown official Key data stays unknown and genuine zero remains zero', ()
     expect(formatOfficialKeySummary(null, t)).toContain('—');
     expect(formatOfficialKeySummary({ available: true, requestCount: 0, estimatedUsd: 0 }, t)).toContain('0|0.00');
     expect(formatOfficialKeySummary({ available: true, requestCount: 3, estimatedUsd: null }, t)).toContain('3|—');
+    expect(formatOfficialKeySummary({ available: true, requestCount: 3, estimatedUsd: null, stale: true }, t)).toContain('usage.codex.officialKeyStale');
 });
 test.each(['lunaConcurrencyLimit', 'lunaRpmLimit', 'nonLunaConcurrencyLimit', 'nonLunaRpmLimit'])('validates %s without changing empty to zero', key => {
     expect(parseCodexPolicyValue(key, '')).toBeNull();

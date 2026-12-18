@@ -398,6 +398,11 @@ export async function handleUIApiRequests(method, pathParam, req, res, currentCo
         return await providerApi.handleQuickLinkProvider(req, res, currentConfig, providerPoolManager);
     }
 
+    // Keep this authenticated read before the generic provider route.
+    if (method === 'GET' && pathParam === '/api/usage/official-key-today') {
+        return await usageApi.handleGetOfficialKeyToday(req, res, currentConfig);
+    }
+
     // Get usage limits for all providers
     if (method === 'GET' && pathParam === '/api/usage') {
         return await usageApi.handleGetUsage(req, res, currentConfig, providerPoolManager);
