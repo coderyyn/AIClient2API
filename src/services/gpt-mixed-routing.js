@@ -44,10 +44,11 @@ export function mixedCandidateRejection(type, provider, model, options = {}) {
         if (codex63ConfigRejection(model, provider)) return 'CODEX_CLIENT_VERSION_UNSUPPORTED';
         if (!isLunaModel(model) && provider.codexAllowNonLuna === false) return 'LUNA_ONLY';
         const supported = getProviderModels(type);
-        const codex63Fast = isGpt63Model(model) && /-fast$/.test(model) && supported.includes(baseModel(model));
-        if ((!supported.includes(model) && !codex63Fast) || provider.notSupportedModels?.includes(model) ||
+        const baseAlias = isGpt63Model(model) || model === 'gpt-6.2-sol-fast';
+        const codexFast = baseAlias && /-fast$/.test(model) && supported.includes(baseModel(model));
+        if ((!supported.includes(model) && !codexFast) || provider.notSupportedModels?.includes(model) ||
             (isGpt63Model(model) && provider.notSupportedModels?.includes(baseModel(model)))) return 'MODEL_UNSUPPORTED';
-        if (baseModel(resolveCodexOutboundModel(isGpt63Model(model) ? baseModel(model) : model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
+        if (baseModel(resolveCodexOutboundModel(baseAlias ? baseModel(model) : model, provider)) !== baseModel(model)) return 'MODEL_REMAP_CONFLICT';
     } else if (type === MIXED_KEY) {
         if (officialModelDenied(provider, model)) return 'MODEL_UNSUPPORTED';
         if (allowsMixedCatalogModel(type, provider, model, options)) return null;
@@ -207,7 +208,11 @@ export async function selectMixedRoute(manager, config, requestedModel, options 
                 uuid: provider.uuid,
                 concurrencyLimit: provider.concurrencyLimit || 0,
                 ...(type === MIXED_CODEX ? codexGroupLimits(model, provider, config) : {}),
-                ...(type === MIXED_CODEX && !codexFirst ? { nonLunaWeight: nonLunaWeight(provider) } : {}),
+                ...(type === MIXED_CODEX && !codexFirst ? {
+                    nonLunaWeight: nonLunaWeight(provider),
+                    lunaConcurrencyLimit: provider.lunaConcurrencyLimit,
+                    lunaRpmLimit: provider.lunaRpmLimit
+                } : {}),
                 rpmLimit: type === MIXED_CODEX ? provider.rpmLimit || 0 : 0,
                 mixedResetAt: type === MIXED_KEY
                     ? getNextQuotaResetTime(provider.quotaResetDay, provider.quotaResetTimezone) || 0 : 0

@@ -8,6 +8,7 @@ local payload = cjson.decode(ARGV[2])
 local boot = redis.call('GET', KEYS[1] .. ':recovery:boot')
 local root = KEYS[1] .. ':weighted:' .. payload.bootId .. ':openai-codex-oauth'
 local waiting, meta, weights, grants = root .. ':waiting', root .. ':meta', root .. ':weights', root .. ':grants'
+local luna_waiting = root .. ':luna-waiters'
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 -- Every grant is visible in this boot's grants ZSET until the owning worker
@@ -87,21 +88,22 @@ local function remove(id, refund)
   end
   redis.call('HDEL', meta, id)
   redis.call('ZREM', waiting, id)
+  redis.call('HDEL', luna_waiting, id)
   redis.call('ZREM', grants, id)
 end
 if not boot or boot ~= payload.bootId then
   for _,id in ipairs(redis.call('HKEYS',meta)) do remove(id,true) end
-  redis.call('DEL',waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
+  redis.call('DEL',waiting,luna_waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
   return cjson.encode({coordinationRestarted=true})
 end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', waiting, '-inf', now)) do rememberTerminal(id,'timeout');remove(id,true) end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', grants, '-inf', now)) do rememberTerminal(id,'claim_expired');remove(id,true) end
 local function tidy()
   if redis.call('HLEN', meta) == 0 then
-    redis.call('DEL', waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
+    redis.call('DEL', waiting,luna_waiting,meta,weights,grants,root .. ':sequence',root .. ':fence')
   else
     -- Covers a complete process outage; lease TTL remains the final safety net.
-    for _, key in ipairs({waiting,meta,weights,grants,root .. ':sequence',root .. ':fence'}) do redis.call('PEXPIRE',key,335000) end
+    for _, key in ipairs({waiting,luna_waiting,meta,weights,grants,root .. ':sequence',root .. ':fence'}) do redis.call('PEXPIRE',key,335000) end
   end
 end
 local operation = ARGV[1]
@@ -122,8 +124,19 @@ if operation == 'enqueue' then
   if redis.call('ZCARD',waiting) >= tonumber(payload.maxWaiters) then return cjson.encode({full=true}) end
   local seq=redis.call('INCR',root .. ':sequence')
   local item={id=payload.id,keyId=payload.keyId,weight=payload.weight,deadlineAt=payload.deadlineAt,args=payload.args}
+  -- A model remap can put candidates for the same request in different groups.
+  local candidates = cjson.decode(payload.args[5])
+  local luna_only = #candidates > 0
+  local accounts = {}
+  for _, c in ipairs(candidates) do
+    if c.limitGroup ~= 'luna' then luna_only = false; break end
+    accounts[c.key] = true
+  end
   redis.call('HSET',meta,payload.id,cjson.encode(item))
   redis.call('ZADD',waiting,payload.deadlineAt,payload.id)
+  if luna_only then
+    redis.call('HSET',luna_waiting,payload.id,cjson.encode({deadline=payload.deadlineAt,accounts=accounts}))
+  end
   redis.call('HSET',weights,payload.keyId,payload.weight)
   redis.call('ZADD',root .. ':key:' .. payload.keyId,seq,payload.id)
   redis.call('PEXPIRE',root .. ':key:' .. payload.keyId,335000)
@@ -155,6 +168,7 @@ if operation == 'pump' then
       local lease=cjson.decode(acquire(item.args))
       if lease.leaseId then
         redis.call('ZREM',waiting,item.id)
+        redis.call('HDEL',luna_waiting,item.id)
         redis.call('ZREM',root .. ':key:' .. selected,item.id)
         if redis.call('ZCARD',root .. ':key:' .. selected)==0 then redis.call('HDEL',weights,selected) end
         local fence=redis.call('INCR',root .. ':fence')

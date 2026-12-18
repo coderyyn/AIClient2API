@@ -66,6 +66,114 @@ suite('F group queue destinations on isolated Redis', () => {
         for (let i = 0; i < 100 && ![...queue.waiters.values()].some(w => w.enqueued); i++) await pause();
         expect([...queue.waiters.values()].some(w => w.enqueued)).toBe(true);
     };
+    const enqueue = async (id, candidates) => {
+        const args = workers[1]._providerAcquireArgs(candidates, {}, id);
+        expect(await workers[1]._weightedQueueCall('enqueue', {
+            id, keyId: id, weight: 1, deadlineAt: Date.now() + 30000, maxWaiters: 1000, args
+        })).toMatchObject({queued:true});
+    };
+    const mixed = (extra = {}, options = {}) => workers[0].acquire([
+        candidate('nonLuna', {nonLunaWeight: 50, lunaConcurrencyLimit: 1, ...extra})
+    ], {mixedScope:'sol', requestedModel:'gpt-6-sol', ...options});
+    test('a full Luna group does not send mixed text to paid fallback or consume its queue position', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        await enqueue('luna', [candidate()]);
+        expect((await route('pool', 'gpt-6-sol')).actualProviderType).toBe(type);
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(1);
+        await workers[0].release(hold.leaseId);
+        await workers[1]._weightedQueueCall('pump', {ids:[], random:0.5});
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+        await workers[1]._weightedQueueCall('cancel',{id:'luna'});
+        expect(await clients[0].command(['KEYS',workers[0].namespace + ':weighted:*'])).toEqual([]);
+    });
+    test('only mixed text may use spare capacity, never ahead of same-group or unclassified waiters', async () => {
+        await workers[0].acquire([candidate()]);
+        await enqueue('luna', [candidate()]);
+        const denied = {code:'PROVIDER_CONCURRENCY_EXHAUSTED'};
+        await expect(workers[0].acquire([candidate('nonLuna')])).rejects.toMatchObject(denied);
+        for (const cs of [[candidate('nonLuna')], [candidate(),candidate('nonLuna')], [candidate('')]]) {
+            await enqueue('other',cs);
+            await expect(mixed()).rejects.toMatchObject(denied);
+            await workers[1]._weightedQueueCall('cancel',{id:'other'});
+        }
+        const opts = {affinityKey:'keep'};
+        const lease = await mixed({concurrencyLimit:2},opts);
+        expect(lease.mixedReason).toBe('AFFINITY_ASSIGNED');
+        await expect(mixed()).rejects.toMatchObject(denied);
+        await workers[0].release(lease.leaseId);
+        expect((await mixed({},opts)).mixedReason).toBe('AFFINITY_HIT');
+        await workers[1]._weightedQueueCall('cancel',{id:'luna'});
+    });
+    test('a queued Luna request keeps the last usable total slot and RPM permit until the pump runs', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        await enqueue('luna',[candidate()]);
+        await workers[0].release(hold.leaseId);
+        const denied = {code:'PROVIDER_CONCURRENCY_EXHAUSTED'};
+        await expect(mixed({concurrencyLimit:1})).rejects.toMatchObject(denied);
+        await expect(mixed({rpmLimit:1})).rejects.toMatchObject(denied);
+        await expect(mixed({rpmLimit:2})).resolves.toMatchObject({uuid:'Test-1'});
+        await workers[1]._weightedQueueCall('pump',{ids:[],random:0.5});
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(0);
+        await workers[1]._weightedQueueCall('cancel',{id:'luna'});
+    });
+    test('an unclaimed Luna grant keeps its RPM permit while a second Luna request waits', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        await enqueue('one',[candidate()]);
+        await enqueue('two',[candidate()]);
+        await workers[0].release(hold.leaseId);
+        await workers[1]._weightedQueueCall('pump',{ids:[],random:0.5});
+        expect((await workers[0].providerQueueSnapshot()).total).toBe(1);
+        await expect(mixed({rpmLimit:1})).rejects.toMatchObject({code:'PROVIDER_CONCURRENCY_EXHAUSTED'});
+        await expect(mixed({rpmLimit:2})).resolves.toMatchObject({uuid:'Test-1'});
+        for (const id of ['one','two']) await workers[1]._weightedQueueCall('cancel',{id});
+    });
+    test.each([{concurrencyLimit:1}, {rpmLimit:1}])('a fixed Luna waiter cannot reserve another account’s last permit %j', async limits => {
+        await workers[0].acquire([candidate()]);
+        await enqueue('fixed',[candidate()]);
+        const lease = await mixed({uuid:'Test-B',...limits});
+        expect(lease.uuid).toBe('Test-B');
+        await workers[1]._weightedQueueCall('cancel',{id:'fixed'});
+    });
+    test('two selected mixed leases cannot both spend the permit of a pending Luna grant', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        await enqueue('first',[candidate('luna',{rpmLimit:2})]);
+        await enqueue('second',[candidate('luna',{rpmLimit:2})]);
+        await workers[0].release(hold.leaseId);
+        await workers[1]._weightedQueueCall('pump',{ids:[],random:0.5});
+        const limits = {rpmLimit:2,groupConcurrencyLimit:2};
+        const leases = await Promise.all([mixed(limits),mixed(limits)]);
+        const send = (worker,group) => providerRpmState(worker,type,'Test-1',2,true,{group,limit:2});
+        const results = await Promise.all(workers.map(w => send(w,'nonLuna')));
+        expect(results.filter(r=>r.allowed)).toHaveLength(1);
+        expect(results.find(r=>!r.allowed)).toMatchObject({used:1,groupUsed:1});
+        const claimed = await workers[1]._weightedQueueCall('pump',{ids:['first','second'],skipDispatch:true});
+        expect(claimed.grants).toHaveLength(1);
+        expect(await send(workers[1],'luna')).toMatchObject({allowed:true,used:2,groupUsed:1});
+        for (const lease of leases) await workers[0].release(lease.leaseId);
+        await workers[1].release(claimed.grants[0].leaseId);
+        for (const id of ['first','second']) await workers[1]._weightedQueueCall('cancel',{id});
+    });
+    test('pending RPM protection is account-local and disappears on cancellation without a debit', async () => {
+        const hold = await workers[0].acquire([candidate()]);
+        await enqueue('pending',[candidate()]);
+        await workers[0].release(hold.leaseId);
+        await workers[1]._weightedQueueCall('pump',{ids:[],random:0.5});
+        const send = uuid => providerRpmState(workers[0],type,uuid,1,true,{group:'nonLuna',limit:1});
+        expect(await send('Test-B')).toMatchObject({allowed:true,used:1});
+        expect(await send('Test-1')).toMatchObject({allowed:false,used:0,groupUsed:0});
+        await workers[1]._weightedQueueCall('cancel',{id:'pending'});
+        expect(await send('Test-1')).toMatchObject({allowed:true,used:1,groupUsed:1});
+    });
+    test('a stale Luna marker cannot mask an old or non-Luna waiter with the same deadline', async () => {
+        const key = workers[0].namespace + ':weighted:' + workers[0].bootId + ':' + type + ':waiting';
+        const deadline = String(Date.now()+10000);
+        await clients[0].command(['ZADD',key,deadline,'legacy']);
+        await clients[0].command(['HSET',key.replace(/:waiting$/,':luna-waiters'),'orphan',
+            JSON.stringify({deadline:Number(deadline),accounts:{[type+':Test-1']:true}})]);
+        await expect(mixed()).rejects.toMatchObject({code:'PROVIDER_CONCURRENCY_EXHAUSTED'});
+        await clients[0].command(['ZADD',key,'1','legacy']);
+        await expect(mixed()).resolves.toMatchObject({uuid:'Test-1'});
+    });
     test.each(['pool', 'fixed', 'restricted'].flatMap(mode => ['concurrency', 'rpm'].map(reason => [mode, reason])))
     ('%s queues a full group (%s), times out without official Key fallback', async (mode, reason) => {
         const group = mode === 'pool' ? 'luna' : 'nonLuna';

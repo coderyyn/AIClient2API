@@ -174,10 +174,22 @@ export class OpenAIResponsesConverter extends BaseConverter {
                         // 提取消息内容
                         let content = '';
                         if (Array.isArray(item.content)) {
-                            content = item.content
-                                .filter(c => c.type === 'input_text' || c.type === 'output_text')
-                                .map(c => c.text)
-                                .join('\n');
+                            const parts = [];
+                            let hasImage = false;
+                            for (const part of item.content) {
+                                if (part.type === 'input_text' || part.type === 'output_text') {
+                                    parts.push({ type: 'text', text: part.text });
+                                } else if (part.type === 'input_image') {
+                                    const url = this._extractResponsesImageUrl(part);
+                                    if (typeof url !== 'string' || !url.trim()) continue;
+                                    const image = { url };
+                                    const detail = part.detail ?? part.image_url?.detail;
+                                    if (detail !== undefined) image.detail = detail;
+                                    parts.push({ type: 'image_url', image_url: image });
+                                    hasImage = true;
+                                }
+                            }
+                            content = hasImage ? parts : parts.map(part => part.text).join('\n');
                         } else if (typeof item.content === 'string') {
                             content = item.content;
                         }

@@ -108,5 +108,7 @@ test.each([
         : 'data: {"type":"response.completed","response":{"output":[]}}\n\n' });
     await service.generateContent(requested, { input: 'synthetic' });
     expect(axios.request.mock.calls[0][0].data.model).toBe(outbound);
-    expect(coordination._eval.mock.calls[0][2].slice(4)).toEqual([group, String(group === 'luna' ? 2 : 1)]);
+    expect(coordination._eval.mock.calls[0][2].slice(4)).toEqual([
+        group, String(group === 'luna' ? 2 : 1), 'openai-codex-oauth:a'
+    ]);
 });

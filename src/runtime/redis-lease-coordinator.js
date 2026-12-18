@@ -135,13 +135,62 @@ local function quality_priority(c, active_key, active, group_active, group_allow
   local rpm = cjson.decode(rpm_status({q.rpmHash,tostring(q.rpmLimit),'peek','','nonLuna',tostring(q.groupRpmLimit)}))
   return rpm.allowed
 end
+-- Inspect the live queue once per selection. Matching IDs and deadlines, not
+-- counts, keeps unclassified waiters protected during a worker transition.
+local queue_root = KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth'
+local waiting = queue_root .. ':waiting'
+local queue_busy, only_luna = nil, false
+local luna_accounts = {}
+local pending_by_account = {}
+local function check_queue()
+  queue_busy = redis.call('ZCOUNT', waiting, '(' .. ARGV[6], '+inf') > 0
+  if not swrr then return end
+  -- Unclaimed grants already occupy concurrency slots but have not debited RPM.
+  for _, id in ipairs(redis.call('ZRANGEBYSCORE', queue_root .. ':grants', '(' .. ARGV[6], '+inf')) do
+    local lease = redis.call('HMGET', KEYS[1] .. ':lease:' .. id, 'providerKey', 'limitGroup')
+    if lease[1] then
+      local counts = pending_by_account[lease[1]] or {total=0, nonLuna=0}
+      counts.total = counts.total + 1
+      if lease[2] == 'nonLuna' then counts.nonLuna = counts.nonLuna + 1 end
+      pending_by_account[lease[1]] = counts
+    end
+  end
+  if not queue_busy then return end
+  local live = redis.call('ZRANGEBYSCORE', waiting, '(' .. ARGV[6], '+inf', 'WITHSCORES')
+  for i=1,#live,2 do
+    local raw = redis.call('HGET', queue_root .. ':luna-waiters', live[i])
+    if not raw then return end
+    local waiter = cjson.decode(raw)
+    if waiter.deadline ~= tonumber(live[i+1]) then return end
+    for key in pairs(waiter.accounts) do luna_accounts[key] = true end
+  end
+  only_luna = true
+end
+local function protect_luna(c, active_key, active, limit, rpm)
+  if not luna_accounts[c.key] then return false end
+  -- The pump may not have run since a release. Leave the last shared
+  -- concurrency slot / RPM permit for a Luna waiter that can use it.
+  local last_slot = limit > 0 and active + 1 >= limit
+  local pending = pending_by_account[c.key]
+  local last_send = rpm and rpm.limit > 0 and rpm.used + (pending and pending.total or 0) + 1 >= rpm.limit
+  if not last_slot and not last_send then return false end
+  if c.lunaConcurrencyLimit > 0 and redis.call('ZCARD',active_key .. ':luna') >= c.lunaConcurrencyLimit then return false end
+  if c.lunaRpmLimit > 0 then
+    local state = cjson.decode(rpm_status({c.rpmHash,tostring(c.rpmLimit),'peek','','luna',tostring(c.lunaRpmLimit)},c))
+    if not state.allowed then return false end
+  end
+  return true
+end
 for _, candidate in ipairs(candidates) do
-  local queued = not diagnostic_only and candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
-    and redis.call('ZCOUNT', KEYS[1] .. ':weighted:' .. boot_id .. ':openai-codex-oauth:waiting', '(' .. ARGV[6], '+inf') > 0
+  local check_waiters = not diagnostic_only and candidate.providerType == 'openai-codex-oauth' and ARGV[16] ~= 'queue-dispatch'
+  if check_waiters and queue_busy == nil then check_queue() end
+  local queued = check_waiters and queue_busy
+  local rpm = nil
   local rpm_blocked = false
   local pending_grant = false
   if candidate.providerType == 'openai-codex-oauth' and (tonumber(candidate.rpmLimit or 0) > 0 or tonumber(candidate.groupRpmLimit or 0) > 0) then
     local state = cjson.decode(rpm_status({candidate.rpmHash,tostring(candidate.rpmLimit or 0),'peek','',candidate.limitGroup or '',tostring(candidate.groupRpmLimit or 0)},candidate))
+    rpm = state
     rpm_blocked = not state.allowed
     pending_grant = state.pendingGrant == true
     if rpm_blocked then
@@ -176,6 +225,14 @@ for _, candidate in ipairs(candidates) do
     group_active = redis.call('ZCARD', group_key)
   end
   local group_allowed = group_limit <= 0 or group_active < group_limit
+  if queued and only_luna and candidate.limitGroup == 'nonLuna' then
+    queued = protect_luna(candidate, active_key, active, limit, rpm)
+  end
+  local pending = pending_by_account[candidate.key]
+  if pending and rpm and ((rpm.limit > 0 and rpm.used + pending.total >= rpm.limit)
+      or (rpm.groupLimit > 0 and rpm.groupUsed + pending.nonLuna >= rpm.groupLimit)) then
+    queued = true
+  end
   yield_slot[candidate.key] = quality_priority(candidate, active_key, active, group_active, group_allowed,
     not rpm_blocked and not cooling and not probe_busy)
   if not group_allowed then table.insert(blocked_groups, candidate) end
@@ -929,7 +986,9 @@ function normalizeCandidate(candidate, priority) {
             ? {lunaHealthRank:Math.max(-1,Math.min(3,candidate.lunaHealthRank))} : {}),
         mixedResetAt: Number(candidate.mixedResetAt) || 0,
         ...(providerType === 'openai-codex-oauth' && candidate.limitGroup === 'nonLuna' && candidate.nonLunaWeight !== undefined
-            ? { nonLunaWeight: nonLunaWeight(candidate) } : {})
+            ? { nonLunaWeight: nonLunaWeight(candidate),
+                lunaConcurrencyLimit: Number(candidate.lunaConcurrencyLimit) || 0,
+                lunaRpmLimit: Number(candidate.lunaRpmLimit) || 0 } : {})
     };
 }
 

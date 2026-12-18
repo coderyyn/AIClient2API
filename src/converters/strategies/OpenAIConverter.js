@@ -1598,10 +1598,21 @@ export class OpenAIConverter extends BaseConverter {
                                 text: c.text
                             });
                         } else if (c.type === 'image_url') {
-                            content.push({
+                            const imageUrl = typeof c.image_url === 'string'
+                                ? c.image_url
+                                : c.image_url?.url;
+                            if (typeof imageUrl !== 'string' || !imageUrl.trim()) {
+                                return;
+                            }
+                            const image = {
                                 type: 'input_image',
-                                image_url: c.image_url
-                            });
+                                image_url: imageUrl
+                            };
+                            const detail = c.image_url?.detail;
+                            if (detail !== undefined) {
+                                image.detail = detail;
+                            }
+                            content.push(image);
                         }
                     });
                 }

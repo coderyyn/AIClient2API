@@ -87,6 +87,29 @@ for i, w in ipairs(windows) do
     if i == 2 then blocked_group = group end
   end
 end
+-- Multiple non-Luna leases may have been selected before either sender
+-- debited RPM. Recheck live grants in the same transaction as the debit.
+-- A pending grant is never charged and disappears on claim/cancel/expiry.
+if wait <= 0 and group == 'nonLuna' and ARGV[3] == 'consume' and ARGV[7] then
+  local boot = redis.call('GET', KEYS[1] .. ':recovery:boot')
+  if boot then
+    local grants = KEYS[1] .. ':weighted:' .. boot .. ':openai-codex-oauth:grants'
+    local total, same_group = 0, 0
+    for _, id in ipairs(redis.call('ZRANGEBYSCORE',grants,'(' .. now,'+inf')) do
+      local lease = redis.call('HMGET',KEYS[1] .. ':lease:' .. id,'providerKey','limitGroup')
+      if lease[1] == ARGV[7] then
+        total = total + 1
+        if lease[2] == group then same_group = same_group + 1 end
+      end
+    end
+    if group_limit > 0 and windows[2].used + same_group >= group_limit then
+      blocked_group = group
+      wait = 75
+    elseif windows[1].limit > 0 and windows[1].used + total >= windows[1].limit then
+      wait = 75
+    end
+  end
+end
 local allowed = wait <= 0
 if allowed and ARGV[3] == 'consume' then
   for _, w in ipairs(windows) do
@@ -115,7 +138,8 @@ export async function providerRpmState(coordinator, providerType, uuid, limit, c
     try {
         const hash = createHash('sha256').update(`${providerType}:${uuid}`).digest('hex');
         const value = await coordinator._eval('provider-rpm', PROVIDER_RPM_SCRIPT,
-            [hash, String(limit), consume ? 'consume' : 'peek', randomUUID(), group.group || '', String(group.limit || 0)]);
+            [hash, String(limit), consume ? 'consume' : 'peek', randomUUID(), group.group || '', String(group.limit || 0),
+                `${providerType}:${uuid}`]);
         return typeof value === 'string' ? JSON.parse(value) : value;
     } catch (error) {
         error.origin = 'local_provider_rpm';
