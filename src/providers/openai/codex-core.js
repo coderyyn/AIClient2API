@@ -1,4 +1,5 @@
-import { CODEX_OUTPUT_INDICES, createCodexFrames, readCodexFrames } from '../../utils/codex-sse.js';
+import { CodexDoneItems } from '../../utils/codex-done-items.js';
+import { createCodexFrames, readCodexFrames } from '../../utils/codex-sse.js';
 import { getNoContentPolicy, getLunaObservationPolicy, readObservedCodexResponse, noContentError, hasNoContentRetryTime, remainingNoContentBudget, UPSTREAM_TERMINAL_UNTRUSTED } from '../../runtime/codex-no-content.js';
 import { hasRetryVeto } from '../../runtime/codex-overload-echo.js';
 import { codexRetryHintMs } from './codex-retry-hints.js';
@@ -2189,72 +2190,23 @@ export class CodexApiService {
     }
 
     /**
-     * 收集 Codex 输出项
-     */
-    collectCodexOutputItemDone(eventData, outputItemsByIndex, outputItemsFallback) {
-        if (!eventData.item) {
-            return;
-        }
-        if (eventData.output_index !== undefined) {
-            outputItemsByIndex.set(eventData.output_index, eventData.item);
-        } else {
-            outputItemsFallback.push(eventData.item);
-        }
-    }
-
-    /**
-     * 修正 Codex 完成输出
-     */
-    patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback) {
-        const response = eventData.response || {};
-        const output = response.output;
-
-        const shouldPatch = (!output || !Array.isArray(output) || output.length === 0) &&
-            (outputItemsByIndex.size > 0 || outputItemsFallback.length > 0);
-
-        if (!shouldPatch) {
-            return eventData;
-        }
-
-        const items = [];
-        // 按索引排序
-        const sortedIndexes = Array.from(outputItemsByIndex.keys()).sort((a, b) => a - b);
-        for (const idx of sortedIndexes) {
-            items.push(outputItemsByIndex.get(idx));
-        }
-        // 添加 fallback 项
-        items.push(...outputItemsFallback);
-        Object.defineProperty(items, CODEX_OUTPUT_INDICES, { value: sortedIndexes });
-
-        if (!eventData.response) {
-            eventData.response = {};
-        }
-        eventData.response.output = items;
-
-        return eventData;
-    }
-
-    /**
      * 解析 SSE 流
      */
     async* parseSSEStream(stream, responseHeaders) {
-        const outputItemsByIndex = new Map();
-        const outputItemsFallback = [];
+        const doneItems = new CodexDoneItems();
         let unsafe = false;
         for await (const frame of readCodexFrames(stream)) {
             if (frame.done) continue;
             unsafe ||= frame.multiline || frame.malformed;
-            if (frame.malformed) continue;
+            if (frame.malformed) { doneItems.ambiguous = true; continue; }
             const parsed = frame.event;
             const error = createCodexTerminalError(parsed, responseHeaders);
             if (error) throw unsafe ? preventFrameReplay(error) : error;
             // A later failure can still inform cooldown, never a new dispatch.
             unsafe ||= parsed.type === 'response.completed' || parsed.type === 'response.incomplete';
-            if (parsed.type === 'response.output_item.done') {
-                this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
-            }
+            doneItems.observe(parsed);
             yield parsed.type === 'response.completed'
-                ? this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback)
+                ? doneItems.patch(parsed, nativeTerminal(parsed))
                 : parsed;
         }
     }
@@ -2307,9 +2259,9 @@ export class CodexApiService {
             else if (!part.done) part.text += value;
         };
 
-        const outputItemsByIndex = new Map();
-        const outputItemsFallback = [];
+        const doneItems = new CodexDoneItems();
 
+        const {byIndex: outputItemsByIndex, fallback: outputItemsFallback} = doneItems;
         let completedEvent = null;
         let completedTerminalSeen = false;
         let explicitFinalOutput = false;
@@ -2318,7 +2270,7 @@ export class CodexApiService {
         for (const frame of bufferedFrames) {
             if (frame.done) continue;
             unsafeFrame ||= frame.multiline || frame.malformed;
-            if (frame.malformed) continue;
+            if (frame.malformed) { doneItems.ambiguous = true; continue; }
             try {
                 const parsed = frame.event;
                 if (captureSchemaEvidence) {
@@ -2335,6 +2287,7 @@ export class CodexApiService {
                     schemaUnsafe = true;
                     upstreamTerminal = 'unknown';
                 }
+                if (!completedEvent) doneItems.observe(parsed);
                 // Freeze the material for delivery at the first terminal, but still surface later failures.
                 if (completedEvent && !['error', 'response.failed', 'response.incomplete'].includes(parsed.type)) continue;
                 switch (parsed.type) {
@@ -2371,7 +2324,7 @@ export class CodexApiService {
                             throw unsafeFrame ? preventFrameReplay(error) : error;
                         }
                         if (!completedEvent && parsed.type === 'response.incomplete') {
-                            completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
+                            completedEvent = doneItems.patch(parsed);
                         }
                         break;
                     }
@@ -2386,7 +2339,6 @@ export class CodexApiService {
                         if (captureSchemaEvidence) {
                             schemaDone.push({ index: parsed.output_index, item: parsed.item });
                         }
-                        this.collectCodexOutputItemDone(parsed, outputItemsByIndex, outputItemsFallback);
                         break;
                     case 'response.output_text.delta':
                     case 'response.output_text.done':
@@ -2405,7 +2357,7 @@ export class CodexApiService {
                         };
                         completedTerminalSeen = true;
                         explicitFinalOutput = Array.isArray(parsed.response?.output) && parsed.response.output.length > 0;
-                        completedEvent = this.patchCodexCompletedOutput(parsed, outputItemsByIndex, outputItemsFallback);
+                        completedEvent = doneItems.patch(parsed, upstreamTerminal);
                         break;
                 }
             } catch (e) {
@@ -2435,8 +2387,7 @@ export class CodexApiService {
                     }
                 };
 
-                // 使用 patchCodexCompletedOutput 填充输出
-                completedEvent = this.patchCodexCompletedOutput(completedEvent, outputItemsByIndex, outputItemsFallback);
+                completedEvent = doneItems.patch(completedEvent);
 
                 // 如果 patch 后还是没输出，尝试直接从 outputItems 填充
                 if (completedEvent.response.output.length === 0 && outputItems.size > 0) {

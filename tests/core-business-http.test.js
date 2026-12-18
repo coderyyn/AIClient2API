@@ -702,4 +702,27 @@ suite('core business HTTP / offline synthetic upstream',()=>{
             expect(f.manager.markProviderUnhealthyWithRecoveryTime).not.toHaveBeenCalled();
             expect(f.service.triggerBackgroundRefresh).not.toHaveBeenCalled();
         });
+    test.each([false,true])('23/30 partial terminal and next-turn input preserve opaque items stream=%s',async stream=>{
+        const items=[
+            {type:'compaction',id:'cmp',encrypted_content:'synthetic'},
+            {type:'video_read_call',id:'read',call_id:'video',status:'completed',arguments:'{}'},
+            {type:'video_read_call_output',id:'result',call_id:'video',output:'synthetic'},
+            message('ok')
+        ];
+        await fixture({events:body=>[
+            ...items.map((item,output_index)=>frame({type:'response.output_item.done',item,output_index})),
+            frame(completed(body.model,[items[3]]))]});
+        const path='/v1/responses', model='gpt-6-luna';
+        const response=await f.post(path,{model,stream,input:'synthetic'});
+        expect(response.status).toBe(200);
+        const wire=await response.text();
+        const events=stream?chatEvents(wire):[];
+        const output=stream?events.find(e=>e.type==='response.completed')?.response.output:JSON.parse(wire).output;
+        expect(output).toEqual(items);
+        if(stream)expect(events.filter(e=>e.type==='response.output_item.done')).toHaveLength(items.length);
+        const next=await f.post(path,{model,stream:false,input:[...output,{role:'user',content:'next'}]});
+        await next.text();
+        await settled(2);
+        expect(f.wires[1].body.input.filter(item=>items.slice(0,3).some(x=>x.type===item.type))).toEqual(items.slice(0,3));
+    });
 });

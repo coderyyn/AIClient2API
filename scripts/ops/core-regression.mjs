@@ -22,7 +22,7 @@ export const CORE_SUITES = Object.freeze([
     'luna-pool-http.integration.test.js', 'luna-retry-redis.integration.test.js',
     'openai-official-direct-http.test.js', 'gpt-mixed-routing.test.js',
     'image-edits-json.test.js', 'image-edits-multipart.test.js', 'native-image26.test.js',
-    'codex-terminal-errors.test.js', 'codex-stream-cooldown-integration.test.js',
+    'codex-terminal-errors.test.js', 'codex-terminal-preservation.test.js', 'codex-stream-cooldown-integration.test.js',
     'codex-wire-audit.test.js',
     'request-audit-upstream-terminal.test.js',
     'core-business-http.test.js'
